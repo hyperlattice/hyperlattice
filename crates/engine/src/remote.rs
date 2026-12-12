@@ -1,0 +1,5713 @@
+use crate::EngineHandle;
+use crate::live::{self, LiveOptions};
+use eyre::{Context as _, Result, bail, eyre};
+use hl_core::{
+    Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
+    NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
+    SessionId, SessionMeta, SessionStatus, UsageState,
+};
+use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use uuid::Uuid;
+
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 10;
+pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
+pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
+pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
+const FRAME_COMPRESSED_LZ4: u32 = 1 << 31;
+const FRAME_COMPRESSED_ZSTD: u32 = 1 << 30;
+const FRAME_FLAGS: u32 = FRAME_COMPRESSED_LZ4 | FRAME_COMPRESSED_ZSTD;
+const COMPRESSION_THRESHOLD: usize = 256;
+const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
+const JOURNAL_EVENT_LIMIT: usize = 4096;
+const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN1";
+const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const CLIENT_QUEUE: usize = 4096;
+const CLIENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const EVENT_COALESCE_LIMIT: usize = 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const FIRST_FRAME_LIMIT: usize = 16 * 1024;
+const MUX_FRAME_HELLO: u8 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EngineClientFrame {
+    Hello {
+        token: String,
+        protocol: u16,
+        client: String,
+        client_id: String,
+        after_seq: Option<u64>,
+        #[serde(default)]
+        skip_replay: bool,
+        #[serde(default)]
+        control_snapshot: bool,
+    },
+    Command {
+        id: u64,
+        command: EngineCommand,
+    },
+    Stop,
+}
+
+#[derive(Serialize)]
+enum EngineClientFrameRef<'a> {
+    #[allow(dead_code)]
+    Hello {
+        token: &'a str,
+        protocol: u16,
+        client: &'a str,
+        client_id: &'a str,
+        after_seq: Option<u64>,
+        skip_replay: bool,
+        control_snapshot: bool,
+    },
+    Command {
+        id: u64,
+        command: &'a EngineCommand,
+    },
+    #[allow(dead_code)]
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EngineServerFrame {
+    HelloOk {
+        protocol: u16,
+        node: NodeId,
+        node_name: String,
+        latest_seq: u64,
+        capabilities: NodeCapabilities,
+        load: NodeLoad,
+        sessions: Vec<NodeSessionSummary>,
+        snapshot: Option<hl_core::Snapshot>,
+        epoch: Option<u64>,
+    },
+    Event {
+        seq: u64,
+        event: EngineEvent,
+    },
+    Error {
+        message: String,
+    },
+    Ping,
+    CommandAck {
+        id: u64,
+    },
+}
+
+#[derive(Serialize)]
+enum EngineServerFrameRef<'a> {
+    #[allow(dead_code)]
+    HelloOk {
+        protocol: u16,
+        node: NodeId,
+        node_name: &'a str,
+        latest_seq: u64,
+        capabilities: &'a NodeCapabilities,
+        load: &'a NodeLoad,
+        sessions: &'a [NodeSessionSummary],
+        snapshot: Option<&'a hl_core::Snapshot>,
+        epoch: Option<u64>,
+    },
+    Event {
+        seq: u64,
+        event: &'a EngineEvent,
+    },
+    #[allow(dead_code)]
+    Error {
+        message: &'a str,
+    },
+    #[allow(dead_code)]
+    Ping,
+    #[allow(dead_code)]
+    CommandAck {
+        id: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenOptions {
+    pub host: IpAddr,
+    pub port: u16,
+}
+
+impl Default for ListenOptions {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: DEFAULT_REMOTE_ENGINE_PORT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonFile {
+    pub pid: u32,
+    pub endpoint: String,
+    pub token: String,
+    pub node: NodeId,
+    pub node_name: String,
+    pub protocol: u16,
+    pub version: String,
+    pub started: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonPeer {
+    pub name: String,
+    pub endpoint: String,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonPeerStatus {
+    pub name: String,
+    pub endpoint: String,
+    pub node: Option<NodeId>,
+    pub node_name: Option<String>,
+    pub connected: bool,
+    #[serde(default)]
+    pub capabilities: Option<NodeCapabilities>,
+    #[serde(default)]
+    pub load: Option<NodeLoad>,
+    #[serde(default)]
+    pub sessions: Vec<NodeSessionSummary>,
+    pub checked: chrono::DateTime<chrono::Utc>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DaemonIdentity {
+    node: NodeId,
+    token: String,
+}
+
+pub fn daemon_file(root: &Path) -> PathBuf {
+    root.join("daemon.json")
+}
+
+pub fn daemon_log(root: &Path) -> PathBuf {
+    root.join("daemon.log")
+}
+
+pub fn daemon_peers_file(root: &Path) -> PathBuf {
+    root.join("peers.json")
+}
+
+pub fn daemon_peer_status_file(root: &Path) -> PathBuf {
+    root.join("peers.status.json")
+}
+
+pub fn read_daemon_peer_status(root: &Path) -> Vec<DaemonPeerStatus> {
+    serde_json::from_slice(&std::fs::read(daemon_peer_status_file(root)).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn read_daemon_peers_result(root: &Path) -> Result<Vec<DaemonPeer>> {
+    let path = daemon_peers_file(root);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub fn read_daemon_peers(root: &Path) -> Vec<DaemonPeer> {
+    read_daemon_peers_result(root).unwrap_or_default()
+}
+
+pub fn write_daemon_peers(root: &Path, peers: &[DaemonPeer]) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    write_json_private(&daemon_peers_file(root), &peers)
+}
+
+pub fn read_daemon_file(root: &Path) -> Option<DaemonFile> {
+    serde_json::from_slice(&std::fs::read(daemon_file(root)).ok()?).ok()
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(path)?, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn write_json_private(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    write_private(&tmp, &serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn load_or_create_identity(root: &Path) -> Result<DaemonIdentity> {
+    let path = root.join("identity.json");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(identity) = serde_json::from_slice::<DaemonIdentity>(&bytes)
+    {
+        return Ok(identity);
+    }
+    let identity = DaemonIdentity {
+        node: NodeId::random(),
+        token: Uuid::new_v4().to_string(),
+    };
+    write_json_private(&path, &identity)?;
+    Ok(identity)
+}
+
+fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
+    let payload = bincode::serialize(frame)?;
+    if payload.len() > MAX_REMOTE_FRAME {
+        return Err(Box::new(bincode::ErrorKind::SizeLimit));
+    }
+    let compressed = if payload.len() >= ZSTD_COMPRESSION_THRESHOLD {
+        zstd::bulk::compress(&payload, 1)
+            .ok()
+            .and_then(|compressed| {
+                (compressed.len() + 4 < payload.len() * 9 / 10).then(|| {
+                    let mut body = Vec::with_capacity(4 + compressed.len());
+                    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    body.extend_from_slice(&compressed);
+                    (body, FRAME_COMPRESSED_ZSTD)
+                })
+            })
+    } else if payload.len() >= COMPRESSION_THRESHOLD {
+        let compressed = lz4_flex::block::compress_prepend_size(&payload);
+        (compressed.len() < payload.len() * 9 / 10).then_some((compressed, FRAME_COMPRESSED_LZ4))
+    } else {
+        None
+    };
+    let (body, flags) = compressed.unwrap_or((payload, 0));
+    if body.len() > MAX_REMOTE_FRAME {
+        return Err(Box::new(bincode::ErrorKind::SizeLimit));
+    }
+    let mut bytes = Vec::with_capacity(4 + body.len());
+    bytes.extend_from_slice(&(flags | body.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
+async fn write_frame<W>(writer: &mut W, frame: &impl Serialize) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = encode_frame(frame)?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn decompress_frame_payload_with_limit(
+    compression: u32,
+    mut payload: Vec<u8>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    match compression {
+        0 => {}
+        FRAME_COMPRESSED_LZ4 => {
+            if payload.len() < 4 {
+                bail!("compressed remote engine frame is truncated");
+            }
+            let decompressed_len = u32::from_le_bytes(payload[..4].try_into()?) as usize;
+            if decompressed_len > limit {
+                bail!("decompressed remote engine frame is too large");
+            }
+            payload = lz4_flex::block::decompress_size_prepended(&payload)?;
+        }
+        FRAME_COMPRESSED_ZSTD => {
+            if payload.len() < 4 {
+                bail!("compressed remote engine frame is truncated");
+            }
+            let decompressed_len = u32::from_le_bytes(payload[..4].try_into()?) as usize;
+            if decompressed_len > limit {
+                bail!("decompressed remote engine frame is too large");
+            }
+            payload = zstd::bulk::decompress(&payload[4..], decompressed_len)?;
+        }
+        _ => bail!("remote engine frame uses an unknown compression format"),
+    }
+    Ok(payload)
+}
+
+fn decompress_frame_payload(compression: u32, payload: Vec<u8>) -> Result<Vec<u8>> {
+    decompress_frame_payload_with_limit(compression, payload, MAX_REMOTE_FRAME)
+}
+
+fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if wire.len() < 4 {
+        bail!("encoded remote engine frame is truncated");
+    }
+    let header = u32::from_le_bytes(wire[..4].try_into()?);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if wire.len() != length + 4 {
+        bail!("encoded remote engine frame length does not match its payload");
+    }
+    let payload = decompress_frame_payload(compression, wire[4..].to_vec())?;
+    decode_frame(&payload)
+}
+
+async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut length = [0_u8; 4];
+    if let Err(error) = reader.read_exact(&mut length).await {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let header = u32::from_le_bytes(length);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if length > MAX_REMOTE_FRAME {
+        bail!("remote engine frame is too large");
+    }
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(decompress_frame_payload(compression, payload)?))
+}
+
+fn decode_frame<T>(payload: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    Ok(bincode::deserialize(payload)?)
+}
+
+struct JournalEntry {
+    seq: u64,
+    frame: Arc<Vec<u8>>,
+}
+
+struct JournalStorage {
+    path: PathBuf,
+    file: std::fs::File,
+    len: u64,
+    pending: Vec<u8>,
+}
+
+impl JournalStorage {
+    fn open_file(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    }
+
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let (file, len) = Self::open_file(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len,
+            file,
+            pending: Vec::new(),
+        })
+    }
+
+    fn write_header(&mut self) -> std::io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(JOURNAL_MAGIC)?;
+        self.len = JOURNAL_MAGIC.len() as u64;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&self.pending)?;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.flush()?;
+        self.write_header()
+    }
+
+    fn append(&mut self, seq: u64, frame: &[u8]) -> std::io::Result<()> {
+        self.pending.extend_from_slice(&seq.to_le_bytes());
+        self.pending
+            .extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        self.pending.extend_from_slice(frame);
+        self.len += 8 + 4 + frame.len() as u64;
+        if self.pending.len() >= JOURNAL_WRITE_BATCH_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self, entries: &[Arc<JournalEntry>]) -> std::io::Result<()> {
+        self.flush()?;
+        let tmp = self.path.with_extension("journal.tmp");
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut tmp_file = options.open(&tmp)?;
+            tmp_file.write_all(JOURNAL_MAGIC)?;
+            for entry in entries {
+                tmp_file.write_all(&entry.seq.to_le_bytes())?;
+                tmp_file.write_all(&(entry.frame.len() as u32).to_le_bytes())?;
+                tmp_file.write_all(&entry.frame)?;
+            }
+            tmp_file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        let (file, _) = Self::open_file(&self.path)?;
+        self.file = file;
+        self.len = JOURNAL_MAGIC.len() as u64
+            + entries
+                .iter()
+                .map(|entry| 8 + 4 + entry.frame.len() as u64)
+                .sum::<u64>();
+        Ok(())
+    }
+}
+
+impl Drop for JournalStorage {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+#[derive(Default)]
+struct Journal {
+    entries: VecDeque<Arc<JournalEntry>>,
+    bytes: usize,
+    storage: Option<JournalStorage>,
+}
+
+impl Journal {
+    fn load(path: &Path) -> Result<Self> {
+        let mut storage = JournalStorage::open(path)?;
+        if storage.len == 0 {
+            storage.write_header()?;
+        }
+        let mut journal = Journal {
+            entries: VecDeque::new(),
+            bytes: 0,
+            storage: None,
+        };
+        let mut magic = [0_u8; 8];
+        storage.file.seek(SeekFrom::Start(0))?;
+        if storage.file.read_exact(&mut magic).is_err() || magic != *JOURNAL_MAGIC {
+            storage.write_header()?;
+        }
+        let mut valid_len = JOURNAL_MAGIC.len() as u64;
+        let mut last_seq = 0;
+        loop {
+            let mut header = [0_u8; 12];
+            if let Err(error) = storage.file.read_exact(&mut header) {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            let seq = u64::from_le_bytes(header[..8].try_into()?);
+            let len = u32::from_le_bytes(header[8..].try_into()?) as usize;
+            if !(5..=MAX_REMOTE_FRAME + 4).contains(&len) || seq <= last_seq {
+                break;
+            }
+            let mut frame = vec![0_u8; len];
+            if let Err(error) = storage.file.read_exact(&mut frame) {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            last_seq = seq;
+            journal.push_in_memory(
+                Arc::new(JournalEntry {
+                    seq,
+                    frame: Arc::new(frame),
+                }),
+                false,
+            );
+            valid_len = storage.file.stream_position()?;
+        }
+        if valid_len != storage.len {
+            storage.file.set_len(valid_len)?;
+            storage.len = valid_len;
+        }
+        journal.storage = Some(storage);
+        if journal
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
+        {
+            let entries: Vec<_> = journal.entries.iter().cloned().collect();
+            if let Some(storage) = &mut journal.storage {
+                storage.compact(&entries)?;
+            }
+        }
+        Ok(journal)
+    }
+
+    fn push_in_memory(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) {
+        if replaces_state {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        self.bytes += entry.frame.len();
+        self.entries.push_back(entry);
+        while self.entries.len() > JOURNAL_EVENT_LIMIT
+            || (self.bytes > JOURNAL_BYTE_LIMIT && self.entries.len() > 1)
+        {
+            if let Some(entry) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(entry.frame.len());
+            }
+        }
+    }
+
+    fn push(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) -> Result<()> {
+        if replaces_state && let Some(storage) = &mut self.storage {
+            storage.clear()?;
+        }
+        if let Some(storage) = &mut self.storage {
+            storage.append(entry.seq, &entry.frame)?;
+            if replaces_state {
+                storage.flush()?;
+            }
+        }
+        self.push_in_memory(entry, replaces_state);
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
+        {
+            let entries: Vec<_> = self.entries.iter().cloned().collect();
+            if let Some(storage) = &mut self.storage {
+                storage.compact(&entries)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, seq: u64) -> Option<Arc<JournalEntry>> {
+        let (front, back) = self.entries.as_slices();
+        front
+            .binary_search_by_key(&seq, |entry| entry.seq)
+            .ok()
+            .and_then(|index| front.get(index))
+            .or_else(|| {
+                back.binary_search_by_key(&seq, |entry| entry.seq)
+                    .ok()
+                    .and_then(|index| back.get(index))
+            })
+            .cloned()
+    }
+
+    fn starts_with_snapshot(&self) -> bool {
+        self.entries.front().is_some_and(|entry| {
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok_and(|frame| {
+                matches!(
+                    frame,
+                    EngineServerFrame::Event {
+                        event: EngineEvent::Snapshot(_),
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
+        let Some(after_seq) = after_seq else {
+            return self.entries.iter().cloned().collect();
+        };
+        let contiguous = self
+            .entries
+            .front()
+            .is_some_and(|first| first.seq <= after_seq.saturating_add(1));
+        if !contiguous {
+            return self.entries.iter().cloned().collect();
+        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.entries.back().map_or(0, |entry| entry.seq)
+    }
+}
+
+fn executable_in_path(binary: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| {
+            let executable = directory.join(binary);
+            executable.is_file() || directory.join(format!("{binary}.exe")).is_file()
+        })
+    })
+}
+
+fn installed_providers() -> Vec<String> {
+    let mut providers: Vec<_> = ProviderId::ALL
+        .into_iter()
+        .filter(|provider| {
+            provider
+                .cli_binaries()
+                .iter()
+                .any(|binary| executable_in_path(binary))
+        })
+        .map(|provider| provider.slug().to_owned())
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
+fn local_capabilities() -> NodeCapabilities {
+    NodeCapabilities {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        tags: Vec::new(),
+        repositories: Vec::new(),
+        providers: Vec::new(),
+        max_concurrency: std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get().saturating_mul(4))
+            .unwrap_or(4),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_cpu_load() -> Option<f32> {
+    let load = std::fs::read_to_string("/proc/loadavg").ok()?;
+    let one_minute = load.split_whitespace().next()?.parse::<f32>().ok()?;
+    let cpus = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get() as f32)
+        .unwrap_or(1.0);
+    Some((one_minute / cpus).clamp(0.0, 1.0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_cpu_load() -> Option<f32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_memory_available_bytes() -> Option<u64> {
+    None
+}
+
+fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
+    match (current, next) {
+        (
+            EngineEvent::TokenUsage { session: first, .. },
+            EngineEvent::TokenUsage {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionStatus { session: first, .. },
+            EngineEvent::SessionStatus {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionConfig { session: first, .. },
+            EngineEvent::SessionConfig {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::SessionGoal { session: first, .. },
+            EngineEvent::SessionGoal {
+                session: second, ..
+            },
+        )
+        | (
+            EngineEvent::PromptCommands { session: first, .. },
+            EngineEvent::PromptCommands {
+                session: second, ..
+            },
+        ) => first == second,
+        (
+            EngineEvent::Capabilities { account: first, .. },
+            EngineEvent::Capabilities {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::Usage { account: first, .. },
+            EngineEvent::Usage {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::TokenSpend { account: first, .. },
+            EngineEvent::TokenSpend {
+                account: second, ..
+            },
+        )
+        | (
+            EngineEvent::McpStatus { account: first, .. },
+            EngineEvent::McpStatus {
+                account: second, ..
+            },
+        ) => first == second,
+        _ => false,
+    }
+}
+
+fn usage_headroom(state: &UsageState) -> f32 {
+    let windows = state.windows();
+    if windows.is_empty() {
+        return match state {
+            UsageState::SignedOut => 0.0,
+            _ => 50.0,
+        };
+    }
+    windows
+        .iter()
+        .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
+        .fold(100.0, f32::min)
+}
+
+fn delta_event(event: &EngineEvent) -> Option<(SessionId, bool, &str)> {
+    match event {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(text),
+        } => Some((*session, true, text)),
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta(text),
+        } => Some((*session, false, text)),
+        _ => None,
+    }
+}
+
+fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool {
+    let compatible = match (delta_event(current), delta_event(next)) {
+        (Some((session, kind, text)), Some((next_session, next_kind, next_text))) => {
+            session == next_session
+                && kind == next_kind
+                && text.len().saturating_add(next_text.len()) <= 64 * 1024
+        }
+        _ => false,
+    };
+    if !compatible {
+        return false;
+    }
+    let Some((_, _, next_text)) = delta_event(next) else {
+        return false;
+    };
+    match current {
+        EngineEvent::Agent {
+            event: AgentEvent::TextDelta(text),
+            ..
+        } => text.push_str(next_text),
+        EngineEvent::Agent {
+            event: AgentEvent::ThoughtDelta(text),
+            ..
+        } => text.push_str(next_text),
+        _ => return false,
+    }
+    true
+}
+
+type PendingRequestKey = (SessionId, RequestId);
+
+const MAX_PENDING_REQUESTS: usize = 4096;
+
+fn request_token_hash(text: &str) -> u128 {
+    xxhash_rust::xxh3::xxh3_128(text.as_bytes())
+}
+
+#[derive(Clone, Debug)]
+enum PendingRequest {
+    Permission { options: Box<[u128]> },
+    Question { headers: Box<[u128]> },
+}
+
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct RequestResolver {
+    pending: HashMap<PendingRequestKey, PendingRequest>,
+}
+
+impl RequestResolver {
+    pub fn track_event(&mut self, event: &EngineEvent) {
+        let EngineEvent::Agent { session, event } = event else {
+            return;
+        };
+        match event {
+            AgentEvent::PermissionRequest { id, options, .. } => {
+                if options.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Permission {
+                            options: options
+                                .iter()
+                                .map(|option| request_token_hash(&option.id))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::QuestionRequest { id, questions, .. } => {
+                if questions.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Question {
+                            headers: questions
+                                .iter()
+                                .map(|question| request_token_hash(&question.header))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
+                self.pending.remove(&(*session, id.clone()));
+            }
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                self.clear_session(*session);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn accept_permission_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if !option.is_empty()
+                    && matches!(
+                        entry.get(),
+                        PendingRequest::Permission { options }
+                            if options.contains(&request_token_hash(option))
+                    ) =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn accept_question_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if match entry.get() {
+                    PendingRequest::Question { headers } => {
+                        answers.len() == headers.len()
+                            && answers.iter().all(|(header, answer)| {
+                                headers.contains(&request_token_hash(header))
+                                    && !answer.trim().is_empty()
+                                    && answers.iter().filter(|(other, _)| other == header).count()
+                                        == 1
+                            })
+                    }
+                    _ => false,
+                } =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn clear_session(&mut self, session: SessionId) {
+        self.pending
+            .retain(|(pending_session, _), _| *pending_session != session);
+    }
+}
+
+struct Hub {
+    token: String,
+    node: NodeId,
+    node_name: String,
+    epoch: u64,
+    next_seq: AtomicU64,
+    journal: RwLock<Journal>,
+    broadcast: broadcast::Sender<u64>,
+    commands: mpsc::UnboundedSender<EngineCommand>,
+    processed_commands: RwLock<HashMap<String, u64>>,
+    pending_requests: RwLock<RequestResolver>,
+    capabilities: RwLock<NodeCapabilities>,
+    session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    sessions: RwLock<HashSet<SessionId>>,
+    session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
+    session_native: RwLock<HashMap<SessionId, String>>,
+    pending_handoffs: RwLock<HashMap<SessionId, String>>,
+    active_handoffs: RwLock<HashSet<SessionId>>,
+    peers: RwLock<HashMap<String, DaemonPeer>>,
+    accounts: RwLock<HashMap<AccountId, hl_core::Account>>,
+    account_capabilities: RwLock<HashMap<AccountId, hl_core::Capabilities>>,
+    usage: RwLock<HashMap<AccountId, UsageState>>,
+    projects: RwLock<HashMap<ProjectId, hl_core::Project>>,
+    workspace: RwLock<Option<ProjectId>>,
+    snapshot_ready: AtomicBool,
+    shutdown: Notify,
+    stopped: AtomicBool,
+}
+
+impl Hub {
+    fn track_request_event(&self, event: &EngineEvent) {
+        self.pending_requests.write().unwrap().track_event(event);
+    }
+
+    fn accept_permission_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_permission_response(session, request, option)
+    }
+
+    fn accept_question_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_question_response(session, request, answers)
+    }
+
+    fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
+        self.track_request_event(event);
+        match event {
+            EngineEvent::Snapshot(snapshot) => {
+                *self.sessions.write().unwrap() =
+                    snapshot.sessions.iter().map(|session| session.id).collect();
+                *self.session_meta.write().unwrap() = snapshot
+                    .sessions
+                    .iter()
+                    .map(|session| (session.id, session.clone()))
+                    .collect();
+                *self.accounts.write().unwrap() = snapshot
+                    .accounts
+                    .iter()
+                    .map(|account| (account.id, account.clone()))
+                    .collect();
+                *self.account_capabilities.write().unwrap() =
+                    snapshot.capabilities.iter().cloned().collect();
+                *self.projects.write().unwrap() = snapshot
+                    .projects
+                    .iter()
+                    .map(|project| (project.id, project.clone()))
+                    .collect();
+                *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
+                *self.workspace.write().unwrap() = snapshot.workspace;
+                self.snapshot_ready.store(true, Ordering::Relaxed);
+                self.refresh_capabilities();
+            }
+            EngineEvent::AccountUpserted(account) => {
+                self.accounts
+                    .write()
+                    .unwrap()
+                    .insert(account.id, account.clone());
+                self.refresh_capabilities();
+            }
+            EngineEvent::AccountRemoved(account) => {
+                self.accounts.write().unwrap().remove(account);
+                self.account_capabilities.write().unwrap().remove(account);
+                self.usage.write().unwrap().remove(account);
+                self.refresh_capabilities();
+            }
+            EngineEvent::ProjectUpserted(project) => {
+                self.projects
+                    .write()
+                    .unwrap()
+                    .insert(project.id, project.clone());
+                self.refresh_capabilities();
+            }
+            EngineEvent::ProjectRemoved(project) => {
+                self.projects.write().unwrap().remove(project);
+                self.refresh_capabilities();
+            }
+            EngineEvent::Capabilities {
+                account,
+                capabilities,
+            } => {
+                self.account_capabilities
+                    .write()
+                    .unwrap()
+                    .insert(*account, capabilities.clone());
+            }
+            EngineEvent::Usage { account, state } => {
+                self.usage.write().unwrap().insert(*account, state.clone());
+            }
+            EngineEvent::SessionUpserted(session) => {
+                self.sessions.write().unwrap().insert(session.id);
+                self.session_meta
+                    .write()
+                    .unwrap()
+                    .insert(session.id, session.clone());
+            }
+            EngineEvent::SessionBound {
+                session, native_id, ..
+            } => {
+                self.session_native
+                    .write()
+                    .unwrap()
+                    .insert(*session, native_id.clone());
+            }
+            EngineEvent::SessionStatus { session, status } => {
+                self.session_status
+                    .write()
+                    .unwrap()
+                    .insert(*session, *status);
+            }
+            EngineEvent::SessionRemoved(session) => {
+                self.session_status.write().unwrap().remove(session);
+                self.sessions.write().unwrap().remove(session);
+                self.session_meta.write().unwrap().remove(session);
+                self.session_native.write().unwrap().remove(session);
+                self.pending_handoffs.write().unwrap().remove(session);
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .clear_session(*session);
+            }
+            EngineEvent::SessionReplaced { old, new } => {
+                let mut statuses = self.session_status.write().unwrap();
+                if statuses.remove(old).is_some() {
+                    statuses.insert(new.id, SessionStatus::Idle);
+                }
+                drop(statuses);
+                let mut sessions = self.sessions.write().unwrap();
+                sessions.remove(old);
+                sessions.insert(new.id);
+                drop(sessions);
+                let mut metas = self.session_meta.write().unwrap();
+                metas.remove(old);
+                metas.insert(new.id, new.clone());
+                self.session_native.write().unwrap().remove(old);
+                self.pending_handoffs.write().unwrap().remove(old);
+                self.pending_requests.write().unwrap().clear_session(*old);
+            }
+            _ => {}
+        }
+        let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event { seq, event })?);
+        let entry = Arc::new(JournalEntry { seq, frame });
+        self.journal
+            .write()
+            .unwrap()
+            .push(entry, matches!(event, EngineEvent::Snapshot(_)))?;
+        let _ = self.broadcast.send(seq);
+        Ok(())
+    }
+
+    fn session_summaries(&self) -> Vec<NodeSessionSummary> {
+        let metas = self.session_meta.read().unwrap().clone();
+        let statuses = self.session_status.read().unwrap().clone();
+        let projects = self.projects.read().unwrap().clone();
+        let mut sessions: Vec<_> = metas
+            .values()
+            .filter(|session| !session.archived)
+            .map(|session| NodeSessionSummary {
+                session: session.id,
+                project: session.project,
+                project_name: projects
+                    .get(&session.project)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| "unknown".into()),
+                title: session.title.clone(),
+                status: statuses
+                    .get(&session.id)
+                    .copied()
+                    .unwrap_or(SessionStatus::Idle),
+                updated_at: session.updated_at,
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions.truncate(64);
+        sessions
+    }
+
+    fn refresh_capabilities(&self) {
+        let installed: HashSet<_> = installed_providers().into_iter().collect();
+        let mut providers: Vec<_> = self
+            .accounts
+            .read()
+            .unwrap()
+            .values()
+            .filter(|account| installed.contains(account.provider.slug()))
+            .map(|account| account.provider.slug().to_owned())
+            .collect();
+        providers.sort();
+        providers.dedup();
+        let mut repositories: Vec<_> = self
+            .projects
+            .read()
+            .unwrap()
+            .values()
+            .map(|project| project.name.clone())
+            .collect();
+        repositories.sort();
+        repositories.dedup();
+        let mut capabilities = self.capabilities.write().unwrap();
+        capabilities.providers = providers;
+        capabilities.repositories = repositories;
+    }
+
+    fn load(&self) -> NodeLoad {
+        let active_turns = self
+            .session_status
+            .read()
+            .unwrap()
+            .values()
+            .filter(|status| {
+                matches!(
+                    status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                )
+            })
+            .count();
+        let accounts = self.accounts.read().unwrap().clone();
+        let usage = self.usage.read().unwrap().clone();
+        let mut provider_headroom = std::collections::BTreeMap::new();
+        for account in accounts.into_values() {
+            let provider = account.provider.slug().to_owned();
+            let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
+            provider_headroom
+                .entry(provider)
+                .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
+                .or_insert(headroom);
+        }
+        NodeLoad {
+            active_turns,
+            sessions: self.sessions.read().unwrap().len(),
+            cpu_load: system_cpu_load(),
+            memory_available_bytes: system_memory_available_bytes(),
+            provider_headroom,
+        }
+    }
+
+    fn snapshot(&self) -> hl_core::Snapshot {
+        let mut accounts: Vec<_> = self.accounts.read().unwrap().values().cloned().collect();
+        accounts.sort_by_key(|account| account.id);
+        let mut projects: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        projects.sort_by_key(|project| project.id);
+        let mut sessions: Vec<_> = self
+            .session_meta
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|session| session.id);
+        let mut usage: Vec<_> = self
+            .usage
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(account, state)| (*account, state.clone()))
+            .collect();
+        usage.sort_by_key(|(account, _)| *account);
+        let mut capabilities: Vec<_> = self
+            .account_capabilities
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(account, capabilities)| (*account, capabilities.clone()))
+            .collect();
+        capabilities.sort_by_key(|(account, _)| *account);
+        hl_core::Snapshot {
+            accounts,
+            projects,
+            sessions,
+            usage,
+            capabilities,
+            workspace: *self.workspace.read().unwrap(),
+        }
+    }
+
+    fn replay(&self, after_seq: Option<u64>) -> Result<(u64, Vec<Arc<JournalEntry>>)> {
+        let journal = self.journal.read().unwrap();
+        let journal_reset = after_seq.is_some_and(|after_seq| after_seq > journal.latest_seq());
+        let effective_after = if journal_reset { None } else { after_seq };
+        let mut replay = journal.replay(effective_after);
+        let missing_state_base = self.snapshot_ready.load(Ordering::Relaxed)
+            && match effective_after {
+                Some(after_seq) => journal
+                    .entries
+                    .front()
+                    .is_some_and(|first| first.seq > after_seq.saturating_add(1)),
+                None => !journal.entries.is_empty() && !journal.starts_with_snapshot(),
+            };
+        if missing_state_base {
+            let first_seq =
+                effective_after.map_or(1, |after_seq| after_seq.saturating_add(1).max(1));
+            let mut recovery = vec![EngineEvent::Snapshot(self.snapshot())];
+            let mut statuses: Vec<_> = self
+                .session_status
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(_, status)| **status != SessionStatus::Idle)
+                .map(|(session, status)| (*session, *status))
+                .collect();
+            statuses.sort_by_key(|(session, _)| *session);
+            recovery.extend(
+                statuses
+                    .into_iter()
+                    .map(|(session, status)| EngineEvent::SessionStatus { session, status }),
+            );
+            let available = replay
+                .first()
+                .map(|first| first.seq.saturating_sub(first_seq) as usize)
+                .unwrap_or(1)
+                .max(1);
+            recovery.truncate(available);
+            let mut recovered = Vec::with_capacity(recovery.len());
+            for (offset, event) in recovery.into_iter().enumerate() {
+                let seq = first_seq.saturating_add(offset as u64);
+                let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event {
+                    seq,
+                    event: &event,
+                })?);
+                recovered.push(Arc::new(JournalEntry { seq, frame }));
+            }
+            recovered.extend(replay);
+            replay = recovered;
+        }
+        Ok((journal.latest_seq(), replay))
+    }
+}
+
+#[derive(Clone, Default)]
+enum MuxProxyMode {
+    #[default]
+    Disabled,
+    Auto,
+    Fixed(String),
+}
+
+#[derive(Default)]
+struct RemoteServerExtras {
+    journal_path: Option<PathBuf>,
+    peers: Vec<DaemonPeer>,
+    node_tags: Vec<String>,
+    mux_proxy: MuxProxyMode,
+}
+
+struct MuxProxyTarget {
+    endpoint: String,
+    token: Option<String>,
+}
+
+fn discover_mux_proxy_target(daemon_root: Option<&Path>) -> MuxProxyTarget {
+    let file = daemon_root
+        .and_then(Path::parent)
+        .map(|data| data.join("mux").join("server.json"))
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let endpoint = file
+        .as_ref()
+        .and_then(|file| file.get("endpoint"))
+        .and_then(serde_json::Value::as_str)
+        .map(|endpoint| {
+            endpoint
+                .strip_prefix("tcp://")
+                .unwrap_or(endpoint)
+                .to_owned()
+        })
+        .filter(|endpoint| {
+            !endpoint.is_empty() && !endpoint.bytes().any(|byte| byte.is_ascii_whitespace())
+        })
+        .unwrap_or_else(|| DEFAULT_MUX_PROXY_ADDRESS.to_owned());
+    let token = file
+        .as_ref()
+        .and_then(|file| file.get("token"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    MuxProxyTarget { endpoint, token }
+}
+
+pub async fn serve_remote_engine(
+    listener: TcpListener,
+    token: String,
+    node: NodeId,
+    node_name: String,
+    engine: EngineHandle,
+) -> Result<()> {
+    serve_remote_engine_inner(
+        listener,
+        token,
+        node,
+        node_name,
+        engine,
+        RemoteServerExtras::default(),
+    )
+    .await
+}
+
+async fn serve_remote_engine_inner(
+    listener: TcpListener,
+    token: String,
+    node: NodeId,
+    node_name: String,
+    engine: EngineHandle,
+    extras: RemoteServerExtras,
+) -> Result<()> {
+    let peers_root = extras
+        .journal_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let journal = if let Some(path) = extras.journal_path {
+        Journal::load(&path)?
+    } else {
+        Journal::default()
+    };
+    let next_seq = journal.latest_seq().saturating_add(1).max(1);
+    let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
+    let hub = Arc::new(Hub {
+        token,
+        node,
+        node_name,
+        epoch: uuid::Uuid::new_v4().as_u128() as u64,
+        next_seq: AtomicU64::new(next_seq),
+        journal: RwLock::new(journal),
+        broadcast,
+        commands: engine.commands.clone(),
+        processed_commands: RwLock::new(HashMap::new()),
+        pending_requests: RwLock::new(RequestResolver::default()),
+        capabilities: RwLock::new(NodeCapabilities {
+            tags: extras.node_tags,
+            ..local_capabilities()
+        }),
+        session_status: RwLock::new(HashMap::new()),
+        sessions: RwLock::new(HashSet::new()),
+        session_meta: RwLock::new(HashMap::new()),
+        session_native: RwLock::new(HashMap::new()),
+        pending_handoffs: RwLock::new(HashMap::new()),
+        active_handoffs: RwLock::new(HashSet::new()),
+        peers: RwLock::new(
+            extras
+                .peers
+                .iter()
+                .map(|peer| (peer.name.clone(), peer.clone()))
+                .collect(),
+        ),
+        accounts: RwLock::new(HashMap::new()),
+        account_capabilities: RwLock::new(HashMap::new()),
+        usage: RwLock::new(HashMap::new()),
+        projects: RwLock::new(HashMap::new()),
+        workspace: RwLock::new(None),
+        snapshot_ready: AtomicBool::new(false),
+        shutdown: Notify::new(),
+        stopped: AtomicBool::new(false),
+    });
+    let forward_hub = Arc::clone(&hub);
+    tokio::spawn(async move {
+        let mut events = engine.events;
+        while let Some(mut event) = events.recv().await {
+            let mut drained = 0_usize;
+            while drained < EVENT_COALESCE_LIMIT {
+                let Ok(next) = events.try_recv() else {
+                    break;
+                };
+                drained += 1;
+                if superseded_by_next(&event, &next) {
+                    event = next;
+                    continue;
+                }
+                if coalesce_delta_events(&mut event, &next) {
+                    continue;
+                }
+                let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
+                if let Err(error) = forward_hub.append_event(seq, &event) {
+                    eprintln!("could not encode remote engine event: {error}");
+                }
+                event = next;
+            }
+            let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
+            if let Err(error) = forward_hub.append_event(seq, &event) {
+                eprintln!("could not encode remote engine event: {error}");
+            }
+        }
+    });
+    spawn_peer_manager(&hub, extras.peers, peers_root.as_deref());
+    spawn_pending_handoff_manager(&hub);
+    let extras_mux_proxy = extras.mux_proxy;
+    let mux_proxy_root = peers_root.clone();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("remote daemon accept error: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let hub = Arc::clone(&hub);
+                let mux_proxy = match &extras_mux_proxy {
+                    MuxProxyMode::Disabled => None,
+                    MuxProxyMode::Auto => {
+                        Some(discover_mux_proxy_target(mux_proxy_root.as_deref()))
+                    }
+                    MuxProxyMode::Fixed(endpoint) => Some(MuxProxyTarget {
+                        endpoint: endpoint.clone(),
+                        token: None,
+                    }),
+                };
+                tokio::spawn(async move {
+                    let result = async {
+                        let first = tokio::time::timeout(
+                            CONNECT_TIMEOUT,
+                            read_multiplexed_first_frame(&mut stream),
+                        )
+                        .await??;
+                        if first.kind == MUX_FRAME_HELLO
+                            && let Some(mux_endpoint) = mux_proxy
+                        {
+                            return proxy_mux_connection(
+                                stream,
+                                first.wire,
+                                mux_endpoint,
+                                &hub.token,
+                            )
+                            .await;
+                        }
+                        stream.set_nodelay(true)?;
+                        let (reader, writer) = stream.into_split();
+                        handle_client_with_first_payload(reader, writer, hub, first.payload).await
+                    }
+                    .await;
+                    if let Err(error) = result
+                        && !is_expected_disconnect(&error)
+                    {
+                        eprintln!("remote daemon client error: {error}");
+                    }
+                });
+            }
+            () = hub.shutdown.notified() => {
+                break;
+            }
+        }
+    }
+    hub.stopped.store(true, Ordering::Relaxed);
+    hub.shutdown.notify_waiters();
+    Ok(())
+}
+
+#[derive(Clone)]
+struct PeerStatusWriter {
+    root: PathBuf,
+    statuses: Arc<Mutex<BTreeMap<String, DaemonPeerStatus>>>,
+}
+
+fn same_observed_load(first: &NodeLoad, second: &NodeLoad) -> bool {
+    let cpu_close = match (first.cpu_load, second.cpu_load) {
+        (Some(first), Some(second)) => (first - second).abs() < 0.05,
+        (None, None) => true,
+        _ => false,
+    };
+    let memory_close = match (first.memory_available_bytes, second.memory_available_bytes) {
+        (Some(first), Some(second)) => first.abs_diff(second) < 64 * 1024 * 1024,
+        (None, None) => true,
+        _ => false,
+    };
+    first.active_turns == second.active_turns
+        && first.sessions == second.sessions
+        && cpu_close
+        && memory_close
+        && first.provider_headroom == second.provider_headroom
+}
+
+fn same_optional_load(first: &Option<NodeLoad>, second: &Option<NodeLoad>) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => same_observed_load(first, second),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PeerStatusWriter {
+    fn write(&self) {
+        let statuses: Vec<_> = self.statuses.lock().unwrap().values().cloned().collect();
+        if let Err(error) = write_json_private(&daemon_peer_status_file(&self.root), &statuses) {
+            eprintln!("could not write remote engine peer status: {error}");
+        }
+    }
+
+    fn update(&self, status: DaemonPeerStatus) {
+        let unchanged = self
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&status.name)
+            .is_some_and(|previous| {
+                previous.endpoint == status.endpoint
+                    && previous.node == status.node
+                    && previous.node_name == status.node_name
+                    && previous.connected == status.connected
+                    && previous.capabilities == status.capabilities
+                    && same_optional_load(&previous.load, &status.load)
+                    && previous.sessions == status.sessions
+                    && previous.error == status.error
+                    && chrono::Utc::now()
+                        .signed_duration_since(previous.checked)
+                        .num_seconds()
+                        < 60
+            });
+        if unchanged {
+            return;
+        }
+        self.statuses
+            .lock()
+            .unwrap()
+            .insert(status.name.clone(), status);
+        self.write();
+    }
+
+    fn remove(&self, name: &str) {
+        if self.statuses.lock().unwrap().remove(name).is_some() {
+            self.write();
+        }
+    }
+}
+
+fn append_hub_event(hub: &Hub, event: EngineEvent) {
+    let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = hub.append_event(seq, &event) {
+        eprintln!("could not encode remote engine peer event: {error}");
+    }
+}
+
+fn hub_notice(hub: &Hub, level: NoticeLevel, text: String) {
+    append_hub_event(hub, EngineEvent::Notice(Notice { level, text }));
+}
+
+#[derive(Default)]
+struct HandoffTargetState {
+    accounts: Vec<Account>,
+    projects: Vec<Project>,
+    usage: HashMap<AccountId, UsageState>,
+    sessions: HashSet<SessionId>,
+}
+
+impl HandoffTargetState {
+    fn from_snapshot(snapshot: &hl_core::Snapshot) -> Self {
+        Self {
+            accounts: snapshot.accounts.clone(),
+            projects: snapshot.projects.clone(),
+            usage: snapshot.usage.iter().cloned().collect(),
+            sessions: snapshot.sessions.iter().map(|session| session.id).collect(),
+        }
+    }
+}
+
+fn journal_agent_events(hub: &Hub, wanted: SessionId) -> Vec<AgentEvent> {
+    let entries: Vec<_> = hub
+        .journal
+        .read()
+        .unwrap()
+        .entries
+        .iter()
+        .cloned()
+        .collect();
+    let mut events = Vec::new();
+    for entry in entries {
+        let Ok(EngineServerFrame::Event {
+            event:
+                EngineEvent::Agent {
+                    session,
+                    event: agent,
+                },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        if session == wanted {
+            events.push(agent);
+        }
+    }
+    events
+}
+
+fn journal_history_result(
+    hub: &Hub,
+    wanted: SessionId,
+    after_seq: u64,
+) -> Option<Result<Vec<AgentEvent>>> {
+    let entries = hub.journal.read().unwrap();
+    for entry in entries.entries.iter().rev() {
+        if entry.seq <= after_seq {
+            break;
+        }
+        let Ok(EngineServerFrame::Event { event, .. }) =
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        match event {
+            EngineEvent::History {
+                session,
+                events,
+                complete: true,
+                ..
+            } if session == wanted => return Some(Ok(events)),
+            EngineEvent::HistoryError { session, error } if session == wanted => {
+                return Some(Err(eyre!(error)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn load_complete_handoff_history(hub: &Hub, session: SessionId) -> Result<Vec<AgentEvent>> {
+    let start_seq = hub.journal.read().unwrap().latest_seq();
+    let mut subscription = hub.broadcast.subscribe();
+    hub.commands
+        .send(EngineCommand::LoadHistoryComplete { session })
+        .map_err(|_| eyre!("local engine stopped before handoff history loading"))?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(result) = journal_history_result(hub, session, start_seq) {
+                return result;
+            }
+            match subscription.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    bail!("local engine stopped during handoff history loading")
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("timed out loading the session history for handoff"))?
+}
+
+fn select_handoff_target(
+    state: &HandoffTargetState,
+    source_account: &Account,
+    source_project: &Project,
+) -> Result<(Account, Project)> {
+    let mut accounts: Vec<_> = state
+        .accounts
+        .iter()
+        .filter(|account| account.provider == source_account.provider)
+        .filter(|account| {
+            state
+                .usage
+                .get(&account.id)
+                .is_none_or(|usage| !matches!(usage, UsageState::SignedOut))
+        })
+        .cloned()
+        .collect();
+    accounts.sort_by_key(|account| account.label != source_account.label);
+    let Some(account) = accounts.into_iter().next() else {
+        bail!(
+            "target node has no signed-in {} account",
+            source_account.provider.name()
+        );
+    };
+    let mut projects: Vec<_> = state
+        .projects
+        .iter()
+        .filter(|project| project.name == source_project.name)
+        .cloned()
+        .collect();
+    projects.sort_by_key(|project| project.root.as_os_str().len());
+    let Some(project) = projects.into_iter().next() else {
+        bail!(
+            "target node has no project named {}; add or map that repository there first",
+            source_project.name
+        );
+    };
+    Ok((account, project))
+}
+
+fn mapped_handoff_cwd(meta: &SessionMeta, source: &Project, target: &Project) -> PathBuf {
+    meta.cwd
+        .strip_prefix(&source.root)
+        .ok()
+        .map(|relative| target.root.join(relative))
+        .unwrap_or_else(|| target.root.clone())
+}
+
+async fn select_auto_handoff_peer(
+    peers: &HashMap<String, DaemonPeer>,
+    provider: &str,
+    repository: &str,
+) -> Result<DaemonPeer> {
+    use futures_util::StreamExt as _;
+
+    let probes: Vec<_> =
+        futures_util::stream::iter(peers.values().cloned().map(|peer| async move {
+            (peer.clone(), ping_remote(&peer.endpoint, &peer.token).await)
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut statuses = Vec::new();
+    let mut by_node = HashMap::new();
+    for (peer, probe) in probes {
+        let Ok(EngineServerFrame::HelloOk {
+            node,
+            node_name,
+            capabilities,
+            load,
+            ..
+        }) = probe
+        else {
+            continue;
+        };
+        by_node.insert(node, peer);
+        statuses.push(NodeStatus {
+            node,
+            name: hl_core::NodeName::new(node_name),
+            capabilities,
+            load,
+            online: true,
+        });
+    }
+    let constraints = hl_core::PlacementConstraints {
+        provider: Some(provider.to_owned()),
+        repository: Some(repository.to_owned()),
+        ..hl_core::PlacementConstraints::default()
+    };
+    let selected = hl_core::place_node(&statuses, &constraints).ok_or_else(|| {
+        eyre!(
+            "no online federated node has capacity for provider {provider} and project {repository}"
+        )
+    })?;
+    by_node
+        .get(&selected.node)
+        .cloned()
+        .ok_or_else(|| eyre!("selected federated node is no longer available"))
+}
+
+async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Result<()> {
+    let Some(meta) = hub.session_meta.read().unwrap().get(&session).cloned() else {
+        bail!("session is not available on this daemon");
+    };
+    let status = hub
+        .session_status
+        .read()
+        .unwrap()
+        .get(&session)
+        .copied()
+        .unwrap_or(SessionStatus::Idle);
+    if matches!(
+        status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) {
+        bail!("wait until the session is idle before handing it off");
+    }
+    let source_account = hub
+        .accounts
+        .read()
+        .unwrap()
+        .get(&meta.account)
+        .cloned()
+        .ok_or_else(|| eyre!("the session account is unavailable"))?;
+    let source_project = hub
+        .projects
+        .read()
+        .unwrap()
+        .get(&meta.project)
+        .cloned()
+        .ok_or_else(|| eyre!("the session project is unavailable"))?;
+    let peer = if node == "auto" {
+        let peers = hub.peers.read().unwrap().clone();
+        select_auto_handoff_peer(&peers, source_account.provider.slug(), &source_project.name)
+            .await?
+    } else {
+        let peers = hub.peers.read().unwrap();
+        peers
+            .get(&node)
+            .cloned()
+            .or_else(|| {
+                peers
+                    .values()
+                    .find(|peer| peer.name.eq_ignore_ascii_case(&node))
+                    .cloned()
+            })
+            .ok_or_else(|| eyre!("unknown federated daemon node {node}"))?
+    };
+    let native_id = hub.session_native.read().unwrap().get(&session).cloned();
+    let mut events = load_complete_handoff_history(&hub, session).await?;
+    if events.is_empty() {
+        events = journal_agent_events(&hub, session);
+    }
+    if events.is_empty() && native_id.is_none() {
+        bail!("the session has no transferable transcript or native checkpoint");
+    }
+
+    let (transport, hello) = connect_and_hello_inner(
+        &peer.endpoint,
+        &peer.token,
+        "hyperlattice-handoff",
+        &format!("handoff-{}", Uuid::new_v4()),
+        None,
+        true,
+        true,
+    )
+    .await?;
+    let snapshot = match hello {
+        EngineServerFrame::HelloOk { snapshot, .. } => snapshot,
+        _ => bail!("target daemon sent an unexpected handshake"),
+    }
+    .ok_or_else(|| eyre!("target daemon did not return a control-plane snapshot"))?;
+    let (mut reader, mut writer) = tokio::io::split(transport);
+    let target_state = HandoffTargetState::from_snapshot(&snapshot);
+    let before_sessions = target_state.sessions.clone();
+    let (target_account, target_project) =
+        select_handoff_target(&target_state, &source_account, &source_project)?;
+    let target_cwd = mapped_handoff_cwd(&meta, &source_project, &target_project);
+    let continuation = native_id.is_some();
+    let import = EngineCommand::ImportSession {
+        account: target_account.id,
+        project: target_project.id,
+        title: meta.title.clone(),
+        cwd: target_cwd,
+        events,
+        native_id,
+        resume_context: true,
+    };
+    write_frame(
+        &mut writer,
+        &EngineClientFrame::Command {
+            id: 1,
+            command: import,
+        },
+    )
+    .await?;
+
+    let transferred = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut acknowledged = false;
+        loop {
+            let Some(payload) = read_frame(&mut reader).await? else {
+                bail!("target daemon disconnected during handoff");
+            };
+            match decode_frame::<EngineServerFrame>(&payload)? {
+                EngineServerFrame::CommandAck { id: 1 } => acknowledged = true,
+                EngineServerFrame::Event {
+                    event: EngineEvent::SessionUpserted(imported),
+                    ..
+                } if !before_sessions.contains(&imported.id)
+                    && imported.account == target_account.id
+                    && imported.project == target_project.id
+                    && imported.title == meta.title =>
+                {
+                    return Ok(imported.id);
+                }
+                EngineServerFrame::Event {
+                    event: EngineEvent::Notice(notice),
+                    ..
+                } if acknowledged
+                    && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+                {
+                    bail!(notice.text);
+                }
+                EngineServerFrame::Error { message } => bail!(message),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("timed out waiting for the target daemon to import the session"))??;
+
+    if hub
+        .commands
+        .send(EngineCommand::ArchiveSession { session })
+        .is_err()
+    {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            "The handoff finished, but the source engine stopped before archiving the source chat."
+                .into(),
+        );
+    }
+    let summary = if continuation {
+        format!(
+            "Handoff {session} succeeded: handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback. The source chat was archived.",
+            meta.title, peer.name
+        )
+    } else {
+        format!(
+            "Handoff {session} succeeded: handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint. The source chat was archived.",
+            meta.title, peer.name
+        )
+    };
+    hub_notice(
+        &hub,
+        if continuation {
+            NoticeLevel::Success
+        } else {
+            NoticeLevel::Warning
+        },
+        format!(
+            "{summary} Open it with `hyperlattice daemon connect --node {} --session {transferred}`.",
+            peer.name
+        ),
+    );
+    Ok(())
+}
+
+fn request_handoff(hub: Arc<Hub>, session: SessionId, node: String) {
+    if hub.active_handoffs.read().unwrap().contains(&session) {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            format!("A handoff of {session} is already in progress."),
+        );
+        return;
+    }
+    let active = matches!(
+        hub.session_status.read().unwrap().get(&session),
+        Some(SessionStatus::Running | SessionStatus::WaitingPermission)
+    );
+    if active {
+        hub.pending_handoffs
+            .write()
+            .unwrap()
+            .insert(session, node.clone());
+        hub_notice(
+            &hub,
+            NoticeLevel::Info,
+            format!("Queued handoff to {node}; it will start when the active turn finishes."),
+        );
+        return;
+    }
+    spawn_handoff(hub, session, node);
+}
+
+fn spawn_pending_handoff_manager(hub: &Arc<Hub>) {
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = hub.shutdown.notified() => return,
+            }
+            if hub.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let ready: Vec<(SessionId, String)> = {
+                let statuses = hub.session_status.read().unwrap();
+                let sessions = hub.sessions.read().unwrap();
+                hub.pending_handoffs
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .filter(|(session, _)| {
+                        sessions.contains(*session)
+                            && matches!(
+                                statuses.get(*session),
+                                Some(SessionStatus::Idle | SessionStatus::Failed)
+                            )
+                    })
+                    .map(|(session, node)| (*session, node.clone()))
+                    .collect()
+            };
+            for (session, node) in ready {
+                hub.pending_handoffs.write().unwrap().remove(&session);
+                spawn_handoff(Arc::clone(&hub), session, node);
+            }
+        }
+    });
+}
+
+fn spawn_handoff(hub: Arc<Hub>, session: SessionId, node: String) {
+    if !hub.active_handoffs.write().unwrap().insert(session) {
+        hub_notice(
+            &hub,
+            NoticeLevel::Warning,
+            format!("A handoff of {session} is already in progress."),
+        );
+        return;
+    }
+    tokio::spawn(async move {
+        if let Err(error) = perform_handoff(Arc::clone(&hub), session, node.clone()).await {
+            hub_notice(
+                &hub,
+                NoticeLevel::Error,
+                format!("Handoff {session} to {node} failed: {error}"),
+            );
+        }
+        hub.active_handoffs.write().unwrap().remove(&session);
+    });
+}
+
+struct ObservedPeer {
+    node: NodeId,
+    node_name: String,
+    connected: bool,
+    sessions: Vec<NodeSessionSummary>,
+    capabilities: NodeCapabilities,
+    load: NodeLoad,
+}
+
+struct PeerProbe {
+    node: Option<NodeId>,
+    node_name: Option<String>,
+    capabilities: Option<NodeCapabilities>,
+    load: Option<NodeLoad>,
+    sessions: Vec<NodeSessionSummary>,
+}
+
+fn peer_status(
+    peer: &DaemonPeer,
+    probe: PeerProbe,
+    connected: bool,
+    error: Option<String>,
+) -> DaemonPeerStatus {
+    DaemonPeerStatus {
+        name: peer.name.clone(),
+        endpoint: peer.endpoint.clone(),
+        node: probe.node,
+        node_name: probe.node_name,
+        connected,
+        capabilities: probe.capabilities,
+        load: probe.load,
+        sessions: probe.sessions,
+        checked: chrono::Utc::now(),
+        error,
+    }
+}
+
+fn record_peer_failure(
+    hub: &Hub,
+    peer: &DaemonPeer,
+    status: Option<&PeerStatusWriter>,
+    current: &mut Option<ObservedPeer>,
+    error: String,
+) {
+    if let Some(observed) = current.as_mut()
+        && observed.connected
+    {
+        append_hub_event(
+            hub,
+            EngineEvent::PeerNode {
+                node: observed.node,
+                name: observed.node_name.clone(),
+                connected: false,
+                sessions: Vec::new(),
+                capabilities: None,
+                load: None,
+            },
+        );
+        observed.connected = false;
+    }
+    if let Some(status) = status {
+        let (node, node_name) = current
+            .as_ref()
+            .map(|observed| (Some(observed.node), Some(observed.node_name.clone())))
+            .unwrap_or((None, None));
+        let previous = status.statuses.lock().unwrap().get(&peer.name).cloned();
+        status.update(peer_status(
+            peer,
+            PeerProbe {
+                node,
+                node_name,
+                capabilities: previous
+                    .as_ref()
+                    .and_then(|status| status.capabilities.clone()),
+                load: previous.as_ref().and_then(|status| status.load.clone()),
+                sessions: previous.map(|status| status.sessions).unwrap_or_default(),
+            },
+            false,
+            Some(error),
+        ));
+    }
+}
+
+fn spawn_peer_watcher(
+    hub: Arc<Hub>,
+    peer: DaemonPeer,
+    status: Option<PeerStatusWriter>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut current: Option<ObservedPeer> = None;
+        loop {
+            if hub.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            match ping_remote(&peer.endpoint, &peer.token).await {
+                Ok(EngineServerFrame::HelloOk {
+                    node,
+                    node_name,
+                    capabilities,
+                    load,
+                    sessions,
+                    ..
+                }) => {
+                    let changed = current.as_ref().is_none_or(|observed| {
+                        observed.node != node
+                            || observed.node_name != node_name
+                            || !observed.connected
+                            || observed.sessions != sessions
+                            || observed.capabilities != capabilities
+                            || !same_observed_load(&observed.load, &load)
+                    });
+                    if changed {
+                        append_hub_event(
+                            &hub,
+                            EngineEvent::PeerNode {
+                                node,
+                                name: node_name.clone(),
+                                connected: true,
+                                sessions: sessions.clone(),
+                                capabilities: Some(capabilities.clone()),
+                                load: Some(load.clone()),
+                            },
+                        );
+                    }
+                    current = Some(ObservedPeer {
+                        node,
+                        node_name: node_name.clone(),
+                        connected: true,
+                        sessions: sessions.clone(),
+                        capabilities: capabilities.clone(),
+                        load: load.clone(),
+                    });
+                    if let Some(status) = &status {
+                        status.update(peer_status(
+                            &peer,
+                            PeerProbe {
+                                node: Some(node),
+                                node_name: Some(node_name),
+                                capabilities: Some(capabilities),
+                                load: Some(load),
+                                sessions,
+                            },
+                            true,
+                            None,
+                        ));
+                    }
+                }
+                Ok(_) => record_peer_failure(
+                    &hub,
+                    &peer,
+                    status.as_ref(),
+                    &mut current,
+                    "unexpected remote engine peer response".to_owned(),
+                ),
+                Err(error) => record_peer_failure(
+                    &hub,
+                    &peer,
+                    status.as_ref(),
+                    &mut current,
+                    error.to_string(),
+                ),
+            }
+            let reconnecting = current.as_ref().is_none_or(|observed| !observed.connected);
+            let delay = if reconnecting { 3 } else { 10 };
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                () = hub.shutdown.notified() => return,
+            }
+        }
+    })
+}
+
+fn spawn_peer_manager(hub: &Arc<Hub>, initial: Vec<DaemonPeer>, root: Option<&Path>) {
+    let Some(root) = root.map(Path::to_path_buf) else {
+        for peer in initial {
+            spawn_peer_watcher(Arc::clone(hub), peer, None);
+        }
+        return;
+    };
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move {
+        let status = PeerStatusWriter {
+            root: root.clone(),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let mut watchers = HashMap::<String, (DaemonPeer, tokio::task::JoinHandle<()>)>::new();
+        for peer in initial {
+            let handle = spawn_peer_watcher(Arc::clone(&hub), peer.clone(), Some(status.clone()));
+            watchers.insert(peer.name.clone(), (peer, handle));
+        }
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                () = hub.shutdown.notified() => return,
+            }
+            if hub.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(peers) = read_daemon_peers_result(&root) else {
+                continue;
+            };
+            let desired: HashMap<String, DaemonPeer> = peers
+                .into_iter()
+                .map(|peer| (peer.name.clone(), peer))
+                .collect();
+            *hub.peers.write().unwrap() = desired.clone();
+            watchers.retain(|name, (_, handle)| {
+                let keep = desired.contains_key(name);
+                if !keep {
+                    handle.abort();
+                    status.remove(name);
+                }
+                keep
+            });
+            for (name, peer) in desired {
+                if watchers
+                    .get(&name)
+                    .is_some_and(|(current, _)| current == &peer)
+                {
+                    continue;
+                }
+                if let Some((_, handle)) = watchers.remove(&name) {
+                    handle.abort();
+                }
+                let handle =
+                    spawn_peer_watcher(Arc::clone(&hub), peer.clone(), Some(status.clone()));
+                watchers.insert(name, (peer, handle));
+            }
+        }
+    });
+}
+
+fn token_matches(given: &str, expected: &str) -> bool {
+    let given = sha2::Sha256::digest(given.as_bytes());
+    let expected = sha2::Sha256::digest(expected.as_bytes());
+    given
+        .iter()
+        .zip(expected.iter())
+        .fold(0_u8, |different, (a, b)| different | (a ^ b))
+        == 0
+}
+
+fn is_expected_disconnect(error: &eyre::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    })
+}
+
+struct MultiplexedFirstFrame {
+    wire: Vec<u8>,
+    payload: Vec<u8>,
+    kind: u8,
+}
+
+async fn read_multiplexed_first_frame<R>(reader: &mut R) -> std::io::Result<MultiplexedFirstFrame>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
+    let mut header = [0_u8; 4];
+    reader.read_exact(&mut header).await?;
+    let header = u32::from_le_bytes(header);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if length == 0 || length > FIRST_FRAME_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid first multiplexed frame length",
+        ));
+    }
+    let mut compressed_payload = vec![0_u8; length];
+    reader.read_exact(&mut compressed_payload).await?;
+    let mut wire = Vec::with_capacity(4 + compressed_payload.len());
+    wire.extend_from_slice(&header.to_le_bytes());
+    wire.extend_from_slice(&compressed_payload);
+    let payload =
+        decompress_frame_payload_with_limit(compression, compressed_payload, FIRST_FRAME_LIMIT)
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+    if payload.is_empty() || payload.len() > FIRST_FRAME_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid first multiplexed frame payload",
+        ));
+    }
+    Ok(MultiplexedFirstFrame {
+        wire,
+        kind: payload[0],
+        payload,
+    })
+}
+
+fn rewrite_mux_hello_token(
+    first_frame: &[u8],
+    daemon_token: &str,
+    mux_token: Option<&str>,
+) -> Vec<u8> {
+    let Some(mux_token) = mux_token else {
+        return first_frame.to_vec();
+    };
+    if mux_token == daemon_token || first_frame.len() < 5 {
+        return first_frame.to_vec();
+    }
+    let length = u32::from_le_bytes(first_frame[..4].try_into().unwrap_or_default()) as usize;
+    if length == 0 || first_frame.len() != length + 4 || first_frame[4] != MUX_FRAME_HELLO {
+        return first_frame.to_vec();
+    }
+    let json = &first_frame[5..];
+    let Ok(mut hello) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return first_frame.to_vec();
+    };
+    let Some(object) = hello.as_object_mut() else {
+        return first_frame.to_vec();
+    };
+    if object.get("token").and_then(serde_json::Value::as_str) != Some(daemon_token) {
+        return first_frame.to_vec();
+    }
+    object.insert(
+        "token".to_owned(),
+        serde_json::Value::String(mux_token.to_owned()),
+    );
+    let Ok(json) = serde_json::to_vec(&hello) else {
+        return first_frame.to_vec();
+    };
+    let length = json.len() + 1;
+    if length > FIRST_FRAME_LIMIT {
+        return first_frame.to_vec();
+    }
+    let mut rewritten = Vec::with_capacity(4 + length);
+    rewritten.extend_from_slice(&(length as u32).to_le_bytes());
+    rewritten.push(MUX_FRAME_HELLO);
+    rewritten.extend_from_slice(&json);
+    rewritten
+}
+
+async fn proxy_mux_connection(
+    mut client: TcpStream,
+    first_frame: Vec<u8>,
+    target: MuxProxyTarget,
+    daemon_token: &str,
+) -> Result<()> {
+    let first_frame = rewrite_mux_hello_token(&first_frame, daemon_token, target.token.as_deref());
+    let mut mux =
+        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target.endpoint)).await??;
+    mux.set_nodelay(true)?;
+    mux.write_all(&first_frame).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut mux, 64 * 1024, 64 * 1024).await?;
+    Ok(())
+}
+
+async fn handle_client_with_first_payload(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    hub: Arc<Hub>,
+    payload: Vec<u8>,
+) -> Result<()> {
+    let hello: EngineClientFrame = decode_frame(&payload)?;
+    let EngineClientFrame::Hello {
+        token,
+        protocol,
+        client: _,
+        client_id,
+        after_seq,
+        skip_replay,
+        control_snapshot,
+    } = hello
+    else {
+        bail!("remote engine client did not start with a handshake");
+    };
+    if !token_matches(&token, &hub.token) {
+        write_frame(
+            &mut writer,
+            &EngineServerFrame::Error {
+                message: "remote engine authentication failed".into(),
+            },
+        )
+        .await?;
+        bail!("remote engine authentication failed");
+    }
+    if protocol != REMOTE_ENGINE_PROTOCOL {
+        write_frame(
+            &mut writer,
+            &EngineServerFrame::Error {
+                message: format!(
+                    "remote engine protocol {protocol} is not supported by protocol {REMOTE_ENGINE_PROTOCOL}"
+                ),
+            },
+        )
+        .await?;
+        bail!("unsupported remote engine protocol");
+    }
+
+    let subscription = hub.broadcast.subscribe();
+    let (latest_seq, replay) = if skip_replay {
+        (hub.journal.read().unwrap().latest_seq(), Vec::new())
+    } else {
+        hub.replay(after_seq)?
+    };
+    let (control_sender, control_receiver) = mpsc::unbounded_channel();
+    let (write_sender, write_receiver) = frame_queue(CLIENT_QUEUE_BYTES);
+    tokio::spawn(async move {
+        let _ = write_wire_frames(writer, write_receiver).await;
+    });
+    let write_hub = Arc::clone(&hub);
+    tokio::spawn(async move {
+        if let Err(error) = write_client(
+            write_sender,
+            write_hub,
+            latest_seq,
+            replay,
+            subscription,
+            control_receiver,
+            control_snapshot,
+        )
+        .await
+            && !is_expected_disconnect(&error)
+        {
+            eprintln!("remote engine writer error: {error}");
+        }
+    });
+
+    loop {
+        let payload = match read_frame(&mut reader).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(()),
+            Err(error) if is_expected_disconnect(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match decode_frame::<EngineClientFrame>(&payload)? {
+            EngineClientFrame::Command { id, command } => {
+                if matches!(command, EngineCommand::Shutdown) || id == 0 {
+                    continue;
+                }
+                let duplicate = {
+                    let mut processed = hub.processed_commands.write().unwrap();
+                    let latest = processed.get(&client_id).copied().unwrap_or(0);
+                    if id <= latest {
+                        true
+                    } else {
+                        if processed.len() >= 65_536
+                            && !processed.contains_key(&client_id)
+                            && let Some(oldest) = processed.keys().next().cloned()
+                        {
+                            processed.remove(&oldest);
+                        }
+                        processed.insert(client_id.clone(), id);
+                        false
+                    }
+                };
+                if !duplicate {
+                    match command {
+                        EngineCommand::HandoffSession { session, node } => {
+                            request_handoff(Arc::clone(&hub), session, node);
+                        }
+                        EngineCommand::RespondPermission {
+                            session,
+                            request,
+                            option,
+                        } => {
+                            if hub.accept_permission_response(session, &request, &option) {
+                                let command = EngineCommand::RespondPermission {
+                                    session,
+                                    request: request.clone(),
+                                    option: option.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::PermissionResolved {
+                                            id: request,
+                                            option,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        EngineCommand::RespondQuestion {
+                            session,
+                            request,
+                            answers,
+                        } => {
+                            if hub.accept_question_response(session, &request, &answers) {
+                                let command = EngineCommand::RespondQuestion {
+                                    session,
+                                    request: request.clone(),
+                                    answers: answers.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::QuestionResolved {
+                                            id: request,
+                                            answers,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        command => {
+                            if hub.commands.send(command).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let _ = control_sender.send(id);
+            }
+            EngineClientFrame::Stop => {
+                hub.stopped.store(true, Ordering::Relaxed);
+                hub.shutdown.notify_waiters();
+                return Ok(());
+            }
+            EngineClientFrame::Hello { .. } => {}
+        }
+    }
+}
+
+struct QueuedFrame {
+    bytes: Arc<Vec<u8>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct FrameQueueSender {
+    frames: mpsc::UnboundedSender<QueuedFrame>,
+    permits: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl FrameQueueSender {
+    async fn send_wait(&self, frame: Arc<Vec<u8>>) -> Result<()> {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_many_owned(frame.len().min(self.capacity) as u32)
+            .await
+            .map_err(|_| eyre!("remote engine socket writer closed"))?;
+        self.frames
+            .send(QueuedFrame {
+                bytes: frame,
+                _permit: permit,
+            })
+            .map_err(|_| eyre!("remote engine socket writer closed"))
+    }
+
+    fn send(&self, frame: Arc<Vec<u8>>) -> Result<()> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_many_owned(frame.len().min(self.capacity) as u32)
+            .map_err(|_| eyre!("remote engine client is consuming events too slowly"))?;
+        self.frames
+            .send(QueuedFrame {
+                bytes: frame,
+                _permit: permit,
+            })
+            .map_err(|_| eyre!("remote engine socket writer closed"))
+    }
+}
+
+fn frame_queue(capacity: usize) -> (FrameQueueSender, mpsc::UnboundedReceiver<QueuedFrame>) {
+    let (frames, receiver) = mpsc::unbounded_channel();
+    (
+        FrameQueueSender {
+            frames,
+            permits: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        },
+        receiver,
+    )
+}
+
+async fn write_wire_frames(
+    mut writer: OwnedWriteHalf,
+    mut frames: mpsc::UnboundedReceiver<QueuedFrame>,
+) -> Result<()> {
+    while let Some(first) = frames.recv().await {
+        let mut held = Vec::with_capacity(64);
+        held.push(first);
+        while held.len() < 64 {
+            match frames.try_recv() {
+                Ok(frame) => held.push(frame),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        let mut frame_index = 0;
+        let mut frame_offset = 0;
+        while frame_index < held.len() {
+            let mut slices = Vec::with_capacity(held.len() - frame_index);
+            slices.push(std::io::IoSlice::new(
+                &held[frame_index].bytes[frame_offset..],
+            ));
+            slices.extend(
+                held[frame_index + 1..]
+                    .iter()
+                    .map(|frame| std::io::IoSlice::new(&frame.bytes)),
+            );
+            let written = writer.write_vectored(&slices).await?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "remote engine socket accepted zero bytes",
+                )
+                .into());
+            }
+            frame_offset += written;
+            while frame_index < held.len() && frame_offset >= held[frame_index].bytes.len() {
+                frame_offset -= held[frame_index].bytes.len();
+                frame_index += 1;
+            }
+        }
+        writer.flush().await?;
+        drop(held);
+    }
+    Ok(())
+}
+
+fn queue_encoded_frame(sender: &FrameQueueSender, frame: &Arc<Vec<u8>>) -> Result<()> {
+    sender.send(Arc::clone(frame))
+}
+
+fn queue_frame(sender: &FrameQueueSender, frame: &impl Serialize) -> Result<()> {
+    queue_encoded_frame(sender, &Arc::new(encode_frame(frame)?))
+}
+
+async fn write_client(
+    writer: FrameQueueSender,
+    hub: Arc<Hub>,
+    latest_seq: u64,
+    replay: Vec<Arc<JournalEntry>>,
+    mut subscription: broadcast::Receiver<u64>,
+    mut control: mpsc::UnboundedReceiver<u64>,
+    control_snapshot: bool,
+) -> Result<()> {
+    queue_frame(
+        &writer,
+        &EngineServerFrame::HelloOk {
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            node: hub.node,
+            node_name: hub.node_name.clone(),
+            latest_seq,
+            capabilities: hub.capabilities.read().unwrap().clone(),
+            load: hub.load(),
+            sessions: hub.session_summaries(),
+            snapshot: control_snapshot.then(|| hub.snapshot()),
+            epoch: Some(hub.epoch),
+        },
+    )?;
+    let mut written = latest_seq;
+    for entry in replay {
+        written = written.max(entry.seq);
+        writer.send_wait(Arc::clone(&entry.frame)).await?;
+    }
+    let ping = Arc::new(encode_frame(&EngineServerFrame::Ping)?);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            ack = control.recv() => {
+                let Some(id) = ack else {
+                    return Ok(());
+                };
+                queue_frame(&writer, &EngineServerFrame::CommandAck { id })?;
+            }
+            entry = subscription.recv() => {
+                match entry {
+                    Ok(seq) => {
+                        if seq <= written {
+                            continue;
+                        }
+                        let entry = hub
+                            .journal
+                            .read()
+                            .unwrap()
+                            .get(seq)
+                            .ok_or_else(|| eyre!("remote engine event expired before delivery"))?;
+                        written = written.max(seq);
+                        queue_encoded_frame(&writer, &entry.frame)?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+            _ = heartbeat.tick() => {
+                queue_encoded_frame(&writer, &ping)?;
+            }
+        }
+    }
+}
+
+pub async fn run_daemon(
+    root: PathBuf,
+    listen: ListenOptions,
+    live_options: LiveOptions,
+    node_name: Option<String>,
+    node_tags: Vec<String>,
+    mux_proxy: Option<String>,
+) -> Result<()> {
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("could not create {}", root.display()))?;
+    let listener = TcpListener::bind((listen.host, listen.port)).await?;
+    let endpoint = format!("tcp://{}", listener.local_addr()?);
+    let identity = load_or_create_identity(&root)?;
+    let node_name = node_name.unwrap_or_else(|| {
+        std::env::var_os("HOSTNAME")
+            .or_else(|| std::env::var_os("COMPUTERNAME"))
+            .and_then(|name| name.into_string().ok())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "hyperlattice-node".into())
+    });
+    let file = DaemonFile {
+        pid: std::process::id(),
+        endpoint: endpoint.clone(),
+        token: identity.token.clone(),
+        node: identity.node,
+        node_name: node_name.clone(),
+        protocol: REMOTE_ENGINE_PROTOCOL,
+        version: env!("CARGO_PKG_VERSION").into(),
+        started: chrono::Utc::now(),
+    };
+    write_json_private(&daemon_file(&root), &file)?;
+    let _ = std::fs::remove_file(daemon_peer_status_file(&root));
+    let engine = live::spawn(live_options);
+    let result = serve_remote_engine_inner(
+        listener,
+        identity.token,
+        identity.node,
+        node_name,
+        engine,
+        RemoteServerExtras {
+            journal_path: Some(root.join("events.journal")),
+            peers: read_daemon_peers(&root),
+            node_tags,
+            mux_proxy: mux_proxy.map_or(MuxProxyMode::Auto, MuxProxyMode::Fixed),
+        },
+    )
+    .await;
+    let _ = std::fs::remove_file(daemon_file(&root));
+    let _ = std::fs::remove_file(daemon_peer_status_file(&root));
+    result
+}
+
+pub fn default_ssh_remote() -> String {
+    format!("127.0.0.1:{DEFAULT_REMOTE_ENGINE_PORT}")
+}
+
+fn configure_ssh_stdio(command: &mut tokio::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+}
+
+pub async fn discover_ssh_daemon(endpoint: &str) -> Result<DaemonFile> {
+    let mut command = ssh_command(endpoint, &default_ssh_remote())?;
+    command.arg(
+        "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \
+         if [ -x \"$hyp\" ]; then \"$hyp\" daemon connect-info --json 2>/dev/null && exit 0; fi; \
+         if [ -n \"$XDG_DATA_HOME\" ]; then cat \"$XDG_DATA_HOME/hyperlattice/daemon/daemon.json\" 2>/dev/null; \
+         else cat \"$HOME/.local/share/hyperlattice/daemon/daemon.json\" 2>/dev/null; fi",
+    );
+    configure_ssh_stdio(&mut command);
+    command.stdout(std::process::Stdio::piped());
+    let output = tokio::time::timeout(CONNECT_TIMEOUT, command.output()).await??;
+    if !output.status.success() {
+        bail!("could not discover the remote Hyperlattice daemon token");
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+pub async fn discover_ssh_token(endpoint: &str) -> Result<String> {
+    Ok(discover_ssh_daemon(endpoint).await?.token)
+}
+
+async fn start_ssh_daemon(endpoint: &str) -> Result<()> {
+    let mut command = ssh_command(endpoint, &default_ssh_remote())?;
+    let remote = ssh_remote_address(endpoint, &default_ssh_remote())?;
+    let port = remote
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .unwrap_or("7412");
+    command.arg(format!(
+        "hyp=$(command -v hyperlattice 2>/dev/null || printf '%s' \"$HOME/.local/bin/hyperlattice\"); \
+         \"$hyp\" daemon start --host 127.0.0.1 --port {port} >/dev/null 2>&1"
+    ));
+    configure_ssh_stdio(&mut command);
+    let status = tokio::time::timeout(Duration::from_secs(12), command.status()).await??;
+    if !status.success() {
+        bail!("could not start the remote Hyperlattice daemon over SSH");
+    }
+    Ok(())
+}
+
+pub async fn ensure_ssh_daemon(endpoint: &str) -> Result<String> {
+    if let Ok(token) = discover_ssh_token(endpoint).await
+        && ping_remote(endpoint, &token).await.is_ok()
+    {
+        return Ok(token);
+    }
+    start_ssh_daemon(endpoint).await?;
+    for _ in 0..30 {
+        if let Ok(token) = discover_ssh_token(endpoint).await
+            && ping_remote(endpoint, &token).await.is_ok()
+        {
+            return Ok(token);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("remote Hyperlattice daemon started but its token was not readable")
+}
+
+async fn connect_and_hello(
+    endpoint: &str,
+    token: &str,
+    client: &str,
+    client_id: &str,
+    after_seq: Option<u64>,
+) -> Result<(Transport, EngineServerFrame)> {
+    connect_and_hello_inner(endpoint, token, client, client_id, after_seq, false, false).await
+}
+
+async fn connect_and_hello_inner(
+    endpoint: &str,
+    token: &str,
+    client: &str,
+    client_id: &str,
+    after_seq: Option<u64>,
+    skip_replay: bool,
+    control_snapshot: bool,
+) -> Result<(Transport, EngineServerFrame)> {
+    let default_remote = default_ssh_remote();
+    let mut stream =
+        tokio::time::timeout(CONNECT_TIMEOUT, open_transport(endpoint, &default_remote)).await??;
+    write_frame(
+        &mut stream,
+        &EngineClientFrame::Hello {
+            token: token.to_owned(),
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            client: client.to_owned(),
+            client_id: client_id.to_owned(),
+            after_seq,
+            skip_replay,
+            control_snapshot,
+        },
+    )
+    .await?;
+    let payload = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut stream))
+        .await??
+        .ok_or_else(|| eyre!("remote engine closed during handshake"))?;
+    let frame = decode_frame::<EngineServerFrame>(&payload)?;
+    match frame {
+        EngineServerFrame::HelloOk { .. } => Ok((stream, frame)),
+        EngineServerFrame::Error { message } => bail!(message),
+        EngineServerFrame::Event { .. }
+        | EngineServerFrame::Ping
+        | EngineServerFrame::CommandAck { .. } => {
+            bail!("remote engine sent an event before handshake")
+        }
+    }
+}
+
+pub async fn send_remote_command(
+    endpoint: &str,
+    token: &str,
+    command: EngineCommand,
+) -> Result<()> {
+    send_remote_command_and_wait(endpoint, token, command, None, CONNECT_TIMEOUT)
+        .await
+        .map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteCommandResult {
+    Acknowledged,
+    Notice { level: NoticeLevel, text: String },
+}
+
+pub async fn send_remote_command_and_wait(
+    endpoint: &str,
+    token: &str,
+    command: EngineCommand,
+    notice_containing: Option<&str>,
+    wait: Duration,
+) -> Result<RemoteCommandResult> {
+    let (mut stream, _) = connect_and_hello_inner(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        &format!("hyperlattice-cli-{}", Uuid::new_v4()),
+        None,
+        true,
+        false,
+    )
+    .await?;
+    write_frame(&mut stream, &EngineClientFrame::Command { id: 1, command }).await?;
+    tokio::time::timeout(wait.max(CONNECT_TIMEOUT), async {
+        let mut acknowledged = false;
+        loop {
+            let Some(payload) = read_frame(&mut stream).await? else {
+                bail!("remote engine disconnected before acknowledging the command");
+            };
+            match decode_frame::<EngineServerFrame>(&payload)? {
+                EngineServerFrame::CommandAck { id: 1 } => {
+                    acknowledged = true;
+                    if notice_containing.is_none() {
+                        return Ok(RemoteCommandResult::Acknowledged);
+                    }
+                }
+                EngineServerFrame::Event {
+                    event: EngineEvent::Notice(notice),
+                    ..
+                } if notice_containing.is_some_and(|needle| notice.text.contains(needle)) => {
+                    if notice.level == NoticeLevel::Error {
+                        bail!(notice.text);
+                    }
+                    return Ok(RemoteCommandResult::Notice {
+                        level: notice.level,
+                        text: notice.text,
+                    });
+                }
+                EngineServerFrame::Error { message } if !acknowledged => bail!(message),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| eyre!("timed out waiting for the remote daemon"))
+    .and_then(|result| result)
+}
+
+pub async fn ping_remote(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
+    let (_, hello) = connect_and_hello_inner(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        None,
+        true,
+        false,
+    )
+    .await?;
+    Ok(hello)
+}
+
+pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
+    let (mut stream, _) = connect_and_hello(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        None,
+    )
+    .await?;
+    write_frame(&mut stream, &EngineClientFrame::Stop).await
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteClientOptions {
+    pub endpoint: String,
+    pub token: String,
+    pub client: String,
+}
+
+enum ConnectionMessage {
+    Frame(Box<EngineServerFrame>),
+    Disconnected,
+}
+
+pub fn connect_remote(options: RemoteClientOptions) -> EngineHandle {
+    let (commands, inbox) = mpsc::unbounded_channel();
+    let (outbox, events) = mpsc::unbounded_channel();
+    tokio::spawn(remote_client_loop(options, inbox, outbox));
+    EngineHandle { commands, events }
+}
+
+async fn read_connection(
+    mut reader: Box<dyn AsyncRead + Unpin + Send>,
+    sender: mpsc::UnboundedSender<ConnectionMessage>,
+) {
+    loop {
+        let frame = tokio::time::timeout(HEARTBEAT_TIMEOUT, read_frame(&mut reader)).await;
+        let message = match frame.unwrap_or(Ok(None)) {
+            Ok(Some(payload)) => match decode_frame::<EngineServerFrame>(&payload) {
+                Ok(frame) => ConnectionMessage::Frame(Box::new(frame)),
+                Err(_) => ConnectionMessage::Disconnected,
+            },
+            Ok(None) | Err(_) => ConnectionMessage::Disconnected,
+        };
+        let disconnected = matches!(message, ConnectionMessage::Disconnected);
+        if sender.send(message).is_err() || disconnected {
+            return;
+        }
+    }
+}
+
+fn notice(events: &mpsc::UnboundedSender<EngineEvent>, level: NoticeLevel, text: String) {
+    let _ = events.send(EngineEvent::Notice(Notice { level, text }));
+}
+
+async fn remote_client_loop(
+    options: RemoteClientOptions,
+    mut inbox: mpsc::UnboundedReceiver<EngineCommand>,
+    events: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let client_id = Uuid::new_v4().to_string();
+    let mut after_seq = None::<u64>;
+    let mut last_epoch = None::<u64>;
+    let mut next_command_id = 1_u64;
+    let mut unacked = BTreeMap::new();
+    let mut backoff = Duration::from_millis(200);
+    let mut was_connected = false;
+    loop {
+        let connected = connect_and_hello(
+            &options.endpoint,
+            &options.token,
+            &options.client,
+            &client_id,
+            after_seq,
+        )
+        .await;
+        let (stream, hello) = match connected {
+            Ok(connected) => connected,
+            Err(error) => {
+                if was_connected || backoff == Duration::from_millis(200) {
+                    notice(
+                        &events,
+                        NoticeLevel::Warning,
+                        format!(
+                            "Could not connect to remote Hyperlattice daemon {}: {error}",
+                            options.endpoint
+                        ),
+                    );
+                }
+                was_connected = false;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+        backoff = Duration::from_millis(200);
+        let (node, node_name) = match hello {
+            EngineServerFrame::HelloOk {
+                node_name,
+                node,
+                latest_seq,
+                epoch,
+                ..
+            } => {
+                let epoch_changed = after_seq.is_some() && (epoch.is_none() || epoch != last_epoch);
+                last_epoch = epoch;
+                if epoch_changed {
+                    after_seq = None;
+                    continue;
+                }
+                if after_seq.is_some_and(|seen| seen > latest_seq) {
+                    after_seq = None;
+                }
+                let _ = events.send(EngineEvent::RemoteNode {
+                    node,
+                    name: node_name.clone(),
+                    connected: true,
+                });
+                if was_connected {
+                    notice(
+                        &events,
+                        NoticeLevel::Success,
+                        format!("Reconnected to remote Hyperlattice node {node_name}"),
+                    );
+                } else {
+                    notice(
+                        &events,
+                        NoticeLevel::Info,
+                        format!("Connected to remote Hyperlattice node {node_name} ({node})"),
+                    );
+                }
+                (node, node_name)
+            }
+            _ => (NodeId::from_u128(0), "remote".to_owned()),
+        };
+        was_connected = true;
+        let (reader, writer) = tokio::io::split(stream);
+        let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(reader);
+        let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
+        let (connection_sender, mut connection_inbox) = mpsc::unbounded_channel();
+        tokio::spawn(read_connection(reader, connection_sender.clone()));
+        let (outgoing_commands, outgoing_receiver) = mpsc::unbounded_channel();
+        let command_writer = tokio::spawn(write_command_queue(
+            writer,
+            outgoing_receiver,
+            connection_sender,
+        ));
+        let disconnected = run_remote_connection(
+            outgoing_commands,
+            &mut inbox,
+            &mut connection_inbox,
+            &events,
+            &mut after_seq,
+            &mut next_command_id,
+            &mut unacked,
+        )
+        .await;
+        command_writer.abort();
+        if !disconnected {
+            return;
+        }
+        let _ = events.send(EngineEvent::RemoteNode {
+            node,
+            name: node_name.clone(),
+            connected: false,
+        });
+        notice(
+            &events,
+            NoticeLevel::Warning,
+            format!("Disconnected from remote Hyperlattice node {node_name}; reconnecting"),
+        );
+    }
+}
+
+async fn write_command<W>(writer: &mut W, id: u64, command: &EngineCommand) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_frame(writer, &EngineClientFrameRef::Command { id, command }).await
+}
+
+async fn write_command_queue(
+    mut writer: Box<dyn AsyncWrite + Unpin + Send>,
+    mut outgoing: mpsc::UnboundedReceiver<(u64, Arc<EngineCommand>)>,
+    connection_sender: mpsc::UnboundedSender<ConnectionMessage>,
+) {
+    while let Some((id, command)) = outgoing.recv().await {
+        if write_command(&mut writer, id, &command).await.is_err() {
+            let _ = connection_sender.send(ConnectionMessage::Disconnected);
+            return;
+        }
+    }
+}
+
+async fn run_remote_connection(
+    outgoing_commands: mpsc::UnboundedSender<(u64, Arc<EngineCommand>)>,
+    inbox: &mut mpsc::UnboundedReceiver<EngineCommand>,
+    connection_inbox: &mut mpsc::UnboundedReceiver<ConnectionMessage>,
+    events: &mpsc::UnboundedSender<EngineEvent>,
+    after_seq: &mut Option<u64>,
+    next_command_id: &mut u64,
+    unacked: &mut BTreeMap<u64, Arc<EngineCommand>>,
+) -> bool {
+    for (id, command) in unacked.iter() {
+        if outgoing_commands.send((*id, Arc::clone(command))).is_err() {
+            return true;
+        }
+    }
+    loop {
+        tokio::select! {
+            command = inbox.recv() => {
+                let Some(command) = command else {
+                    return false;
+                };
+                if matches!(command, EngineCommand::Shutdown) {
+                    return false;
+                }
+                let id = *next_command_id;
+                *next_command_id = next_command_id.saturating_add(1).max(1);
+                let command = Arc::new(command);
+                unacked.insert(id, Arc::clone(&command));
+                if outgoing_commands.send((id, command)).is_err() {
+                    return true;
+                }
+            }
+            message = connection_inbox.recv() => {
+                match message {
+                    Some(ConnectionMessage::Frame(frame)) => match *frame {
+                        EngineServerFrame::Event { seq, event } => {
+                            *after_seq = Some(after_seq.map_or(seq, |seen| seen.max(seq)));
+                            if events.send(event).is_err() {
+                                return false;
+                            }
+                        }
+                        EngineServerFrame::CommandAck { id } => {
+                            unacked.remove(&id);
+                        }
+                        EngineServerFrame::Error { message } => {
+                            notice(events, NoticeLevel::Error, format!("Remote engine error: {message}"));
+                            return true;
+                        }
+                        EngineServerFrame::HelloOk { .. } | EngineServerFrame::Ping => {}
+                    },
+                    Some(ConnectionMessage::Disconnected) | None => return true,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_core::Snapshot;
+    use std::sync::atomic::AtomicUsize;
+
+    fn frame_roundtrip(frame: EngineClientFrame) {
+        let bytes = encode_frame(&frame).unwrap();
+        assert!(bytes.len() > 4);
+    }
+
+    #[test]
+    fn lz4_frame_claiming_huge_size_is_rejected_before_decompression() {
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.push(0);
+        assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, payload, 1024).is_err());
+        assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, vec![1], 1024).is_err());
+    }
+
+    #[test]
+    fn usage_headroom_uses_the_most_constraining_window() {
+        let usage = UsageState::Fresh(vec![
+            hl_core::UsageWindow {
+                label: "5h".into(),
+                used_pct: 20.0,
+                resets_at: None,
+            },
+            hl_core::UsageWindow {
+                label: "week".into(),
+                used_pct: 70.0,
+                resets_at: None,
+            },
+        ]);
+        assert_eq!(usage_headroom(&usage), 30.0);
+        assert_eq!(usage_headroom(&UsageState::SignedOut), 0.0);
+    }
+
+    #[test]
+    fn adjacent_agent_deltas_coalesce_without_crossing_sessions() {
+        let session = hl_core::SessionId::from_u128(60);
+        let other = hl_core::SessionId::from_u128(61);
+        let mut first = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("hello".into()),
+        };
+        let matching = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(" world".into()),
+        };
+        assert!(coalesce_delta_events(&mut first, &matching));
+        assert!(matches!(
+            &first,
+            EngineEvent::Agent {
+                event: AgentEvent::TextDelta(text),
+                ..
+            } if text == "hello world"
+        ));
+        let different = EngineEvent::Agent {
+            session: other,
+            event: AgentEvent::TextDelta("other".into()),
+        };
+        assert!(!coalesce_delta_events(&mut first, &different));
+        let thought = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta("thought".into()),
+        };
+        assert!(!coalesce_delta_events(&mut first, &thought));
+    }
+
+    #[test]
+    fn consecutive_state_updates_keep_only_the_latest() {
+        let session = hl_core::SessionId::from_u128(62);
+        let first = EngineEvent::TokenUsage {
+            session,
+            usage: hl_core::TokenUsage::default(),
+        };
+        let next = EngineEvent::TokenUsage {
+            session,
+            usage: hl_core::TokenUsage {
+                output_tokens: 10,
+                ..hl_core::TokenUsage::default()
+            },
+        };
+        assert!(superseded_by_next(&first, &next));
+        let status = EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        };
+        assert!(!superseded_by_next(&first, &status));
+    }
+
+    #[tokio::test]
+    async fn frame_queue_enforces_and_releases_byte_budget() {
+        let (sender, mut receiver) = frame_queue(8);
+        sender.send(Arc::new(vec![0_u8; 8])).unwrap();
+        assert!(sender.send(Arc::new(vec![1_u8])).is_err());
+        let queued = receiver.recv().await.unwrap();
+        drop(queued);
+        sender.send(Arc::new(vec![1_u8])).unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_queue_waits_for_replay_budget_without_dropping_frames() {
+        let (sender, mut receiver) = frame_queue(8);
+        sender.send(Arc::new(vec![0_u8; 8])).unwrap();
+        let waiting = tokio::spawn({
+            let sender = FrameQueueSender {
+                frames: sender.frames.clone(),
+                permits: Arc::clone(&sender.permits),
+                capacity: sender.capacity,
+            };
+            async move { sender.send_wait(Arc::new(vec![1_u8; 8])).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(receiver.recv().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_still_use_the_full_byte_budget() {
+        let (sender, _receiver) = frame_queue(8);
+        sender.send(Arc::new(vec![0_u8; 32])).unwrap();
+        assert!(sender.send(Arc::new(vec![1_u8])).is_err());
+    }
+
+    #[test]
+    fn client_frames_encode_within_remote_limit() {
+        frame_roundtrip(EngineClientFrame::Stop);
+    }
+
+    #[test]
+    fn journal_replays_only_missed_contiguous_events() {
+        let mut journal = Journal::default();
+        for seq in 1..=4 {
+            journal
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: Arc::new(vec![seq as u8]),
+                    }),
+                    false,
+                )
+                .unwrap();
+        }
+        let replay = journal.replay(Some(2));
+        let sequences: Vec<_> = replay.iter().map(|entry| entry.seq).collect();
+        assert_eq!(sequences, vec![3, 4]);
+    }
+
+    #[test]
+    fn journal_get_finds_entries_after_sequence_gaps() {
+        let mut journal = Journal::default();
+        for seq in [1, 2, 7] {
+            journal.push_in_memory(
+                Arc::new(JournalEntry {
+                    seq,
+                    frame: Arc::new(vec![seq as u8]),
+                }),
+                false,
+            );
+        }
+        assert_eq!(journal.get(7).unwrap().seq, 7);
+        assert!(journal.get(3).is_none());
+    }
+
+    #[test]
+    fn journal_resynchronizes_when_a_gap_is_detected() {
+        let mut journal = Journal::default();
+        for seq in 3..=4 {
+            journal
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: Arc::new(vec![seq as u8]),
+                    }),
+                    false,
+                )
+                .unwrap();
+        }
+        let replay = journal.replay(Some(1));
+        let sequences: Vec<_> = replay.iter().map(|entry| entry.seq).collect();
+        assert_eq!(sequences, vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn remote_engine_forwards_commands_and_events() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let token = "token".to_owned();
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            token.clone(),
+            NodeId::from_u128(7),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint: endpoint.clone(),
+            token,
+            client: "test".into(),
+        });
+        engine_outbox
+            .send(EngineEvent::Snapshot(Snapshot::default()))
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(event) = client.events.recv().await
+                    && matches!(event, EngineEvent::Snapshot(_))
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(received.is_ok());
+        client
+            .commands
+            .send(EngineCommand::SearchHistory {
+                query: "needle".into(),
+                limit: 3,
+            })
+            .unwrap();
+        let command = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(command, EngineCommand::SearchHistory { .. }));
+        server.abort();
+    }
+
+    async fn receive_snapshot(client: &mut EngineHandle) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = client.events.recv().await {
+                if matches!(event, EngineEvent::Snapshot(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn remote_engine_fans_out_and_replays_to_multiple_clients() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let token = "token".to_owned();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            token.clone(),
+            NodeId::from_u128(8),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let connect = |name: &'static str| {
+            connect_remote(RemoteClientOptions {
+                endpoint: endpoint.clone(),
+                token: token.clone(),
+                client: name.into(),
+            })
+        };
+        let mut first = connect("first");
+        let mut second = connect("second");
+        engine_outbox
+            .send(EngineEvent::Snapshot(Snapshot::default()))
+            .unwrap();
+        assert!(receive_snapshot(&mut first).await);
+        assert!(receive_snapshot(&mut second).await);
+        let mut late = connect("late");
+        assert!(receive_snapshot(&mut late).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_engine_rejects_an_invalid_token() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "right".into(),
+            NodeId::from_u128(9),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let result = connect_and_hello(&endpoint, "wrong", "test", "test-client", None).await;
+        assert!(result.is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn persistent_journal_reloads_sequences_and_snapshots_replace_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let frame = |seq: u64| {
+            Arc::new(
+                encode_frame(&EngineServerFrame::Event {
+                    seq,
+                    event: EngineEvent::Snapshot(Snapshot::default()),
+                })
+                .unwrap(),
+            )
+        };
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push(
+                Arc::new(JournalEntry {
+                    seq: 1,
+                    frame: frame(1),
+                }),
+                false,
+            )
+            .unwrap();
+        drop(journal);
+
+        let mut journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 1);
+        assert_eq!(journal.replay(None).len(), 1);
+        journal
+            .push(
+                Arc::new(JournalEntry {
+                    seq: 2,
+                    frame: frame(2),
+                }),
+                true,
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 2);
+        assert_eq!(journal.replay(None).len(), 1);
+        assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_a_journal_reset_receives_the_full_snapshot() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(13),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        engine_outbox
+            .send(EngineEvent::Snapshot(Snapshot::default()))
+            .unwrap();
+        for _ in 0..50 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+                && latest_seq >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut stream = TcpStream::connect(endpoint.strip_prefix("tcp://").unwrap())
+            .await
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Hello {
+                token: "token".into(),
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                client: "test".into(),
+                client_id: "reconnect-after-reset".into(),
+                after_seq: Some(100),
+                skip_replay: false,
+                control_snapshot: false,
+            },
+        )
+        .await
+        .unwrap();
+        let _hello = read_frame(&mut stream).await.unwrap().unwrap();
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a replayed snapshot after a journal reset");
+        };
+        assert_eq!(seq, 1);
+        assert!(matches!(event, EngineEvent::Snapshot(_)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_journal_eviction_receives_a_synthesized_snapshot() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(12),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let project = hl_core::Project {
+            id: ProjectId::from_u128(46),
+            root: "/tmp/project".into(),
+            name: "website".into(),
+        };
+        let session = hl_core::SessionMeta {
+            id: SessionId::from_u128(47),
+            account: AccountId::from_u128(48),
+            project: project.id,
+            title: "recovered shell".into(),
+            cwd: "/tmp/project".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project.clone()],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: Some(project.id),
+            }))
+            .unwrap();
+        engine_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+        for index in 0..4097 {
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("event {index}"),
+                }))
+                .unwrap();
+        }
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+                && latest_seq >= 4099
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut stream = TcpStream::connect(endpoint.strip_prefix("tcp://").unwrap())
+            .await
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Hello {
+                token: "token".into(),
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                client: "test".into(),
+                client_id: "reconnect-after-eviction".into(),
+                after_seq: Some(1),
+                skip_replay: false,
+                control_snapshot: false,
+            },
+        )
+        .await
+        .unwrap();
+        let hello = read_frame(&mut stream).await.unwrap().unwrap();
+        assert!(matches!(
+            decode_frame::<EngineServerFrame>(&hello).unwrap(),
+            EngineServerFrame::HelloOk { .. }
+        ));
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a replayed event");
+        };
+        assert_eq!(seq, 2);
+        let EngineEvent::Snapshot(snapshot) = event else {
+            panic!("expected a synthesized snapshot after journal eviction");
+        };
+        assert_eq!(snapshot.projects, vec![project]);
+        assert_eq!(snapshot.sessions, vec![session]);
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, event } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected a synthesized status after the snapshot");
+        };
+        assert_eq!(seq, 3);
+        assert!(matches!(
+            event,
+            EngineEvent::SessionStatus {
+                status: SessionStatus::Running,
+                ..
+            }
+        ));
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Event { seq, .. } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected the retained journal after the snapshot");
+        };
+        assert_eq!(seq, 4);
+        server.abort();
+    }
+
+    #[test]
+    fn mux_proxy_discovers_the_local_mux_server_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let daemon = data.join("daemon");
+        let mux = data.join("mux");
+        std::fs::create_dir_all(&mux).unwrap();
+        std::fs::write(
+            mux.join("server.json"),
+            r#"{"endpoint":"tcp://127.0.0.1:39111","token":"mux-token"}"#,
+        )
+        .unwrap();
+        let discovered = discover_mux_proxy_target(Some(&daemon));
+        assert_eq!(discovered.endpoint, "127.0.0.1:39111");
+        assert_eq!(discovered.token.as_deref(), Some("mux-token"));
+        assert_eq!(
+            discover_mux_proxy_target(None).endpoint,
+            DEFAULT_MUX_PROXY_ADDRESS
+        );
+    }
+
+    #[test]
+    fn engine_and_mux_first_frames_are_distinguishable() {
+        let hello = EngineClientFrame::Hello {
+            token: "token".into(),
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            client: "test".into(),
+            client_id: "client".into(),
+            after_seq: None,
+            skip_replay: false,
+            control_snapshot: false,
+        };
+        let encoded = encode_frame(&hello).unwrap();
+        assert_eq!(encoded[4], 0);
+        assert_ne!(encoded[4], MUX_FRAME_HELLO);
+    }
+
+    #[tokio::test]
+    async fn unified_endpoint_proxies_mux_connections() {
+        let mux_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mux_endpoint = mux_listener.local_addr().unwrap().to_string();
+        let mux = tokio::spawn(async move {
+            let (mut stream, _) = mux_listener.accept().await.unwrap();
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).await.unwrap();
+            let length = u32::from_le_bytes(length) as usize;
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[0], MUX_FRAME_HELLO);
+            assert!(payload.windows(9).any(|window| window == b"mux-token"));
+            assert!(!payload.windows(12).any(|window| window == b"daemon-token"));
+            stream.write_all(b"pong").await.unwrap();
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let mux_root = temp.path().join("mux");
+        std::fs::create_dir_all(&mux_root).unwrap();
+        std::fs::create_dir_all(temp.path().join("daemon")).unwrap();
+        std::fs::write(
+            mux_root.join("server.json"),
+            format!(r#"{{"endpoint":"tcp://{mux_endpoint}","token":"mux-token"}}"#),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "daemon-token".into(),
+            NodeId::from_u128(15),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                journal_path: Some(temp.path().join("daemon").join("events.journal")),
+                mux_proxy: MuxProxyMode::Auto,
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        let hello = br#"{"token":"daemon-token","protocol":1,"client":"test"}"#;
+        client
+            .write_all(&(hello.len() as u32 + 1).to_le_bytes())
+            .await
+            .unwrap();
+        client.write_u8(MUX_FRAME_HELLO).await.unwrap();
+        client.write_all(hello).await.unwrap();
+        let mut response = [0_u8; 4];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+
+        mux.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_endpoint_accepts_compressed_engine_hello() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(16),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let hello = EngineClientFrame::Hello {
+            token: "token".into(),
+            protocol: REMOTE_ENGINE_PROTOCOL,
+            client: "x".repeat(4096),
+            client_id: "client".into(),
+            after_seq: None,
+            skip_replay: false,
+            control_snapshot: false,
+        };
+        let encoded = encode_frame(&hello).unwrap();
+        assert_ne!(
+            u32::from_le_bytes(encoded[..4].try_into().unwrap()) & FRAME_FLAGS,
+            0
+        );
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&encoded).await.unwrap();
+        let response = read_frame(&mut client).await.unwrap().unwrap();
+        let response: EngineServerFrame = decode_frame(&response).unwrap();
+        assert!(matches!(response, EngineServerFrame::HelloOk { .. }));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn persistent_journal_continues_sequence_numbers_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let event = EngineEvent::Snapshot(Snapshot::default());
+        let frame = Arc::new(
+            encode_frame(&EngineServerFrameRef::Event {
+                seq: 41,
+                event: &event,
+            })
+            .unwrap(),
+        );
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push(Arc::new(JournalEntry { seq: 41, frame }), false)
+            .unwrap();
+        drop(journal);
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(12),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                journal_path: Some(path),
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let (_stream, hello) =
+            connect_and_hello(&endpoint, "token", "test", "test-client", Some(41))
+                .await
+                .unwrap();
+        assert!(matches!(
+            hello,
+            EngineServerFrame::HelloOk { latest_seq: 41, .. }
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hello_reports_node_capabilities_and_load() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(41),
+            "tagged-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                node_tags: vec!["heavy".into()],
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let hello = ping_remote(&endpoint, "token").await.unwrap();
+        let EngineServerFrame::HelloOk {
+            capabilities, load, ..
+        } = hello
+        else {
+            panic!("expected hello ok");
+        };
+        assert_eq!(capabilities.tags, vec!["heavy"]);
+        assert_eq!(capabilities.os, std::env::consts::OS);
+        assert_eq!(load.active_turns, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hello_reports_recent_session_summaries() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(42),
+            "session-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let project = hl_core::Project {
+            id: ProjectId::from_u128(43),
+            root: "/tmp/project".into(),
+            name: "website".into(),
+        };
+        let session = hl_core::SessionMeta {
+            id: SessionId::from_u128(44),
+            account: AccountId::from_u128(45),
+            project: project.id,
+            title: "distributed shell".into(),
+            cwd: "/tmp/project".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: Vec::new(),
+                projects: vec![project],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        engine_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+
+        let mut summaries = Vec::new();
+        for _ in 0..20 {
+            if let Ok(EngineServerFrame::HelloOk { sessions, .. }) =
+                ping_remote(&endpoint, "token").await
+            {
+                summaries = sessions;
+                if summaries.len() == 1 && summaries[0].status == SessionStatus::Running {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].title, "distributed shell");
+        assert_eq!(summaries[0].project_name, "website");
+        assert_eq!(summaries[0].status, SessionStatus::Running);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn skip_replay_handshake_skips_journal_replay() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(80),
+            "snapshot-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot::default()))
+            .unwrap();
+        for index in 0..32 {
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("old event {index}"),
+                }))
+                .unwrap();
+        }
+        let mut replicated = 0;
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&endpoint, "token").await
+            {
+                replicated = latest_seq;
+                if latest_seq >= 33 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(replicated, 33);
+        let EngineServerFrame::HelloOk {
+            snapshot: ping_snapshot,
+            ..
+        } = ping_remote(&endpoint, "token").await.unwrap()
+        else {
+            panic!("expected hello ok");
+        };
+        assert!(ping_snapshot.is_none());
+        let (mut stream, hello) = connect_and_hello_inner(
+            &endpoint,
+            "token",
+            "snapshot-test",
+            "snapshot-test-client",
+            None,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        let EngineServerFrame::HelloOk { snapshot, .. } = hello else {
+            panic!("expected hello ok");
+        };
+        assert!(snapshot.is_some());
+        let replay =
+            tokio::time::timeout(Duration::from_millis(150), read_frame(&mut stream)).await;
+        assert!(
+            replay.is_err(),
+            "snapshot-only handshake replayed journal events: {replay:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn handoff_transfers_transcript_and_native_checkpoint_to_a_peer() {
+        let target_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target_endpoint = format!("tcp://{}", target_listener.local_addr().unwrap());
+        let (target_commands, mut target_inbox) = mpsc::unbounded_channel();
+        let (target_outbox, target_events) = mpsc::unbounded_channel();
+        let target = tokio::spawn(serve_remote_engine(
+            target_listener,
+            "target-token".into(),
+            NodeId::from_u128(60),
+            "mars".into(),
+            EngineHandle {
+                commands: target_commands,
+                events: target_events,
+            },
+        ));
+        let target_account = Account {
+            id: AccountId::from_u128(61),
+            provider: ProviderId::Claude,
+            label: "personal".into(),
+            identity: None,
+            profile: hl_core::Profile::Isolated("/tmp/target-profile".into()),
+            login: Vec::new(),
+            removable: false,
+        };
+        let target_project = Project {
+            id: ProjectId::from_u128(62),
+            root: "/remote/work/website".into(),
+            name: "website".into(),
+        };
+        target_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: vec![target_account.clone()],
+                projects: vec![target_project.clone()],
+                sessions: Vec::new(),
+                usage: vec![(target_account.id, UsageState::Fresh(Vec::new()))],
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        let (imported_sender, mut imported) = mpsc::unbounded_channel();
+        let target_events_outbox = target_outbox.clone();
+        let target_account_id = target_account.id;
+        let target_project_id = target_project.id;
+        let target_actor = tokio::spawn(async move {
+            while let Some(command) = target_inbox.recv().await {
+                let EngineCommand::ImportSession {
+                    account,
+                    project,
+                    title,
+                    cwd,
+                    events,
+                    native_id,
+                    resume_context,
+                } = command
+                else {
+                    continue;
+                };
+                let session = SessionMeta {
+                    id: SessionId::from_u128(63),
+                    account,
+                    project,
+                    title: title.clone(),
+                    cwd: cwd.clone(),
+                    branch: None,
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                };
+                target_events_outbox
+                    .send(EngineEvent::SessionUpserted(session))
+                    .unwrap();
+                imported_sender
+                    .send((
+                        account,
+                        project,
+                        title,
+                        cwd,
+                        events,
+                        native_id,
+                        resume_context,
+                    ))
+                    .unwrap();
+                assert_eq!(account, target_account_id);
+                assert_eq!(project, target_project_id);
+            }
+        });
+
+        let source_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let source_endpoint = format!("tcp://{}", source_listener.local_addr().unwrap());
+        let (source_commands, mut source_inbox) = mpsc::unbounded_channel();
+        let (source_outbox, source_events) = mpsc::unbounded_channel();
+        let source = tokio::spawn(serve_remote_engine_inner(
+            source_listener,
+            "source-token".into(),
+            NodeId::from_u128(70),
+            "earth".into(),
+            EngineHandle {
+                commands: source_commands,
+                events: source_events,
+            },
+            RemoteServerExtras {
+                peers: vec![DaemonPeer {
+                    name: "mars".into(),
+                    endpoint: target_endpoint.clone(),
+                    token: "target-token".into(),
+                }],
+                ..RemoteServerExtras::default()
+            },
+        ));
+        let source_account = Account {
+            id: AccountId::from_u128(71),
+            provider: ProviderId::Claude,
+            label: "personal".into(),
+            identity: None,
+            profile: hl_core::Profile::Isolated("/tmp/source-profile".into()),
+            login: Vec::new(),
+            removable: false,
+        };
+        let source_project = Project {
+            id: ProjectId::from_u128(72),
+            root: "/local/work/website".into(),
+            name: "website".into(),
+        };
+        let session = SessionMeta {
+            id: SessionId::from_u128(73),
+            account: source_account.id,
+            project: source_project.id,
+            title: "distributed migration".into(),
+            cwd: "/local/work/website/crates/app".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        source_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: vec![source_account],
+                projects: vec![source_project],
+                sessions: vec![session.clone()],
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            }))
+            .unwrap();
+        source_outbox
+            .send(EngineEvent::SessionBound {
+                session: session.id,
+                native_id: "native-thread-1".into(),
+                resume_session: SessionId::from_u128(74),
+            })
+            .unwrap();
+        source_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+        let history_events = vec![
+            AgentEvent::UserMessage("continue this on mars".into()),
+            AgentEvent::TextItemStarted,
+            AgentEvent::TextDelta("working".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        let history_for_engine = history_events.clone();
+        let source_events_outbox = source_outbox.clone();
+        let (archived_sender, mut archived) = mpsc::unbounded_channel();
+        let source_actor = tokio::spawn(async move {
+            while let Some(command) = source_inbox.recv().await {
+                match command {
+                    EngineCommand::LoadHistoryComplete { session } => {
+                        source_events_outbox
+                            .send(EngineEvent::History {
+                                session,
+                                events: history_for_engine.clone(),
+                                complete: true,
+                                base_seq: 0,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                                speculative_tail: false,
+                                has_more: false,
+                            })
+                            .unwrap();
+                    }
+                    EngineCommand::ArchiveSession { session } => {
+                        archived_sender.send(session).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        for _ in 0..100 {
+            if let Ok(EngineServerFrame::HelloOk { latest_seq, .. }) =
+                ping_remote(&source_endpoint, "source-token").await
+                && latest_seq >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint: source_endpoint,
+            token: "source-token".into(),
+            client: "test".into(),
+        });
+        client
+            .commands
+            .send(EngineCommand::HandoffSession {
+                session: session.id,
+                node: "mars".into(),
+            })
+            .unwrap();
+        let queued = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = client.events.recv().await {
+                if matches!(
+                    &event,
+                    EngineEvent::Notice(notice)
+                        if notice.level == NoticeLevel::Info
+                            && notice.text.contains("Queued handoff")
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(queued);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), imported.recv())
+                .await
+                .is_err(),
+            "handoff ran before the active turn finished"
+        );
+        source_outbox
+            .send(EngineEvent::SessionStatus {
+                session: session.id,
+                status: SessionStatus::Idle,
+            })
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), imported.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.0, target_account.id);
+        assert_eq!(received.1, target_project.id);
+        assert_eq!(received.2, "distributed migration");
+        assert_eq!(received.3, PathBuf::from("/remote/work/website/crates/app"));
+        assert_eq!(received.4, history_events);
+        assert_eq!(received.5.as_deref(), Some("native-thread-1"));
+        assert!(received.6);
+        let archived_session = tokio::time::timeout(Duration::from_secs(5), archived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived_session, session.id);
+        let saw_success = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = client.events.recv().await {
+                if matches!(
+                    &event,
+                    EngineEvent::Notice(notice)
+                        if notice.level == NoticeLevel::Success
+                            && notice.text.contains("provider-native resume")
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_success);
+        source_actor.abort();
+        target_actor.abort();
+        source.abort();
+        target.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_peer_file_updates_emit_federated_node_events() {
+        let mars_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mars_endpoint = format!("tcp://{}", mars_listener.local_addr().unwrap());
+        let (mars_commands, _mars_inbox) = mpsc::unbounded_channel();
+        let (_mars_outbox, mars_events) = mpsc::unbounded_channel();
+        let mars = tokio::spawn(serve_remote_engine(
+            mars_listener,
+            "mars-token".into(),
+            NodeId::from_u128(30),
+            "mars".into(),
+            EngineHandle {
+                commands: mars_commands,
+                events: mars_events,
+            },
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("daemon");
+        std::fs::create_dir_all(&root).unwrap();
+        let earth_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let earth_endpoint = format!("tcp://{}", earth_listener.local_addr().unwrap());
+        let (earth_commands, _earth_inbox) = mpsc::unbounded_channel();
+        let (_earth_outbox, earth_events) = mpsc::unbounded_channel();
+        let earth = tokio::spawn(serve_remote_engine_inner(
+            earth_listener,
+            "earth-token".into(),
+            NodeId::from_u128(31),
+            "earth".into(),
+            EngineHandle {
+                commands: earth_commands,
+                events: earth_events,
+            },
+            RemoteServerExtras {
+                journal_path: Some(root.join("events.journal")),
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint: earth_endpoint,
+            token: "earth-token".into(),
+            client: "test".into(),
+        });
+        write_daemon_peers(
+            &root,
+            &[DaemonPeer {
+                name: "mars".into(),
+                endpoint: mars_endpoint,
+                token: "mars-token".into(),
+            }],
+        )
+        .unwrap();
+        let saw_peer = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = client.events.recv().await {
+                if matches!(
+                    event,
+                    EngineEvent::PeerNode {
+                        node,
+                        connected: true,
+                        ..
+                    } if node == NodeId::from_u128(30)
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_peer);
+        let statuses = read_daemon_peer_status(&root);
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].connected);
+        assert_eq!(statuses[0].node, Some(NodeId::from_u128(30)));
+        assert_eq!(statuses[0].node_name.as_deref(), Some("mars"));
+        assert!(statuses[0].capabilities.is_some());
+        assert!(statuses[0].load.is_some());
+        earth.abort();
+        mars.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "manual network performance benchmark"]
+    async fn benchmark_network_throughput() {
+        use std::time::Instant;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(50),
+            "benchmark-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let mut client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "token".into(),
+            client: "benchmark".into(),
+        });
+        const COUNT: usize = 4096;
+        let event = |index: usize| EngineEvent::Agent {
+            session: hl_core::SessionId::from_u128(51 + index as u128),
+            event: hl_core::AgentEvent::TextDelta("benchmark delta".into()),
+        };
+
+        let events_start = Instant::now();
+        for index in 0..COUNT {
+            engine_outbox.send(event(index)).unwrap();
+        }
+        let mut received = 0;
+        let events_result = tokio::time::timeout(Duration::from_secs(10), async {
+            while received < COUNT {
+                match client.events.recv().await {
+                    Some(EngineEvent::Agent { .. }) => received += 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            received
+        })
+        .await;
+        let event_elapsed = events_start.elapsed();
+        let received_events = events_result.unwrap_or(0);
+
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < COUNT {
+                if engine_inbox.recv().await.is_some() {
+                    received += 1;
+                } else {
+                    break;
+                }
+            }
+            received
+        });
+        let commands_start = Instant::now();
+        for _ in 0..COUNT {
+            client
+                .commands
+                .send(EngineCommand::SearchHistory {
+                    query: "benchmark".into(),
+                    limit: 1,
+                })
+                .unwrap();
+        }
+        let received_commands = tokio::time::timeout(Duration::from_secs(10), consumer)
+            .await
+            .map(|joined| joined.unwrap_or(0))
+            .unwrap_or(0);
+        let command_elapsed = commands_start.elapsed();
+
+        let delta_session = hl_core::SessionId::from_u128(20_000);
+        let coalesced_start = Instant::now();
+        for _ in 0..COUNT {
+            engine_outbox
+                .send(EngineEvent::Agent {
+                    session: delta_session,
+                    event: hl_core::AgentEvent::TextDelta("x".into()),
+                })
+                .unwrap();
+        }
+        let mut coalesced_output_events = 0_usize;
+        let mut coalesced_chars = 0_usize;
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while coalesced_chars < COUNT {
+                match client.events.recv().await {
+                    Some(EngineEvent::Agent {
+                        session,
+                        event: hl_core::AgentEvent::TextDelta(text),
+                    }) if session == delta_session => {
+                        coalesced_output_events += 1;
+                        coalesced_chars += text.len();
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        let coalesced_elapsed = coalesced_start.elapsed();
+
+        let report = serde_json::json!({
+            "events_requested": COUNT,
+            "events_received": received_events,
+            "event_elapsed_ms": event_elapsed.as_secs_f64() * 1000.0,
+            "events_per_second": received_events as f64 / event_elapsed.as_secs_f64().max(0.000001),
+            "commands_requested": COUNT,
+            "commands_received": received_commands,
+            "command_elapsed_ms": command_elapsed.as_secs_f64() * 1000.0,
+            "commands_per_second": received_commands as f64 / command_elapsed.as_secs_f64().max(0.000001),
+            "coalesced_input_deltas": COUNT,
+            "coalesced_output_events": coalesced_output_events,
+            "coalesced_output_chars": coalesced_chars,
+            "coalesced_event_reduction": COUNT as f64 / coalesced_output_events.max(1) as f64,
+            "coalesced_elapsed_ms": coalesced_elapsed.as_secs_f64() * 1000.0,
+            "coalesced_deltas_per_second": coalesced_chars as f64 / coalesced_elapsed.as_secs_f64().max(0.000001),
+        });
+        let path = std::env::temp_dir().join("hyperlattice-remote-network-benchmark.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        println!(
+            "remote network benchmark written to {}\n{}",
+            path.display(),
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable SSH test host in HL_TEST_SSH_TARGET"]
+    async fn ssh_transport_connects_remote_engine() {
+        let Ok(target) = std::env::var("HL_TEST_SSH_TARGET") else {
+            return;
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "ssh-token".into(),
+            NodeId::from_u128(40),
+            "ssh-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let endpoint = format!("ssh://{target}/127.0.0.1:{port}");
+        let (_stream, hello) = connect_and_hello(&endpoint, "ssh-token", "test", "ssh-test", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello,
+            EngineServerFrame::HelloOk {
+                node,
+                ..
+            } if node == NodeId::from_u128(40)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_resyncs_from_scratch_when_the_daemon_epoch_changes() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for epoch in [1_u64, 2, 2] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let payload = read_frame(&mut stream).await.unwrap().unwrap();
+                let hello: EngineClientFrame = decode_frame(&payload).unwrap();
+                let EngineClientFrame::Hello { after_seq, .. } = hello else {
+                    panic!("client did not hello");
+                };
+                seen.push(after_seq);
+                write_frame(
+                    &mut stream,
+                    &EngineServerFrame::HelloOk {
+                        protocol: REMOTE_ENGINE_PROTOCOL,
+                        node: NodeId::from_u128(15),
+                        node_name: "test-node".into(),
+                        latest_seq: 5,
+                        capabilities: NodeCapabilities::default(),
+                        load: NodeLoad::default(),
+                        sessions: Vec::new(),
+                        snapshot: None,
+                        epoch: Some(epoch),
+                    },
+                )
+                .await
+                .unwrap();
+                if epoch == 1 {
+                    write_frame(
+                        &mut stream,
+                        &EngineServerFrame::Event {
+                            seq: 5,
+                            event: EngineEvent::SessionStatus {
+                                session: hl_core::SessionId::from_u128(1),
+                                status: SessionStatus::Idle,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            seen
+        });
+        let _client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "unused-by-this-server".into(),
+            client: "test".into(),
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, vec![None, Some(5), None]);
+    }
+
+    #[tokio::test]
+    async fn client_retransmits_unacked_commands_after_reconnecting() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut first_client_id = None;
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let payload = read_frame(&mut stream).await.unwrap().unwrap();
+                let hello: EngineClientFrame = decode_frame(&payload).unwrap();
+                let EngineClientFrame::Hello { client_id, .. } = hello else {
+                    panic!("client did not hello");
+                };
+                if let Some(first) = &first_client_id {
+                    assert_eq!(first, &client_id);
+                } else {
+                    first_client_id = Some(client_id);
+                }
+                write_frame(
+                    &mut stream,
+                    &EngineServerFrame::HelloOk {
+                        protocol: REMOTE_ENGINE_PROTOCOL,
+                        node: NodeId::from_u128(14),
+                        node_name: "test-node".into(),
+                        latest_seq: 0,
+                        capabilities: NodeCapabilities::default(),
+                        load: NodeLoad::default(),
+                        sessions: Vec::new(),
+                        snapshot: None,
+                        epoch: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: EngineClientFrame = decode_frame(&payload).unwrap();
+                assert!(matches!(
+                    frame,
+                    EngineClientFrame::Command {
+                        id: 1,
+                        command: EngineCommand::SearchHistory { .. }
+                    }
+                ));
+                if connection == 1 {
+                    write_frame(&mut stream, &EngineServerFrame::CommandAck { id: 1 })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = connect_remote(RemoteClientOptions {
+            endpoint,
+            token: "unused-by-this-server".into(),
+            client: "test".into(),
+        });
+        client
+            .commands
+            .send(EngineCommand::SearchHistory {
+                query: "needle".into(),
+                limit: 3,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_remote_command_waits_for_the_daemon_acknowledgement() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(81),
+            "commands".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        send_remote_command(
+            &endpoint,
+            "token",
+            EngineCommand::AddProject {
+                root: PathBuf::from("/tmp/hyperlattice-command-test"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            engine_inbox.recv().await,
+            Some(EngineCommand::AddProject { root })
+                if root == Path::new("/tmp/hyperlattice-command-test")
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_remote_command_can_wait_for_a_matching_result_notice() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(14),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::spawn(async move {
+            assert!(matches!(
+                engine_inbox.recv().await,
+                Some(EngineCommand::AddProject { .. })
+            ));
+            engine_outbox
+                .send(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Success,
+                    text: "handoff-result".into(),
+                }))
+                .unwrap();
+        });
+        let result = send_remote_command_and_wait(
+            &endpoint,
+            "token",
+            EngineCommand::AddProject {
+                root: PathBuf::from("/tmp/hyperlattice-command-test"),
+            },
+            Some("handoff-result"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            RemoteCommandResult::Notice {
+                level: NoticeLevel::Success,
+                ..
+            }
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn request_resolver_validates_shape_before_accepting() {
+        let session = hl_core::SessionId::from_u128(77);
+        let permission = RequestId::new("resolver-permission");
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: permission.clone(),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: vec![hl_core::PermissionOption {
+                    id: "allow-once".into(),
+                    label: "Allow once".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+        });
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-always"));
+        assert_eq!(resolver.pending_len(), 1);
+        assert!(resolver.accept_permission_response(session, &permission, "allow-once"));
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-once"));
+
+        let question = RequestId::new("resolver-question");
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: question.clone(),
+                title: "Choose".into(),
+                questions: vec![
+                    hl_core::AgentQuestion {
+                        header: "First".into(),
+                        question: "First?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                    hl_core::AgentQuestion {
+                        header: "Second".into(),
+                        question: "Second?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                ],
+            },
+        });
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[("First".into(), "one".into())]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("First".into(), "duplicate".into())
+            ]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "   ".into())
+            ]
+        ));
+        assert!(resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "two".into())
+            ]
+        ));
+    }
+
+    #[test]
+    fn request_resolver_ignores_unanswerable_requests() {
+        let session = hl_core::SessionId::from_u128(78);
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: RequestId::new("empty-permission"),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: Vec::new(),
+            },
+        });
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: RequestId::new("empty-question"),
+                title: "Choose".into(),
+                questions: Vec::new(),
+            },
+        });
+        assert_eq!(resolver.pending_len(), 0);
+    }
+
+    async fn next_server_event(stream: &mut Transport) -> EngineEvent {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::Event { event, .. } => return event,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn wait_command_ack(stream: &mut Transport, wanted: u64) {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::CommandAck { id } if id == wanted => return,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::Event { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn remote_request_test_server() -> (
+        String,
+        tokio::task::JoinHandle<Result<()>>,
+        mpsc::UnboundedSender<EngineEvent>,
+        mpsc::UnboundedReceiver<EngineCommand>,
+    ) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(82),
+            "requests".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        (endpoint, server, engine_outbox, engine_inbox)
+    }
+
+    #[tokio::test]
+    async fn concurrent_permission_responses_are_atomic_and_broadcast_the_winner() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(201);
+        let request = RequestId::new("permission-race");
+        let options = vec![
+            hl_core::PermissionOption {
+                id: "allow-once".into(),
+                label: "Allow once".into(),
+                kind: hl_core::PermissionKind::AllowOnce,
+            },
+            hl_core::PermissionOption {
+                id: "reject-once".into(),
+                label: "Reject".into(),
+                kind: hl_core::PermissionKind::RejectOnce,
+            },
+        ];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "first-client", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "second-client", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: request.clone(),
+                    tool_call: None,
+                    title: "Run tests".into(),
+                    detail: None,
+                    options,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            next_server_event(&mut first).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            next_server_event(&mut second).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "reject-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "allow-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondPermission {
+            option: winning_option,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a permission response");
+        };
+        assert!(matches!(
+            winning_option.as_str(),
+            "reject-once" | "allow-once"
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionResolved { id, option },
+                    ..
+                } if id == request && option == winning_option
+            ));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_question_responses_are_atomic_validated_and_broadcast() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(202);
+        let request = RequestId::new("question-race");
+        let questions = vec![hl_core::AgentQuestion {
+            header: "Strategy".into(),
+            question: "Which backoff?".into(),
+            options: vec![hl_core::QuestionOption {
+                label: "Exponential".into(),
+                description: "Doubles each wait".into(),
+            }],
+            multi_select: false,
+        }];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "question-first", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "question-second", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions,
+                },
+            })
+            .unwrap();
+        let _ = next_server_event(&mut first).await;
+        let _ = next_server_event(&mut second).await;
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Wrong header".into(), "invalid".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_command_ack(&mut first, 1).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Exponential".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 2,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Linear".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondQuestion {
+            answers: winning_answers,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a question response");
+        };
+        assert!(
+            winning_answers == vec![("Strategy".to_owned(), "Exponential".to_owned())]
+                || winning_answers == vec![("Strategy".to_owned(), "Linear".to_owned())]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::QuestionResolved { id, answers },
+                    ..
+                } if id == request && answers == winning_answers
+            ));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_command_ids_are_acknowledged_but_forwarded_once() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(13),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let (mut stream, _hello) =
+            connect_and_hello(&endpoint, "token", "test", "stable-client", None)
+                .await
+                .unwrap();
+        let command = || EngineCommand::SearchHistory {
+            query: "needle".into(),
+            limit: 3,
+        };
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: command(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut acks = 0;
+        while acks < 1 {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(
+                decode_frame::<EngineServerFrame>(&payload).unwrap(),
+                EngineServerFrame::CommandAck { id: 1 }
+            ) {
+                acks += 1;
+            }
+        }
+        let first = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, EngineCommand::SearchHistory { .. }));
+
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: command(),
+            },
+        )
+        .await
+        .unwrap();
+        while acks < 2 {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(
+                decode_frame::<EngineServerFrame>(&payload).unwrap(),
+                EngineServerFrame::CommandAck { id: 1 }
+            ) {
+                acks += 1;
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn borrowed_command_encoding_matches_owned_wire_format() {
+        let command = EngineCommand::SearchHistory {
+            query: "needle".into(),
+            limit: 3,
+        };
+        let owned = encode_frame(&EngineClientFrame::Command {
+            id: 9,
+            command: command.clone(),
+        })
+        .unwrap();
+        let borrowed = encode_frame(&EngineClientFrameRef::Command {
+            id: 9,
+            command: &command,
+        })
+        .unwrap();
+        assert_eq!(owned, borrowed);
+    }
+
+    #[test]
+    fn borrowed_event_encoding_matches_owned_wire_format() {
+        let event = EngineEvent::History {
+            session: hl_core::SessionId::from_u128(1),
+            events: vec![hl_core::AgentEvent::UserMessage("hello".into())],
+            complete: true,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        };
+        let owned = encode_frame(&EngineServerFrame::Event {
+            seq: 7,
+            event: event.clone(),
+        })
+        .unwrap();
+        let borrowed = encode_frame(&EngineServerFrameRef::Event {
+            seq: 7,
+            event: &event,
+        })
+        .unwrap();
+        assert_eq!(owned, borrowed);
+    }
+
+    async fn compressed_event_roundtrip(len: usize) -> (usize, usize) {
+        let event = EngineEvent::Agent {
+            session: hl_core::SessionId::from_u128(11),
+            event: hl_core::AgentEvent::TextDelta("compress me\n".repeat(len)),
+        };
+        let raw = bincode::serialize(&EngineServerFrame::Event {
+            seq: 1,
+            event: event.clone(),
+        })
+        .unwrap()
+        .len();
+        let encoded = encode_frame(&EngineServerFrameRef::Event {
+            seq: 1,
+            event: &event,
+        })
+        .unwrap();
+        let mut bytes = &encoded[..];
+        let payload = read_frame(&mut bytes).await.unwrap().unwrap();
+        let decoded: EngineServerFrame = decode_frame(&payload).unwrap();
+        assert!(matches!(decoded, EngineServerFrame::Event { seq: 1, .. }));
+        (raw, encoded.len())
+    }
+
+    #[tokio::test]
+    async fn large_frames_roundtrip_with_high_compression() {
+        let (raw, encoded) = compressed_event_roundtrip(768).await;
+        assert!(raw as f64 / encoded as f64 > 20.0, "{raw} / {encoded}");
+    }
+
+    #[tokio::test]
+    async fn medium_frames_roundtrip_with_lz4_compression() {
+        let (raw, encoded) = compressed_event_roundtrip(80).await;
+        assert!(encoded < raw, "{encoded} < {raw}");
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_compressed_delta_replay() {
+        use std::time::Instant;
+
+        let text = "compile finished: 42 tests passed in 0.42s\n".repeat(256);
+        let event = EngineEvent::Agent {
+            session: hl_core::SessionId::from_u128(7),
+            event: hl_core::AgentEvent::TextDelta(text),
+        };
+        let raw = bincode::serialize(&EngineServerFrame::Event {
+            seq: 1,
+            event: event.clone(),
+        })
+        .unwrap();
+        let compressed = encode_frame(&EngineServerFrameRef::Event {
+            seq: 1,
+            event: &event,
+        })
+        .unwrap();
+
+        let mut journal = Journal::default();
+        let encode_start = Instant::now();
+        for seq in 1..=4096 {
+            let frame = Arc::new(
+                encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+            );
+            journal
+                .push(Arc::new(JournalEntry { seq, frame }), false)
+                .unwrap();
+        }
+        let encode_elapsed = encode_start.elapsed();
+
+        let full_start = Instant::now();
+        let full: Vec<_> = journal.replay(None);
+        let full_elapsed = full_start.elapsed();
+        let full_bytes: usize = full.iter().map(|entry| entry.frame.len()).sum();
+
+        let delta_start = Instant::now();
+        let delta: Vec<_> = journal.replay(Some(4095));
+        let delta_elapsed = delta_start.elapsed();
+        let delta_bytes: usize = delta.iter().map(|entry| entry.frame.len()).sum();
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut persistent = Journal::load(&temp.path().join("events.journal")).unwrap();
+        let persistent_frame = Arc::new(
+            encode_frame(&EngineServerFrameRef::Event {
+                seq: 1,
+                event: &event,
+            })
+            .unwrap(),
+        );
+        let persistent_start = Instant::now();
+        for seq in 1..=4096 {
+            persistent
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: Arc::clone(&persistent_frame),
+                    }),
+                    false,
+                )
+                .unwrap();
+        }
+        let persistent_append_elapsed = persistent_start.elapsed();
+        drop(persistent);
+
+        let report = serde_json::json!({
+            "event_raw_bytes": raw.len() + 4,
+            "event_compressed_frame_bytes": compressed.len(),
+            "compression_ratio": raw.len() as f64 / compressed.len() as f64,
+            "journal_events": 4096,
+            "journal_retained_bytes": journal.bytes,
+            "encode_4096_events_ms": encode_elapsed.as_secs_f64() * 1000.0,
+            "full_replay_events": full.len(),
+            "full_replay_bytes": full_bytes,
+            "full_replay_us": full_elapsed.as_micros(),
+            "delta_replay_events": delta.len(),
+            "delta_replay_bytes": delta_bytes,
+            "delta_replay_us": delta_elapsed.as_micros(),
+            "delta_byte_reduction": full_bytes as f64 / delta_bytes.max(1) as f64,
+            "persistent_append_4096_ms": persistent_append_elapsed.as_secs_f64() * 1000.0,
+            "persistent_appends_per_second": 4096.0 / persistent_append_elapsed.as_secs_f64().max(0.000001),
+        });
+        let path = std::env::temp_dir().join("hyperlattice-remote-benchmark.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        println!(
+            "remote benchmark written to {}\n{}",
+            path.display(),
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+    }
+
+    #[test]
+    fn bincode_event_frames_are_compact() {
+        static EVENTS: AtomicUsize = AtomicUsize::new(0);
+        let event = EngineEvent::History {
+            session: hl_core::SessionId::from_u128(1),
+            events: vec![hl_core::AgentEvent::UserMessage("x".repeat(1024))],
+            complete: false,
+            base_seq: 0,
+            next_seq: 0,
+            cursor_hash: 0,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        };
+        EVENTS.fetch_add(1, Ordering::Relaxed);
+        let binary = bincode::serialize(&event).unwrap();
+        let json = serde_json::to_vec(&event).unwrap();
+        assert!(binary.len() < json.len());
+    }
+}

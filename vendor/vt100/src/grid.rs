@@ -5,7 +5,8 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
-    rows: std::collections::VecDeque<crate::row::Row>,
+    rows: Vec<Option<Box<crate::row::Row>>>,
+    blank_row: crate::row::Row,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool,
@@ -17,82 +18,14 @@ pub struct Grid {
 }
 
 
-struct VisibleRows<'a> {
-    entries: std::collections::vec_deque::Iter<'a, crate::row::Row>,
-    current_entry: Option<&'a crate::row::Row>,
-    repeat_remaining: usize,
-    scrollback_remaining: usize,
-    drawing_rows: std::collections::vec_deque::Iter<'a, crate::row::Row>,
-    drawing_remaining: usize,
-}
-
-impl<'a> VisibleRows<'a> {
-    fn new(grid: &'a Grid) -> Self {
-        let rows_len = grid.rows.len();
-        let offset = grid.scrollback_offset;
-        let skipped_rows = grid.scrollback_row_count.saturating_sub(offset);
-        let mut entries = grid.scrollback.iter();
-        let mut current_entry = None;
-        let mut repeat_remaining = 0;
-        if skipped_rows < grid.scrollback_row_count {
-            let mut position = 0;
-            for row in entries.by_ref() {
-                let count = row.scrollback_run_len();
-                if position + count <= skipped_rows {
-                    position += count;
-                    continue;
-                }
-                current_entry = Some(row);
-                repeat_remaining = count - skipped_rows.saturating_sub(position);
-                break;
-            }
-        }
-        Self {
-            entries,
-            current_entry,
-            repeat_remaining,
-            scrollback_remaining: rows_len.min(offset),
-            drawing_rows: grid.rows.iter(),
-            drawing_remaining: rows_len.saturating_sub(offset),
-        }
-    }
-}
-
-impl<'a> Iterator for VisibleRows<'a> {
-    type Item = &'a crate::row::Row;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.scrollback_remaining > 0 {
-            if let Some(row) = self.current_entry {
-                if self.repeat_remaining > 0 {
-                    self.repeat_remaining -= 1;
-                    self.scrollback_remaining -= 1;
-                    return Some(row);
-                }
-            }
-            if let Some(row) = self.entries.next() {
-                self.current_entry = Some(row);
-                self.repeat_remaining = row.scrollback_run_len();
-            } else {
-                self.scrollback_remaining = 0;
-            }
-        }
-        if self.drawing_remaining == 0 {
-            return None;
-        }
-        let row = self.drawing_rows.next()?;
-        self.drawing_remaining -= 1;
-        Some(row)
-    }
-}
-
 impl Grid {
     pub fn new(size: Size, scrollback_len: usize) -> Self {
         Self {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
-            rows: std::collections::VecDeque::new(),
+            rows: Vec::new(),
+            blank_row: crate::row::Row::new(size.cols),
             scroll_top: 0,
             scroll_bottom: size.rows - 1,
             origin_mode: false,
@@ -106,24 +39,36 @@ impl Grid {
 
     pub fn allocate_rows(&mut self) {
         if self.rows.is_empty() {
-            self.rows.extend(
-                std::iter::repeat_with(|| {
-                    crate::row::Row::new(self.size.cols)
-                })
-                .take(usize::from(self.size.rows)),
-            );
+            self.rows
+                .extend(std::iter::repeat_n(None, usize::from(self.size.rows)));
         }
     }
 
-    fn new_row(&self) -> crate::row::Row {
-        crate::row::Row::new(self.size.cols)
+    fn slot_row<'a>(&'a self, slot: &'a Option<Box<crate::row::Row>>) -> &'a crate::row::Row {
+        slot.as_deref().unwrap_or(&self.blank_row)
+    }
+
+    fn materialize_slot(slot: &mut Option<Box<crate::row::Row>>, cols: u16) -> &mut crate::row::Row {
+        &mut **slot.get_or_insert_with(|| Box::new(crate::row::Row::new(cols)))
+    }
+
+    fn clear_slot(
+        slot: &mut Option<Box<crate::row::Row>>,
+        cols: u16,
+        attrs: crate::attrs::Attrs,
+    ) {
+        if attrs == crate::attrs::Attrs::default() {
+            *slot = None;
+        } else {
+            Self::materialize_slot(slot, cols).clear(attrs);
+        }
     }
 
     pub fn clear(&mut self) {
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
-        for row in self.drawing_rows_mut() {
-            row.clear(crate::attrs::Attrs::default());
+        for row in &mut self.rows {
+            *row = None;
         }
         self.scroll_top = 0;
         self.scroll_bottom = self.size.rows - 1;
@@ -150,7 +95,9 @@ impl Grid {
     pub fn set_size(&mut self, size: Size) {
         if size.cols != self.size.cols {
             for row in &mut self.rows {
-                row.wrap(false);
+                if let Some(row) = row {
+                    row.wrap(false);
+                }
             }
         }
 
@@ -160,10 +107,11 @@ impl Grid {
 
         let mut archived_rows = 0;
         while self.rows.len() > usize::from(size.rows) {
-            let Some(row) = self.rows.pop_front() else {
-                break;
-            };
-            self.archive_resized_row(row);
+            let row = self.rows.remove(0);
+            self.archive_resized_row(
+                row.map(|row| *row)
+                    .unwrap_or_else(|| self.blank_row.clone()),
+            );
             archived_rows += 1;
         }
         if archived_rows > 0 {
@@ -178,10 +126,13 @@ impl Grid {
         }
 
         self.size = size;
+        self.blank_row = crate::row::Row::new(size.cols);
         for row in &mut self.rows {
-            row.resize(size.cols, crate::Cell::new());
+            if let Some(row) = row {
+                row.resize(size.cols, crate::Cell::new());
+            }
         }
-        self.rows.resize(usize::from(size.rows), self.new_row());
+        self.rows.resize(usize::from(size.rows), None);
 
         if self.scroll_bottom >= size.rows {
             self.scroll_bottom = size.rows - 1;
@@ -235,13 +186,19 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
-        VisibleRows::new(self)
-    }
-
-    pub fn drawing_rows_mut(
-        &mut self,
-    ) -> impl Iterator<Item = &mut crate::row::Row> {
-        self.rows.iter_mut()
+        let rows_len = self.rows.len();
+        let scrollback_rows = rows_len.min(self.scrollback_offset);
+        let first = self
+            .scrollback_row_count
+            .saturating_sub(self.scrollback_offset);
+        (0..rows_len).map(move |index| {
+            if index < scrollback_rows {
+                self.scrollback_row(first + index)
+                    .unwrap_or(&self.blank_row)
+            } else {
+                self.slot_row(&self.rows[index - scrollback_rows])
+            }
+        })
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
@@ -255,18 +212,25 @@ impl Grid {
             let first = self.scrollback_row_count.saturating_sub(self.scrollback_offset);
             return self.scrollback_row(first + index);
         }
-        self.rows.get(index - scrollback_rows)
+        self.rows
+            .get(index - scrollback_rows)
+            .map(|slot| self.slot_row(slot))
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.rows.get(usize::from(row))
+        self.rows
+            .get(usize::from(row))
+            .map(|slot| self.slot_row(slot))
     }
 
     pub fn drawing_row_mut(
         &mut self,
         row: u16,
     ) -> Option<&mut crate::row::Row> {
-        self.rows.get_mut(usize::from(row))
+        let cols = self.size.cols;
+        self.rows
+            .get_mut(usize::from(row))
+            .map(|slot| Self::materialize_slot(slot, cols))
     }
 
     pub fn current_row_mut(&mut self) -> &mut crate::row::Row {
@@ -600,15 +564,15 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
-        for row in self.drawing_rows_mut() {
-            row.clear(attrs);
+        for row in &mut self.rows {
+            Self::clear_slot(row, self.size.cols, attrs);
         }
     }
 
     pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
         let pos = self.pos;
-        for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
-            row.clear(attrs);
+        for row in self.rows.iter_mut().skip(usize::from(pos.row) + 1) {
+            Self::clear_slot(row, self.size.cols, attrs);
         }
 
         self.erase_row_forward(attrs);
@@ -616,8 +580,8 @@ impl Grid {
 
     pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
         let pos = self.pos;
-        for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
-            row.clear(attrs);
+        for row in self.rows.iter_mut().take(usize::from(pos.row)) {
+            Self::clear_slot(row, self.size.cols, attrs);
         }
 
         self.erase_row_backward(attrs);
@@ -684,16 +648,18 @@ impl Grid {
     pub fn insert_lines(&mut self, count: u16) {
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows.insert(usize::from(self.pos.row), self.new_row());
+            self.rows.insert(usize::from(self.pos.row), None);
             // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+            if let Some(row) = &mut self.rows[usize::from(self.scroll_bottom)] {
+                row.wrap(false);
+            }
         }
     }
 
     pub fn delete_lines(&mut self, count: u16) {
         for _ in 0..(count.min(self.size.rows - self.pos.row)) {
             self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
+                .insert(usize::from(self.scroll_bottom) + 1, None);
             self.rows.remove(usize::from(self.pos.row));
         }
     }
@@ -725,6 +691,112 @@ impl Grid {
         }
     }
 
+    pub fn write_scrolling_ascii_bulk(
+        &mut self,
+        bytes: &[u8],
+        attrs: crate::attrs::Attrs,
+    ) -> bool {
+        let rows = usize::from(self.size.rows);
+        let cols = usize::from(self.size.cols);
+        let pending_wrap = self.pos.col == self.size.cols;
+        if rows == 0
+            || cols == 0
+            || bytes.len() < cols
+            || self.scroll_top != 0
+            || self.scroll_bottom != self.size.rows - 1
+            || (self.pos.col != 0 && !pending_wrap)
+        {
+            return false;
+        }
+
+        let logical_rows = bytes.len().div_ceil(cols);
+        let mut start_row = usize::from(self.pos.row);
+        if pending_wrap {
+            let wrap = self
+                .drawing_cell(Pos {
+                    row: self.pos.row,
+                    col: self.size.cols - 1,
+                })
+                .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation());
+            if wrap {
+                self.current_row_mut().wrap(true);
+            }
+            start_row += 1;
+        }
+        let capacity = rows.saturating_sub(start_row);
+        let scroll = logical_rows.saturating_sub(capacity);
+        if scroll > 0 && self.scrollback_len > 0 {
+            let existing_archived = scroll.min(start_row);
+            let skip = scroll.saturating_sub(self.scrollback_len);
+            for sequence in skip..scroll {
+                let archived = if sequence < existing_archived {
+                    let slot = &mut self.rows[sequence];
+                    if let Some(row) = slot.as_deref_mut() {
+                        row.compress();
+                        if let Some(archived) = row.repeated_plain_archive() {
+                            archived
+                        } else {
+                            crate::row::Row::archive_uncompressed(row.clone())
+                        }
+                    } else {
+                        crate::row::Row::archive_uncompressed(self.blank_row.clone())
+                    }
+                } else {
+                    let logical_row = sequence - existing_archived;
+                    let start = logical_row * cols;
+                    let end = (start + cols).min(bytes.len());
+                    let row_bytes = &bytes[start..end];
+                    let mut row = crate::row::Row::new(self.size.cols);
+                    if attrs != crate::attrs::Attrs::default()
+                        || !row.overwrite_ascii_row(row_bytes)
+                    {
+                        row.clear(attrs);
+                        row.write_ascii_run(0, row_bytes, attrs);
+                    }
+                    row.wrap(logical_row + 1 < logical_rows);
+                    row.compress();
+                    row.repeated_plain_archive()
+                        .unwrap_or_else(|| crate::row::Row::archive_uncompressed(row))
+                };
+                self.push_compressed_scrollback(archived);
+            }
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self
+                    .scrollback_row_count
+                    .min(self.scrollback_offset + scroll);
+            }
+        }
+        if scroll > 0 && scroll < rows {
+            rotate_rows_left(&mut self.rows, 0, rows - 1, scroll);
+        }
+
+        let first_visible_logical_row = scroll.saturating_sub(start_row);
+        for logical_row in first_visible_logical_row..logical_rows {
+            let screen_row = start_row + logical_row - scroll;
+            if screen_row >= rows {
+                break;
+            }
+            let start = logical_row * cols;
+            let end = (start + cols).min(bytes.len());
+            let row = Self::materialize_slot(&mut self.rows[screen_row], self.size.cols);
+            let row_bytes = &bytes[start..end];
+            if attrs != crate::attrs::Attrs::default() || !row.overwrite_ascii_row(row_bytes) {
+                row.clear(attrs);
+                row.write_ascii_run(0, row_bytes, attrs);
+            }
+            row.wrap(logical_row + 1 < logical_rows);
+        }
+
+        let final_col = bytes.len() % cols;
+        self.pos.row = (start_row + logical_rows - 1 - scroll) as u16;
+        self.pos.col = if final_col == 0 {
+            self.size.cols
+        } else {
+            final_col as u16
+        };
+        true
+    }
+
     pub fn scroll_up(&mut self, count: u16) {
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
@@ -741,20 +813,28 @@ impl Grid {
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
+                if self.rows[index].is_none() {
+                    self.push_compressed_scrollback(crate::row::Row::archive_uncompressed(
+                        self.blank_row.clone(),
+                    ));
+                    continue;
+                }
                 let fast_archived = {
-                    let row = &mut self.rows[index];
+                    let row = self.rows[index].as_deref_mut().unwrap();
                     row.compress();
                     row.repeated_plain_archive()
                 };
                 if let Some(archived) = fast_archived {
                     self.push_compressed_scrollback(archived);
-                    let row = &mut self.rows[index];
+                    let row = self.rows[index].as_deref_mut().unwrap();
                     row.clear(crate::attrs::Attrs::default());
                     row.resize(self.size.cols, crate::Cell::new());
                     continue;
                 }
-                let placeholder = self.new_row();
-                let removed = std::mem::replace(&mut self.rows[index], placeholder);
+                let removed = self.rows[index]
+                    .take()
+                    .map(|row| *row)
+                    .unwrap_or_else(|| self.blank_row.clone());
                 let archived = crate::row::Row::archive_uncompressed(removed);
                 let mut reused = None;
                 let mut push_entry = None;
@@ -794,11 +874,11 @@ impl Grid {
                 let mut blank = if let Some(reusable) = reused {
                     reusable
                 } else {
-                    evicted.unwrap_or_else(|| self.new_row())
+                    evicted.unwrap_or_else(|| crate::row::Row::new(self.size.cols))
                 };
                 blank.clear(crate::attrs::Attrs::default());
                 blank.resize(self.size.cols, crate::Cell::new());
-                self.rows[index] = blank;
+                self.rows[index] = Some(Box::new(blank));
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
@@ -807,9 +887,10 @@ impl Grid {
             }
         } else {
             for index in first_removed..=bottom {
-                let row = &mut self.rows[index];
-                row.resize(self.size.cols, crate::Cell::new());
-                row.clear(crate::attrs::Attrs::default());
+                if let Some(row) = &mut self.rows[index] {
+                    row.resize(self.size.cols, crate::Cell::new());
+                    row.clear(crate::attrs::Attrs::default());
+                }
             }
         }
     }
@@ -827,9 +908,13 @@ impl Grid {
         }
         rotate_rows_right(&mut self.rows, top, bottom, count);
         for index in top..top + count {
-            self.rows[index].clear(crate::attrs::Attrs::default());
+            if let Some(row) = &mut self.rows[index] {
+                row.clear(crate::attrs::Attrs::default());
+            }
         }
-        self.rows[bottom].wrap(false);
+        if let Some(row) = &mut self.rows[bottom] {
+            row.wrap(false);
+        }
     }
 
     pub fn set_scroll_region(&mut self, top: u16, bottom: u16) {
@@ -1049,8 +1134,8 @@ impl Grid {
     }
 }
 
-fn reverse_rows(
-    rows: &mut std::collections::VecDeque<crate::row::Row>,
+fn reverse_rows<T>(
+    rows: &mut Vec<T>,
     mut first: usize,
     mut last: usize,
 ) {
@@ -1061,8 +1146,8 @@ fn reverse_rows(
     }
 }
 
-fn rotate_rows_left(
-    rows: &mut std::collections::VecDeque<crate::row::Row>,
+fn rotate_rows_left<T>(
+    rows: &mut Vec<T>,
     first: usize,
     last: usize,
     count: usize,
@@ -1081,8 +1166,8 @@ fn rotate_rows_left(
     reverse_rows(rows, first, last);
 }
 
-fn rotate_rows_right(
-    rows: &mut std::collections::VecDeque<crate::row::Row>,
+fn rotate_rows_right<T>(
+    rows: &mut Vec<T>,
     first: usize,
     last: usize,
     count: usize,

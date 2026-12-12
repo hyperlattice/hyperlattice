@@ -59,6 +59,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1167,9 +1168,11 @@ dependencies = [
  "bincode",
  "chrono",
  "dirs",
+ "eyre",
  "form_urlencoded",
  "futures-util",
  "hl-core",
+ "hl-transport",
  "lz4_flex",
  "memchr",
  "open",
@@ -1182,13 +1185,15 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "sonic-rs",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "toml",
  "unicode-normalization",
  "uuid",
- "zstd 0.13.6",
+ "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]
@@ -1205,16 +1210,28 @@ dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
  "lz4_flex",
+ "nix 0.32.0",
+ "parking_lot",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
+ "smallvec",
  "stats_alloc",
  "tempfile",
  "tokio",
  "unicode-width",
  "uuid",
  "vt100",
- "zstd 0.14.5",
+ "zstd",
+]
+
+[[package]]
+name = "hl-transport"
+version = "0.1.0"
+dependencies = [
+ "eyre",
+ "tokio",
 ]
 
 [[package]]
@@ -1332,6 +1349,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "bincode",
  "bytes",
  "chrono",
  "clap",
@@ -1363,6 +1381,8 @@ dependencies = [
  "sha2",
  "shell-words",
  "similar",
+ "sonic-rs",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "toml",
@@ -1370,6 +1390,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3407,7 +3428,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3874,6 +3895,7 @@ version = "0.15.0"
 dependencies = [
  "arrayvec",
  "memchr",
+ "smallvec",
 ]
 
 [[package]]
@@ -4403,29 +4425,11 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.13.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
-dependencies = [
- "zstd-safe 7.4.2",
-]
-
-[[package]]
-name = "zstd"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
- "zstd-safe 8.4.0",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
-dependencies = [
- "zstd-sys",
+ "zstd-safe",
 ]
 
 [[package]]

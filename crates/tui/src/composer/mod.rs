@@ -3833,6 +3833,7 @@ fn slash_usage(name: &str) -> &'static str {
         "research" => " <topic>",
         "grid" => " <count>",
         "spawn" => " [command]",
+        "remote-attach" => " <host> [session[/pane]]",
         "broadcast" => " [command|on|off]",
         "orchestrate" => " [pane-number|off]",
         "compact" => " [instructions]",
@@ -3848,6 +3849,7 @@ fn slash_usage(name: &str) -> &'static str {
         "find" | "search-all" | "grep" | "recall" => " <text>",
         "commit" => " [message]",
         "worktree" => " [branch]",
+        "handoff" => " <node>",
         "statusline" => " [items]",
         "save-template" | "template" | "delete-template" => " [name]",
         _ => "",
@@ -3882,6 +3884,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pwd", "session.pwd"),
     ("cd", "session.cd"),
     ("move", "session.move"),
+    ("handoff", "session.handoff"),
     ("copy-path", "session.copyPath"),
     ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
@@ -3978,6 +3981,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("grid", "terminal.grid"),
     ("broadcast", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),
+    ("remote-attach", "terminal.attach"),
     ("orchestrate", "terminal.orchestrate"),
     ("pane", "terminal.focusPane"),
     ("pane-name", "terminal.renamePane"),
@@ -5276,7 +5280,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Terminal 1/1"), "{screen}");
         assert!(
-            screen.contains("/spawn [--node host] opens a shell or agent pane"),
+            screen.contains("/spawn [--node host|auto] opens a shell or agent pane"),
             "{screen}"
         );
     }

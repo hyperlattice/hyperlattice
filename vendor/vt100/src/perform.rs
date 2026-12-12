@@ -27,7 +27,7 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
                 scrollback_len,
             ),
             callbacks,
-            printable: Vec::with_capacity(4096),
+            printable: Vec::new(),
         }
     }
 }

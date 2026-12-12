@@ -19,14 +19,20 @@ eyre.workspace = true
 futures-util.workspace = true
 hashbrown.workspace = true
 lz4_flex.workspace = true
+parking_lot = "0.12"
 portable-pty.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec = "1"
 tokio.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 zstd = "0.14"
 vt100.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["process"] }
 
 [dev-dependencies]
 stats_alloc = "0.1"

@@ -10,6 +10,7 @@ pub mod history;
 pub mod live;
 pub mod orchestrator;
 pub mod process;
+pub mod remote;
 pub mod spend;
 pub mod worktree;
 
