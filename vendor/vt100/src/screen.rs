@@ -269,11 +269,26 @@ impl Screen {
         &self,
         start: u16,
         width: u16,
+        acc: T,
+        f: impl FnMut(T, &str) -> T,
+    ) -> T {
+        self.fold_rows_limited(start, width, usize::MAX, acc, f)
+    }
+
+    /// Writes at most `limit` visible rows as inline terminal contents and
+    /// folds them into an accumulator.
+    ///
+    /// This is the bounded form of [`Self::fold_rows`].
+    pub fn fold_rows_limited<T>(
+        &self,
+        start: u16,
+        width: u16,
+        limit: usize,
         mut acc: T,
         mut f: impl FnMut(T, &str) -> T,
     ) -> T {
         let mut contents = String::new();
-        for row in self.grid().visible_rows() {
+        for row in self.grid().visible_rows().take(limit) {
             contents.clear();
             row.write_contents(&mut contents, start, width, false);
             acc = f(acc, &contents);
@@ -367,6 +382,24 @@ impl Screen {
     #[must_use]
     pub fn scrollback_rows(&self) -> usize {
         self.grid().scrollback_rows()
+    }
+
+    /// Returns the number of rows ever archived into the primary screen's
+    /// scrollback buffer.
+    ///
+    /// Unlike [`Self::scrollback_rows`], this count is not reduced when old
+    /// rows are evicted. It wraps at `u64::MAX`.
+    #[must_use]
+    pub fn scrollback_generation(&self) -> u64 {
+        self.grid.scrollback_generation()
+    }
+
+    /// Overrides the primary screen scrollback generation.
+    ///
+    /// Terminal emulators reconstructing a serialized screen can use this to
+    /// restore metadata that is not representable as terminal output.
+    pub fn set_scrollback_generation(&mut self, generation: u64) {
+        self.grid.set_scrollback_generation(generation);
     }
 
     /// Returns the text contents of the terminal logically between two cells.

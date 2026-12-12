@@ -1357,6 +1357,7 @@ async fn connect_remote(
     Option<u64>,
     bool,
     bool,
+    Option<u64>,
     Option<i32>,
 )> {
     let RestoreTarget {
@@ -1493,6 +1494,7 @@ async fn connect_remote(
             baseline.output_offset,
             baseline.output_delta,
             baseline.scrollback_complete,
+            baseline.scrollback_generation,
             status,
         ));
     }
@@ -1552,6 +1554,7 @@ async fn connect_remote(
         Some(0),
         false,
         false,
+        None,
         None,
     ))
 }
@@ -1763,6 +1766,7 @@ async fn apply_remote_baseline(
     bytes: Vec<u8>,
     output_delta: bool,
     scrollback_complete: bool,
+    scrollback_generation: Option<u64>,
     actions: &ActionSender,
     flow: &Arc<ShellFlow>,
 ) -> bool {
@@ -1775,13 +1779,22 @@ async fn apply_remote_baseline(
             bytes,
             scrollback_complete,
         }));
-        return true;
+    } else {
+        let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart {
+            pane,
+            scrollback_complete,
+        }));
+        if !send_chunked_output(pane, bytes, actions, flow).await {
+            return false;
+        }
     }
-    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart {
-        pane,
-        scrollback_complete,
-    }));
-    send_chunked_output(pane, bytes, actions, flow).await
+    if let Some(generation) = scrollback_generation {
+        let _ = actions.send(Action::Terminal(shell::Msg::ScrollbackGeneration {
+            pane,
+            generation,
+        }));
+    }
+    true
 }
 
 async fn resync_remote(
@@ -1847,6 +1860,7 @@ async fn resync_remote(
         bytes,
         baseline.output_delta,
         baseline.scrollback_complete,
+        baseline.scrollback_generation,
         actions,
         flow,
     )
@@ -2033,6 +2047,7 @@ async fn remote_shell_task(
             output_offset,
             baseline_delta,
             baseline_scrollback_complete,
+            baseline_scrollback_generation,
             initial_status,
         ) = match established {
             Ok(established) => established,
@@ -2139,6 +2154,7 @@ async fn remote_shell_task(
                 bytes,
                 baseline_delta,
                 baseline_scrollback_complete,
+                baseline_scrollback_generation,
                 &actions,
                 &flow,
             )
@@ -3121,6 +3137,24 @@ mod tests {
             panic!("unexpected session list response");
         };
         assert_eq!(sessions.len(), 1, "exact restore created a replacement");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let action = tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("remote shell actions closed before scrollback generation");
+            if matches!(
+                action,
+                Action::Terminal(shell::Msg::ScrollbackGeneration { pane: id, .. }) if id == pane
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exact restore did not receive scrollback generation metadata"
+            );
+        }
         remote.close();
     }
 

@@ -1254,6 +1254,7 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             tab_zoomed: task.tab_zoomed,
             scrollback_offset: task.scrollback_offset,
             scrollback_rows: task.scrollback_rows,
+            scrollback_generation: task.scrollback_generation,
             scrollback_anchor: task.scrollback_anchor,
             defer_layout: false,
         })
@@ -1303,6 +1304,7 @@ fn encode_shell_layout(
                 "tab_zoomed": shell.tab_zoomed,
                 "scrollback_offset": shell.scrollback_offset,
                 "scrollback_rows": shell.scrollback_rows,
+                "scrollback_generation": shell.scrollback_generation,
                 "scrollback_anchor": shell.scrollback_anchor,
             })
         })
@@ -1503,6 +1505,7 @@ fn decode_shell_layout(
                             tab_zoomed: false,
                             scrollback_offset: 0,
                             scrollback_rows: 0,
+                            scrollback_generation: 0,
                             scrollback_anchor: Vec::new(),
                             defer_layout: false,
                         };
@@ -1532,6 +1535,7 @@ fn decode_shell_layout(
                             .as_u64()
                             .and_then(|rows| usize::try_from(rows).ok())
                             .unwrap_or(0),
+                        scrollback_generation: entry["scrollback_generation"].as_u64().unwrap_or(0),
                         scrollback_anchor: entry["scrollback_anchor"]
                             .as_array()
                             .map(|rows| {
@@ -3782,6 +3786,7 @@ mod tests {
             tab_zoomed: false,
             scrollback_offset: 0,
             scrollback_rows: 0,
+            scrollback_generation: 0,
             scrollback_anchor: Vec::new(),
             defer_layout: false,
         };
@@ -3813,6 +3818,7 @@ mod tests {
             tab_zoomed: false,
             scrollback_offset: 0,
             scrollback_rows: 0,
+            scrollback_generation: 0,
             scrollback_anchor: Vec::new(),
             defer_layout: false,
         };
@@ -3853,6 +3859,7 @@ mod tests {
             tab_zoomed: false,
             scrollback_offset: 0,
             scrollback_rows: 0,
+            scrollback_generation: 0,
             scrollback_anchor: Vec::new(),
             defer_layout: false,
         };
@@ -3885,6 +3892,7 @@ mod tests {
             tab_zoomed: false,
             scrollback_offset: 0,
             scrollback_rows: 0,
+            scrollback_generation: 0,
             scrollback_anchor: Vec::new(),
         };
         let restored = restorable_shells(vec![
@@ -3918,6 +3926,7 @@ mod tests {
             tab_zoomed: false,
             scrollback_offset: 7,
             scrollback_rows: 42,
+            scrollback_generation: 1_234,
             scrollback_anchor: vec![11, 12, 13],
             defer_layout: false,
         };
@@ -3948,6 +3957,7 @@ mod tests {
         assert_eq!(decoded[0].host, None);
         assert_eq!(decoded[0].scrollback_offset, 0);
         assert_eq!(decoded[0].scrollback_rows, 0);
+        assert_eq!(decoded[0].scrollback_generation, 0);
         assert_eq!(decoded[1].cwd, None);
 
         let malformed =
