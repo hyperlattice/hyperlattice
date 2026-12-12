@@ -3849,7 +3849,6 @@ fn slash_usage(name: &str) -> &'static str {
         "find" | "search-all" | "grep" | "recall" => " <text>",
         "commit" => " [message]",
         "worktree" => " [branch]",
-        "handoff" => " <node>",
         "statusline" => " [items]",
         "save-template" | "template" | "delete-template" => " [name]",
         _ => "",

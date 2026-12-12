@@ -2351,8 +2351,8 @@ fn create_and_transfer_handoff(
     }
 
     let endpoint = hosts::resolve(paths, node).map_err(|error| error.to_string())?;
-    let (destination, port) =
-        hl_mux::client::ssh_endpoint_target(&endpoint).map_err(|error| error.to_string())?;
+    let (destination, port) = hl_mux::client::ssh_endpoint_target(&endpoint.endpoint)
+        .map_err(|error| error.to_string())?;
     let input = std::fs::File::open(&package).map_err(|error| error.to_string())?;
     let remote_command = "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi";
     let mut command = hl_engine::process::blocking_command("ssh");
