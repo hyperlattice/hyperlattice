@@ -49,6 +49,7 @@ async fn stream(
             compressed: true,
             since_output_offset: None,
             after,
+            require_unwatched: false,
         })
         .await
         .unwrap()

@@ -297,6 +297,7 @@ impl<W: Write> JsonlExportWriter<W> {
             AgentEvent::PermissionRequest { .. } => self.break_item(),
             AgentEvent::PermissionResolved { .. } => Ok(()),
             AgentEvent::QuestionRequest { .. } => self.break_item(),
+            AgentEvent::QuestionResolved { .. } => Ok(()),
             AgentEvent::SubagentUpdate(info) => {
                 if self.subagents.insert(info.id) {
                     self.break_item()?;

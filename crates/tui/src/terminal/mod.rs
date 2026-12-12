@@ -40,9 +40,31 @@ impl PaneId {
 pub struct ShellTask {
     pub id: u64,
     pub label: String,
+    pub manual_label: bool,
     pub ended: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub host: Option<String>,
+    pub mux_session: Option<String>,
+    pub mux_pane: Option<String>,
+    pub tab: usize,
+    pub active_in_tab: bool,
+    pub active_tab: bool,
+    pub tab_zoomed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredShell {
+    pub cwd: Option<PathBuf>,
+    pub host: Option<String>,
+    pub label: Option<String>,
+    pub manual_label: bool,
+    pub mux_session: Option<String>,
+    pub mux_pane: Option<String>,
+    pub tab: Option<usize>,
+    pub new_tab: bool,
+    pub active_in_tab: bool,
+    pub active_tab: bool,
+    pub tab_zoomed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +97,8 @@ pub enum Operation {
         cwd: Option<PathBuf>,
         host: Option<String>,
         requirements: Vec<String>,
+        mux_session: Option<String>,
+        mux_pane: Option<String>,
         rows: u16,
         cols: u16,
         scrollback: usize,
@@ -135,6 +159,8 @@ struct Pane {
     cwd: Option<PathBuf>,
     host: Option<String>,
     requirements: Vec<String>,
+    mux_session: Option<String>,
+    mux_pane: Option<String>,
     connection: PaneConnection,
     latency_ms: Option<u32>,
     scrollback: usize,
@@ -205,6 +231,8 @@ impl State {
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
             requirements: Vec::new(),
+            mux_session: None,
+            mux_pane: None,
             connection: PaneConnection::Local,
             latency_ms: None,
             scrollback: SCROLLBACK,
@@ -252,6 +280,7 @@ pub enum Msg {
         cwd: Option<PathBuf>,
         command: String,
     },
+    RestoreShell(RestoredShell),
     Output {
         pane: PaneId,
         bytes: bytes::Bytes,
@@ -281,6 +310,11 @@ pub enum Msg {
     HostResolved {
         pane: PaneId,
         host: Option<String>,
+    },
+    MuxIdentity {
+        pane: PaneId,
+        session: String,
+        mux_pane: String,
     },
     RemoteSessions(Vec<RemoteSessionChoice>),
     Exited(PaneId, Option<u32>),
@@ -400,13 +434,23 @@ pub fn is_dragging(state: &State) -> bool {
     state.dragging || state.split_drag.is_some()
 }
 
+pub fn tab_count(state: &State) -> usize {
+    state.tabs.len()
+}
+
 pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
     state
         .tabs
         .iter()
-        .flat_map(|tab| &tab.panes)
-        .filter(|pane| pane.kind == PaneKind::Shell)
-        .map(|pane| ShellTask {
+        .enumerate()
+        .flat_map(|(tab_index, tab)| {
+            tab.panes
+                .iter()
+                .enumerate()
+                .map(move |(pane_index, pane)| (tab_index, tab, pane_index, pane))
+        })
+        .filter(|(_, _, _, pane)| pane.kind == PaneKind::Shell)
+        .map(|(tab_index, tab, pane_index, pane)| ShellTask {
             id: pane.id.number(),
             label: pane
                 .label
@@ -415,6 +459,13 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             ended: pane.ended,
             cwd: pane.cwd.clone(),
             host: pane.host.clone(),
+            manual_label: pane.manual_label,
+            mux_session: pane.mux_session.clone(),
+            mux_pane: pane.mux_pane.clone(),
+            tab: tab_index,
+            active_in_tab: pane_index == tab.active,
+            active_tab: tab_index == state.tab,
+            tab_zoomed: tab.zoomed,
         })
         .collect()
 }
@@ -692,6 +743,8 @@ fn sync_layout(
                 cwd: pane.cwd.clone(),
                 host: pane.host.clone(),
                 requirements: pane.requirements.clone(),
+                mux_session: pane.mux_session.clone(),
+                mux_pane: pane.mux_pane.clone(),
                 rows,
                 cols,
                 scrollback: pane.scrollback,
@@ -896,6 +949,7 @@ fn open_shell_pane(
     requirements: Vec<String>,
     label: Option<String>,
     pending_input: Vec<String>,
+    mux_identity: Option<(String, String)>,
 ) {
     state.open = true;
     if state.tabs.is_empty() {
@@ -903,6 +957,8 @@ fn open_shell_pane(
         pane.label = label;
         pane.host = host.clone();
         pane.requirements = requirements.clone();
+        pane.mux_session = mux_identity.as_ref().map(|(session, _)| session.clone());
+        pane.mux_pane = mux_identity.as_ref().map(|(_, pane)| pane.clone());
         pane.connection = if host.is_some() {
             PaneConnection::Connecting
         } else {
@@ -923,6 +979,8 @@ fn open_shell_pane(
         pane.label = label;
         pane.host = host.clone();
         pane.requirements = requirements.clone();
+        pane.mux_session = mux_identity.as_ref().map(|(session, _)| session.clone());
+        pane.mux_pane = mux_identity.as_ref().map(|(_, pane)| pane.clone());
         pane.connection = if host.is_some() {
             PaneConnection::Connecting
         } else {
@@ -1435,6 +1493,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 Vec::new(),
                 Some(label),
                 Vec::new(),
+                None,
             );
             actions.push(Action::Effect(Effect::SavePrefs));
         }
@@ -1460,6 +1519,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 requirements,
                 label,
                 cmd.into_iter().collect(),
+                None,
             );
             actions.push(Action::Effect(Effect::SavePrefs));
         }
@@ -1973,6 +2033,53 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Layout(area) => {
             return sync_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
         }
+        Msg::RestoreShell(restored) => {
+            let mux_identity = restored.mux_session.clone().zip(restored.mux_pane.clone());
+            if restored.new_tab && !state.tabs.is_empty() {
+                state.open = true;
+                state.add_tab(cx, PaneKind::Shell);
+                if let Some(pane) = state.active() {
+                    pane.host = restored.host.clone();
+                    pane.connection = if pane.host.is_some() {
+                        PaneConnection::Connecting
+                    } else {
+                        PaneConnection::Local
+                    };
+                    pane.mux_session = mux_identity.as_ref().map(|(session, _)| session.clone());
+                    pane.mux_pane = mux_identity.as_ref().map(|(_, pane)| pane.clone());
+                    pane.label = restored.label.clone();
+                }
+            } else {
+                open_shell_pane(
+                    state,
+                    cx,
+                    restored.host.clone(),
+                    Vec::new(),
+                    restored.label.clone(),
+                    Vec::new(),
+                    mux_identity,
+                );
+            }
+            if restored.tab_zoomed
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+            {
+                tab.zoomed = true;
+            }
+            if let Some(pane) = state.active() {
+                pane.manual_label = restored.manual_label;
+                if let Some(cwd) = restored.cwd {
+                    pane.cwd = Some(cwd);
+                }
+            }
+            let mut actions = vec![Action::Focus(Focus::Terminal)];
+            actions.extend(sync_layout(
+                state,
+                cx.layout.terminal,
+                cx.layout.terminal_dock,
+                cx.layout.chat_shown,
+            ));
+            return actions;
+        }
         Msg::Picked { tag, value } if tag == "rename" => {
             if let Some(pane) = state.active() {
                 let trimmed = value.trim();
@@ -2106,6 +2213,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if pane.host.is_none() {
                     pane.connection = PaneConnection::Local;
                 }
+            }
+        }
+        Msg::MuxIdentity {
+            pane,
+            session,
+            mux_pane,
+        } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.mux_session = Some(session);
+                pane.mux_pane = Some(mux_pane);
             }
         }
         Msg::RemoteSessions(sessions) => {
@@ -2693,12 +2810,136 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, parse_attach_target,
-        parse_spawn_target, search_scrollback,
+        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell,
+        parse_attach_target, parse_spawn_target, search_scrollback,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
     use hl_core::EngineCommand;
+    use std::path::PathBuf;
+
+    #[test]
+    fn restored_shell_spawn_carries_exact_mux_identity() {
+        let mut state = booted(100, 30);
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: Some(PathBuf::from("/tmp/project")),
+                host: Some("builder".into()),
+                label: Some("deploy shell".into()),
+                manual_label: true,
+                mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
+                mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+            })),
+        );
+        let spawn = effects.iter().find_map(|effect| match effect {
+            Effect::Terminal(Operation::Spawn {
+                cwd,
+                host,
+                mux_session,
+                mux_pane,
+                ..
+            }) => Some((
+                cwd.clone(),
+                host.clone(),
+                mux_session.clone(),
+                mux_pane.clone(),
+            )),
+            _ => None,
+        });
+        assert_eq!(
+            spawn,
+            Some((
+                Some(PathBuf::from("/tmp/project")),
+                Some("builder".into()),
+                Some("session:00000000-0000-0000-0000-000000000001".into()),
+                Some("pane:00000000-0000-0000-0000-000000000002".into())
+            ))
+        );
+        assert_eq!(
+            state.terminal.tabs[0].panes[0].label.as_deref(),
+            Some("deploy shell")
+        );
+        let pane = state.terminal.tabs[0].panes[0].id;
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "process title".into(),
+            }),
+        );
+        assert_eq!(
+            state.terminal.tabs[0].panes[0].label.as_deref(),
+            Some("deploy shell")
+        );
+    }
+
+    #[test]
+    fn restored_shells_reconstruct_tab_grouping() {
+        let mut state = booted(100, 30);
+        let restored = |tab, new_tab, tab_zoomed| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: Some("builder".into()),
+                label: None,
+                manual_label: false,
+                mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
+                mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
+                tab: Some(tab),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed,
+            }))
+        };
+        update(&mut state, restored(0, true, true));
+        update(&mut state, restored(0, false, true));
+        update(&mut state, restored(1, true, false));
+
+        assert_eq!(state.terminal.tabs.len(), 2);
+        assert_eq!(state.terminal.tabs[0].panes.len(), 2);
+        assert_eq!(state.terminal.tabs[1].panes.len(), 1);
+        assert!(state.terminal.tabs[0].zoomed);
+        assert!(!state.terminal.tabs[1].zoomed);
+    }
+
+    #[test]
+    fn restored_shells_keep_the_active_pane_in_the_selected_tab() {
+        let mut state = booted(100, 30);
+        let restored = |tab, new_tab, active_in_tab, active_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: Some("builder".into()),
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(tab),
+                new_tab,
+                active_in_tab,
+                active_tab,
+                tab_zoomed: false,
+            }))
+        };
+        update(&mut state, restored(0, true, false, true));
+        update(&mut state, restored(0, false, true, true));
+        update(&mut state, restored(1, true, true, false));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.selectTab",
+                "1",
+            )),
+        );
+
+        assert_eq!(state.terminal.tab, 0);
+        assert_eq!(state.terminal.tabs[0].active, 1);
+    }
 
     #[test]
     fn vt100_cells_preserve_unicode_and_combining_content() {
@@ -4325,6 +4566,8 @@ old-two
                 parser: None,
                 host: None,
                 requirements: Vec::new(),
+                mux_session: None,
+                mux_pane: None,
                 connection: PaneConnection::Local,
                 latency_ms: None,
                 scrollback: 0,

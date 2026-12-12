@@ -3,13 +3,13 @@ use crate::live::{self, LiveOptions};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
-    NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, SessionId,
-    SessionMeta, SessionStatus, UsageState,
+    NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
+    SessionId, SessionMeta, SessionStatus, UsageState,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 9;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 10;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -747,20 +747,44 @@ fn system_cpu_load() -> Option<f32> {
 }
 
 #[cfg(target_os = "linux")]
-fn system_memory_available_bytes() -> Option<u64> {
+fn system_memory() -> Option<(u64, f32)> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
-    Some(kib.saturating_mul(1024))
+    let value = |prefix: &str| {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    let total = value("MemTotal:")?;
+    let available = value("MemAvailable:")?;
+    let used = if total == 0 {
+        0.0
+    } else {
+        1.0 - (available as f32 / total as f32)
+    };
+    Some((available.saturating_mul(1024), used.clamp(0.0, 1.0)))
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_available_bytes() -> Option<u64> {
+    system_memory().map(|(available, _)| available)
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_load() -> Option<f32> {
+    system_memory().map(|(_, load)| load)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory_available_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_memory_load() -> Option<f32> {
     None
 }
 
@@ -881,16 +905,157 @@ fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool 
     true
 }
 
+type PendingRequestKey = (SessionId, RequestId);
+
+const MAX_PENDING_REQUESTS: usize = 4096;
+
+fn request_token_hash(text: &str) -> u128 {
+    xxhash_rust::xxh3::xxh3_128(text.as_bytes())
+}
+
+#[derive(Clone, Debug)]
+enum PendingRequest {
+    Permission { options: Box<[u128]> },
+    Question { headers: Box<[u128]> },
+}
+
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct RequestResolver {
+    pending: HashMap<PendingRequestKey, PendingRequest>,
+}
+
+impl RequestResolver {
+    pub fn track_event(&mut self, event: &EngineEvent) {
+        match event {
+            EngineEvent::SessionRemoved(session)
+            | EngineEvent::SessionReverted { session, .. }
+            | EngineEvent::SessionCleared { session } => self.clear_session(*session),
+            EngineEvent::SessionReplaced { old, .. } => self.clear_session(*old),
+            _ => {}
+        }
+        let EngineEvent::Agent { session, event } = event else {
+            return;
+        };
+        match event {
+            AgentEvent::PermissionRequest { id, options, .. } => {
+                if options.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Permission {
+                            options: options
+                                .iter()
+                                .map(|option| request_token_hash(&option.id))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::QuestionRequest { id, questions, .. } => {
+                if questions.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Question {
+                            headers: questions
+                                .iter()
+                                .map(|question| request_token_hash(&question.header))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
+                self.pending.remove(&(*session, id.clone()));
+            }
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                self.clear_session(*session);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn accept_permission_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if !option.is_empty()
+                    && matches!(
+                        entry.get(),
+                        PendingRequest::Permission { options }
+                            if options.contains(&request_token_hash(option))
+                    ) =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn accept_question_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if match entry.get() {
+                    PendingRequest::Question { headers } => {
+                        answers.len() == headers.len()
+                            && answers.iter().all(|(header, answer)| {
+                                headers.contains(&request_token_hash(header))
+                                    && !answer.trim().is_empty()
+                                    && answers.iter().filter(|(other, _)| other == header).count()
+                                        == 1
+                            })
+                    }
+                    _ => false,
+                } =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn clear_session(&mut self, session: SessionId) {
+        self.pending
+            .retain(|(pending_session, _), _| *pending_session != session);
+    }
+}
+
 struct Hub {
     token: String,
     node: NodeId,
     node_name: String,
     epoch: u64,
     next_seq: AtomicU64,
+    append_order: Mutex<()>,
     journal: RwLock<Journal>,
     broadcast: broadcast::Sender<u64>,
     commands: mpsc::UnboundedSender<EngineCommand>,
     processed_commands: RwLock<HashMap<String, u64>>,
+    pending_requests: RwLock<RequestResolver>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     sessions: RwLock<HashSet<SessionId>>,
@@ -910,7 +1075,42 @@ struct Hub {
 }
 
 impl Hub {
+    fn append_ordered_event(&self, event: &EngineEvent) -> Result<()> {
+        let _order = self.append_order.lock().unwrap();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.append_event(seq, event)
+    }
+
+    fn track_request_event(&self, event: &EngineEvent) {
+        self.pending_requests.write().unwrap().track_event(event);
+    }
+
+    fn accept_permission_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_permission_response(session, request, option)
+    }
+
+    fn accept_question_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_question_response(session, request, answers)
+    }
+
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
+        self.track_request_event(event);
         match event {
             EngineEvent::Snapshot(snapshot) => {
                 *self.sessions.write().unwrap() =
@@ -1000,6 +1200,10 @@ impl Hub {
                 self.session_meta.write().unwrap().remove(session);
                 self.session_native.write().unwrap().remove(session);
                 self.pending_handoffs.write().unwrap().remove(session);
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .clear_session(*session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -1016,6 +1220,7 @@ impl Hub {
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
                 self.pending_handoffs.write().unwrap().remove(old);
+                self.pending_requests.write().unwrap().clear_session(*old);
             }
             _ => {}
         }
@@ -1098,20 +1303,29 @@ impl Hub {
         let accounts = self.accounts.read().unwrap().clone();
         let usage = self.usage.read().unwrap().clone();
         let mut provider_headroom = std::collections::BTreeMap::new();
+        let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
             let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
+            account_statuses.push(hl_core::NodeAccountStatus {
+                slug: account.slug(),
+                provider: provider.clone(),
+                quota_headroom_pct: headroom,
+            });
             provider_headroom
                 .entry(provider)
                 .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
                 .or_insert(headroom);
         }
+        account_statuses.sort_by(|left, right| left.slug.cmp(&right.slug));
         NodeLoad {
             active_turns,
             sessions: self.sessions.read().unwrap().len(),
             cpu_load: system_cpu_load(),
             memory_available_bytes: system_memory_available_bytes(),
+            memory_load: system_memory_load(),
             provider_headroom,
+            accounts: account_statuses,
         }
     }
 
@@ -1300,10 +1514,12 @@ async fn serve_remote_engine_inner(
         node_name,
         epoch: uuid::Uuid::new_v4().as_u128() as u64,
         next_seq: AtomicU64::new(next_seq),
+        append_order: Mutex::new(()),
         journal: RwLock::new(journal),
         broadcast,
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
+        pending_requests: RwLock::new(RequestResolver::default()),
         capabilities: RwLock::new(NodeCapabilities {
             tags: extras.node_tags,
             ..local_capabilities()
@@ -1347,14 +1563,12 @@ async fn serve_remote_engine_inner(
                 if coalesce_delta_events(&mut event, &next) {
                     continue;
                 }
-                let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
-                if let Err(error) = forward_hub.append_event(seq, &event) {
+                if let Err(error) = forward_hub.append_ordered_event(&event) {
                     eprintln!("could not encode remote engine event: {error}");
                 }
                 event = next;
             }
-            let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
-            if let Err(error) = forward_hub.append_event(seq, &event) {
+            if let Err(error) = forward_hub.append_ordered_event(&event) {
                 eprintln!("could not encode remote engine event: {error}");
             }
         }
@@ -1503,8 +1717,7 @@ impl PeerStatusWriter {
 }
 
 fn append_hub_event(hub: &Hub, event: EngineEvent) {
-    let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
-    if let Err(error) = hub.append_event(seq, &event) {
+    if let Err(error) = hub.append_ordered_event(&event) {
         eprintln!("could not encode remote engine peer event: {error}");
     }
 }
@@ -2429,6 +2642,58 @@ async fn handle_client_with_first_payload(
                         EngineCommand::HandoffSession { session, node } => {
                             request_handoff(Arc::clone(&hub), session, node);
                         }
+                        EngineCommand::RespondPermission {
+                            session,
+                            request,
+                            option,
+                        } => {
+                            if hub.accept_permission_response(session, &request, &option) {
+                                let command = EngineCommand::RespondPermission {
+                                    session,
+                                    request: request.clone(),
+                                    option: option.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::PermissionResolved {
+                                            id: request,
+                                            option,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        EngineCommand::RespondQuestion {
+                            session,
+                            request,
+                            answers,
+                        } => {
+                            if hub.accept_question_response(session, &request, &answers) {
+                                let command = EngineCommand::RespondQuestion {
+                                    session,
+                                    request: request.clone(),
+                                    answers: answers.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::QuestionResolved {
+                                            id: request,
+                                            answers,
+                                        },
+                                    },
+                                );
+                            }
+                        }
                         command => {
                             if hub.commands.send(command).is_err() {
                                 return Ok(());
@@ -3137,6 +3402,68 @@ mod tests {
     fn frame_roundtrip(frame: EngineClientFrame) {
         let bytes = encode_frame(&frame).unwrap();
         assert!(bytes.len() > 4);
+    }
+
+    fn test_hub() -> Hub {
+        let (commands, _commands_inbox) = mpsc::unbounded_channel();
+        let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
+        Hub {
+            token: "token".into(),
+            node: NodeId::from_u128(81),
+            node_name: "ordering".into(),
+            epoch: 1,
+            next_seq: AtomicU64::new(1),
+            append_order: Mutex::new(()),
+            journal: RwLock::new(Journal::default()),
+            broadcast,
+            commands,
+            processed_commands: RwLock::new(HashMap::new()),
+            pending_requests: RwLock::new(RequestResolver::default()),
+            capabilities: RwLock::new(local_capabilities()),
+            session_status: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashSet::new()),
+            session_meta: RwLock::new(HashMap::new()),
+            session_native: RwLock::new(HashMap::new()),
+            pending_handoffs: RwLock::new(HashMap::new()),
+            active_handoffs: RwLock::new(HashSet::new()),
+            peers: RwLock::new(HashMap::new()),
+            accounts: RwLock::new(HashMap::new()),
+            account_capabilities: RwLock::new(HashMap::new()),
+            usage: RwLock::new(HashMap::new()),
+            projects: RwLock::new(HashMap::new()),
+            workspace: RwLock::new(None),
+            snapshot_ready: AtomicBool::new(false),
+            shutdown: Notify::new(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn concurrent_appends_keep_the_journal_ordered_and_searchable() {
+        let hub = Arc::new(test_hub());
+        const WORKERS: usize = 8;
+        const EVENTS_PER_WORKER: usize = 48;
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let hub = Arc::clone(&hub);
+                scope.spawn(move || {
+                    for index in 0..EVENTS_PER_WORKER {
+                        hub.append_ordered_event(&EngineEvent::Notice(Notice {
+                            level: NoticeLevel::Info,
+                            text: format!("worker-{worker}-{index}"),
+                        }))
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let journal = hub.journal.read().unwrap();
+        let seqs: Vec<_> = journal.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs.len(), WORKERS * EVENTS_PER_WORKER);
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        for seq in 1..=(WORKERS * EVENTS_PER_WORKER) as u64 {
+            assert!(journal.get(seq).is_some(), "missing journal sequence {seq}");
+        }
     }
 
     #[test]
@@ -4821,6 +5148,425 @@ mod tests {
                 ..
             }
         ));
+        server.abort();
+    }
+
+    #[test]
+    fn request_resolver_validates_shape_before_accepting() {
+        let session = hl_core::SessionId::from_u128(77);
+        let permission = RequestId::new("resolver-permission");
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: permission.clone(),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: vec![hl_core::PermissionOption {
+                    id: "allow-once".into(),
+                    label: "Allow once".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+        });
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-always"));
+        assert_eq!(resolver.pending_len(), 1);
+        assert!(resolver.accept_permission_response(session, &permission, "allow-once"));
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-once"));
+
+        let question = RequestId::new("resolver-question");
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: question.clone(),
+                title: "Choose".into(),
+                questions: vec![
+                    hl_core::AgentQuestion {
+                        header: "First".into(),
+                        question: "First?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                    hl_core::AgentQuestion {
+                        header: "Second".into(),
+                        question: "Second?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                ],
+            },
+        });
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[("First".into(), "one".into())]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("First".into(), "duplicate".into())
+            ]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "   ".into())
+            ]
+        ));
+        assert!(resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "two".into())
+            ]
+        ));
+    }
+
+    #[test]
+    fn request_resolver_drops_prompts_when_session_history_is_invalidated() {
+        let session = hl_core::SessionId::from_u128(79);
+        for terminal in [
+            EngineEvent::SessionCleared { session },
+            EngineEvent::SessionReverted { session, turn: 0 },
+            EngineEvent::SessionRemoved(session),
+        ] {
+            let request = RequestId::new("invalidated-permission");
+            let mut resolver = RequestResolver::default();
+            resolver.track_event(&EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: request.clone(),
+                    tool_call: None,
+                    title: "Run".into(),
+                    detail: None,
+                    options: vec![hl_core::PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: hl_core::PermissionKind::AllowOnce,
+                    }],
+                },
+            });
+            assert_eq!(resolver.pending_len(), 1);
+            resolver.track_event(&terminal);
+            assert_eq!(resolver.pending_len(), 0);
+            assert!(!resolver.accept_permission_response(session, &request, "allow-once"));
+        }
+    }
+
+    #[test]
+    fn request_resolver_ignores_unanswerable_requests() {
+        let session = hl_core::SessionId::from_u128(78);
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: RequestId::new("empty-permission"),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: Vec::new(),
+            },
+        });
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: RequestId::new("empty-question"),
+                title: "Choose".into(),
+                questions: Vec::new(),
+            },
+        });
+        assert_eq!(resolver.pending_len(), 0);
+    }
+
+    async fn next_server_event(stream: &mut Transport) -> EngineEvent {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::Event { event, .. } => return event,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn wait_command_ack(stream: &mut Transport, wanted: u64) {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::CommandAck { id } if id == wanted => return,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::Event { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn remote_request_test_server() -> (
+        String,
+        tokio::task::JoinHandle<Result<()>>,
+        mpsc::UnboundedSender<EngineEvent>,
+        mpsc::UnboundedReceiver<EngineCommand>,
+    ) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(82),
+            "requests".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        (endpoint, server, engine_outbox, engine_inbox)
+    }
+
+    #[tokio::test]
+    async fn concurrent_permission_responses_are_atomic_and_broadcast_the_winner() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(201);
+        let request = RequestId::new("permission-race");
+        let options = vec![
+            hl_core::PermissionOption {
+                id: "allow-once".into(),
+                label: "Allow once".into(),
+                kind: hl_core::PermissionKind::AllowOnce,
+            },
+            hl_core::PermissionOption {
+                id: "reject-once".into(),
+                label: "Reject".into(),
+                kind: hl_core::PermissionKind::RejectOnce,
+            },
+        ];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "first-client", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "second-client", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: request.clone(),
+                    tool_call: None,
+                    title: "Run tests".into(),
+                    detail: None,
+                    options,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            next_server_event(&mut first).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            next_server_event(&mut second).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "reject-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "allow-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondPermission {
+            option: winning_option,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a permission response");
+        };
+        assert!(matches!(
+            winning_option.as_str(),
+            "reject-once" | "allow-once"
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionResolved { id, option },
+                    ..
+                } if id == request && option == winning_option
+            ));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_question_responses_are_atomic_validated_and_broadcast() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(202);
+        let request = RequestId::new("question-race");
+        let questions = vec![hl_core::AgentQuestion {
+            header: "Strategy".into(),
+            question: "Which backoff?".into(),
+            options: vec![hl_core::QuestionOption {
+                label: "Exponential".into(),
+                description: "Doubles each wait".into(),
+            }],
+            multi_select: false,
+        }];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "question-first", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "question-second", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions,
+                },
+            })
+            .unwrap();
+        let _ = next_server_event(&mut first).await;
+        let _ = next_server_event(&mut second).await;
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Wrong header".into(), "invalid".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_command_ack(&mut first, 1).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Exponential".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 2,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Linear".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondQuestion {
+            answers: winning_answers,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a question response");
+        };
+        assert!(
+            winning_answers == vec![("Strategy".to_owned(), "Exponential".to_owned())]
+                || winning_answers == vec![("Strategy".to_owned(), "Linear".to_owned())]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::QuestionResolved { id, answers },
+                    ..
+                } if id == request && answers == winning_answers
+            ));
+        }
         server.abort();
     }
 

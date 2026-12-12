@@ -3,10 +3,15 @@ mod print;
 mod spawn;
 mod wait;
 
+use crate::daemon;
+use crate::paths::Paths;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::Result;
-use hl_engine::orchestrator::{self, OrchestratorStore};
+use hl_core::EngineCommand;
+use hl_engine::orchestrator::{self, OrchestratorStore, WorkerRecord};
+use hl_engine::remote;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum DriverKind {
@@ -179,25 +184,28 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             requirements,
             selector,
             json,
-        } => spawn::spawn_worker(
-            &context,
-            label,
-            driver,
-            provider,
-            account,
-            model,
-            effort,
-            cmd,
-            worktree,
-            branch,
-            owns,
-            prompt,
-            cwd,
-            node,
-            requirements,
-            *selector,
-            json,
-        )?,
+        } => {
+            spawn::spawn_worker(
+                &context,
+                label,
+                driver,
+                provider,
+                account,
+                model,
+                effort,
+                cmd,
+                worktree,
+                branch,
+                owns,
+                prompt,
+                cwd,
+                node,
+                requirements,
+                *selector,
+                json,
+            )
+            .await?
+        }
         OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
         OrchestrateCommand::Status {
             label,
@@ -230,7 +238,7 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             label,
             selector,
             json,
-        } => cancel_worker(&context, label, selector, json)?,
+        } => cancel_worker(&context, label, selector, json).await?,
         OrchestrateCommand::Events {
             selector,
             json,
@@ -256,14 +264,40 @@ fn init_run(
     Ok(())
 }
 
-fn cancel_worker(
+async fn cancel_remote_turn(context: &OrchestrateContext, worker: &WorkerRecord) {
+    let Some(session) = worker.output.session_id else {
+        return;
+    };
+    let Some(endpoint) = worker
+        .placement
+        .as_ref()
+        .and_then(|placement| placement.endpoint.as_ref())
+    else {
+        return;
+    };
+    let paths = Paths {
+        config: context.config.clone(),
+        data: context.data.clone(),
+    };
+    let Some(token) = daemon::token_for_endpoint(&paths, endpoint) else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        remote::send_remote_command(endpoint, &token, EngineCommand::CancelTurn { session }),
+    )
+    .await;
+}
+
+async fn cancel_worker(
     context: &OrchestrateContext,
     label: String,
     selector: RunSelector,
     json: bool,
 ) -> Result<()> {
     let mut store = open_store(context, selector.run.as_deref())?;
-    store.refresh_worker(&label)?;
+    let refreshed = store.refresh_worker(&label)?;
+    cancel_remote_turn(context, &refreshed).await;
     let worker = store.cancel_worker(&label)?;
     if json {
         print::print_json_line(&worker)?;

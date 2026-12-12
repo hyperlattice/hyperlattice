@@ -79,14 +79,27 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
+Workers can also be placed on the best federated daemon node. Constraints are repeatable and can match tags, repositories, OS/architecture, providers, accounts, and minimum quota headroom:
+
+```sh
+hyperlattice orchestrate spawn build \
+  --node auto \
+  --require tag:linux \
+  --require repo:hyperlattice \
+  --require provider:codex \
+  --require quota:20 \
+  --prompt "Build the workspace"
+```
+
 ## Distributed engine daemon
 
-Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
 
 ```sh
 hyperlattice daemon start
 hyperlattice daemon connect --node builder
 hyperlattice daemon place --provider codex
+hyperlattice daemon place --require tag:linux --require repo:hyperlattice --require quota:20
 ```
 
 Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
@@ -102,6 +115,17 @@ hyperlattice mux attach build
 ```
 
 In the attach view, press `Ctrl+B` followed by `d` to detach, `c` to open a window, or `z` to zoom a pane. Use `hyperlattice mux --help` to see commands for windows, panes, and the server.
+
+If two terminals share a session, pin its layout size to stop attaches and window
+resizes from resizing the shared panes. If a viewer is too small, it shows the
+required size instead of clipping the display or sending unseen keystrokes. The setting survives mux server restarts.
+It does not prevent an explicit per-pane resize.
+
+```sh
+hyperlattice mux viewport build --cols 100 --rows 30
+hyperlattice mux viewport build --json
+hyperlattice mux viewport build --follow-client
+```
 
 Register an SSH host once and use its name in mux commands or with `/spawn --node builder`.
 
