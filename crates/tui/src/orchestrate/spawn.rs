@@ -28,11 +28,24 @@ fn build_structured_driver(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .or_else(|| (provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned()));
+    let provider_wide = selector
+        .as_deref()
+        .and_then(ProviderId::parse)
+        .is_some_and(|parsed| Some(parsed) == provider.as_account_provider());
     let account = selector
         .as_deref()
         .map(|selector| resolve_structured_account(context, provider, selector))
         .transpose()?;
-    Ok(structured_driver(provider, account, model, effort))
+    let mut driver = structured_driver(provider, account, model, effort);
+    if provider_wide
+        && let WorkerDriver::Structured {
+            provider_wide_account,
+            ..
+        } = &mut driver
+    {
+        *provider_wide_account = true;
+    }
+    Ok(driver)
 }
 pub(super) fn resolve_structured_account(
     context: &OrchestrateContext,
@@ -153,6 +166,19 @@ fn structured_account_spawn_selector(context: &OrchestrateContext, account: Acco
         .unwrap_or_else(|| account.to_string())
 }
 
+fn structured_worker_account_selection(
+    context: &OrchestrateContext,
+    provider: WorkerProvider,
+    account: AccountId,
+    provider_wide: bool,
+) -> String {
+    if provider_wide {
+        provider.slug().to_owned()
+    } else {
+        structured_account_spawn_selector(context, account)
+    }
+}
+
 fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
@@ -183,6 +209,7 @@ fn spawn_structured(
         let WorkerDriver::Structured {
             provider,
             account,
+            provider_wide_account,
             model,
             effort,
             ..
@@ -224,7 +251,14 @@ fn spawn_structured(
         }
         let account_selection = account
             .as_ref()
-            .map(|account| structured_account_spawn_selector(context, *account))
+            .map(|account| {
+                structured_worker_account_selection(
+                    context,
+                    *provider,
+                    *account,
+                    *provider_wide_account,
+                )
+            })
             .or_else(|| {
                 (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
             });
@@ -479,6 +513,64 @@ mod tests {
             adopt: false,
         };
         (temporary, context)
+    }
+
+    #[test]
+    fn provider_wide_structured_workers_mark_default_accounts_provider_wide() {
+        let (_temporary, context) = account_inference_context();
+        for account in [None, Some("codex")] {
+            let driver = build_structured_driver(&context, "codex", account, None, None).unwrap();
+            let WorkerDriver::Structured {
+                account,
+                provider_wide_account,
+                ..
+            } = driver
+            else {
+                panic!("expected structured driver");
+            };
+            assert_eq!(account, Some(hl_core::AccountSlot::CodexMain.id()));
+            assert!(provider_wide_account);
+        }
+    }
+
+    #[test]
+    fn provider_wide_worker_spawns_use_provider_account_selectors() {
+        let (_temporary, context) = account_inference_context();
+        assert_eq!(
+            structured_worker_account_selection(
+                &context,
+                WorkerProvider::Codex,
+                hl_core::AccountSlot::CodexMain.id(),
+                true,
+            ),
+            "codex"
+        );
+        assert_eq!(
+            structured_worker_account_selection(
+                &context,
+                WorkerProvider::Codex,
+                hl_core::AccountSlot::CodexAlt.id(),
+                false,
+            ),
+            "codex-alt"
+        );
+    }
+
+    #[test]
+    fn exact_structured_worker_accounts_remain_explicit() {
+        let (_temporary, context) = account_inference_context();
+        let driver =
+            build_structured_driver(&context, "codex", Some("codex-alt"), None, None).unwrap();
+        let WorkerDriver::Structured {
+            account,
+            provider_wide_account,
+            ..
+        } = driver
+        else {
+            panic!("expected structured driver");
+        };
+        assert_eq!(account, Some(hl_core::AccountSlot::CodexAlt.id()));
+        assert!(!provider_wide_account);
     }
 
     #[test]

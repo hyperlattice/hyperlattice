@@ -101,7 +101,7 @@ hyperlattice daemon place --constraint tag:linux,repo:hyperlattice,quota:20
 hyperlattice exec "Build the workspace" --account codex-alt --node auto
 ```
 
-Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Provider-wide selections use the signed-in remote account with the most observed quota headroom. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
 Portable handoffs can also move the workspace state. In the TUI, `/handoff local` creates a fresh macOS worktree containing the current commit, dirty tracked files and untracked files, then imports the bounded transcript into a replacement chat. `/handoff <ssh-host>` sends the same package to a registered SSH node. The lower-level commands are:
 
@@ -154,6 +154,8 @@ hyperlattice nodes
 Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale and reports its capture age; `--cache-max-age 5m` reuses the cache only while it is fresh and otherwise refreshes it.
 
 Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattice nodes init` writes an annotated owner-only template, `nodes validate` checks the schema without contacting any machine, and `nodes ls` lists configured entries without probing them. Token values are never stored in the file; token-authenticated entries name an environment variable with `token_env` instead.
+
+`hyperlattice nodes` probes local, static, registered, and automatically discovered Tailscale nodes together. When `[discovery].tailscale` is enabled, fresh Tailscale results are reused for `cache_seconds` and each candidate is probed with a lightweight node-status request rather than a detailed session catalog. Long-lived probe loops reuse mux connections. Speculative discovered candidates that do not answer are hidden from the human table by default; use `--all` to show them, `--json` for complete machine-readable results, `--strict` to fail on offline nodes, or `--watch` for a continuously refreshed table.
 
 ```toml
 version = 1

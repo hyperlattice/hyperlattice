@@ -20,6 +20,7 @@ fn descriptor(worker: WorkerId, index: usize) -> WorkerDescriptor {
         driver: WorkerDriver::Structured {
             provider: WorkerProvider::Hyperlattice,
             account: None,
+            provider_wide_account: false,
             model: Some(Arc::from("devin")),
             effort: Some(Arc::from("high")),
             session_id: None,
