@@ -3450,6 +3450,12 @@ impl ServerState {
         {
             return Some(bytes);
         }
+        if cached.is_none()
+            && let Some(bytes) = rss_bytes()
+        {
+            *self.memory_cache.lock().unwrap() = Some((now, bytes));
+            return Some(bytes);
+        }
         if self
             .memory_refreshing
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
