@@ -151,7 +151,7 @@ hyperlattice hosts discover --cache-max-age 5m
 hyperlattice nodes
 ```
 
-Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale and reports its capture age; `--cache-max-age 5m` reuses the cache only while it is fresh and otherwise refreshes it.
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe and federated-session results use compressed owner-only binary caches so offline inspection remains fast with `hyperlattice nodes --cached`; legacy JSON probe caches are imported once. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale and reports its capture age; `--cache-max-age 5m` reuses the cache only while it is fresh and otherwise refreshes it.
 
 Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattice nodes init` writes an annotated owner-only template, `nodes validate` checks the schema without contacting any machine, and `nodes ls` lists configured entries without probing them. Token values are never stored in the file; token-authenticated entries name an environment variable with `token_env` instead.
 
