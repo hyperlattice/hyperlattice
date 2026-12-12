@@ -1,5 +1,7 @@
 use crate::ids::{NodeId, NodeName, ProjectId, SessionId};
-use crate::placement::{NodeAdvertisement, NodeIndex, PlacementOutcome, PlacementRequest};
+use crate::placement::{
+    NodeAdvertisement, NodeIndex, PlacementDecision, PlacementOutcome, PlacementRequest,
+};
 use crate::session::SessionStatus;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -213,6 +215,30 @@ pub fn placement_score(status: &NodeStatus) -> Option<u64> {
     Some(concurrency.saturating_add(occupancy).saturating_add(cpu))
 }
 
+fn placement_index(
+    nodes: &[NodeStatus],
+    constraints: &PlacementConstraints,
+    tie_seed: Option<u64>,
+) -> Result<(NodeIndex, PlacementRequest), String> {
+    let advertisements: Vec<NodeAdvertisement> = nodes.iter().map(Into::into).collect();
+    let index = NodeIndex::build(&advertisements)?;
+    let mut request = constraints.placement_request();
+    request.tie_seed = tie_seed;
+    Ok((index, request))
+}
+
+/// Selects a placement without formatting rejection explanations for every
+/// losing node. Launch paths use this fast form; failure diagnostics can call
+/// `placement_outcome_with_tie_seed` afterward.
+pub fn placement_decision_with_tie_seed(
+    nodes: &[NodeStatus],
+    constraints: &PlacementConstraints,
+    tie_seed: Option<u64>,
+) -> Result<Option<PlacementDecision>, String> {
+    let (index, request) = placement_index(nodes, constraints, tie_seed)?;
+    Ok(index.select_decision(&request))
+}
+
 pub fn placement_outcome(
     nodes: &[NodeStatus],
     constraints: &PlacementConstraints,
@@ -225,10 +251,7 @@ pub fn placement_outcome_with_tie_seed(
     constraints: &PlacementConstraints,
     tie_seed: Option<u64>,
 ) -> Result<PlacementOutcome, String> {
-    let advertisements: Vec<NodeAdvertisement> = nodes.iter().map(Into::into).collect();
-    let index = NodeIndex::build(&advertisements)?;
-    let mut request = constraints.placement_request();
-    request.tie_seed = tie_seed;
+    let (index, request) = placement_index(nodes, constraints, tie_seed)?;
     Ok(index.place(&request))
 }
 
@@ -289,6 +312,22 @@ mod tests {
         let nodes = [busy, idle];
         let selected = place_node(&nodes, &constraints).unwrap();
         assert_eq!(selected.name.0, "idle");
+    }
+
+    #[test]
+    fn fast_placement_decision_matches_the_detailed_outcome() {
+        let mut first = node(0, 4, Some(0.2));
+        first.name = NodeName::new("first");
+        let mut second = node(0, 4, Some(0.3));
+        second.node = NodeId::from_u128(2);
+        second.name = NodeName::new("second");
+        let nodes = [first, second];
+        let constraints = PlacementConstraints::default();
+        let detailed = placement_outcome_with_tie_seed(&nodes, &constraints, Some(7))
+            .unwrap()
+            .decision;
+        let fast = placement_decision_with_tie_seed(&nodes, &constraints, Some(7)).unwrap();
+        assert_eq!(fast, detailed);
     }
 
     #[test]

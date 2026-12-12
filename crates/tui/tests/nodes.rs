@@ -251,6 +251,92 @@ max_concurrency = 4
     );
 }
 
+fn blackholed_tcp_endpoint() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+        }
+    });
+    format!("tcp://127.0.0.1:{port}")
+}
+
+#[test]
+fn nodes_plan_reaches_a_healthy_host_behind_a_blackholed_probe_wave() {
+    let home = tempfile::tempdir().unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["daemon", "mux", "run", "--node-name", "late-builder"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let server_file = home.path().join("mux/server.json");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !server_file.exists() {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let server: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+    let endpoint = server["endpoint"].as_str().unwrap();
+    let token = server["token"].as_str().unwrap();
+    let add = hyperlattice(
+        home.path(),
+        &["hosts", "add", "late-builder", endpoint, "--token", token],
+    );
+    assert!(
+        add.status.success(),
+        "hosts add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let mut config = String::from("version = 1\n");
+    for index in 0..32 {
+        config.push_str(&format!(
+            r#"
+[[nodes]]
+name = "blackhole-{index:02}"
+endpoint = "{}"
+auth = "token-env"
+token_env = "HL_TEST_BLACKHOLE_TOKEN"
+"#,
+            blackholed_tcp_endpoint()
+        ));
+    }
+    std::fs::write(home.path().join("nodes.toml"), config).unwrap();
+
+    let plan = hyperlattice_env(
+        home.path(),
+        &["nodes", "plan", "--json"],
+        &[("HL_TEST_BLACKHOLE_TOKEN", std::path::Path::new("unused"))],
+    );
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    assert!(
+        plan.status.success(),
+        "nodes plan failed: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan_json["selected"], "late-builder");
+    let rows = plan_json["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "late-builder" && row["result"] == "selected"),
+        "missing selected late-builder row: {plan_json}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "blackhole-00" && row["result"] == "timeout"),
+        "blackholed first wave should be reported as timed out: {plan_json}"
+    );
+}
+
 #[test]
 fn nodes_config_init_validate_and_list_are_offline_safe() {
     let home = tempfile::tempdir().unwrap();

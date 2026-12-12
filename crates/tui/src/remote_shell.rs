@@ -428,6 +428,14 @@ pub(crate) fn open_remote_shell(
 
 const REMOTE_CLIENT_POOL_CAPACITY: usize = 32;
 const AUTO_PROBE_CONCURRENCY: usize = REMOTE_CLIENT_POOL_CAPACITY;
+const AUTO_PROBE_DEADLINE: Duration = Duration::from_secs(3);
+
+// Blackholed probes must release slots early enough for later waves to start.
+fn auto_probe_budget(target_count: usize) -> Duration {
+    let waves = target_count.max(1).div_ceil(AUTO_PROBE_CONCURRENCY);
+    let millis = (AUTO_PROBE_DEADLINE.as_millis() / waves as u128).max(1);
+    Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
+}
 const REMOTE_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_CLIENT_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -667,6 +675,9 @@ enum AutoProbeOutcome {
     Unreachable {
         name: String,
     },
+    TimedOut {
+        name: String,
+    },
 }
 
 struct AutoProbeStatus {
@@ -779,6 +790,17 @@ async fn probe_auto_host(
         },
         client,
     )
+}
+
+async fn probe_auto_host_with_budget(
+    target: crate::hosts::NodePlacementTarget,
+    requirements: &[String],
+    budget: Duration,
+) -> AutoProbeOutcome {
+    let name = target.host.name.clone();
+    tokio::time::timeout(budget, probe_auto_host(target, requirements))
+        .await
+        .unwrap_or(AutoProbeOutcome::TimedOut { name })
 }
 
 fn summarize_failure_list(values: &[String]) -> String {
@@ -955,6 +977,7 @@ struct AutoProbeBatch {
     statically_filtered: Vec<AutoStaticFilter>,
     probed_hosts: Vec<String>,
     capacity_limits: HashMap<String, usize>,
+    probe_budget: Duration,
     outcomes: Vec<AutoProbeOutcome>,
 }
 
@@ -1013,14 +1036,15 @@ async fn probe_matched_auto_hosts(
             Some((target.host.name.clone(), limit))
         })
         .collect();
+    let probe_budget = auto_probe_budget(inputs.matched.len());
     let mut pending = futures_util::stream::iter(
         inputs
             .matched
             .into_iter()
-            .map(|target| probe_auto_host(target, requirements)),
+            .map(|target| probe_auto_host_with_budget(target, requirements, probe_budget)),
     )
     .buffer_unordered(AUTO_PROBE_CONCURRENCY);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + AUTO_PROBE_DEADLINE;
     let mut outcomes = Vec::new();
     while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, pending.next()).await {
         outcomes.push(outcome);
@@ -1029,6 +1053,7 @@ async fn probe_matched_auto_hosts(
         statically_filtered: inputs.statically_filtered,
         probed_hosts,
         capacity_limits,
+        probe_budget,
         outcomes,
     }
 }
@@ -1100,6 +1125,9 @@ async fn select_auto_host(
                 misconfigured.push(format!("{name}({error})"));
             }
             AutoProbeOutcome::Unreachable { name } => unreachable.push(name),
+            AutoProbeOutcome::TimedOut { name } => {
+                unreachable.push(format!("{name}(probe timeout)"));
+            }
         }
     }
     let selected = best_auto_host(
@@ -1166,6 +1194,7 @@ async fn automatic_placement_plan(
         statically_filtered,
         probed_hosts,
         capacity_limits,
+        probe_budget,
         outcomes,
     } = batch;
     let mut rows = Vec::new();
@@ -1257,6 +1286,21 @@ async fn automatic_placement_plan(
                     selected: false,
                 });
             }
+            AutoProbeOutcome::TimedOut { name } => {
+                completed.insert(name.clone());
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: "timeout".into(),
+                    active_panes: None,
+                    max_concurrency: None,
+                    latency_ms: None,
+                    detail: format!(
+                        "probe exceeded the {}ms wave budget",
+                        probe_budget.as_millis()
+                    ),
+                    selected: false,
+                });
+            }
         }
     }
     for name in probed_hosts {
@@ -1267,7 +1311,7 @@ async fn automatic_placement_plan(
                 active_panes: None,
                 max_concurrency: None,
                 latency_ms: None,
-                detail: "probe did not complete within 3s".into(),
+                detail: "probe did not start or complete within 3s".into(),
                 selected: false,
             });
         }
@@ -2533,6 +2577,16 @@ mod tests {
             ),
         ]);
         assert_eq!(selected.as_deref(), Some("configured"));
+    }
+
+    #[test]
+    fn auto_probe_budget_splits_the_deadline_across_waves() {
+        assert_eq!(auto_probe_budget(1), Duration::from_secs(3));
+        assert_eq!(auto_probe_budget(32), Duration::from_secs(3));
+        assert_eq!(auto_probe_budget(33), Duration::from_millis(1500));
+        assert_eq!(auto_probe_budget(64), Duration::from_millis(1500));
+        assert_eq!(auto_probe_budget(65), Duration::from_secs(1));
+        assert_eq!(auto_probe_budget(1024), Duration::from_millis(93));
     }
 
     #[test]
