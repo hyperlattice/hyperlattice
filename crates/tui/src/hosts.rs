@@ -1109,24 +1109,31 @@ fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
     lines
 }
 
-fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
+pub fn node_reports_text(reports: &[NodeReport], json: bool, show_all: bool) -> Result<String> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&reports)?);
-        return Ok(());
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&reports)?));
     }
     let visible = reports
         .iter()
         .filter(|report| show_all || !report.speculative || report.online)
         .collect::<Vec<_>>();
-    println!("{}", node_summary_text(reports, visible.len(), show_all));
+    let mut output = String::new();
+    output.push_str(&node_summary_text(reports, visible.len(), show_all));
+    output.push('\n');
     for line in node_table_lines(&visible) {
-        println!("{line}");
+        output.push_str(&line);
+        output.push('\n');
     }
     for report in visible {
         if let Some(error) = &report.error {
-            println!("  error[{}]: {error}", report.name);
+            output.push_str(&format!("  error[{}]: {error}\n", report.name));
         }
     }
+    Ok(output)
+}
+
+fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
+    print!("{}", node_reports_text(reports, json, show_all)?);
     Ok(())
 }
 
