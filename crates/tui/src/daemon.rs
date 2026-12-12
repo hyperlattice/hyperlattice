@@ -567,9 +567,42 @@ fn write_placement_lease(root: &Path, node: NodeId) -> Result<()> {
         node,
         expires_at: chrono::Utc::now() + chrono::Duration::seconds(PLACEMENT_LEASE_TTL_SECONDS),
     };
-    let path = directory.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&path, serde_json::to_vec(&lease)?)
-        .with_context(|| format!("could not write {}", path.display()))
+    let id = uuid::Uuid::new_v4();
+    let temporary = directory.join(format!(".{id}.tmp"));
+    let path = directory.join(format!("{id}.json"));
+    std::fs::write(&temporary, serde_json::to_vec(&lease)?)
+        .with_context(|| format!("could not write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("could not publish {}", path.display()))
+}
+
+async fn lock_placement_leases(root: &Path) -> Result<std::fs::File> {
+    let directory = placement_lease_root(root);
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let path = directory.join("placement.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    for attempt in 0..200 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 199 => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("timed out waiting for {}", path.display());
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("could not lock {}", path.display()));
+            }
+        }
+    }
+    unreachable!("placement lease lock attempts always return")
 }
 
 fn apply_placement_leases(
@@ -757,6 +790,17 @@ async fn choose_node_endpoint_inner(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
+    let _placement_lock = if reserve {
+        match lock_placement_leases(&daemon_root(paths)).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!("could not serialize placement leases: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if reserve {
         let leases = active_placement_leases(&daemon_root(paths));
         apply_placement_leases(&mut nodes, &leases);
@@ -812,8 +856,8 @@ async fn choose_node_endpoint_inner(
         .get(&selected.node)
         .cloned()
         .ok_or_else(|| eyre::eyre!("selected daemon node has no endpoint"))?;
-    if reserve {
-        write_placement_lease(&daemon_root(paths), selected.node)?;
+    if reserve && let Err(error) = write_placement_lease(&daemon_root(paths), selected.node) {
+        eprintln!("could not record placement lease: {error}");
     }
     Ok(PlacementChoice {
         node: selected.node,
@@ -2676,6 +2720,26 @@ mod tests {
         assert!(!active.contains_key(&expired_node));
         assert!(!directory.join("expired.json").exists());
         assert!(!directory.join("corrupt.json").exists());
+    }
+
+    #[tokio::test]
+    async fn placement_lease_lock_excludes_another_handle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let lock = lock_placement_leases(temporary.path()).await.unwrap();
+        let path = placement_lease_root(temporary.path()).join("placement.lock");
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(second.try_lock().is_err());
+        drop(lock);
+        let third = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(third.try_lock().is_ok());
     }
 
     #[test]
