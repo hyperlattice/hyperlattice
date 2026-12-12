@@ -210,17 +210,23 @@ async fn bench_size(count: usize, position: usize, rounds: usize) {
     let mut exact_times = Vec::new();
     let mut exact_allocs = Vec::new();
     for round in 0..rounds * 2 {
-        let (elapsed, allocated) = measure_scan(&root).await;
-        wait_unwatched(&monitor, &session, &pane).await;
-        if round >= rounds {
-            scan_times.push(elapsed);
-            scan_allocs.push(allocated);
-        }
-        let (elapsed, allocated) = measure_exact(&root, &session, &pane).await;
-        wait_unwatched(&monitor, &session, &pane).await;
-        if round >= rounds {
-            exact_times.push(elapsed);
-            exact_allocs.push(allocated);
+        let scan_first = round % 2 == 0;
+        for scan in [scan_first, !scan_first] {
+            let (elapsed, allocated) = if scan {
+                measure_scan(&root).await
+            } else {
+                measure_exact(&root, &session, &pane).await
+            };
+            wait_unwatched(&monitor, &session, &pane).await;
+            if round >= rounds {
+                if scan {
+                    scan_times.push(elapsed);
+                    scan_allocs.push(allocated);
+                } else {
+                    exact_times.push(elapsed);
+                    exact_allocs.push(allocated);
+                }
+            }
         }
     }
     let scan_ns = median(scan_times);

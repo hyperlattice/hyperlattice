@@ -46,16 +46,21 @@ pub struct ShellTask {
     pub mux_session: Option<String>,
     pub mux_pane: Option<String>,
     pub tab: usize,
+    pub active_in_tab: bool,
+    pub active_tab: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoredShell {
     pub cwd: Option<PathBuf>,
     pub host: Option<String>,
+    pub label: Option<String>,
     pub mux_session: Option<String>,
     pub mux_pane: Option<String>,
     pub tab: Option<usize>,
     pub new_tab: bool,
+    pub active_in_tab: bool,
+    pub active_tab: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,9 +435,14 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
         .tabs
         .iter()
         .enumerate()
-        .flat_map(|(tab_index, tab)| tab.panes.iter().map(move |pane| (tab_index, pane)))
-        .filter(|(_, pane)| pane.kind == PaneKind::Shell)
-        .map(|(tab_index, pane)| ShellTask {
+        .flat_map(|(tab_index, tab)| {
+            tab.panes
+                .iter()
+                .enumerate()
+                .map(move |(pane_index, pane)| (tab_index, tab, pane_index, pane))
+        })
+        .filter(|(_, _, _, pane)| pane.kind == PaneKind::Shell)
+        .map(|(tab_index, tab, pane_index, pane)| ShellTask {
             id: pane.id.number(),
             label: pane
                 .label
@@ -444,6 +454,8 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             mux_session: pane.mux_session.clone(),
             mux_pane: pane.mux_pane.clone(),
             tab: tab_index,
+            active_in_tab: pane_index == tab.active,
+            active_tab: tab_index == state.tab,
         })
         .collect()
 }
@@ -2025,6 +2037,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     };
                     pane.mux_session = mux_identity.as_ref().map(|(session, _)| session.clone());
                     pane.mux_pane = mux_identity.as_ref().map(|(_, pane)| pane.clone());
+                    pane.label = restored.label.clone();
                 }
             } else {
                 open_shell_pane(
@@ -2032,7 +2045,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     cx,
                     restored.host.clone(),
                     Vec::new(),
-                    None,
+                    restored.label.clone(),
                     Vec::new(),
                     mux_identity,
                 );
@@ -2797,10 +2810,13 @@ mod tests {
             Action::Terminal(Msg::RestoreShell(RestoredShell {
                 cwd: Some(PathBuf::from("/tmp/project")),
                 host: Some("builder".into()),
+                label: Some("deploy shell".into()),
                 mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
                 mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
                 tab: Some(0),
                 new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
             })),
         );
         let spawn = effects.iter().find_map(|effect| match effect {
@@ -2827,6 +2843,10 @@ mod tests {
                 Some("pane:00000000-0000-0000-0000-000000000002".into())
             ))
         );
+        assert_eq!(
+            state.terminal.tabs[0].panes[0].label.as_deref(),
+            Some("deploy shell")
+        );
     }
 
     #[test]
@@ -2836,10 +2856,13 @@ mod tests {
             Action::Terminal(Msg::RestoreShell(RestoredShell {
                 cwd: None,
                 host: Some("builder".into()),
+                label: None,
                 mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
                 mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
                 tab: Some(tab),
                 new_tab,
+                active_in_tab: false,
+                active_tab: false,
             }))
         };
         update(&mut state, restored(0, true));
@@ -2849,6 +2872,37 @@ mod tests {
         assert_eq!(state.terminal.tabs.len(), 2);
         assert_eq!(state.terminal.tabs[0].panes.len(), 2);
         assert_eq!(state.terminal.tabs[1].panes.len(), 1);
+    }
+
+    #[test]
+    fn restored_shells_keep_the_active_pane_in_the_selected_tab() {
+        let mut state = booted(100, 30);
+        let restored = |tab, new_tab, active_in_tab, active_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: Some("builder".into()),
+                label: None,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(tab),
+                new_tab,
+                active_in_tab,
+                active_tab,
+            }))
+        };
+        update(&mut state, restored(0, true, false, true));
+        update(&mut state, restored(0, false, true, true));
+        update(&mut state, restored(1, true, true, false));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.selectTab",
+                "1",
+            )),
+        );
+
+        assert_eq!(state.terminal.tab, 0);
+        assert_eq!(state.terminal.tabs[0].active, 1);
     }
 
     #[test]

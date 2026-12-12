@@ -108,7 +108,6 @@ fn write_prompt_stash_blobs(
             .parent()
             .ok_or_else(|| "Stashed image path has no parent".to_owned())?;
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-
         #[cfg(unix)]
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
@@ -631,8 +630,15 @@ async fn event_loop(
         } else if app::chat_session_settled(state)
             && let Some((restored_shells, _)) = pending_restore.take()
         {
-            for restored in mark_restore_tab_boundaries(restored_shells) {
+            let (ordered, active_tab) = order_restored_shells(restored_shells);
+            for restored in mark_restore_tab_boundaries(ordered) {
                 let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
+            }
+            if let Some(active_tab) = active_tab {
+                let _ = actions.send(Action::Command(crate::commands::Command::with_arg(
+                    "terminal.selectTab",
+                    (active_tab + 1).to_string(),
+                )));
             }
         }
         for effect in effects {
@@ -1143,10 +1149,13 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
         .map(|task| shell::RestoredShell {
             cwd: task.cwd,
             host: task.host,
+            label: Some(task.label),
             mux_session: task.mux_session,
             mux_pane: task.mux_pane,
             tab: Some(task.tab),
             new_tab: false,
+            active_in_tab: task.active_in_tab,
+            active_tab: task.active_tab,
         })
         .collect()
 }
@@ -1158,14 +1167,48 @@ fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
             serde_json::json!({
                 "cwd": shell.cwd.as_ref().map(|cwd| cwd.display().to_string()),
                 "host": shell.host,
+                "label": shell.label,
                 "mux_session": shell.mux_session,
                 "mux_pane": shell.mux_pane,
                 "tab": shell.tab,
+                "active_in_tab": shell.active_in_tab,
+                "active_tab": shell.active_tab,
             })
         })
         .collect::<Vec<_>>();
     let serialized = serde_json::json!({ "version": 2, "shells": shells });
     serde_json::to_vec(&serialized).ok()
+}
+
+fn order_restored_shells(
+    shells: Vec<shell::RestoredShell>,
+) -> (Vec<shell::RestoredShell>, Option<usize>) {
+    let mut groups: Vec<(Option<usize>, Vec<shell::RestoredShell>)> = Vec::new();
+    for shell in shells {
+        let new_group = match shell.tab {
+            Some(tab) => groups
+                .last()
+                .is_none_or(|(group_tab, _)| *group_tab != Some(tab)),
+            None => true,
+        };
+        if new_group {
+            groups.push((shell.tab, Vec::new()));
+        }
+        let Some((_, group)) = groups.last_mut() else {
+            continue;
+        };
+        group.push(shell);
+    }
+    for (_, group) in &mut groups {
+        group.sort_by_key(|shell| shell.active_in_tab);
+    }
+    let active_tab = groups
+        .iter()
+        .position(|(_, group)| group.iter().any(|shell| shell.active_tab));
+    (
+        groups.into_iter().flat_map(|(_, group)| group).collect(),
+        active_tab,
+    )
 }
 
 fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::RestoredShell> {
@@ -1196,10 +1239,18 @@ fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>
     let Some(path) = shell_layout_path(paths) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
     }
-    if std::fs::write(&path, &bytes).is_ok() {
+    let persisted = tempfile::NamedTempFile::new_in(parent).and_then(|mut temporary| {
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&path).map_err(|error| error.error)
+    });
+    if persisted.is_ok() {
         *last = Some(bytes);
     }
 }
@@ -1210,6 +1261,13 @@ fn layout_string(value: &serde_json::Value, key: &str, max_len: usize) -> Option
         .filter(|text| !text.is_empty() && text.len() <= max_len)
         .filter(|text| !text.chars().any(char::is_control))
         .map(str::to_owned)
+}
+
+fn layout_mux_id(value: &serde_json::Value, key: &str, prefix: &str) -> Option<String> {
+    layout_string(value, key, 256).filter(|text| {
+        text.strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.parse::<uuid::Uuid>().is_ok())
+    })
 }
 
 fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
@@ -1226,22 +1284,28 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                         return shell::RestoredShell {
                             cwd: entry.as_str().map(PathBuf::from),
                             host: None,
+                            label: None,
                             mux_session: None,
                             mux_pane: None,
                             tab: None,
                             new_tab: false,
+                            active_in_tab: false,
+                            active_tab: false,
                         };
                     }
                     shell::RestoredShell {
                         cwd: layout_string(entry, "cwd", 4096).map(PathBuf::from),
                         host: layout_string(entry, "host", 255),
-                        mux_session: layout_string(entry, "mux_session", 256),
-                        mux_pane: layout_string(entry, "mux_pane", 256),
+                        label: layout_string(entry, "label", 256),
+                        mux_session: layout_mux_id(entry, "mux_session", "session:"),
+                        mux_pane: layout_mux_id(entry, "mux_pane", "pane:"),
                         tab: entry["tab"]
                             .as_u64()
                             .and_then(|tab| usize::try_from(tab).ok())
                             .filter(|tab| *tab < 1024),
                         new_tab: false,
+                        active_in_tab: entry["active_in_tab"].as_bool().unwrap_or(false),
+                        active_tab: entry["active_tab"].as_bool().unwrap_or(false),
                     }
                 })
                 .collect()
@@ -3218,10 +3282,13 @@ mod tests {
         let shell = |tab| shell::RestoredShell {
             cwd: None,
             host: None,
+            label: None,
             mux_session: None,
             mux_pane: None,
             tab,
             new_tab: false,
+            active_in_tab: false,
+            active_tab: false,
         };
         let marked = mark_restore_tab_boundaries(vec![
             shell(Some(0)),
@@ -3236,6 +3303,40 @@ mod tests {
     }
 
     #[test]
+    fn restore_order_preserves_tabs_and_marks_the_active_tab() {
+        let shell = |label: &str, tab, active_in_tab, active_tab| shell::RestoredShell {
+            cwd: None,
+            host: None,
+            label: Some(label.into()),
+            mux_session: None,
+            mux_pane: None,
+            tab: Some(tab),
+            new_tab: false,
+            active_in_tab,
+            active_tab,
+        };
+        let (ordered, active_tab) = order_restored_shells(vec![
+            shell("first-tab-background", 0, false, false),
+            shell("first-tab-active", 0, true, true),
+            shell("second-tab-background", 1, false, false),
+            shell("second-tab-active", 1, true, false),
+        ]);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|shell| shell.label.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                "first-tab-background",
+                "first-tab-active",
+                "second-tab-background",
+                "second-tab-active"
+            ]
+        );
+        assert_eq!(active_tab, Some(0));
+    }
+
+    #[test]
     fn shell_layout_restore_includes_live_remote_shells() {
         let task = |id, host: Option<&str>, ended| shell::ShellTask {
             id,
@@ -3246,6 +3347,8 @@ mod tests {
             mux_session: None,
             mux_pane: None,
             tab: 0,
+            active_in_tab: false,
+            active_tab: false,
         };
         let restored = restorable_shells(vec![
             task(1, None, false),
@@ -3267,10 +3370,13 @@ mod tests {
         let restored = shell::RestoredShell {
             cwd: Some(PathBuf::from("/tmp/project")),
             host: Some("builder".into()),
+            label: Some("Shell 1".into()),
             mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
             mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
             tab: Some(0),
             new_tab: false,
+            active_in_tab: false,
+            active_tab: false,
         };
         let bytes = encode_shell_layout(std::slice::from_ref(&restored)).unwrap();
         assert_eq!(decode_shell_layout(&bytes), vec![restored]);
@@ -3284,6 +3390,12 @@ mod tests {
         );
         assert_eq!(decoded[0].host, None);
         assert_eq!(decoded[1].cwd, None);
+
+        let malformed =
+            br#"{"shells":[{"mux_session":"session:not-an-id","mux_pane":"pane:not-an-id"}]}"#;
+        let decoded = decode_shell_layout(malformed);
+        assert_eq!(decoded[0].mux_session, None);
+        assert_eq!(decoded[0].mux_pane, None);
     }
 
     #[cfg(unix)]
