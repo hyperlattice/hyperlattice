@@ -217,6 +217,7 @@ async fn wait_wire_idle(bytes: &AtomicUsize) {
 enum MutationWorkload {
     Reorder,
     Churn,
+    Edit,
 }
 
 impl MutationWorkload {
@@ -224,6 +225,7 @@ impl MutationWorkload {
         match self {
             Self::Reorder => "reorder",
             Self::Churn => "churn",
+            Self::Edit => "edit",
         }
     }
 }
@@ -349,8 +351,14 @@ async fn remote_propagation(
         let mut naive_round_wire_bytes = 0;
         for mutation in 0..mutations {
             let final_mutation = mutation + 1 == mutations;
+            let editing = matches!(workload, MutationWorkload::Edit);
+            let id = if editing {
+                queue_state[mutation % queue_state.len()].id
+            } else {
+                TurnQueueId::from_u128(next_entry)
+            };
             let entry = TurnQueueEntry {
-                id: TurnQueueId::from_u128(next_entry),
+                id,
                 kind: TurnQueueKind::Prompt,
                 text: if final_mutation {
                     final_marker.clone().into()
@@ -359,11 +367,13 @@ async fn remote_propagation(
                 },
                 attachment_count: 0,
             };
-            next_entry += 1;
+            if !editing {
+                next_entry += 1;
+            }
             let enqueue = final_mutation
                 || match workload {
                     MutationWorkload::Reorder => mutation % 8 == 0,
-                    MutationWorkload::Churn => true,
+                    MutationWorkload::Churn | MutationWorkload::Edit => true,
                 };
             let mut changes = Vec::new();
             if enqueue {
@@ -372,7 +382,7 @@ async fn remote_propagation(
             }
             let trim_at = match workload {
                 MutationWorkload::Reorder => queue_len + 8,
-                MutationWorkload::Churn => queue_len,
+                MutationWorkload::Churn | MutationWorkload::Edit => queue_len,
             };
             if queue_state.len() > trim_at {
                 let id = queue_state[0].id;
@@ -382,9 +392,9 @@ async fn remote_propagation(
             }
             let move_every = match workload {
                 MutationWorkload::Reorder => 2,
-                MutationWorkload::Churn => 4,
+                MutationWorkload::Churn | MutationWorkload::Edit => 4,
             };
-            if mutation % move_every == 1 && queue_state.len() > 1 {
+            if !editing && mutation % move_every == 1 && queue_state.len() > 1 {
                 let id = queue_state[0].id;
                 let movement = TurnQueueChange::Moved {
                     id,
@@ -513,7 +523,11 @@ async fn main() {
         .nth(4)
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
-    for workload in [MutationWorkload::Reorder, MutationWorkload::Churn] {
+    for workload in [
+        MutationWorkload::Reorder,
+        MutationWorkload::Churn,
+        MutationWorkload::Edit,
+    ] {
         remote_propagation(clients, queue_len, mutations, rounds, false, workload).await;
         remote_propagation(clients, queue_len, mutations, rounds, true, workload).await;
     }
