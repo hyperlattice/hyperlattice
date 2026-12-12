@@ -6,10 +6,11 @@ use crate::terminal as shell;
 use hl_mux::client::{InputDeliveryError, MuxClient, OutputSubscription};
 use hl_mux::model::{PaneId, PaneStatus, SessionId, SessionInspection};
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use sha2::Digest as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -425,43 +426,133 @@ pub(crate) fn open_remote_shell(
     }
 }
 
-fn ssh_client_pool() -> &'static Mutex<HashMap<String, Weak<MuxClient>>> {
-    static POOL: OnceLock<Mutex<HashMap<String, Weak<MuxClient>>>> = OnceLock::new();
+const REMOTE_CLIENT_POOL_CAPACITY: usize = 32;
+const REMOTE_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const REMOTE_CLIENT_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RemoteClientPoolKey {
+    endpoint: String,
+    token_digest: [u8; 32],
+}
+
+struct PooledRemoteClient {
+    client: Arc<MuxClient>,
+    last_used: Instant,
+}
+
+fn remote_client_pool() -> &'static Mutex<HashMap<RemoteClientPoolKey, PooledRemoteClient>> {
+    static POOL: OnceLock<Mutex<HashMap<RemoteClientPoolKey, PooledRemoteClient>>> =
+        OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
+fn remote_client_pool_key(host: &crate::hosts::RemoteHost) -> RemoteClientPoolKey {
+    let token = if host.endpoint.starts_with("ssh://") {
+        String::new()
+    } else {
+        hosts::remote_host_token(host)
+    };
+    RemoteClientPoolKey {
+        endpoint: host.endpoint.clone(),
+        token_digest: sha2::Sha256::digest(token.as_bytes()).into(),
+    }
+}
+
+fn prune_remote_client_pool(
+    pool: &mut HashMap<RemoteClientPoolKey, PooledRemoteClient>,
+    idle_timeout: Duration,
+) {
+    let now = Instant::now();
+    pool.retain(|_, entry| {
+        entry.client.is_connected()
+            && (Arc::strong_count(&entry.client) > 1
+                || now.saturating_duration_since(entry.last_used) < idle_timeout)
+    });
+}
+
+fn ensure_remote_client_pool_sweeper() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _task = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(REMOTE_CLIENT_POOL_SWEEP_INTERVAL).await;
+                let mut pool = remote_client_pool().lock().unwrap();
+                prune_remote_client_pool(&mut pool, REMOTE_CLIENT_POOL_IDLE_TIMEOUT);
+            }
+        });
+    });
+}
+
+async fn connect_host_shared_with_idle_timeout(
+    host: &crate::hosts::RemoteHost,
+    idle_timeout: Duration,
+) -> eyre::Result<Arc<MuxClient>> {
+    ensure_remote_client_pool_sweeper();
+    let key = remote_client_pool_key(host);
     {
-        let mut pool = ssh_client_pool().lock().unwrap();
-        pool.retain(|_, client| client.upgrade().is_some_and(|client| client.connected()));
-        if let Some(client) = pool.get(endpoint).and_then(Weak::upgrade) {
-            return Ok(client);
+        let mut pool = remote_client_pool().lock().unwrap();
+        prune_remote_client_pool(&mut pool, idle_timeout);
+        if let Some(entry) = pool.get_mut(&key) {
+            entry.last_used = Instant::now();
+            return Ok(entry.client.clone());
         }
     }
 
-    let client =
-        Arc::new(tokio::time::timeout(CONNECT_TIMEOUT, MuxClient::connect_ssh(endpoint)).await??);
-    let mut pool = ssh_client_pool().lock().unwrap();
-    if let Some(existing) = pool.get(endpoint).and_then(Weak::upgrade)
-        && existing.connected()
-    {
-        return Ok(existing);
+    let ssh = host.endpoint.starts_with("ssh://");
+    let timeout = if ssh {
+        CONNECT_TIMEOUT
+    } else {
+        Duration::from_secs(3)
+    };
+    let client = if ssh {
+        tokio::time::timeout(timeout, MuxClient::connect_ssh(&host.endpoint)).await??
+    } else {
+        tokio::time::timeout(timeout, hosts::connect_remote_host(host, false)).await??
+    };
+    let client = Arc::new(client);
+
+    let mut pool = remote_client_pool().lock().unwrap();
+    prune_remote_client_pool(&mut pool, idle_timeout);
+    if let Some(entry) = pool.get_mut(&key) {
+        entry.last_used = Instant::now();
+        return Ok(entry.client.clone());
     }
-    pool.insert(endpoint.to_owned(), Arc::downgrade(&client));
+    if pool.len() >= REMOTE_CLIENT_POOL_CAPACITY
+        && let Some(oldest) = pool
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.client) == 1)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .or_else(|| pool.iter().min_by_key(|(_, entry)| entry.last_used))
+            .map(|(key, _)| key.clone())
+    {
+        pool.remove(&oldest);
+    }
+    pool.insert(
+        key,
+        PooledRemoteClient {
+            client: client.clone(),
+            last_used: Instant::now(),
+        },
+    );
     Ok(client)
 }
 
 async fn connect_host_shared(host: &crate::hosts::RemoteHost) -> eyre::Result<Arc<MuxClient>> {
-    if host.endpoint.starts_with("ssh://") {
-        return connect_ssh_shared(&host.endpoint).await;
-    }
-    Ok(Arc::new(
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            hosts::connect_remote_host(host, false),
-        )
-        .await??,
-    ))
+    connect_host_shared_with_idle_timeout(host, REMOTE_CLIENT_POOL_IDLE_TIMEOUT).await
+}
+
+async fn connect_ssh_shared(endpoint: &str) -> eyre::Result<Arc<MuxClient>> {
+    let host = crate::hosts::RemoteHost {
+        name: endpoint.to_owned(),
+        endpoint: endpoint.to_owned(),
+        tags: Vec::new(),
+        repos: Vec::new(),
+        engine_endpoint: None,
+        token: None,
+        tailscale: false,
+    };
+    connect_host_shared(&host).await
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -2191,6 +2282,81 @@ mod tests {
         let first = connect_ssh_shared(endpoint).await.unwrap();
         let second = connect_ssh_shared(endpoint).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    async fn tcp_test_host(temp: &tempfile::TempDir, name: &str) -> crate::hosts::RemoteHost {
+        let root = temp.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let server_file = root.join("server.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test mux did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let server: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+        crate::hosts::RemoteHost {
+            name: name.into(),
+            endpoint: server["endpoint"].as_str().unwrap().into(),
+            tags: Vec::new(),
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: Some(server["token"].as_str().unwrap().into()),
+            tailscale: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_host_clients_are_reused_and_expire_when_idle() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = tcp_test_host(&temp, "pooled-mux").await;
+        let idle_timeout = Duration::from_millis(100);
+
+        let first = connect_host_shared_with_idle_timeout(&host, idle_timeout)
+            .await
+            .unwrap();
+        let reused = connect_host_shared_with_idle_timeout(&host, idle_timeout)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        let first_weak = Arc::downgrade(&first);
+
+        drop(reused);
+        tokio::time::sleep(idle_timeout + Duration::from_millis(50)).await;
+        let active = connect_host_shared_with_idle_timeout(&host, idle_timeout)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &active));
+
+        drop(first);
+        drop(active);
+        tokio::time::sleep(idle_timeout + Duration::from_millis(50)).await;
+        let replacement = connect_host_shared_with_idle_timeout(&host, idle_timeout)
+            .await
+            .unwrap();
+        assert!(replacement.connected());
+        assert!(first_weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_host_client_pool_keys_include_the_authentication_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = tcp_test_host(&temp, "token-keyed-mux").await;
+        connect_host_shared_with_idle_timeout(&host, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        let mut wrong_token = host.clone();
+        wrong_token.token = Some("wrong-token".into());
+        assert!(
+            connect_host_shared_with_idle_timeout(&wrong_token, Duration::from_secs(60))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

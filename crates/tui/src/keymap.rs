@@ -810,6 +810,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("permissionPending && !terminalFocus"),
     ),
+    (
+        "ctrl+c",
+        "composer.cancelEdit",
+        None,
+        Some("composerFocus && queueEditing"),
+    ),
     ("f6", "focus.next", None, None),
     ("shift+f6", "focus.prev", None, None),
     (
