@@ -63,6 +63,7 @@ fn entries(count: usize, attachment_bytes: usize) -> Vec<TurnQueueEntry> {
             kind: TurnQueueKind::Prompt,
             text: format!("follow-up {index}: inspect the distributed queue behavior").into(),
             attachment_count: usize::from(attachment_bytes > 0),
+            attachment_revision: 0,
         })
         .collect()
 }
@@ -74,6 +75,7 @@ struct OwnedTurnQueueEntry {
     kind: TurnQueueKind,
     text: String,
     attachment_count: usize,
+    attachment_revision: u32,
 }
 
 fn owned_entries(count: usize) -> Vec<OwnedTurnQueueEntry> {
@@ -83,6 +85,7 @@ fn owned_entries(count: usize) -> Vec<OwnedTurnQueueEntry> {
             kind: TurnQueueKind::Prompt,
             text: format!("follow-up {index}: inspect the distributed queue behavior"),
             attachment_count: 0,
+            attachment_revision: 0,
         })
         .collect()
 }
@@ -430,6 +433,7 @@ async fn remote_propagation(
                     format!("round-{round}-mutation-{mutation}").into()
                 },
                 attachment_count: 0,
+                attachment_revision: 0,
             };
             if !editing {
                 next_entry += 1;
