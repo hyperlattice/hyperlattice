@@ -104,6 +104,11 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
         bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
         bound(
+            "terminal.splitShellDown",
+            "Ctrl+Alt+Shift+D",
+            "Open a shell pane below",
+        ),
+        bound(
             "chat.toggle",
             "Ctrl+Shift+B",
             "Collapse or show the main chat",

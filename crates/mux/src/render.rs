@@ -762,11 +762,55 @@ fn capture_vt_line_ending_len(wrapped: bool) -> usize {
     if wrapped { 0 } else { 2 }
 }
 
-fn finish_capture_vt(mut out: Vec<u8>) -> Vec<u8> {
+fn finish_capture_vt(mut out: Vec<u8>, screen: &vt100::Screen, include_cursor: bool) -> Vec<u8> {
     // Row separators are terminal input, not text-file newlines. A separator
     // after the bottom row scrolls the replayed screen one row too far.
     if out.ends_with(b"\r\n") {
         out.truncate(out.len() - 2);
+    }
+    if include_cursor {
+        let (row, col) = screen.cursor_position();
+        let (_, cols) = screen.size();
+        if cols > 0 && col == cols {
+            // CUP cannot represent the one-past-the-end column used for a
+            // pending soft wrap. Move to the final printable cell and rewrite
+            // it instead; writing the same cell leaves the screen unchanged
+            // while restoring the pending-wrap cursor state.
+            let mut start_col = cols - 1;
+            let mut cell = screen.cell(row, start_col);
+            if cell.is_some_and(|cell| cell.is_wide_continuation()) && start_col > 0 {
+                start_col -= 1;
+                cell = screen.cell(row, start_col);
+            }
+            out.extend_from_slice(format!("\x1b[{};{}H", row + 1, start_col + 1).as_bytes());
+            if let Some(cell) = cell {
+                let style = HtmlCellStyle::from_cell(cell);
+                if !style.is_default() {
+                    if let Some(hyperlink) = style.hyperlink {
+                        push_hyperlink(&mut out, Some(hyperlink));
+                    }
+                    out.extend_from_slice(b"\x1b[");
+                    out.extend_from_slice(&style_sgr(style));
+                    out.push(b'm');
+                }
+                if cell.has_contents() {
+                    out.extend_from_slice(cell.contents().as_bytes());
+                } else {
+                    out.push(b' ');
+                }
+                if !style.is_default() {
+                    out.extend_from_slice(b"\x1b[0m");
+                    if style.hyperlink.is_some() {
+                        push_hyperlink(&mut out, None);
+                    }
+                }
+            }
+        } else {
+            out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
+        if screen.hide_cursor() {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
     }
     out
 }
@@ -842,7 +886,7 @@ pub fn capture_vt_limited(
                 append_capture_vt_row(&mut out, std::iter::empty(), cols, wrapped);
             }
         }
-        return finish_capture_vt(out);
+        return finish_capture_vt(out, screen, lines.is_none());
     }
     let mut rendered = Vec::new();
     let visible_skip = if let Some(lines) = lines {
@@ -880,7 +924,7 @@ pub fn capture_vt_limited(
             out.extend_from_slice(b"\r\n");
         }
     }
-    finish_capture_vt(out)
+    finish_capture_vt(out, screen, false)
 }
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
@@ -1302,11 +1346,13 @@ mod tests {
                 out.extend_from_slice(b"\r\n");
             }
         }
-        finish_capture_vt(out)
+        finish_capture_vt(out, screen, true)
     }
 
     fn assert_screens_equivalent(left: &vt100::Screen, right: &vt100::Screen, rows: u16) {
         assert_eq!(left.contents(), right.contents());
+        assert_eq!(left.cursor_position(), right.cursor_position());
+        assert_eq!(left.hide_cursor(), right.hide_cursor());
         assert_eq!(left.scrollback_rows(), right.scrollback_rows());
         for (left_row, right_row) in left
             .scrollback_row_views()
@@ -1371,7 +1417,10 @@ mod tests {
     fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"ab  cd");
-        assert_eq!(capture_vt(parser.screen(), false, false), b"ab  cd\r\n\r\n");
+        assert_eq!(
+            capture_vt(parser.screen(), false, false),
+            b"ab  cd\r\n\r\n\x1b[1;7H"
+        );
     }
 
     #[test]

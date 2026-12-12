@@ -177,6 +177,11 @@ fn local_shells_reattach_after_restarting_the_tui() {
         .screen
         .wait_for("PERSIST_42")
         .expect("the shell did not restore and reattach its scrollback");
+    second.screen.send(b"echo INPUT_$((50+3))\r");
+    second
+        .screen
+        .wait_for("INPUT_53")
+        .expect("the reattached shell did not echo input at the restored cursor");
     quit(second);
 
     let after = shell_sessions(&data);
@@ -204,18 +209,25 @@ fn nested_shell_splits_reattach_after_restarting_the_tui() {
 
     let mut first = boot(&home);
     first.screen.wait_for("Hyperlattice").unwrap();
+    first.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
     first.screen.send(b"\x1b[100;7u");
     first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"\x1b[100;8u");
+    first.screen.wait_for("● [3]").unwrap();
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("● [4]").unwrap();
+
+    first.screen.send(b"\x1b[50;7u");
+    first.screen.wait_for("● [2]").unwrap();
     first.screen.send(b"echo L$((100+1))\r");
     first.screen.wait_for("L101").unwrap();
-    first.screen.send(b"\x1b[100;7u");
-    first.screen.wait_for("● [2]").unwrap();
-    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"\x1b[51;7u");
+    first.screen.wait_for("● [3]").unwrap();
     first.screen.send(b"echo M$((200+2))\r");
     first.screen.wait_for("M202").unwrap();
-    first.screen.send(b"\x1b[100;7u");
-    first.screen.wait_for("● [3]").unwrap();
-    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"\x1b[52;7u");
+    first.screen.wait_for("● [4]").unwrap();
     first.screen.send(b"echo R$((300+3))\r");
     first.screen.wait_for("R303").unwrap();
     quit(first);
@@ -237,8 +249,8 @@ fn nested_shell_splits_reattach_after_restarting_the_tui() {
     let middle = marker_position(screen, "M202").unwrap();
     let right = marker_position(screen, "R303").unwrap();
     assert!(
-        middle.1 > left.1 && right.1 > middle.1,
-        "nested shells did not restore in horizontal order: left={left:?} middle={middle:?} right={right:?}\n{}",
+        middle.0 > left.0 && right.1 > middle.1,
+        "nested shells did not restore their two-dimensional order: left={left:?} middle={middle:?} right={right:?}\n{}",
         screen.contents()
     );
     quit(second);
