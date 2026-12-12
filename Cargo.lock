@@ -1361,6 +1361,7 @@ dependencies = [
  "sha2",
  "shell-words",
  "similar",
+ "stats_alloc",
  "tempfile",
  "tokio",
  "toml",

@@ -17,6 +17,7 @@ pub(crate) mod inspector;
 pub(crate) mod keymap;
 pub(crate) mod layout;
 pub(crate) mod model;
+pub(crate) mod node_config;
 pub(crate) mod notices;
 pub mod orchestrate;
 pub mod output;

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
@@ -100,6 +100,39 @@ struct Args {
     command: Option<CliCommand>,
 }
 
+#[derive(Debug, ClapArgs)]
+struct NodeProbeArgs {
+    #[arg(long, help = "Print machine-readable JSON")]
+    json: bool,
+    #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
+    timeout: String,
+    #[arg(
+        long,
+        default_value_t = 16,
+        help = "Maximum concurrent node probes (1-64)"
+    )]
+    jobs: usize,
+    #[arg(long, help = "Do not start missing mux servers while probing")]
+    no_autostart: bool,
+    #[arg(long, help = "Read the last probe results without contacting nodes")]
+    cached: bool,
+    #[arg(long, help = "Fail when any node is offline")]
+    strict: bool,
+    #[arg(long, help = "Continuously refresh the live node table")]
+    watch: bool,
+    #[arg(
+        long,
+        conflicts_with = "no_discover",
+        help = "Probe unregistered Tailscale peers for this run"
+    )]
+    discover: bool,
+    #[arg(
+        long,
+        help = "Skip Tailscale peer discovery even when nodes.toml enables it"
+    )]
+    no_discover: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum CliCommand {
     #[command(about = "Manage persistent terminal multiplexor sessions")]
@@ -119,26 +152,12 @@ enum CliCommand {
         #[command(subcommand)]
         command: DaemonCommand,
     },
-    #[command(about = "Probe the local and named remote mux nodes")]
+    #[command(about = "Probe and configure local, static, and discovered mux nodes")]
     Nodes {
-        #[arg(long, help = "Print machine-readable JSON")]
-        json: bool,
-        #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
-        timeout: String,
-        #[arg(
-            long,
-            default_value_t = 16,
-            help = "Maximum concurrent node probes (1-64)"
-        )]
-        jobs: usize,
-        #[arg(long, help = "Do not start missing mux servers while probing")]
-        no_autostart: bool,
-        #[arg(long, help = "Read the last probe results without contacting nodes")]
-        cached: bool,
-        #[arg(long, help = "Fail when any node is offline")]
-        strict: bool,
-        #[arg(long, help = "Continuously refresh the live node table")]
-        watch: bool,
+        #[command(subcommand)]
+        command: Option<hosts::NodesCommand>,
+        #[command(flatten)]
+        probe: NodeProbeArgs,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -789,33 +808,63 @@ async fn run_cli(args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return daemon::run(&paths, command).await;
         }
-        Some(CliCommand::Nodes {
-            json,
-            timeout,
-            jobs,
-            no_autostart,
-            cached,
-            strict,
-            watch,
-        }) => {
+        Some(CliCommand::Nodes { command, probe }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let timeout = hosts::parse_nodes_timeout(&timeout)?;
-            if watch {
-                if json || cached {
+            if let Some(command) = command {
+                hosts::run_nodes_command(&paths, command)?;
+                return Ok(());
+            }
+            let timeout = hosts::parse_nodes_timeout(&probe.timeout)?;
+            let discovery_override = if probe.discover {
+                Some(true)
+            } else if probe.no_discover {
+                Some(false)
+            } else {
+                None
+            };
+            if probe.watch {
+                if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
+                let mut printed_warnings = Vec::new();
                 loop {
                     print!("\x1b[2J\x1b[H");
-                    let reports =
-                        hosts::nodes(&paths, false, timeout, jobs, !no_autostart, false).await?;
-                    if strict && reports.iter().any(|report| !report.online) {
+                    let (reports, warnings) = hosts::nodes_probe(
+                        &paths,
+                        false,
+                        timeout,
+                        probe.jobs,
+                        !probe.no_autostart,
+                        false,
+                        discovery_override,
+                    )
+                    .await?;
+                    if warnings != printed_warnings {
+                        for warning in &warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                        printed_warnings = warnings.clone();
+                    }
+                    if probe.strict && reports.iter().any(|report| !report.online) {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
-            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart, cached).await?;
-            if strict && reports.iter().any(|report| !report.online) {
+            let (reports, warnings) = hosts::nodes_probe(
+                &paths,
+                probe.json,
+                timeout,
+                probe.jobs,
+                !probe.no_autostart,
+                probe.cached,
+                discovery_override,
+            )
+            .await?;
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
+            }
+            if probe.strict && reports.iter().any(|report| !report.online) {
                 bail!("one or more mux nodes are offline");
             }
             return Ok(());

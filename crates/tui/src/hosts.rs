@@ -1,3 +1,8 @@
+use crate::node_config::{
+    ConfiguredNode, DEFAULT_TAILSCALE_PORT, DeclaredNodeCapabilities, DiscoveryConfig,
+    NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodeAuthMethod, NodeSource, NodesFile, effective_auth,
+    parse_nodes_file, valid_node_name, validate_endpoint,
+};
 use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Result, bail, eyre};
@@ -92,11 +97,7 @@ fn hosts_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    valid_node_name(name)
 }
 
 fn load_path(path: &Path) -> Result<BTreeMap<String, RemoteHost>> {
@@ -133,11 +134,158 @@ pub(crate) fn has_registered_hosts(paths: &Paths) -> bool {
     load(paths).is_ok_and(|hosts| !hosts.is_empty())
 }
 
+pub fn nodes_config_file(paths: &Paths) -> std::path::PathBuf {
+    paths.config.join(NODES_FILE_NAME)
+}
+
+fn load_nodes_config(paths: &Paths) -> Result<(NodesFile, bool)> {
+    let path = nodes_config_file(paths);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((NodesFile::default(), false));
+        }
+        Err(error) => bail!("could not read {}: {error}", path.display()),
+    };
+    let file = parse_nodes_file(&text).map_err(|error| eyre!("{}: {error}", path.display()))?;
+    Ok((file, true))
+}
+
+pub fn write_nodes_config_template(paths: &Paths, force: bool) -> Result<std::path::PathBuf> {
+    let path = nodes_config_file(paths);
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; use `hyperlattice nodes init --force` to replace it",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(&paths.config)?;
+    let tmp = paths.config.join("nodes.toml.tmp");
+    std::fs::write(&tmp, NODES_FILE_TEMPLATE)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodesCommand {
+    #[command(about = "Write an annotated nodes.toml template")]
+    Init {
+        #[arg(long, help = "Replace an existing nodes.toml")]
+        force: bool,
+    },
+    #[command(about = "Validate nodes.toml without contacting any node")]
+    Validate {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+}
+
+pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
+    match command {
+        NodesCommand::Init { force } => {
+            let path = write_nodes_config_template(paths, force)?;
+            println!("wrote {}", path.display());
+        }
+        NodesCommand::Validate { json } => {
+            let (file, exists) = load_nodes_config(paths)?;
+            let auth = file
+                .nodes
+                .iter()
+                .map(|node| {
+                    effective_auth(node)
+                        .map(|auth| auth.as_str())
+                        .unwrap_or("invalid")
+                })
+                .collect::<Vec<_>>();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": nodes_config_file(paths),
+                        "configured": exists,
+                        "valid": true,
+                        "discovery": file.discovery,
+                        "nodes": file.nodes.len(),
+                        "auth": auth,
+                    }))?
+                );
+            } else {
+                println!("nodes.toml valid: {}", nodes_config_file(paths).display());
+                println!(
+                    "discovery: tailscale {}, online-only {}, port {}, cache {}s",
+                    if file.discovery.tailscale {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if file.discovery.online_only {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    file.discovery.port,
+                    file.discovery.cache_seconds
+                );
+                println!("static nodes: {}", file.nodes.len());
+                for (node, auth) in file.nodes.iter().zip(auth) {
+                    println!(
+                        "  {}  {}  {}{}",
+                        node.name,
+                        node.endpoint,
+                        auth,
+                        if node.enabled { "" } else { "  disabled" }
+                    );
+                }
+                if !exists {
+                    println!(
+                        "no nodes.toml found; registry hosts and local probing remain enabled"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
-    load(paths)?
-        .get(name)
-        .cloned()
-        .ok_or_else(|| eyre!("remote host not found: {name}"))
+    let config = load_nodes_config(paths).ok().map(|(config, _)| config);
+    if let Some(config) = &config
+        && let Some(node) = config
+            .nodes
+            .iter()
+            .find(|node| node.enabled && node.name.eq_ignore_ascii_case(name))
+    {
+        let (host, _, pre_error) = configured_remote_host(node)?;
+        if let Some(error) = pre_error {
+            bail!(error);
+        }
+        return Ok(host);
+    }
+    if let Some(host) = load(paths)?.get(name).cloned() {
+        return Ok(host);
+    }
+    if let Some(config) = &config
+        && let Ok(bytes) = std::fs::read(tailscale_discovery_cache_file(paths))
+        && let Some(cache) = decode_tailscale_discovery_cache(&bytes)
+        && let Some(peer) = cache
+            .peers
+            .iter()
+            .find(|peer| peer.registry_name.eq_ignore_ascii_case(name))
+        && let Some(ip) = peer.preferred_ip
+    {
+        return Ok(RemoteHost {
+            name: peer.registry_name.to_owned(),
+            endpoint: format!("tcp://{ip}:{}", config.discovery.port),
+            token: None,
+            tailscale: true,
+        });
+    }
+    Err(eyre!("remote host not found: {name}"))
 }
 
 #[doc(hidden)]
@@ -153,22 +301,7 @@ pub fn connection_args(host: &RemoteHost) -> hl_mux::cli::ConnectionArgs {
 }
 
 fn validate_host_endpoint(endpoint: &str) -> Result<()> {
-    if endpoint.starts_with("ssh://") {
-        return hl_mux::client::validate_ssh_endpoint(endpoint);
-    }
-    let Some(address) = endpoint.strip_prefix("tcp://") else {
-        bail!("host endpoints must use ssh:// or tcp://");
-    };
-    let valid = !address.is_empty()
-        && !address.contains('/')
-        && !address.bytes().any(|byte| byte.is_ascii_whitespace())
-        && address.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-        });
-    if !valid {
-        bail!("invalid tcp mux endpoint; use tcp://host:port");
-    }
-    Ok(())
+    validate_endpoint(endpoint)
 }
 
 pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
@@ -201,6 +334,12 @@ pub struct NodeReport {
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
     #[serde(default)]
+    pub source: NodeSource,
+    #[serde(default)]
+    pub auth: NodeAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<DeclaredNodeCapabilities>,
+    #[serde(default)]
     pub cached: bool,
     #[serde(default)]
     pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -209,9 +348,20 @@ pub struct NodeReport {
 #[derive(Clone, Debug)]
 struct NodeTarget {
     index: usize,
-    name: String,
     host: Option<RemoteHost>,
     autostart: bool,
+    source: NodeSource,
+    auth: NodeAuthMethod,
+    declared: Option<DeclaredNodeCapabilities>,
+    pre_error: Option<String>,
+}
+
+impl NodeTarget {
+    fn name(&self) -> &str {
+        self.host
+            .as_ref()
+            .map_or("local", |host| host.name.as_str())
+    }
 }
 
 pub fn parse_nodes_timeout(value: &str) -> Result<Duration> {
@@ -248,10 +398,19 @@ fn node_text(report: &NodeReport) -> String {
 }
 
 fn platform_text(report: &NodeReport) -> String {
-    report
-        .node
-        .as_ref()
-        .map_or_else(|| "-".into(), |node| format!("{}/{}", node.os, node.arch))
+    if let Some(node) = &report.node {
+        return format!("{}/{}", node.os, node.arch);
+    }
+    report.declared.as_ref().map_or_else(
+        || "-".into(),
+        |declared| {
+            format!(
+                "{}/{}",
+                declared.os.as_deref().unwrap_or("-"),
+                declared.arch.as_deref().unwrap_or("-")
+            )
+        },
+    )
 }
 
 fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
@@ -272,17 +431,65 @@ fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
     }
 }
 
-fn node_tags_text(report: &NodeReport) -> String {
-    report.node.as_ref().map_or_else(
-        || "-".into(),
-        |node| {
-            if node.tags.is_empty() {
-                "-".into()
-            } else {
-                node.tags.join(",")
+fn report_tags(report: &NodeReport) -> Vec<&str> {
+    let mut tags: Vec<&str> = Vec::new();
+    if let Some(node) = &report.node {
+        for tag in &node.tags {
+            if !tags.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.as_str());
             }
-        },
-    )
+        }
+    }
+    if let Some(declared) = &report.declared {
+        for tag in &declared.tags {
+            if !tags.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.as_str());
+            }
+        }
+    }
+    tags
+}
+
+fn node_tags_text(report: &NodeReport) -> String {
+    let tags = report_tags(report);
+    if tags.is_empty() {
+        "-".into()
+    } else {
+        tags.join(",")
+    }
+}
+
+fn print_aligned_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
+    for row in rows {
+        for (index, value) in row.iter().enumerate() {
+            if index + 1 < headers.len() {
+                widths[index] = widths[index].max(value.chars().count());
+            }
+        }
+    }
+    let print_row = |row: &[String]| {
+        for (index, value) in row.iter().enumerate() {
+            if index + 1 == headers.len() {
+                print!("{value}");
+            } else {
+                print!("{value:width$}  ", width = widths[index]);
+            }
+        }
+        println!();
+    };
+    print_row(
+        &headers
+            .iter()
+            .map(|header| (*header).to_owned())
+            .collect::<Vec<_>>(),
+    );
+    for row in rows {
+        print_row(row);
+    }
 }
 
 fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
@@ -290,38 +497,66 @@ fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!("NAME\tSTATUS\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT");
+    let online = reports.iter().filter(|report| report.online).count();
+    let static_nodes = reports
+        .iter()
+        .filter(|report| report.source == NodeSource::Static)
+        .count();
+    let discovered = reports
+        .iter()
+        .filter(|report| report.source == NodeSource::Discovered)
+        .count();
+    println!(
+        "{} nodes ({} online, {} static, {} discovered)",
+        reports.len(),
+        online,
+        static_nodes,
+        discovered
+    );
+    let rows = reports
+        .iter()
+        .map(|report| {
+            vec![
+                if report.aliases.is_empty() {
+                    report.name.clone()
+                } else {
+                    format!("{}(+{})", report.name, report.aliases.join(","))
+                },
+                report.source.as_str().to_owned(),
+                if report.cached {
+                    "cached".into()
+                } else if report.online {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
+                report.auth.as_str().to_owned(),
+                node_text(report),
+                platform_text(report),
+                node_tags_text(report),
+                report
+                    .sessions
+                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+                memory_text(report.memory_bytes),
+                report
+                    .rtt_ms
+                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
+                age_text(report.probed_at),
+                report.endpoint.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    print_aligned_table(
+        &[
+            "NAME", "SRC", "STATUS", "AUTH", "NODE", "PLATFORM", "TAGS", "SESSIONS", "PANES",
+            "MEMORY", "RTT", "AGE", "ENDPOINT",
+        ],
+        &rows,
+    );
     for report in reports {
-        println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            if report.aliases.is_empty() {
-                report.name.clone()
-            } else {
-                format!("{}(+{})", report.name, report.aliases.join(","))
-            },
-            if report.cached {
-                "cached"
-            } else if report.online {
-                "online"
-            } else {
-                "offline"
-            },
-            node_text(report),
-            platform_text(report),
-            node_tags_text(report),
-            report
-                .sessions
-                .map_or_else(|| "-".into(), |n| n.to_string()),
-            report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
-            memory_text(report.memory_bytes),
-            report
-                .rtt_ms
-                .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
-            age_text(report.probed_at),
-            report.endpoint,
-        );
         if let Some(error) = &report.error {
-            println!("  error: {error}");
+            println!("  {} error: {error}", report.name);
         }
     }
     Ok(())
@@ -356,7 +591,7 @@ fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
     Ok(reports)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailscalePeer {
     pub name: String,
     pub registry_name: String,
@@ -365,11 +600,10 @@ pub struct TailscalePeer {
     pub online: bool,
     pub ips: Vec<String>,
     pub tags: Vec<String>,
-    pub suggested_endpoint: Option<String>,
 }
 
 fn registry_name(raw: &str) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(raw.len().min(64));
     let mut last_dash = false;
     for byte in raw.bytes().map(|byte| byte.to_ascii_lowercase()) {
         let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
@@ -396,60 +630,322 @@ fn registry_name(raw: &str) -> String {
     }
 }
 
-pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let mut peers = Vec::new();
-    if let Some(entries) = value.get("Peer").and_then(|peer| peer.as_object()) {
-        for peer in entries.values() {
-            let dns_name = peer
-                .get("DNSName")
-                .and_then(|name| name.as_str())
-                .map(|name| name.trim_end_matches('.').to_owned())
-                .filter(|name| !name.is_empty());
-            let host_name = peer
-                .get("HostName")
-                .and_then(|name| name.as_str())
-                .filter(|name| !name.is_empty());
-            let name = host_name
-                .or(dns_name.as_deref())
-                .unwrap_or("tailscale-peer")
-                .to_owned();
-            let ips: Vec<String> = peer
-                .get("TailscaleIPs")
-                .and_then(|ips| ips.as_array())
-                .map(|ips| {
-                    ips.iter()
-                        .filter_map(|ip| ip.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let suggested_endpoint = ips
-                .iter()
-                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
-                .or(ips.first())
-                .map(|ip| format!("tcp://{ip}:7411"));
-            peers.push(TailscalePeer {
-                registry_name: registry_name(&name),
-                name,
-                dns_name,
-                os: peer.get("OS").and_then(|os| os.as_str()).map(str::to_owned),
-                online: peer
-                    .get("Online")
-                    .and_then(|online| online.as_bool())
-                    .unwrap_or(false),
-                ips,
-                tags: peer
-                    .get("Tags")
-                    .and_then(|tags| tags.as_array())
-                    .map(|tags| {
-                        tags.iter()
-                            .filter_map(|tag| tag.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                suggested_endpoint,
-            });
+struct TailscaleStatus<T> {
+    peers: Vec<T>,
+}
+
+impl<'de, T> Deserialize<'de> for TailscaleStatus<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StatusVisitor<T>(std::marker::PhantomData<fn() -> T>);
+
+        impl<'de, T> serde::de::Visitor<'de> for StatusVisitor<T>
+        where
+            T: Deserialize<'de>,
+        {
+            type Value = TailscaleStatus<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tailscale status object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut peers = Vec::new();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == "Peer" {
+                        peers = map.next_value::<TailscalePeerEntries<T>>()?.peers;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(TailscaleStatus { peers })
+            }
         }
+
+        deserializer.deserialize_map(StatusVisitor(std::marker::PhantomData))
+    }
+}
+
+struct TailscalePeerEntries<T> {
+    peers: Vec<T>,
+}
+
+impl<'de, T> Deserialize<'de> for TailscalePeerEntries<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PeerEntriesVisitor<T>(std::marker::PhantomData<fn() -> T>);
+
+        impl<'de, T> serde::de::Visitor<'de> for PeerEntriesVisitor<T>
+        where
+            T: Deserialize<'de>,
+        {
+            type Value = TailscalePeerEntries<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tailscale peer map")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut peers = Vec::new();
+                while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    peers.push(map.next_value::<T>()?);
+                }
+                Ok(TailscalePeerEntries { peers })
+            }
+        }
+
+        deserializer.deserialize_map(PeerEntriesVisitor(std::marker::PhantomData))
+    }
+}
+
+pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
+    use std::borrow::Cow;
+
+    #[derive(Deserialize)]
+    struct Peer<'a> {
+        #[serde(rename = "HostName", default, borrow)]
+        host_name: Option<Cow<'a, str>>,
+        #[serde(rename = "DNSName", default, borrow)]
+        dns_name: Option<Cow<'a, str>>,
+        #[serde(rename = "OS", default, borrow)]
+        os: Option<Cow<'a, str>>,
+        #[serde(rename = "Online", default)]
+        online: bool,
+        #[serde(rename = "TailscaleIPs", default, borrow)]
+        ips: Vec<Cow<'a, str>>,
+        #[serde(rename = "Tags", default, borrow)]
+        tags: Vec<Cow<'a, str>>,
+    }
+
+    let status: TailscaleStatus<Peer<'_>> = serde_json::from_slice(bytes)?;
+    let mut peers = Vec::with_capacity(status.peers.len());
+    for peer in status.peers {
+        let dns_name = peer
+            .dns_name
+            .as_deref()
+            .map(|name| name.trim_end_matches('.'))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let host_name = peer.host_name.as_deref().filter(|name| !name.is_empty());
+        let dns_fallback = dns_name
+            .as_deref()
+            .and_then(|name| name.split('.').next())
+            .filter(|name| !name.is_empty());
+        let name = host_name
+            .or(dns_fallback)
+            .unwrap_or("tailscale-peer")
+            .to_owned();
+        let ips: Vec<String> = peer.ips.iter().map(|ip| ip.as_ref().to_owned()).collect();
+        peers.push(TailscalePeer {
+            registry_name: registry_name(&name),
+            name,
+            dns_name,
+            os: peer.os.as_deref().map(str::to_owned),
+            online: peer.online,
+            ips,
+            tags: peer
+                .tags
+                .iter()
+                .map(|tag| tag.as_ref().to_owned())
+                .collect(),
+        });
+    }
+    peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
+    Ok(peers)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailscaleDiscoveryPeer {
+    pub registry_name: String,
+    pub os: Option<String>,
+    pub online: bool,
+    pub preferred_ip: Option<String>,
+}
+
+pub fn parse_tailscale_discovery(bytes: &[u8]) -> Result<Vec<TailscaleDiscoveryPeer>> {
+    use std::borrow::Cow;
+
+    struct Peer<'a> {
+        host_name: Option<Cow<'a, str>>,
+        dns_name: Option<Cow<'a, str>>,
+        os: Option<Cow<'a, str>>,
+        online: bool,
+        preferred_ip: Option<Cow<'a, str>>,
+    }
+
+    impl<'de> Deserialize<'de> for Peer<'de> {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            enum Field {
+                HostName,
+                DnsName,
+                Os,
+                Online,
+                Ips,
+                Ignored,
+            }
+
+            impl<'de> Deserialize<'de> for Field {
+                fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+                where
+                    D: serde::Deserializer<'de>,
+                {
+                    struct FieldVisitor;
+
+                    impl serde::de::Visitor<'_> for FieldVisitor {
+                        type Value = Field;
+
+                        fn expecting(
+                            &self,
+                            formatter: &mut std::fmt::Formatter<'_>,
+                        ) -> std::fmt::Result {
+                            formatter.write_str("a tailscale peer field")
+                        }
+
+                        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                            Ok(match value {
+                                "HostName" => Field::HostName,
+                                "DNSName" => Field::DnsName,
+                                "OS" => Field::Os,
+                                "Online" => Field::Online,
+                                "TailscaleIPs" => Field::Ips,
+                                _ => Field::Ignored,
+                            })
+                        }
+                    }
+
+                    deserializer.deserialize_identifier(FieldVisitor)
+                }
+            }
+
+            struct PreferredIp<'a>(Option<Cow<'a, str>>);
+
+            impl<'de> Deserialize<'de> for PreferredIp<'de> {
+                fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+                where
+                    D: serde::Deserializer<'de>,
+                {
+                    struct PreferredIpVisitor;
+
+                    impl<'de> serde::de::Visitor<'de> for PreferredIpVisitor {
+                        type Value = PreferredIp<'de>;
+
+                        fn expecting(
+                            &self,
+                            formatter: &mut std::fmt::Formatter<'_>,
+                        ) -> std::fmt::Result {
+                            formatter.write_str("a list of tailscale IP addresses")
+                        }
+
+                        fn visit_seq<A>(
+                            self,
+                            mut seq: A,
+                        ) -> std::result::Result<Self::Value, A::Error>
+                        where
+                            A: serde::de::SeqAccess<'de>,
+                        {
+                            let mut first = None;
+                            let mut first_ipv4 = None;
+                            while let Some(ip) = seq.next_element::<Cow<'de, str>>()? {
+                                let ipv4 = ip.parse::<std::net::Ipv4Addr>().is_ok();
+                                if first.is_none() {
+                                    first = Some(ip.clone());
+                                }
+                                if ipv4 && first_ipv4.is_none() {
+                                    first_ipv4 = Some(ip);
+                                }
+                            }
+                            Ok(PreferredIp(first_ipv4.or(first)))
+                        }
+                    }
+
+                    deserializer.deserialize_seq(PreferredIpVisitor)
+                }
+            }
+
+            struct PeerVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for PeerVisitor {
+                type Value = Peer<'de>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a tailscale peer object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut host_name = None;
+                    let mut dns_name = None;
+                    let mut os = None;
+                    let mut online = false;
+                    let mut preferred_ip = None;
+                    while let Some(field) = map.next_key::<Field>()? {
+                        match field {
+                            Field::HostName => host_name = map.next_value()?,
+                            Field::DnsName => dns_name = map.next_value()?,
+                            Field::Os => os = map.next_value()?,
+                            Field::Online => online = map.next_value()?,
+                            Field::Ips => {
+                                preferred_ip = map.next_value::<PreferredIp<'de>>()?.0;
+                            }
+                            Field::Ignored => {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(Peer {
+                        host_name,
+                        dns_name,
+                        os,
+                        online,
+                        preferred_ip,
+                    })
+                }
+            }
+
+            deserializer.deserialize_map(PeerVisitor)
+        }
+    }
+
+    let status: TailscaleStatus<Peer<'_>> = serde_json::from_slice(bytes)?;
+    let mut peers = Vec::with_capacity(status.peers.len());
+    for peer in status.peers {
+        let dns_name = peer
+            .dns_name
+            .as_deref()
+            .map(|name| name.trim_end_matches('.'))
+            .filter(|name| !name.is_empty());
+        let host_name = peer.host_name.as_deref().filter(|name| !name.is_empty());
+        let dns_fallback = dns_name
+            .and_then(|name| name.split('.').next())
+            .filter(|name| !name.is_empty());
+        let name = host_name.or(dns_fallback).unwrap_or("tailscale-peer");
+        peers.push(TailscaleDiscoveryPeer {
+            registry_name: registry_name(name),
+            os: peer.os.as_deref().map(str::to_owned),
+            online: peer.online,
+            preferred_ip: peer.preferred_ip.as_deref().map(str::to_owned),
+        });
     }
     peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
     Ok(peers)
@@ -469,13 +965,252 @@ pub(crate) fn tailscale_binary() -> std::path::PathBuf {
     "tailscale".into()
 }
 
+const TAILSCALE_DISCOVERY_CACHE_MAGIC: &[u8; 8] = b"HLTS001\0";
+const NO_SHORT_STRING: u8 = u8::MAX;
+const NO_ERROR: u32 = u32::MAX;
+
+fn tailscale_discovery_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("tailscale-discovery-cache.bin")
+}
+
+fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_short_string(bytes: &mut Vec<u8>, value: Option<&str>) {
+    let Some(value) = value.filter(|value| value.len() < usize::from(NO_SHORT_STRING)) else {
+        bytes.push(NO_SHORT_STRING);
+        return;
+    };
+    bytes.push(value.len() as u8);
+    bytes.extend_from_slice(value.as_bytes());
+}
+
+#[doc(hidden)]
+pub fn encode_tailscale_discovery_cache(
+    fetched_at: chrono::DateTime<chrono::Utc>,
+    peers: &[TailscaleDiscoveryPeer],
+    error: Option<&str>,
+) -> Vec<u8> {
+    let error = error.map(|error| {
+        let mut end = error.len().min(4096);
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        &error[..end]
+    });
+    let mut bytes = Vec::with_capacity(32 + peers.len() * 40 + error.map_or(0, str::len));
+    bytes.extend_from_slice(TAILSCALE_DISCOVERY_CACHE_MAGIC);
+    bytes.extend_from_slice(&fetched_at.timestamp_millis().to_be_bytes());
+    if let Some(error) = error {
+        push_u32(&mut bytes, error.len() as u32);
+        bytes.extend_from_slice(error.as_bytes());
+    } else {
+        push_u32(&mut bytes, NO_ERROR);
+    }
+    push_u32(&mut bytes, peers.len() as u32);
+    for peer in peers {
+        bytes.push(u8::from(peer.online));
+        push_short_string(&mut bytes, Some(&peer.registry_name));
+        push_short_string(&mut bytes, peer.os.as_deref());
+        push_short_string(&mut bytes, peer.preferred_ip.as_deref());
+    }
+    bytes
+}
+
+fn take<'a>(bytes: &'a [u8], position: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = position.checked_add(len)?;
+    let slice = bytes.get(*position..end)?;
+    *position = end;
+    Some(slice)
+}
+
+fn take_u32(bytes: &[u8], position: &mut usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        take(bytes, position, 4)?.try_into().ok()?,
+    ))
+}
+
+fn take_short_string<'a>(bytes: &'a [u8], position: &mut usize) -> Option<Option<&'a str>> {
+    let len = *take(bytes, position, 1)?.first()?;
+    if len == NO_SHORT_STRING {
+        return Some(None);
+    }
+    std::str::from_utf8(take(bytes, position, usize::from(len))?)
+        .ok()
+        .map(Some)
+}
+
+#[doc(hidden)]
+pub struct CachedTailscaleDiscovery<'a> {
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+    pub error: Option<&'a str>,
+    pub peers: Vec<CachedTailscalePeer<'a>>,
+}
+
+#[doc(hidden)]
+pub struct CachedTailscalePeer<'a> {
+    pub registry_name: &'a str,
+    pub os: Option<&'a str>,
+    pub online: bool,
+    pub preferred_ip: Option<&'a str>,
+}
+
+impl CachedTailscalePeer<'_> {
+    #[doc(hidden)]
+    pub fn to_owned_peer(&self) -> TailscaleDiscoveryPeer {
+        TailscaleDiscoveryPeer {
+            registry_name: self.registry_name.to_owned(),
+            os: self.os.map(str::to_owned),
+            online: self.online,
+            preferred_ip: self.preferred_ip.map(str::to_owned),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn decode_tailscale_discovery_cache(bytes: &[u8]) -> Option<CachedTailscaleDiscovery<'_>> {
+    let mut position = 0;
+    if take(bytes, &mut position, 8)? != TAILSCALE_DISCOVERY_CACHE_MAGIC {
+        return None;
+    }
+    let millis = i64::from_be_bytes(take(bytes, &mut position, 8)?.try_into().ok()?);
+    let fetched_at = chrono::DateTime::from_timestamp_millis(millis)?;
+    let error_len = take_u32(bytes, &mut position)?;
+    let error = if error_len == NO_ERROR {
+        None
+    } else {
+        Some(std::str::from_utf8(take(bytes, &mut position, error_len as usize)?).ok()?)
+    };
+    let peer_count = take_u32(bytes, &mut position)? as usize;
+    if peer_count > bytes.len().saturating_sub(position) / 4 {
+        return None;
+    }
+    let mut peers = Vec::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        let online = match *take(bytes, &mut position, 1)?.first()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let registry_name = take_short_string(bytes, &mut position)??;
+        if !valid_node_name(registry_name) {
+            return None;
+        }
+        let os = take_short_string(bytes, &mut position)?;
+        if os.is_some_and(|os| os.chars().any(char::is_control)) {
+            return None;
+        }
+        let preferred_ip = take_short_string(bytes, &mut position)?;
+        if preferred_ip.is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_err()) {
+            return None;
+        }
+        peers.push(CachedTailscalePeer {
+            registry_name,
+            os,
+            online,
+            preferred_ip,
+        });
+    }
+    (position == bytes.len()).then_some(CachedTailscaleDiscovery {
+        fetched_at,
+        error,
+        peers,
+    })
+}
+
+fn write_tailscale_discovery_cache_bytes(paths: &Paths, bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(&paths.data)?;
+    let tmp = paths.data.join("tailscale-discovery-cache.bin.tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, tailscale_discovery_cache_file(paths))?;
+    Ok(())
+}
+
+async fn tailscale_status_peers(
+    paths: &Paths,
+    discovery: &DiscoveryConfig,
+) -> (Vec<TailscaleDiscoveryPeer>, Option<String>) {
+    let now = chrono::Utc::now();
+    if discovery.cache_seconds > 0
+        && let Ok(bytes) = std::fs::read(tailscale_discovery_cache_file(paths))
+        && let Some(cache) = decode_tailscale_discovery_cache(&bytes)
+    {
+        let age = (now - cache.fetched_at).num_seconds().max(0);
+        if age <= i64::from(discovery.cache_seconds) {
+            let peers = if cache.error.is_none() {
+                cache
+                    .peers
+                    .iter()
+                    .map(CachedTailscalePeer::to_owned_peer)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return (peers, cache.error.map(str::to_owned));
+        }
+    }
+
+    let binary = tailscale_binary();
+    let mut command = tokio::process::Command::new(&binary);
+    command
+        .args(["status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let result = match tokio::time::timeout(Duration::from_millis(1200), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            match parse_tailscale_discovery(&output.stdout) {
+                Ok(peers) => (peers, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("could not parse tailscale status: {error}")),
+                ),
+            }
+        }
+        Ok(Ok(output)) => (
+            Vec::new(),
+            Some(format!(
+                "tailscale status failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        ),
+        Ok(Err(error)) => (
+            Vec::new(),
+            Some(format!(
+                "could not run `{} status --json`: {error}",
+                binary.display()
+            )),
+        ),
+        Err(_) => (
+            Vec::new(),
+            Some("tailscale status timed out after 1.2s".into()),
+        ),
+    };
+    let cache = encode_tailscale_discovery_cache(now, &result.0, result.1.as_deref());
+    let _ = write_tailscale_discovery_cache_bytes(paths, &cache);
+    result
+}
+
+fn tailscale_endpoint_for_port(peer: &TailscalePeer, port: u16) -> Option<String> {
+    peer.ips
+        .iter()
+        .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        .or(peer.ips.first())
+        .map(|ip| format!("tcp://{ip}:{port}"))
+}
+
 fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize, usize, usize)> {
     let mut hosts = load(paths)?;
     let mut added = 0_usize;
     let mut already_registered = 0_usize;
     let mut skipped = 0_usize;
     for peer in peers {
-        let Some(endpoint) = &peer.suggested_endpoint else {
+        let Some(endpoint) = tailscale_endpoint_for_port(peer, DEFAULT_TAILSCALE_PORT) else {
             skipped += 1;
             continue;
         };
@@ -487,7 +1222,7 @@ fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize,
             peer.registry_name.clone(),
             RemoteHost {
                 name: peer.registry_name.clone(),
-                endpoint: endpoint.clone(),
+                endpoint,
                 token: None,
                 tailscale: true,
             },
@@ -527,7 +1262,21 @@ fn discover_tailscale(paths: &Paths, json: bool, online_only: bool, add: bool) -
         (0, 0, 0)
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&peers)?);
+        let output: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                let mut value = serde_json::to_value(peer).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "suggested_endpoint".into(),
+                        tailscale_endpoint_for_port(peer, DEFAULT_TAILSCALE_PORT)
+                            .map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                }
+                value
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&output)?);
         if add {
             eprintln!(
                 "registered {added} Tailscale peer(s); {already_registered} already registered, {skipped} skipped"
@@ -547,7 +1296,9 @@ fn discover_tailscale(paths: &Paths, json: bool, online_only: bool, add: bool) -
             } else {
                 peer.ips.join(",")
             },
-            peer.suggested_endpoint.as_deref().unwrap_or("-"),
+            tailscale_endpoint_for_port(peer, DEFAULT_TAILSCALE_PORT)
+                .as_deref()
+                .unwrap_or("-"),
         );
     }
     if add {
@@ -572,7 +1323,38 @@ pub struct AutoNodeSelection {
 
 const AUTO_NODE_CACHE_MAX_AGE_SECONDS: i64 = 300;
 
-fn node_matches_auto_constraints(node: &NodeInfo, requirements: &str) -> bool {
+fn report_has_tag(report: &NodeReport, wanted: &str) -> bool {
+    report
+        .node
+        .as_ref()
+        .is_some_and(|node| node.tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)))
+        || report.declared.as_ref().is_some_and(|declared| {
+            declared
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(wanted))
+        })
+}
+
+fn report_os(report: &NodeReport) -> Option<&str> {
+    report.node.as_ref().map(|node| node.os.as_str()).or(report
+        .declared
+        .as_ref()
+        .and_then(|declared| declared.os.as_deref()))
+}
+
+fn report_arch(report: &NodeReport) -> Option<&str> {
+    report
+        .node
+        .as_ref()
+        .map(|node| node.arch.as_str())
+        .or(report
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.arch.as_deref()))
+}
+
+fn report_matches_auto_constraints(report: &NodeReport, requirements: &str) -> bool {
     requirements
         .split(',')
         .map(str::trim)
@@ -583,9 +1365,21 @@ fn node_matches_auto_constraints(node: &NodeInfo, requirements: &str) -> bool {
                 .or_else(|| requirement.split_once(':'))
                 .unwrap_or(("tag", requirement));
             match kind {
-                "tag" => node.tags.iter().any(|tag| tag.eq_ignore_ascii_case(value)),
-                "os" => node.os.eq_ignore_ascii_case(value),
-                "arch" => node.arch.eq_ignore_ascii_case(value),
+                "tag" => report_has_tag(report, value),
+                "os" => report_os(report).is_some_and(|os| os.eq_ignore_ascii_case(value)),
+                "arch" => report_arch(report).is_some_and(|arch| arch.eq_ignore_ascii_case(value)),
+                "repo" | "repository" => report.declared.as_ref().is_some_and(|declared| {
+                    declared
+                        .repositories
+                        .iter()
+                        .any(|repository| repository.eq_ignore_ascii_case(value))
+                }),
+                "provider" => report.declared.as_ref().is_some_and(|declared| {
+                    declared
+                        .providers
+                        .iter()
+                        .any(|provider| provider.eq_ignore_ascii_case(value))
+                }),
                 _ => false,
             }
         })
@@ -613,12 +1407,14 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
         .iter()
         .filter(|report| report.online)
         .filter(|report| {
-            required_tag.is_none_or(|required| {
-                report
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node_matches_auto_constraints(node, required))
-            })
+            required_tag.is_none_or(|required| report_matches_auto_constraints(report, required))
+        })
+        .filter(|report| {
+            report
+                .declared
+                .as_ref()
+                .and_then(|declared| declared.max_concurrency)
+                .is_none_or(|max| report.sessions.is_some_and(|sessions| sessions < max))
         })
         .filter(|report| {
             report.probed_at.is_some_and(|probed_at| {
@@ -658,25 +1454,186 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
     )
 }
 
-fn node_targets(paths: &Paths, autostart: bool) -> Result<Vec<NodeTarget>> {
-    let mut targets = vec![NodeTarget {
+struct NodeTargetPlan {
+    targets: Vec<NodeTarget>,
+    warnings: Vec<String>,
+}
+
+fn registry_auth(host: &RemoteHost) -> NodeAuthMethod {
+    if host.endpoint.starts_with("ssh://") {
+        NodeAuthMethod::Ssh
+    } else if host.tailscale {
+        NodeAuthMethod::Tailscale
+    } else if host.token.is_some() {
+        NodeAuthMethod::Token
+    } else {
+        NodeAuthMethod::Unknown
+    }
+}
+
+fn configured_remote_host(
+    node: &ConfiguredNode,
+) -> Result<(RemoteHost, NodeAuthMethod, Option<String>)> {
+    let auth = effective_auth(node)?;
+    let (token, pre_error) = if auth == NodeAuthMethod::TokenEnv {
+        let variable = node.token_env.as_deref().unwrap_or_default();
+        match std::env::var(variable) {
+            Ok(token) if !token.is_empty() => (Some(token), None),
+            _ => (
+                None,
+                Some(format!(
+                    "environment variable {variable} is not set for token-authenticated node {}",
+                    node.name
+                )),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+    Ok((
+        RemoteHost {
+            name: node.name.clone(),
+            endpoint: node.endpoint.clone(),
+            token,
+            tailscale: auth == NodeAuthMethod::Tailscale,
+        },
+        auth,
+        pre_error,
+    ))
+}
+
+fn configured_node_target(node: &ConfiguredNode, autostart: bool) -> Result<NodeTarget> {
+    let (host, auth, pre_error) = configured_remote_host(node)?;
+    Ok(NodeTarget {
         index: 0,
-        name: "local".into(),
-        host: None,
+        host: Some(host),
         autostart,
-    }];
-    targets.extend(
-        load(paths)?
-            .into_values()
-            .enumerate()
-            .map(|(offset, host)| NodeTarget {
-                index: offset + 1,
-                name: host.name.clone(),
+        source: NodeSource::Static,
+        auth,
+        declared: node.capabilities(),
+        pre_error,
+    })
+}
+
+fn discovered_node_target(
+    peer: &TailscaleDiscoveryPeer,
+    discovery: &DiscoveryConfig,
+    autostart: bool,
+) -> Option<NodeTarget> {
+    let endpoint = format!("tcp://{}:{}", peer.preferred_ip.as_deref()?, discovery.port);
+    Some(NodeTarget {
+        index: 0,
+        host: Some(RemoteHost {
+            name: peer.registry_name.clone(),
+            endpoint,
+            token: None,
+            tailscale: true,
+        }),
+        autostart,
+        source: NodeSource::Discovered,
+        auth: NodeAuthMethod::Tailscale,
+        declared: peer.os.as_ref().map(|os| DeclaredNodeCapabilities {
+            os: Some(os.clone()),
+            ..DeclaredNodeCapabilities::default()
+        }),
+        pre_error: (!peer.online).then(|| "tailscale peer is offline".into()),
+    })
+}
+
+fn endpoint_key(endpoint: &str) -> String {
+    endpoint.trim().to_ascii_lowercase()
+}
+
+fn push_node_target(
+    targets: &mut Vec<NodeTarget>,
+    names: &mut std::collections::HashSet<String>,
+    endpoints: &mut std::collections::HashSet<String>,
+    target: NodeTarget,
+) {
+    let name_key = target.name().to_ascii_lowercase();
+    if !names.insert(name_key) {
+        return;
+    }
+    if let Some(host) = &target.host
+        && !endpoints.insert(endpoint_key(&host.endpoint))
+    {
+        names.remove(&target.name().to_ascii_lowercase());
+        return;
+    }
+    targets.push(target);
+}
+
+async fn node_targets(
+    paths: &Paths,
+    autostart: bool,
+    discovery_override: Option<bool>,
+) -> Result<NodeTargetPlan> {
+    let (config, _) = load_nodes_config(paths)?;
+    let mut targets = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut endpoints = std::collections::HashSet::new();
+    push_node_target(
+        &mut targets,
+        &mut names,
+        &mut endpoints,
+        NodeTarget {
+            index: 0,
+            host: None,
+            autostart,
+            source: NodeSource::Local,
+            auth: NodeAuthMethod::Local,
+            declared: None,
+            pre_error: None,
+        },
+    );
+
+    for node in config.nodes.iter().filter(|node| node.enabled) {
+        push_node_target(
+            &mut targets,
+            &mut names,
+            &mut endpoints,
+            configured_node_target(node, autostart)?,
+        );
+    }
+
+    for host in load(paths)?.into_values() {
+        let auth = registry_auth(&host);
+        push_node_target(
+            &mut targets,
+            &mut names,
+            &mut endpoints,
+            NodeTarget {
+                index: 0,
                 host: Some(host),
                 autostart,
-            }),
-    );
-    Ok(targets)
+                source: NodeSource::Registry,
+                auth,
+                declared: None,
+                pre_error: None,
+            },
+        );
+    }
+
+    let mut warnings = Vec::new();
+    let discover = discovery_override.unwrap_or(config.discovery.tailscale);
+    if discover {
+        let (peers, warning) = tailscale_status_peers(paths, &config.discovery).await;
+        if let Some(warning) = warning {
+            warnings.push(warning);
+        }
+        for peer in peers {
+            if config.discovery.online_only && !peer.online {
+                continue;
+            }
+            if let Some(target) = discovered_node_target(&peer, &config.discovery, autostart) {
+                push_node_target(&mut targets, &mut names, &mut endpoints, target);
+            }
+        }
+    }
+    for (index, target) in targets.iter_mut().enumerate() {
+        target.index = index;
+    }
+    Ok(NodeTargetPlan { targets, warnings })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -694,6 +1651,12 @@ pub struct HostSessionsReport {
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
     #[serde(default)]
+    pub source: NodeSource,
+    #[serde(default)]
+    pub auth: NodeAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<DeclaredNodeCapabilities>,
+    #[serde(default)]
     pub cached: bool,
     #[serde(default)]
     pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -705,7 +1668,7 @@ fn offline_sessions_report(
     error: String,
 ) -> HostSessionsReport {
     HostSessionsReport {
-        name: target.name.clone(),
+        name: target.name().to_owned(),
         aliases: Vec::new(),
         endpoint,
         online: false,
@@ -715,6 +1678,9 @@ fn offline_sessions_report(
         session_revision: 0,
         rtt_ms: None,
         error: Some(error),
+        source: target.source,
+        auth: target.auth,
+        declared: target.declared.clone(),
         cached: false,
         probed_at: Some(chrono::Utc::now()),
     }
@@ -752,6 +1718,9 @@ async fn probe_host_sessions_inner(
         .as_ref()
         .map(|host| host.endpoint.clone())
         .unwrap_or_else(|| "local".into());
+    if let Some(error) = target.pre_error.clone() {
+        return offline_sessions_report(&target, endpoint_label, error);
+    }
     let client = match target.host.as_ref() {
         Some(host) => match connect_remote_host(host, target.autostart).await {
             Ok(client) => client,
@@ -821,8 +1790,11 @@ async fn probe_host_sessions_inner(
             }
         },
     };
+    let source = target.source;
+    let auth = target.auth;
+    let declared = target.declared.clone();
     HostSessionsReport {
-        name: target.name,
+        name: target.name().to_owned(),
         aliases: Vec::new(),
         endpoint: status.endpoint,
         online: true,
@@ -832,6 +1804,9 @@ async fn probe_host_sessions_inner(
         session_revision,
         rtt_ms: Some(rtt_ms),
         error: None,
+        source,
+        auth,
+        declared,
         cached: false,
         probed_at: Some(chrono::Utc::now()),
     }
@@ -913,6 +1888,9 @@ fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Re
                 let mut preserved = preserved.clone();
                 preserved.online = false;
                 preserved.error = report.error.clone();
+                preserved.source = report.source;
+                preserved.auth = report.auth;
+                preserved.declared = report.declared.clone();
                 preserved.probed_at = report.probed_at;
                 merged.push(preserved);
             }
@@ -949,14 +1927,15 @@ fn cached_host_sessions(paths: &Paths, json: bool) -> Result<Vec<HostSessionsRep
     Ok(reports)
 }
 
-async fn probe_host_session_reports(
+async fn probe_host_session_reports_with_warnings(
     paths: &Paths,
     timeout: Duration,
     jobs: usize,
     autostart: bool,
-) -> Result<Vec<HostSessionsReport>> {
+    discovery_override: Option<bool>,
+) -> Result<(Vec<HostSessionsReport>, Vec<String>)> {
     let jobs = jobs.clamp(1, 64);
-    let targets = node_targets(paths, autostart)?;
+    let plan = node_targets(paths, autostart, discovery_override).await?;
     let mut prior_reports = std::collections::HashMap::new();
     for report in read_host_session_cache(paths).unwrap_or_default() {
         for alias in &report.aliases {
@@ -967,24 +1946,33 @@ async fn probe_host_session_reports(
     let root = paths.data.join("mux");
     let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
     let mut tasks = tokio::task::JoinSet::new();
-    for target in targets {
+    let mut reports = Vec::new();
+    for target in plan.targets {
+        let index = target.index;
+        if let Some(error) = target.pre_error.clone() {
+            let endpoint = target
+                .host
+                .as_ref()
+                .map(|host| host.endpoint.clone())
+                .unwrap_or_else(|| "local".into());
+            reports.push((index, offline_sessions_report(&target, endpoint, error)));
+            continue;
+        }
         let permit = semaphore
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| eyre!("node session probe scheduler closed"))?;
         let root = root.clone();
-        let prior = prior_reports.remove(&target.name);
+        let prior = prior_reports.remove(target.name());
         tasks.spawn(async move {
             let _permit = permit;
-            let index = target.index;
             (
                 index,
                 probe_host_sessions(root, target, timeout, prior).await,
             )
         });
     }
-    let mut reports = Vec::new();
     while let Some(result) = tasks.join_next().await {
         reports.push(result?);
     }
@@ -1007,7 +1995,18 @@ async fn probe_host_session_reports(
             unique.push(report);
         }
     }
-    Ok(unique)
+    Ok((unique, plan.warnings))
+}
+
+async fn probe_host_session_reports(
+    paths: &Paths,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+) -> Result<Vec<HostSessionsReport>> {
+    probe_host_session_reports_with_warnings(paths, timeout, jobs, autostart, None)
+        .await
+        .map(|(reports, _)| reports)
 }
 
 async fn host_sessions(
@@ -1046,6 +2045,9 @@ fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
         memory_bytes: report.memory_bytes,
         rtt_ms: report.rtt_ms,
         error: report.error.clone(),
+        source: report.source,
+        auth: report.auth,
+        declared: report.declared.clone(),
         cached: false,
         probed_at: report.probed_at,
     }
@@ -1063,6 +2065,36 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     write_node_cache(paths, &nodes)
 }
 
+pub async fn nodes_probe(
+    paths: &Paths,
+    json: bool,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+    cached: bool,
+    discovery_override: Option<bool>,
+) -> Result<(Vec<NodeReport>, Vec<String>)> {
+    if cached {
+        return cached_nodes(paths, json).map(|reports| (reports, Vec::new()));
+    }
+    let (session_reports, warnings) = probe_host_session_reports_with_warnings(
+        paths,
+        timeout,
+        jobs,
+        autostart,
+        discovery_override,
+    )
+    .await?;
+    let _ = write_host_session_cache(paths, &session_reports);
+    let reports = session_reports
+        .iter()
+        .map(node_report_from_sessions)
+        .collect::<Vec<_>>();
+    let _ = write_node_cache(paths, &reports);
+    print_node_reports(&reports, json)?;
+    Ok((reports, warnings))
+}
+
 pub async fn nodes(
     paths: &Paths,
     json: bool,
@@ -1071,18 +2103,9 @@ pub async fn nodes(
     autostart: bool,
     cached: bool,
 ) -> Result<Vec<NodeReport>> {
-    if cached {
-        return cached_nodes(paths, json);
-    }
-    let session_reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
-    let _ = write_host_session_cache(paths, &session_reports);
-    let reports = session_reports
-        .iter()
-        .map(node_report_from_sessions)
-        .collect::<Vec<_>>();
-    let _ = write_node_cache(paths, &reports);
-    print_node_reports(&reports, json)?;
-    Ok(reports)
+    nodes_probe(paths, json, timeout, jobs, autostart, cached, None)
+        .await
+        .map(|(reports, _)| reports)
 }
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
@@ -1388,7 +2411,7 @@ mod tests {
         assert_eq!(peers[1].registry_name, "workbox-2");
         assert_eq!(peers[1].os.as_deref(), Some("macos"));
         assert_eq!(
-            peers[1].suggested_endpoint.as_deref(),
+            tailscale_endpoint_for_port(&peers[1], DEFAULT_TAILSCALE_PORT).as_deref(),
             Some("tcp://100.64.0.2:7411")
         );
         assert_eq!(peers[1].tags, vec!["tag:server"]);
@@ -1410,7 +2433,6 @@ mod tests {
                 online: true,
                 ips: vec!["100.64.0.2".into()],
                 tags: Vec::new(),
-                suggested_endpoint: Some("tcp://100.64.0.2:7411".into()),
             },
             TailscalePeer {
                 name: "endpointless".into(),
@@ -1420,7 +2442,6 @@ mod tests {
                 online: true,
                 ips: Vec::new(),
                 tags: Vec::new(),
-                suggested_endpoint: None,
             },
         ];
         assert_eq!(add_tailscale_peers(&paths, &peers).unwrap(), (1, 0, 1));
@@ -1430,6 +2451,314 @@ mod tests {
         assert_eq!(host.token, None);
         assert!(host.tailscale);
         assert!(resolve(&paths, "endpointless").is_err());
+    }
+
+    #[tokio::test]
+    async fn static_nodes_merge_before_registry_and_dedupe_endpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"
+version = 1
+[[nodes]]
+name = "mesh-builder"
+endpoint = "tcp://100.64.0.2:7411"
+tags = ["gpu"]
+repositories = ["hyperlattice"]
+providers = ["codex"]
+"#,
+        )
+        .unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "registry-copy".to_owned(),
+            RemoteHost {
+                name: "registry-copy".into(),
+                endpoint: "tcp://100.64.0.2:7411".into(),
+                token: Some("secret".into()),
+                tailscale: false,
+            },
+        );
+        hosts.insert(
+            "ssh-builder".to_owned(),
+            RemoteHost {
+                name: "ssh-builder".into(),
+                endpoint: "ssh://builder@example.com".into(),
+                token: None,
+                tailscale: false,
+            },
+        );
+        save(&paths, &hosts).unwrap();
+
+        let plan = node_targets(&paths, false, Some(false)).await.unwrap();
+        assert_eq!(plan.targets.len(), 3);
+        assert_eq!(plan.targets[0].name(), "local");
+        assert_eq!(plan.targets[1].name(), "mesh-builder");
+        assert_eq!(plan.targets[1].source, NodeSource::Static);
+        assert_eq!(plan.targets[1].auth, NodeAuthMethod::Tailscale);
+        assert_eq!(
+            plan.targets[1].declared.as_ref().unwrap().repositories,
+            vec!["hyperlattice"]
+        );
+        assert_eq!(plan.targets[2].name(), "ssh-builder");
+        assert_eq!(plan.targets[2].source, NodeSource::Registry);
+        assert_eq!(plan.targets[2].auth, NodeAuthMethod::Ssh);
+    }
+
+    #[tokio::test]
+    async fn discovery_cache_supplies_online_and_offline_peer_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"
+version = 1
+[discovery]
+tailscale = true
+online_only = false
+port = 7412
+cache_seconds = 60
+"#,
+        )
+        .unwrap();
+        let peers = vec![
+            TailscaleDiscoveryPeer {
+                registry_name: "online-box".into(),
+                os: Some("linux".into()),
+                online: true,
+                preferred_ip: Some("100.64.0.4".into()),
+            },
+            TailscaleDiscoveryPeer {
+                registry_name: "offline-box".into(),
+                os: Some("macos".into()),
+                online: false,
+                preferred_ip: Some("100.64.0.5".into()),
+            },
+        ];
+        let cache = encode_tailscale_discovery_cache(chrono::Utc::now(), &peers, None);
+        write_tailscale_discovery_cache_bytes(&paths, &cache).unwrap();
+
+        let plan = node_targets(&paths, false, None).await.unwrap();
+        assert!(plan.warnings.is_empty());
+        assert_eq!(plan.targets.len(), 3);
+        let online = plan
+            .targets
+            .iter()
+            .find(|target| target.name() == "online-box")
+            .unwrap();
+        assert_eq!(online.source, NodeSource::Discovered);
+        assert_eq!(online.auth, NodeAuthMethod::Tailscale);
+        assert_eq!(
+            online.host.as_ref().unwrap().endpoint,
+            "tcp://100.64.0.4:7412"
+        );
+        assert!(online.pre_error.is_none());
+        let offline = plan
+            .targets
+            .iter()
+            .find(|target| target.name() == "offline-box")
+            .unwrap();
+        assert_eq!(
+            offline.pre_error.as_deref(),
+            Some("tailscale peer is offline")
+        );
+    }
+
+    #[tokio::test]
+    async fn static_and_discovered_nodes_resolve_like_probe_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"
+version = 1
+[discovery]
+tailscale = true
+port = 7412
+[[nodes]]
+name = "static-box"
+endpoint = "tcp://100.64.0.9:7411"
+auth = "tailscale"
+[[nodes]]
+name = "missing-token"
+endpoint = "tcp://198.51.100.9:7411"
+auth = "token-env"
+token_env = "HYPERLATTICE_TEST_TOKEN_THAT_IS_NOT_SET"
+"#,
+        )
+        .unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "static-box".to_owned(),
+            RemoteHost {
+                name: "static-box".into(),
+                endpoint: "ssh://registry-shadowed@example.com".into(),
+                token: None,
+                tailscale: false,
+            },
+        );
+        save(&paths, &hosts).unwrap();
+        let peers = vec![TailscaleDiscoveryPeer {
+            registry_name: "discovered-box".into(),
+            os: Some("linux".into()),
+            online: true,
+            preferred_ip: Some("100.64.0.10".into()),
+        }];
+        let cache = encode_tailscale_discovery_cache(chrono::Utc::now(), &peers, None);
+        write_tailscale_discovery_cache_bytes(&paths, &cache).unwrap();
+
+        let static_host = resolve(&paths, "static-box").unwrap();
+        assert_eq!(static_host.endpoint, "tcp://100.64.0.9:7411");
+        assert!(static_host.tailscale);
+        let discovered = resolve(&paths, "discovered-box").unwrap();
+        assert_eq!(discovered.endpoint, "tcp://100.64.0.10:7412");
+        assert!(discovered.tailscale);
+        let error = resolve(&paths, "missing-token").unwrap_err().to_string();
+        assert!(error.contains("HYPERLATTICE_TEST_TOKEN_THAT_IS_NOT_SET"));
+    }
+
+    #[test]
+    fn auto_node_constraints_use_declared_repositories_and_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        write_node_cache(
+            &paths,
+            &[NodeReport {
+                name: "declared-builder".into(),
+                aliases: Vec::new(),
+                endpoint: "tcp://100.64.0.2:7411".into(),
+                online: true,
+                node: None,
+                sessions: Some(0),
+                panes: Some(0),
+                memory_bytes: Some(1),
+                rtt_ms: Some(1.0),
+                error: None,
+                source: NodeSource::Static,
+                auth: NodeAuthMethod::Tailscale,
+                declared: Some(DeclaredNodeCapabilities {
+                    repositories: vec!["hyperlattice".into()],
+                    providers: vec!["codex".into()],
+                    max_concurrency: Some(1),
+                    ..DeclaredNodeCapabilities::default()
+                }),
+                cached: false,
+                probed_at: Some(chrono::Utc::now()),
+            }],
+        )
+        .unwrap();
+        let selected = select_auto_node(&paths, Some("repo=hyperlattice,provider=codex"));
+        assert_eq!(selected.host.as_deref(), Some("declared-builder"));
+        assert!(!selected.constraint_missing);
+        assert!(select_auto_node(&paths, Some("repo=other")).constraint_missing);
+
+        let mut full = read_node_cache_for_test(&paths);
+        full[0].sessions = Some(1);
+        write_node_cache(&paths, &full).unwrap();
+        assert!(
+            select_auto_node(&paths, Some("repo=hyperlattice,provider=codex")).constraint_missing
+        );
+    }
+
+    fn read_node_cache_for_test(paths: &Paths) -> Vec<NodeReport> {
+        serde_json::from_slice(&std::fs::read(node_cache_file(paths)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tailscale_discovery_parser_extracts_only_placement_fields() {
+        let sample = br#"{
+            "Self": {"HostName":"local", "Ignored":{"deep":[1,2,3]}},
+            "Peer": {
+                "nodekey:one": {
+                    "TailscaleIPs": ["fd7a:115c:a1e0::2", "100.64.0.2"],
+                    "Online": true,
+                    "OS": "linux",
+                    "DNSName": "fallback.tailnet.ts.net.",
+                    "Tags": ["tag:ignored"],
+                    "PeerAPIURL": ["http://unused"]
+                },
+                "nodekey:two": {
+                    "HostName": "Caf\u00e9 Box",
+                    "Online": false,
+                    "TailscaleIPs": []
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_discovery(sample).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].registry_name, "caf-box");
+        assert!(!peers[0].online);
+        assert_eq!(peers[0].preferred_ip, None);
+        assert_eq!(peers[1].registry_name, "fallback");
+        assert_eq!(peers[1].os.as_deref(), Some("linux"));
+        assert_eq!(peers[1].preferred_ip.as_deref(), Some("100.64.0.2"));
+    }
+
+    #[test]
+    fn compact_discovery_cache_round_trips_and_rejects_corruption() {
+        let fetched_at = chrono::Utc::now();
+        let peers = vec![TailscaleDiscoveryPeer {
+            registry_name: "builder".into(),
+            os: Some("linux".into()),
+            online: true,
+            preferred_ip: Some("100.64.0.2".into()),
+        }];
+        let bytes = encode_tailscale_discovery_cache(fetched_at, &peers, Some("warning"));
+        let decoded = decode_tailscale_discovery_cache(&bytes).unwrap();
+        assert_eq!(
+            decoded.fetched_at.timestamp_millis(),
+            fetched_at.timestamp_millis()
+        );
+        assert_eq!(decoded.error, Some("warning"));
+        assert_eq!(decoded.peers.len(), 1);
+        assert_eq!(decoded.peers[0].registry_name, "builder");
+        assert_eq!(decoded.peers[0].preferred_ip, Some("100.64.0.2"));
+        assert!(decode_tailscale_discovery_cache(&bytes[..bytes.len() - 1]).is_none());
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 0xff;
+        assert!(decode_tailscale_discovery_cache(&corrupt).is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_negative_discovery_cache_avoids_tailscale_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"
+version = 1
+[discovery]
+tailscale = true
+cache_seconds = 60
+"#,
+        )
+        .unwrap();
+        let cache =
+            encode_tailscale_discovery_cache(chrono::Utc::now(), &[], Some("tailscale down"));
+        write_tailscale_discovery_cache_bytes(&paths, &cache).unwrap();
+        let plan = node_targets(&paths, false, None).await.unwrap();
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.warnings, vec!["tailscale down"]);
     }
 
     #[test]
@@ -1468,6 +2797,9 @@ mod tests {
             memory_bytes: Some(memory_bytes),
             rtt_ms: Some(1.0),
             error: None,
+            source: NodeSource::Registry,
+            auth: NodeAuthMethod::Unknown,
+            declared: None,
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
@@ -1491,6 +2823,9 @@ mod tests {
             session_revision: 0,
             rtt_ms: online.then_some(1.0),
             error: (!online).then(|| "offline".into()),
+            source: NodeSource::Registry,
+            auth: NodeAuthMethod::Ssh,
+            declared: None,
             cached: false,
             probed_at: Some(chrono::Utc::now()),
         };
@@ -1693,6 +3028,9 @@ mod tests {
                     memory_bytes: Some(1),
                     rtt_ms: Some(1.0),
                     error: None,
+                    source: NodeSource::Registry,
+                    auth: NodeAuthMethod::Unknown,
+                    declared: None,
                     cached: false,
                     probed_at: Some(now),
                 },
@@ -1713,6 +3051,9 @@ mod tests {
                     memory_bytes: Some(1),
                     rtt_ms: Some(1.0),
                     error: None,
+                    source: NodeSource::Registry,
+                    auth: NodeAuthMethod::Unknown,
+                    declared: None,
                     cached: false,
                     probed_at: Some(now),
                 },

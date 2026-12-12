@@ -193,4 +193,21 @@ fn nodes_and_daemon_status_report_the_local_node() {
             .iter()
             .any(|session| session["label"] == "global-federation")
     );
+
+    let init = hyperlattice(home.path(), &["nodes", "init"]);
+    assert!(
+        init.status.success(),
+        "nodes init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let validate = hyperlattice(home.path(), &["nodes", "validate", "--json"]);
+    assert!(
+        validate.status.success(),
+        "nodes validate failed: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let validation: serde_json::Value = serde_json::from_slice(&validate.stdout).unwrap();
+    assert_eq!(validation["valid"], true);
+    assert_eq!(validation["configured"], true);
+    assert_eq!(validation["discovery"]["cache_seconds"], 15);
 }

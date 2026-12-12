@@ -213,11 +213,42 @@ hyperlattice hosts remove builder
 
 `hyperlattice hosts discover` reads `tailscale status --json` and prints Tailscale peer names, platforms, mesh IP addresses, and suggested `tcp://<ip>:7411` endpoints; use `--online` to omit offline peers. Discovery is read-only by default, while `hyperlattice hosts discover --add` explicitly registers discovered peers as tokenless Tailscale-authenticated hosts without overwriting existing names; token-based TCP registration remains a separate explicit `hosts add` decision.
 
+`hyperlattice nodes init` writes an annotated owner-only `nodes.toml` template for declarative federation, and `hyperlattice nodes validate` checks it without contacting the network. Static nodes are probed before mutable `hosts.json` registrations and before discovered Tailscale peers; duplicate names or endpoints are probed once. Tokens are never written to `nodes.toml`: use `token_env` for private TCP muxes, `auth = "tailscale"` for Tailscale whois-authenticated mesh endpoints, or an `ssh://` endpoint. For example:
+
+```toml
+version = 1
+
+[discovery]
+tailscale = true
+online_only = true
+port = 7411
+cache_seconds = 15
+
+[[nodes]]
+name = "buildbox"
+endpoint = "tcp://100.64.0.2:7411"
+auth = "tailscale"
+tags = ["linux", "gpu", "heavy"]
+os = "linux"
+arch = "x86_64"
+repositories = ["hyperlattice"]
+providers = ["codex"]
+max_concurrency = 8
+
+[[nodes]]
+name = "private-builder"
+endpoint = "tcp://builder.internal:7411"
+auth = "token-env"
+token_env = "HYPERLATTICE_BUILDER_MUX_TOKEN"
+```
+
+When Tailscale discovery is enabled, online unregistered peers are shown as `discovered` nodes without requiring manual registration. Offline peers are skipped before connecting, and `tailscale status` results (including failures) are reused for the configured cache interval in a compact owner-only binary cache. Use `hyperlattice nodes --discover` for a one-shot discovery probe or `--no-discover` to disable it for that run. Declared `tags`, `os`, `arch`, `repositories`, and `providers` participate in `/spawn --node auto` constraints even before a peer reports its live node metadata; `max_concurrency` makes a full static node ineligible until a session slot is free.
+
 A daemon started with `hyperlattice daemon start --tailscale` binds its Tailscale IPv4 address on port 7411 and enables `tailscale whois` authentication automatically; the lower-level equivalent is `--host 0.0.0.0 --port 7411 --tailscale-auth` (or the same `mux server run` flags). This authenticates direct Tailscale peers without a copied mux token. Successful whois identities are cached for one minute (and failures for five seconds, bounded to 256 peers) so reconnecting panes do not spawn a lookup every time; at most four uncached whois lookups run concurrently. This is opt-in because any reachable peer in the tailnet can control that mux; use Tailscale ACLs to restrict access. On the client, register the peer with `hosts add NAME tcp://100.x.y.z:7411 --tailscale`; token-based TCP registration remains unchanged.
 
 SSH transport authenticates with the local OpenSSH client. TCP host tokens are stored in the owner-only hosts registry and can also come from `HYPERLATTICE_MUX_TOKEN`; use TCP only on a private or mesh network because the mux transport itself is not encrypted. When no `--token` is provided, Hyperlattice securely reads the remote server's connection token through the same SSH account, starts the remote server on the configured loopback address when it is missing, and reuses short-lived OpenSSH control connections to avoid repeated handshake cost.
 
-`hyperlattice nodes` probes the local daemon and every named SSH/TCP host concurrently, printing one table of online state, node identity, platform, capability tags, sessions, panes, memory, round-trip latency, and endpoint. Use `--json` for automation, `--jobs` to bound concurrency, `--timeout` for slow networks, `--no-autostart` for read-only checks, `--watch` for a live federated node table, and `--strict` when scripts should fail if any node is offline. Each live probe updates an owner-only cache; `hyperlattice nodes --cached` prints the last known node topology immediately without contacting the network, which keeps offline machines visible in scripts and dashboards. When registered hosts exist and the placement cache is stale, the TUI refreshes it in the background at startup and every 30 seconds so `/spawn --node auto` usually has fresh load data without blocking input. Federated session topology is refreshed on the same schedule, keeping `hosts sessions --cached` useful as a near-instant offline/impaired-network view.
+`hyperlattice nodes` probes the local daemon, static `nodes.toml` entries, registered SSH/TCP hosts, and enabled Tailscale discovery candidates concurrently. The aligned table includes source, authentication mode, online state, node identity, platform, capability tags, sessions, panes, memory, round-trip latency, cache age, and endpoint. Use `--json` for automation, `--jobs` to bound concurrency, `--timeout` for slow networks, `--no-autostart` for read-only checks, `--watch` for a live federated node table, and `--strict` when scripts should fail if any node is offline. Each live probe updates an owner-only cache; `hyperlattice nodes --cached` prints the last known node topology immediately without contacting the network, which keeps offline machines visible in scripts and dashboards. When registered hosts exist and the placement cache is stale, the TUI refreshes it in the background at startup and every 30 seconds so `/spawn --node auto` usually has fresh load data without blocking input. Federated session topology is refreshed on the same schedule, keeping `hosts sessions --cached` useful as a near-instant offline/impaired-network view.
 
 On macOS, `hyperlattice daemon start` installs and starts a user launchd agent that keeps the local mux daemon running across client restarts. `daemon status`, `stop`, `restart`, and `uninstall` manage it; starting again with changed daemon options atomically replaces the launchd definition, while `daemon run` keeps the same daemon in the foreground for debugging. `daemon doctor` checks server reachability, stable node identity, owner-only state-file permissions, network exposure, memory reporting, and launchd health; `--fix` repairs unsafe state-file permissions and removes server state for a dead pid when possible. `daemon logs` prints bounded recent launchd output without loading the whole log, while startup and `daemon rotate-logs` keep one previous generation after a log exceeds 1 MiB. The daemon accepts the same `--node-name`, `--node-tag`, and `--resize-policy` options as `mux server run`.
 
