@@ -859,17 +859,13 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
     let mut matched = Vec::new();
     let mut statically_filtered = Vec::new();
     for target in targets {
-        if static_requirements_match(&target, requirements) {
+        let mismatches = static_requirement_mismatches(&target, requirements);
+        if mismatches.is_empty() {
             matched.push(target);
         } else {
-            let mismatches = static_requirement_mismatches(&target, requirements);
             statically_filtered.push(AutoStaticFilter {
                 name: target.host.name.clone(),
-                mismatches: if mismatches.is_empty() {
-                    "unknown requirement".to_owned()
-                } else {
-                    mismatches.join(", ")
-                },
+                mismatches: mismatches.join(", "),
             });
         }
     }
@@ -2323,6 +2319,17 @@ mod tests {
         ));
         assert!(!static_requirements_match(&target, &["tag:macos".into()]));
         assert!(!static_requirements_match(&target, &["repo:other".into()]));
+        assert_eq!(
+            static_requirement_mismatches(
+                &target,
+                &[
+                    "tag:macos".into(),
+                    "repo:other".into(),
+                    "provider:codex".into(),
+                ]
+            ),
+            vec!["tag:macos", "repo:other", "provider:codex"]
+        );
     }
 
     #[tokio::test]
