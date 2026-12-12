@@ -119,13 +119,22 @@ def apply_dirty_state(root, spec):
     rng = random.Random(2000 + spec['files'])
     for relative in rng.sample(tracked, min(spec['dirty_files'], len(tracked))):
         path = root / relative
-        if path.suffix == '.txt':
-            with path.open('ab') as output:
+        with path.open('ab') as output:
+            if path.suffix == '.txt':
                 output.write(b'uncommitted handoff state\n' * 32)
+            else:
+                output.write(rng.randbytes(spec['binary_dirty_bytes']))
+    first_binary = next((root / name for name in tracked if name.endswith('.bin')), None)
+    if first_binary is not None:
+        with first_binary.open('ab') as output:
+            output.write(rng.randbytes(spec['binary_dirty_bytes']))
     for index in range(spec['untracked_files']):
         path = root / f'notes/untracked{index:02d}.txt'
         path.parent.mkdir(exist_ok=True)
         path.write_text(f'untracked note {index}\n' * 128)
+    binary = root / 'notes/untracked-binary.bin'
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_bytes(rng.randbytes(spec['untracked_binary_bytes']))
     build = root / 'build/intermediate.tmp'
     build.parent.mkdir(exist_ok=True)
     build.write_bytes(b'ignored build bytes\n' * 4096)
@@ -235,6 +244,11 @@ def verify_restore(target):
         raise RuntimeError('restored worktree is missing dirty tracked state')
     if not any((target / 'notes').glob('untracked*.txt')):
         raise RuntimeError('restored worktree is missing untracked state')
+    if not (target / 'notes/untracked-binary.bin').is_file():
+        raise RuntimeError('restored worktree is missing untracked binary state')
+    changed = git(target, ['diff', '--name-only', 'HEAD', '--']).stdout.decode()
+    if '.bin' not in changed:
+        raise RuntimeError('restored worktree is missing dirty binary state')
     if (target / 'build/intermediate.tmp').exists():
         raise RuntimeError('restore included ignored build output despite the default filter')
 
@@ -316,11 +330,13 @@ def main():
             'files': 240, 'file_bytes': 1600, 'assets': 4, 'asset_bytes': 128 * 1024,
             'history_commits': 10, 'dirty_files': 5, 'untracked_files': 6,
             'transcript_bytes': 128 * 1024,
+            'binary_dirty_bytes': 4 * 1024, 'untracked_binary_bytes': 16 * 1024,
         },
         'medium': {
             'files': 1400, 'file_bytes': 2800, 'assets': 18, 'asset_bytes': 512 * 1024,
             'history_commits': 34, 'dirty_files': 18, 'untracked_files': 18,
             'transcript_bytes': 512 * 1024,
+            'binary_dirty_bytes': 16 * 1024, 'untracked_binary_bytes': 64 * 1024,
         },
     }
     if args.large:
@@ -328,6 +344,7 @@ def main():
             'files': 3200, 'file_bytes': 3600, 'assets': 36, 'asset_bytes': 1024 * 1024,
             'history_commits': 56, 'dirty_files': 28, 'untracked_files': 28,
             'transcript_bytes': 4 * 1024 * 1024,
+            'binary_dirty_bytes': 32 * 1024, 'untracked_binary_bytes': 128 * 1024,
         }
 
     binary = Path(args.binary).resolve()

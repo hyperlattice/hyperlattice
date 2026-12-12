@@ -388,6 +388,11 @@ fn extract_section(input: &Path, section: &SectionInfo, output: &Path) -> Result
         std::fs::create_dir_all(parent).map_err(err)?;
     }
     let mut file = File::create(output).map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+    }
     copy_section(input, section, &mut file, None)?;
     file.flush().map_err(err)?;
     Ok(())

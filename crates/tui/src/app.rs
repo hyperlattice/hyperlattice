@@ -1446,6 +1446,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             provider,
             archive_source,
         } => {
+            let source_meta = archive_source.and_then(|source| state.model.session(source));
             let provider = provider.as_deref().and_then(hl_core::ProviderId::parse);
             let Some(account) = provider
                 .and_then(|provider| {
@@ -1455,6 +1456,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                         .find(|account| account.provider == provider)
                         .map(|account| account.id)
                 })
+                .or_else(|| source_meta.map(|meta| meta.account))
                 .or_else(|| state.model.active_session().map(|s| s.account))
                 .or_else(|| state.model.session_accounts().next().map(|a| a.id))
             else {
@@ -1463,10 +1465,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     "No account available to import session into.",
                 )];
             };
-            let Some(project) = state
-                .model
-                .active_session()
-                .map(|s| s.project)
+            let Some(project) = source_meta
+                .map(|meta| meta.project)
+                .or_else(|| state.model.active_session().map(|s| s.project))
                 .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
             else {
                 return vec![notice(
@@ -1474,6 +1475,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     "No project available to import session into.",
                 )];
             };
+            let handoff_replacement = archive_source.is_some();
             state.select_created_session = true;
             if let Some(source) = archive_source {
                 state.pending_handoff_archives.push(PendingHandoffArchive {
@@ -1491,7 +1493,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 cwd,
                 events,
                 native_id: None,
-                resume_context: false,
+                resume_context: handoff_replacement,
             }));
             Vec::new()
         }
@@ -6546,12 +6548,13 @@ mod tests {
                 archive_source: Some(source),
             },
         );
-        assert!(
-            effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Engine(EngineCommand::ImportSession { .. })
-            ))
-        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::ImportSession {
+                resume_context: true,
+                ..
+            })
+        )));
 
         let mut imported = source_meta.clone();
         imported.id = SessionId::from_u128(0xF01);
