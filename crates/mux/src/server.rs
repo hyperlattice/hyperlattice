@@ -6147,7 +6147,7 @@ fn spawn_process_with_id(
     #[cfg(not(unix))]
     let output_file: Option<std::fs::File> = None;
     let output_pooled = output_file.is_some();
-    let mut reader = if output_pooled {
+    let reader = if output_pooled {
         None
     } else {
         Some(
@@ -6246,6 +6246,8 @@ fn spawn_process_with_id(
     state
         .idle_schedule
         .push(Instant::now() + state.idle_timeout, 0, handle.id.clone());
+    #[cfg(unix)]
+    let mut reader = reader;
     #[cfg(unix)]
     if let Some(output_file) = output_file {
         let registration = PaneOutputRegistration {
@@ -8268,6 +8270,9 @@ fn capture(
             }
         }
     };
+    let status = core.status.clone();
+    let output_offset = core.output_bytes;
+    drop(core);
     let mut encoding = None;
     let mut payload = bytes;
     if capture_zstd
@@ -8283,10 +8288,10 @@ fn capture(
         binary: false,
         binary_bytes: Some(Bytes::from(payload)),
         encoding,
-        status: core.status.clone(),
+        status,
         revision,
         unchanged,
-        output_offset: Some(core.output_bytes),
+        output_offset: Some(output_offset),
         output_delta: false,
         available_from: None,
         resumed: false,

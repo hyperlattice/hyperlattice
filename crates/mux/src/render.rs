@@ -396,27 +396,36 @@ pub fn capture_text_limited(
     unwrap: bool,
     lines: Option<usize>,
 ) -> String {
-    let (_, cols) = screen.size();
-    let mut all = Vec::new();
-    if let Some(lines) = lines {
+    let (rows, cols) = screen.size();
+    let mut text = String::new();
+    let mut append = |row: vt100::ScrollbackRow<'_>| {
+        row.write_contents(&mut text, 0, cols);
+        if !(unwrap && row.wrapped()) {
+            text.push('\n');
+        }
+    };
+    let visible_skip = if let Some(lines) = lines {
         let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
-        let mut scrollback: Vec<_> = screen
-            .scrollback_rows_detailed_rev(0, cols)
-            .take(scrollback_take)
-            .collect();
-        scrollback.reverse();
-        all.extend(scrollback);
-        all.extend(screen.rows_detailed(0, cols).skip(visible_skip));
+        for row in scrollback_tail_views(screen, scrollback_take) {
+            append(row);
+        }
+        visible_skip
     } else {
-        all.extend(screen.scrollback_rows_detailed(0, cols));
-        all.extend(screen.rows_detailed(0, cols));
-    }
-    let mut text = rows_to_text(&all, unwrap);
-    if trim {
-        while text.ends_with(['\n', ' ']) {
-            text.pop();
+        screen.scrollback_row_views().for_each(append);
+        0
+    };
+    for row in visible_skip as u16..rows {
+        screen.write_row_contents(&mut text, row, 0, cols);
+        if !(unwrap && screen.row_wrapped(row)) {
+            text.push('\n');
         }
     }
+    let end = if trim {
+        text.trim_end_matches(['\n', ' ']).len()
+    } else {
+        text.trim_end_matches('\n').len()
+    };
+    text.truncate(end);
     text.push('\n');
     text
 }
@@ -893,42 +902,39 @@ fn capture_vt_limited_inner(
         }
         return finish_capture_vt(out, screen, lines.is_none());
     }
-    let mut rendered = Vec::new();
+    let mut out = Vec::new();
+    let mut keep = 0;
+    let mut append = |row: vt100::ScrollbackRow<'_>| {
+        let start = out.len();
+        render_vt_row(&mut out, row.cells(), cols);
+        let nonempty = out.len() != start;
+        append_capture_vt_line_ending(&mut out, row.wrapped());
+        if nonempty {
+            keep = out.len();
+        }
+    };
     let visible_skip = if let Some(lines) = lines {
         let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
         for row in scrollback_tail_views(screen, scrollback_take) {
-            let mut bytes = Vec::new();
-            render_vt_row(&mut bytes, row.cells(), cols);
-            rendered.push((bytes, row.wrapped()));
+            append(row);
         }
         visible_skip
     } else {
-        for row in screen.scrollback_row_views() {
-            let mut bytes = Vec::new();
-            render_vt_row(&mut bytes, row.cells(), cols);
-            rendered.push((bytes, row.wrapped()));
-        }
+        screen.scrollback_row_views().for_each(append);
         0
     };
     for row in (visible_skip as u16)..rows {
-        let mut bytes = Vec::new();
+        let start = out.len();
         if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
+            render_vt_row(&mut out, cells, cols);
         }
-        rendered.push((bytes, screen.row_wrapped(row)));
-    }
-    if trim {
-        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
-            rendered.pop();
-        }
-    }
-    let mut out = Vec::new();
-    for (row, wrapped) in rendered {
-        out.extend_from_slice(&row);
-        if !wrapped {
-            out.extend_from_slice(b"\r\n");
+        let nonempty = out.len() != start;
+        append_capture_vt_line_ending(&mut out, screen.row_wrapped(row));
+        if nonempty {
+            keep = out.len();
         }
     }
+    out.truncate(keep);
     finish_capture_vt(out, screen, false)
 }
 
@@ -1235,6 +1241,27 @@ mod tests {
         assert!(text.contains("one"));
         assert!(text.contains("five"));
         assert!(text.find("one").unwrap() < text.find("five").unwrap());
+    }
+
+    #[test]
+    fn capture_preserves_repeated_rows_wraps_and_trimmed_tails() {
+        let mut parser = vt100::Parser::new(3, 6, 20);
+        parser.process("α\r\nα\r\nα\r\n1234567\r\n\r\nend  \r\n\r\n".as_bytes());
+        let screen = parser.screen();
+        assert_eq!(
+            capture_text(screen, false, true),
+            "α\nα\nα\n1234567\n\nend  \n"
+        );
+        assert_eq!(
+            capture_text_limited(screen, true, false, Some(6)),
+            "123456\n7\n\nend\n"
+        );
+        assert_eq!(capture_text_limited(screen, true, false, Some(0)), "\n");
+        assert_eq!(
+            capture_vt_limited(screen, true, false, Some(6)),
+            b"1234567\r\n\r\nend  "
+        );
+        assert!(capture_vt_limited(screen, true, false, Some(2)).is_empty());
     }
 
     #[test]
