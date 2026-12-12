@@ -1164,11 +1164,13 @@ fn compact_turn_queue_batch_with_state(
         session: *session,
         changes: acknowledgements,
     });
-    let incremental_len = bincode::serialized_size(event).unwrap_or(u64::MAX);
-    let full_len = bincode::serialized_size(&full).unwrap_or(u64::MAX)
-        + settlement.as_ref().map_or(0, |event| {
-            bincode::serialized_size(event).unwrap_or(u64::MAX)
-        });
+    let encoded_len = |event: &EngineEvent| {
+        encode_frame(&EngineServerFrameRef::Event { seq: 0, event })
+            .map_or(usize::MAX, |frame| frame.len())
+    };
+    let incremental_len = encoded_len(event);
+    let full_len = encoded_len(&full)
+        .saturating_add(settlement.as_ref().map_or(0, |event| encoded_len(event)));
     if full_len < incremental_len {
         let mut events: Vec<_> = settlement.into_iter().collect();
         events.push(full);
@@ -4961,11 +4963,22 @@ mod tests {
     #[test]
     fn compacted_batches_keep_settlement_ids_for_entries_that_never_became_visible() {
         let session = SessionId::from_u128(9850);
-        let entry = |index: u128| TurnQueueEntry {
-            id: hl_core::TurnQueueId::from_u128(index),
-            kind: hl_core::TurnQueueKind::Prompt,
-            text: format!("transient entry {index}").into(),
-            attachment_count: 0,
+        let entry = |index: u128| {
+            let mut seed = index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let text = (0..192)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    char::from(b'!' + (seed % 90) as u8)
+                })
+                .collect::<String>();
+            TurnQueueEntry {
+                id: hl_core::TurnQueueId::from_u128(index),
+                kind: hl_core::TurnQueueKind::Prompt,
+                text: text.into(),
+                attachment_count: 0,
+            }
         };
         let transient = entry(9851);
         let changes = (0..48)
@@ -4995,7 +5008,7 @@ mod tests {
     }
 
     #[test]
-    fn large_turn_queue_change_batches_convert_to_the_smaller_full_state() {
+    fn compressible_large_turn_queue_change_batches_stay_incremental() {
         let session = SessionId::from_u128(98);
         let initial: Vec<_> = (0..2)
             .map(|index| TurnQueueEntry {
@@ -5005,24 +5018,35 @@ mod tests {
                 attachment_count: 0,
             })
             .collect();
-        let changes: Vec<_> = (0..64)
-            .map(|index| TurnQueueChange::Enqueued {
-                entry: TurnQueueEntry {
-                    id: hl_core::TurnQueueId::from_u128(9800 + index),
-                    kind: hl_core::TurnQueueKind::Prompt,
-                    text: format!("new queue entry {index}").into(),
-                    attachment_count: 0,
-                },
+        let changes: Vec<_> = (0..256)
+            .map(|index| {
+                let mut seed = (index as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let text = (0..192)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'!' + (seed % 90) as u8)
+                    })
+                    .collect::<String>();
+                TurnQueueChange::Enqueued {
+                    entry: TurnQueueEntry {
+                        id: hl_core::TurnQueueId::from_u128(9800 + index),
+                        kind: hl_core::TurnQueueKind::Prompt,
+                        text: text.into(),
+                        attachment_count: 0,
+                    },
+                }
             })
             .collect();
         let event = EngineEvent::TurnQueueChanges { session, changes };
 
         let compacted = compact_turn_queue_batch_with_state(&event, &initial);
         assert_eq!(compacted.len(), 1);
-        let EngineEvent::TurnQueue { entries, .. } = &compacted[0] else {
-            panic!("large batch did not convert to a full queue state")
-        };
-        assert_eq!(entries.len(), 66);
+        assert!(
+            matches!(compacted[0], EngineEvent::TurnQueueChanges { .. }),
+            "compressible structural overhead should stay incremental"
+        );
     }
 
     #[test]
