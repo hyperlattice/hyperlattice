@@ -63,6 +63,7 @@ impl NodeAuthMethod {
 #[serde(rename_all = "kebab-case")]
 pub enum NodeSource {
     #[default]
+    Unknown,
     Registry,
     Local,
     Static,
@@ -72,6 +73,7 @@ pub enum NodeSource {
 impl NodeSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Unknown => "unknown",
             Self::Registry => "registry",
             Self::Local => "local",
             Self::Static => "static",

@@ -1,5 +1,6 @@
 use crate::node_config::{
-    NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodesFile, effective_auth, parse_nodes_file,
+    ConfiguredNode, NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodeAuthMethod, NodeSource, NodesFile,
+    effective_auth, parse_nodes_file,
 };
 use crate::paths::Paths;
 use bincode::Options as _;
@@ -426,6 +427,8 @@ pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> R
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeReport {
     pub name: String,
+    #[serde(default)]
+    pub source: NodeSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub endpoint: String,
@@ -446,8 +449,12 @@ pub struct NodeReport {
 struct NodeTarget {
     index: usize,
     name: String,
+    aliases: Vec<String>,
+    source: NodeSource,
     host: Option<RemoteHost>,
     autostart: bool,
+    timeout: Option<Duration>,
+    probe_error: Option<String>,
 }
 
 pub fn parse_nodes_timeout(value: &str) -> Result<Duration> {
@@ -526,15 +533,18 @@ fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!("NAME\tSTATUS\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT");
+    println!(
+        "NAME\tSOURCE\tSTATUS\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT"
+    );
     for report in reports {
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             if report.aliases.is_empty() {
                 report.name.clone()
             } else {
                 format!("{}(+{})", report.name, report.aliases.join(","))
             },
+            report.source.as_str(),
             if report.cached {
                 "cached"
             } else if report.online {
@@ -931,6 +941,30 @@ fn print_tailscale_cache_age(generated_at: Option<chrono::DateTime<chrono::Utc>>
     }
 }
 
+fn refresh_tailscale_peers(paths: &Paths) -> Result<Vec<TailscalePeer>> {
+    let binary = tailscale_binary();
+    let output = std::process::Command::new(&binary)
+        .args(["status", "--json"])
+        .output()
+        .map_err(|error| {
+            eyre!(
+                "could not run `{} status --json`: {error}. Install Tailscale or put tailscale in PATH",
+                binary.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "tailscale status failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let peers = parse_tailscale_status(&output.stdout)?;
+    if let Err(error) = write_tailscale_cache(paths, &peers) {
+        eprintln!("warning: could not write Tailscale discovery cache: {error}");
+    }
+    Ok(peers)
+}
+
 fn discover_tailscale(
     paths: &Paths,
     json: bool,
@@ -948,27 +982,7 @@ fn discover_tailscale(
         print_tailscale_cache_age(generated_at);
         peers
     } else {
-        let binary = tailscale_binary();
-        let output = std::process::Command::new(&binary)
-            .args(["status", "--json"])
-            .output()
-            .map_err(|error| {
-                eyre!(
-                    "could not run `{} status --json`: {error}. Install Tailscale or put tailscale in PATH",
-                    binary.display()
-                )
-            })?;
-        if !output.status.success() {
-            bail!(
-                "tailscale status failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let peers = parse_tailscale_status(&output.stdout)?;
-        if let Err(error) = write_tailscale_cache(paths, &peers) {
-            eprintln!("warning: could not write Tailscale discovery cache: {error}");
-        }
-        peers
+        refresh_tailscale_peers(paths)?
     };
     if online_only {
         peers.retain(|peer| peer.online);
@@ -1127,30 +1141,187 @@ pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSe
     )
 }
 
-fn node_targets(paths: &Paths, autostart: bool) -> Result<Vec<NodeTarget>> {
-    let mut targets = vec![NodeTarget {
+fn configured_node_target(node: &ConfiguredNode, autostart: bool) -> NodeTarget {
+    let mut host = RemoteHost {
+        name: node.name.clone(),
+        endpoint: node.endpoint.clone(),
+        tags: node.tags.clone(),
+        repos: node.repositories.clone(),
+        engine_endpoint: None,
+        token: None,
+        tailscale: false,
+    };
+    let mut probe_error = None;
+    match effective_auth(node) {
+        Ok(NodeAuthMethod::Tailscale) => host.tailscale = true,
+        Ok(NodeAuthMethod::TokenEnv) => {
+            let variable = node.token_env.as_deref().unwrap_or_default();
+            match std::env::var(variable) {
+                Ok(token) if !token.is_empty() => host.token = Some(token),
+                _ => {
+                    probe_error = Some(format!(
+                        "environment variable {variable} is not set or is empty"
+                    ));
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => probe_error = Some(error.to_string()),
+    }
+    NodeTarget {
         index: 0,
-        name: "local".into(),
-        host: None,
+        name: node.name.clone(),
+        aliases: Vec::new(),
+        source: NodeSource::Static,
+        host: Some(host),
         autostart,
-    }];
-    targets.extend(
-        load(paths)?
-            .into_values()
-            .enumerate()
-            .map(|(offset, host)| NodeTarget {
-                index: offset + 1,
-                name: host.name.clone(),
+        timeout: None,
+        probe_error,
+    }
+}
+
+fn discovered_node_target(
+    peer: &TailscalePeer,
+    port: u16,
+    probe_timeout_ms: u32,
+) -> Option<NodeTarget> {
+    let ip = peer
+        .ips
+        .iter()
+        .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        .or(peer.ips.first())?;
+    let endpoint = if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("tcp://[{ip}]:{port}")
+    } else {
+        format!("tcp://{ip}:{port}")
+    };
+    Some(NodeTarget {
+        index: 0,
+        name: peer.registry_name.to_string(),
+        aliases: Vec::new(),
+        source: NodeSource::Discovered,
+        host: Some(RemoteHost {
+            name: peer.registry_name.to_string(),
+            endpoint,
+            tags: Vec::new(),
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: true,
+        }),
+        autostart: false,
+        timeout: Some(Duration::from_millis(u64::from(probe_timeout_ms))),
+        probe_error: None,
+    })
+}
+
+fn push_node_target(
+    targets: &mut Vec<NodeTarget>,
+    seen_names: &mut std::collections::HashSet<String>,
+    seen_endpoints: &mut std::collections::HashMap<String, usize>,
+    mut target: NodeTarget,
+) {
+    let name_key = target.name.to_ascii_lowercase();
+    if !seen_names.insert(name_key) {
+        return;
+    }
+    if let Some(host) = &target.host {
+        let endpoint_key = host.endpoint.to_ascii_lowercase();
+        if let Some(existing) = seen_endpoints.get(&endpoint_key) {
+            targets[*existing].aliases.push(target.name);
+            return;
+        }
+        seen_endpoints.insert(endpoint_key, targets.len());
+    }
+    target.index = targets.len();
+    targets.push(target);
+}
+
+fn node_targets(paths: &Paths, autostart: bool) -> Result<Vec<NodeTarget>> {
+    let mut targets = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_endpoints = std::collections::HashMap::new();
+    push_node_target(
+        &mut targets,
+        &mut seen_names,
+        &mut seen_endpoints,
+        NodeTarget {
+            index: 0,
+            name: "local".into(),
+            aliases: Vec::new(),
+            source: NodeSource::Local,
+            host: None,
+            autostart,
+            timeout: None,
+            probe_error: None,
+        },
+    );
+    let (nodes_file, _) = load_nodes_config(paths)?;
+    for node in nodes_file.nodes.iter().filter(|node| node.enabled) {
+        push_node_target(
+            &mut targets,
+            &mut seen_names,
+            &mut seen_endpoints,
+            configured_node_target(node, autostart),
+        );
+    }
+    for host in load(paths)?.into_values() {
+        let name = host.name.clone();
+        push_node_target(
+            &mut targets,
+            &mut seen_names,
+            &mut seen_endpoints,
+            NodeTarget {
+                index: 0,
+                name,
+                aliases: Vec::new(),
+                source: NodeSource::Registry,
                 host: Some(host),
                 autostart,
-            }),
-    );
+                timeout: None,
+                probe_error: None,
+            },
+        );
+    }
+    if nodes_file.discovery.tailscale {
+        let cache_max_age = Duration::from_secs(u64::from(nodes_file.discovery.cache_seconds));
+        let discovered = match cached_tailscale_peers(paths, Some(cache_max_age)) {
+            Some((peers, _)) => Ok(peers),
+            None => refresh_tailscale_peers(paths),
+        };
+        match discovered {
+            Ok(peers) => {
+                for peer in peers {
+                    if nodes_file.discovery.online_only && !peer.online {
+                        continue;
+                    }
+                    if let Some(target) = discovered_node_target(
+                        &peer,
+                        nodes_file.discovery.port,
+                        nodes_file.discovery.probe_timeout_ms,
+                    ) {
+                        push_node_target(
+                            &mut targets,
+                            &mut seen_names,
+                            &mut seen_endpoints,
+                            target,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("warning: Tailscale node discovery unavailable: {error}");
+            }
+        }
+    }
     Ok(targets)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostSessionsReport {
     pub name: String,
+    #[serde(default)]
+    pub source: NodeSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub endpoint: String,
@@ -1175,7 +1346,8 @@ fn offline_sessions_report(
 ) -> HostSessionsReport {
     HostSessionsReport {
         name: target.name.clone(),
-        aliases: Vec::new(),
+        source: target.source,
+        aliases: target.aliases.clone(),
         endpoint,
         online: false,
         node: None,
@@ -1201,13 +1373,29 @@ async fn probe_host_sessions(
         .map(|host| host.endpoint.clone())
         .unwrap_or_else(|| "local".into());
     let probe = probe_host_sessions_inner(root, target.clone(), prior);
-    match tokio::time::timeout(timeout_duration, probe).await {
+    let target_timeout = target.timeout.unwrap_or(timeout_duration);
+    match tokio::time::timeout(target_timeout, probe).await {
         Ok(report) => report,
         Err(_) => offline_sessions_report(
             &target,
             endpoint_label,
-            format!("timed out after {:.1}s", timeout_duration.as_secs_f64()),
+            format!("timed out after {:.1}s", target_timeout.as_secs_f64()),
         ),
+    }
+}
+
+fn merge_configured_tags(node: &mut NodeInfo, host: Option<&RemoteHost>) {
+    let Some(host) = host else {
+        return;
+    };
+    for tag in &host.tags {
+        if !node
+            .tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            node.tags.push(tag.clone());
+        }
     }
 }
 
@@ -1221,6 +1409,9 @@ async fn probe_host_sessions_inner(
         .as_ref()
         .map(|host| host.endpoint.clone())
         .unwrap_or_else(|| "local".into());
+    if let Some(error) = target.probe_error.clone() {
+        return offline_sessions_report(&target, endpoint_label, error);
+    }
     let client = match target.host.as_ref() {
         Some(host) => match connect_remote_host(host, target.autostart).await {
             Ok(client) => client,
@@ -1290,12 +1481,17 @@ async fn probe_host_sessions_inner(
             }
         },
     };
+    let mut node = status.node;
+    if let Some(node) = &mut node {
+        merge_configured_tags(node, target.host.as_ref());
+    }
     HostSessionsReport {
         name: target.name,
-        aliases: Vec::new(),
+        source: target.source,
+        aliases: target.aliases,
         endpoint: status.endpoint,
         online: true,
-        node: status.node,
+        node,
         memory_bytes: status.memory_bytes,
         sessions,
         session_revision,
@@ -1311,7 +1507,7 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!("HOST\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tATTACH");
+    println!("HOST\tSOURCE\tNODE\tSESSION\tLABEL\tWINDOWS\tPANES\tATTACH");
     for report in reports {
         let mut host = if report.aliases.is_empty() {
             report.name.clone()
@@ -1327,14 +1523,18 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         );
         if report.online && report.sessions.is_empty() {
             println!(
-                "{}\t{}\t-\t(no sessions)\t-\t-\t{}",
-                host, node, report.endpoint
+                "{}\t{}\t{}\t-\t(no sessions)\t-\t-\t{}",
+                host,
+                report.source.as_str(),
+                node,
+                report.endpoint
             );
         }
         for session in &report.sessions {
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 host,
+                report.source.as_str(),
                 node,
                 session.id.short(),
                 session.label.as_deref().unwrap_or("-"),
@@ -1349,8 +1549,12 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool) -> Result<()>
         }
         if let Some(error) = &report.error {
             println!(
-                "{}\t{}\t-\terror: {}\t-\t-\t{}",
-                host, node, error, report.endpoint
+                "{}\t{}\t{}\t-\terror: {}\t-\t-\t{}",
+                host,
+                report.source.as_str(),
+                node,
+                error,
+                report.endpoint
             );
         }
     }
@@ -1472,6 +1676,7 @@ async fn probe_host_session_reports(
         });
         if let Some(existing) = duplicate {
             existing.aliases.push(report.name);
+            existing.aliases.extend(report.aliases);
         } else {
             unique.push(report);
         }
@@ -1500,6 +1705,7 @@ async fn host_sessions(
 fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
     NodeReport {
         name: report.name.clone(),
+        source: report.source,
         aliases: report.aliases.clone(),
         endpoint: report.endpoint.clone(),
         online: report.online,
@@ -2030,6 +2236,171 @@ mod tests {
     }
 
     #[test]
+    fn node_targets_prioritize_static_nodes_before_registry_and_dedupe() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"version = 1
+
+[discovery]
+tailscale = false
+
+[[nodes]]
+name = "static-gpu"
+endpoint = "tcp://100.64.0.10:7411"
+auth = "tailscale"
+tags = ["gpu"]
+repositories = ["hyperlattice"]
+
+[[nodes]]
+name = "token-node"
+endpoint = "tcp://100.64.0.11:7411"
+auth = "token-env"
+token_env = "HL_TEST_MISSING_TOKEN_ENV_9F3A71"
+"#,
+        )
+        .unwrap();
+        let mut hosts = BTreeMap::new();
+        for (name, endpoint) in [
+            ("duplicate-registry", "tcp://100.64.0.10:7411"),
+            ("registry-other", "tcp://100.64.0.12:7411"),
+        ] {
+            hosts.insert(
+                name.to_owned(),
+                RemoteHost {
+                    name: name.into(),
+                    endpoint: endpoint.into(),
+                    tags: Vec::new(),
+                    repos: Vec::new(),
+                    engine_endpoint: None,
+                    token: None,
+                    tailscale: true,
+                },
+            );
+        }
+        save(&paths, &hosts).unwrap();
+
+        let targets = node_targets(&paths, true).unwrap();
+        let names = targets
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["local", "static-gpu", "token-node", "registry-other"]
+        );
+        let static_gpu = &targets[1];
+        let static_host = static_gpu.host.as_ref().unwrap();
+        assert!(static_host.tailscale);
+        assert_eq!(static_host.tags, ["gpu"]);
+        assert_eq!(static_host.repos, ["hyperlattice"]);
+        assert!(static_gpu.autostart);
+        assert_eq!(static_gpu.aliases, ["duplicate-registry"]);
+        let token_node = &targets[2];
+        assert!(
+            token_node
+                .probe_error
+                .as_deref()
+                .is_some_and(|error| error.contains("HL_TEST_MISSING_TOKEN_ENV_9F3A71"))
+        );
+    }
+
+    #[test]
+    fn node_targets_use_cached_tailscale_discovery_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"version = 1
+
+[discovery]
+tailscale = true
+online_only = true
+port = 7412
+cache_seconds = 60
+probe_timeout_ms = 250
+"#,
+        )
+        .unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "registered-tail".to_owned(),
+            RemoteHost {
+                name: "registered-tail".into(),
+                endpoint: "tcp://100.64.0.20:7412".into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: None,
+                tailscale: true,
+            },
+        );
+        save(&paths, &hosts).unwrap();
+        let peers = vec![
+            TailscalePeer {
+                name: "tail-duplicate".into(),
+                registry_name: "tail-duplicate".into(),
+                dns_name: None,
+                os: None,
+                online: true,
+                ips: vec!["100.64.0.20".into()],
+                tags: Vec::new(),
+                suggested_endpoint: Some("tcp://100.64.0.20:7411".into()),
+            },
+            TailscalePeer {
+                name: "tail-extra".into(),
+                registry_name: "tail-extra".into(),
+                dns_name: None,
+                os: None,
+                online: true,
+                ips: vec!["100.64.0.30".into()],
+                tags: Vec::new(),
+                suggested_endpoint: Some("tcp://100.64.0.30:7411".into()),
+            },
+            TailscalePeer {
+                name: "tail-offline".into(),
+                registry_name: "tail-offline".into(),
+                dns_name: None,
+                os: None,
+                online: false,
+                ips: vec!["100.64.0.40".into()],
+                tags: Vec::new(),
+                suggested_endpoint: Some("tcp://100.64.0.40:7411".into()),
+            },
+        ];
+        write_tailscale_cache(&paths, &peers).unwrap();
+
+        let targets = node_targets(&paths, false).unwrap();
+        let names = targets
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["local", "registered-tail", "tail-extra"]);
+        let registered = targets
+            .iter()
+            .find(|target| target.name == "registered-tail")
+            .unwrap();
+        assert_eq!(registered.aliases, ["tail-duplicate"]);
+        let discovered = targets
+            .iter()
+            .find(|target| target.name == "tail-extra")
+            .unwrap();
+        let host = discovered.host.as_ref().unwrap();
+        assert_eq!(host.endpoint, "tcp://100.64.0.30:7412");
+        assert!(host.tailscale);
+        assert_eq!(discovered.timeout, Some(Duration::from_millis(250)));
+    }
+
+    #[test]
     fn tailscale_discover_add_registers_tokenless_peers_once() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -2174,6 +2545,7 @@ mod tests {
     ) -> NodeReport {
         NodeReport {
             name: name.into(),
+            source: NodeSource::Registry,
             aliases: Vec::new(),
             endpoint: format!("tcp://{name}:7411"),
             online: true,
@@ -2203,6 +2575,7 @@ mod tests {
         };
         let report = |online: bool| HostSessionsReport {
             name: "builder".into(),
+            source: NodeSource::Registry,
             aliases: Vec::new(),
             endpoint: "ssh://builder".into(),
             online,
@@ -2223,6 +2596,46 @@ mod tests {
         assert!(!cached[0].online);
         assert_eq!(cached[0].error.as_deref(), Some("offline"));
         assert!(cached[0].node.is_some());
+    }
+
+    #[test]
+    fn configured_tags_merge_into_live_node_identity_once() {
+        let mut node = NodeInfo::new("builder");
+        node.tags.push("linux".into());
+        let host = RemoteHost {
+            name: "builder".into(),
+            endpoint: "tcp://builder:7411".into(),
+            tags: vec!["linux".into(), "gpu".into()],
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: false,
+        };
+        merge_configured_tags(&mut node, Some(&host));
+        assert_eq!(node.tags, ["linux", "gpu"]);
+    }
+
+    #[test]
+    fn host_session_report_cache_without_source_uses_unknown() {
+        let report = HostSessionsReport {
+            name: "builder".into(),
+            source: NodeSource::Static,
+            aliases: Vec::new(),
+            endpoint: "tcp://100.64.0.10:7411".into(),
+            online: true,
+            node: None,
+            memory_bytes: None,
+            sessions: Vec::new(),
+            session_revision: 0,
+            rtt_ms: Some(1.0),
+            error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        };
+        let mut value = serde_json::to_value(&report).unwrap();
+        value.as_object_mut().unwrap().remove("source");
+        let decoded: HostSessionsReport = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.source, NodeSource::Unknown);
     }
 
     #[tokio::test]
@@ -2399,6 +2812,7 @@ mod tests {
             &[
                 NodeReport {
                     name: "gpu-only".into(),
+                    source: NodeSource::Registry,
                     aliases: Vec::new(),
                     endpoint: "tcp://gpu-only:7411".into(),
                     online: true,
@@ -2419,6 +2833,7 @@ mod tests {
                 },
                 NodeReport {
                     name: "gpu-heavy".into(),
+                    source: NodeSource::Registry,
                     aliases: Vec::new(),
                     endpoint: "tcp://gpu-heavy:7411".into(),
                     online: true,
