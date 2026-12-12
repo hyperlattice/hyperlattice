@@ -898,49 +898,160 @@ pub(crate) async fn collect_nodes_probe(
     Ok(unique)
 }
 
+fn plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn node_summary_text(reports: &[NodeReport], visible: usize, show_all: bool) -> String {
+    let online = reports.iter().filter(|report| report.online).count();
+    let total = reports.len();
+    let mut summary = format!("nodes: {online}/{total} online");
+    let sessions = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.sessions)
+        .sum::<usize>();
+    let panes = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.panes)
+        .sum::<usize>();
+    if sessions > 0 || panes > 0 {
+        summary.push_str(&format!(
+            "; {}; {}",
+            plural(sessions, "session", "sessions"),
+            plural(panes, "pane", "panes")
+        ));
+    }
+    let memory_bytes = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.memory_bytes)
+        .sum::<u64>();
+    if memory_bytes > 0 {
+        summary.push_str(&format!("; {}", memory_text(Some(memory_bytes))));
+    }
+    let hidden = reports.len().saturating_sub(visible);
+    if hidden > 0 && !show_all {
+        summary.push_str(&format!(
+            "; {} hidden (use --all)",
+            plural(hidden, "speculative candidate", "speculative candidates")
+        ));
+    }
+    if reports.iter().any(|report| report.cached) {
+        summary.push_str("; cached probe data");
+    }
+    summary
+}
+
+fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
+    const HEADERS: [&str; 13] = [
+        "NAME", "STATUS", "SOURCE", "AUTH", "NODE", "PLATFORM", "TAGS", "SESSIONS", "PANES",
+        "MEMORY", "RTT", "AGE", "ENDPOINT",
+    ];
+    const OPTIONAL_DETAIL_COLUMNS: std::ops::Range<usize> = 4..11;
+
+    let rows = visible
+        .iter()
+        .map(|report| {
+            vec![
+                if report.aliases.is_empty() {
+                    report.name.clone()
+                } else {
+                    format!("{}(+{})", report.name, report.aliases.join(","))
+                },
+                if report.cached {
+                    "cached".into()
+                } else if report.online {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
+                report.source.as_str().into(),
+                report.auth_method.as_str().into(),
+                node_text(report),
+                platform_text(report),
+                node_tags_text(report),
+                report
+                    .sessions
+                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+                memory_text(report.memory_bytes),
+                report
+                    .rtt_ms
+                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
+                age_text(report.probed_at),
+                report.endpoint.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    let mut include = vec![true; HEADERS.len()];
+    for column in OPTIONAL_DETAIL_COLUMNS {
+        include[column] = rows.iter().any(|row| row[column] != "-");
+    }
+    let columns = include
+        .iter()
+        .enumerate()
+        .filter_map(|(index, included)| included.then_some(index))
+        .collect::<Vec<_>>();
+    let widths = columns
+        .iter()
+        .map(|column| {
+            rows.iter().fold(
+                unicode_width::UnicodeWidthStr::width(HEADERS[*column]),
+                |width, row| {
+                    width.max(unicode_width::UnicodeWidthStr::width(row[*column].as_str()))
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let render_row = |values: &[String]| {
+        let mut line = String::new();
+        for (position, (column, width)) in columns.iter().zip(&widths).enumerate() {
+            if position > 0 {
+                line.push_str("  ");
+            }
+            let value = &values[*column];
+            line.push_str(value);
+            if position + 1 < columns.len() {
+                let value_width = unicode_width::UnicodeWidthStr::width(value.as_str());
+                line.push_str(&" ".repeat(width.saturating_sub(value_width)));
+            }
+        }
+        line
+    };
+
+    let header_values = HEADERS
+        .iter()
+        .map(|header| (*header).to_owned())
+        .collect::<Vec<_>>();
+    let mut lines = vec![render_row(&header_values)];
+    lines.extend(rows.iter().map(|row| render_row(row)));
+    lines
+}
+
 fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!(
-        "NAME\tSTATUS\tKIND\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT"
-    );
-    for report in reports
+    let visible = reports
         .iter()
         .filter(|report| show_all || !report.speculative || report.online)
-    {
-        println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            if report.aliases.is_empty() {
-                report.name.clone()
-            } else {
-                format!("{}(+{})", report.name, report.aliases.join(","))
-            },
-            if report.cached {
-                "cached"
-            } else if report.online {
-                "online"
-            } else {
-                "offline"
-            },
-            format_args!("{}:{}", report.source.as_str(), report.auth_method.as_str()),
-            node_text(report),
-            platform_text(report),
-            node_tags_text(report),
-            report
-                .sessions
-                .map_or_else(|| "-".into(), |n| n.to_string()),
-            report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
-            memory_text(report.memory_bytes),
-            report
-                .rtt_ms
-                .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
-            age_text(report.probed_at),
-            report.endpoint,
-        );
+        .collect::<Vec<_>>();
+    println!("{}", node_summary_text(reports, visible.len(), show_all));
+    for line in node_table_lines(&visible) {
+        println!("{line}");
+    }
+    for report in visible {
         if let Some(error) = &report.error {
-            println!("  error: {error}");
+            println!("  error[{}]: {error}", report.name);
         }
     }
     Ok(())
@@ -3150,6 +3261,67 @@ cache_seconds = 30
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
+    }
+
+    #[test]
+    fn node_table_omits_empty_detail_columns_for_offline_nodes() {
+        let mut report = cached_report("local", 0, 0, 0);
+        report.online = false;
+        report.node = None;
+        report.sessions = None;
+        report.panes = None;
+        report.memory_bytes = None;
+        report.rtt_ms = None;
+
+        let lines = node_table_lines(&[&report]);
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["NAME", "STATUS", "SOURCE", "AUTH", "AGE", "ENDPOINT"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            [
+                "local",
+                "offline",
+                "registry",
+                "token",
+                "now",
+                "tcp://local:7411"
+            ]
+        );
+        assert!(!lines[0].contains("SESSIONS"));
+    }
+
+    #[test]
+    fn node_summary_includes_online_cluster_capacity() {
+        let mut first = cached_report("builder", 2, 1024 * 1024, 0);
+        first.sessions = Some(1);
+        let mut second = cached_report("runner", 3, 1024 * 1024, 0);
+        second.sessions = Some(2);
+        let reports = vec![first, second];
+
+        assert_eq!(
+            node_summary_text(&reports, 2, true),
+            "nodes: 2/2 online; 3 sessions; 5 panes; 2.0MiB"
+        );
+    }
+
+    #[test]
+    fn node_summary_counts_hidden_speculative_candidates() {
+        let mut visible_report = cached_report("builder", 2, 1024, 0);
+        visible_report.sessions = None;
+        visible_report.panes = None;
+        visible_report.memory_bytes = None;
+        let mut hidden_report = cached_report("mesh-peer", 0, 0, 0);
+        hidden_report.speculative = true;
+        hidden_report.online = false;
+        let reports = vec![visible_report, hidden_report];
+
+        assert_eq!(
+            node_summary_text(&reports, 1, false),
+            "nodes: 1/2 online; 1 speculative candidate hidden (use --all)"
+        );
+        assert_eq!(node_summary_text(&reports, 2, true), "nodes: 1/2 online");
     }
 
     #[test]
