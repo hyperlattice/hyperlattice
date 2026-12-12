@@ -219,6 +219,17 @@ pub enum NodesCommand {
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
     },
+    #[command(about = "Explain automatic node placement without spawning")]
+    Plan {
+        #[arg(
+            long = "require",
+            value_name = "CONSTRAINT",
+            help = "Placement requirement such as tag:gpu, repo:owner/repo, provider:codex, os:linux, or arch:x86_64"
+        )]
+        requirements: Vec<String>,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
 }
 
 fn print_nodes_config_listing(file: &NodesFile, exists: bool, json: bool) -> Result<()> {
@@ -280,7 +291,7 @@ fn print_nodes_config_listing(file: &NodesFile, exists: bool, json: bool) -> Res
     Ok(())
 }
 
-pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
+pub async fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
     match command {
         NodesCommand::Init { force } => {
             let path = write_nodes_config_template(paths, force)?;
@@ -362,6 +373,9 @@ pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
         NodesCommand::Ls { json } => {
             let (file, exists) = load_nodes_config(paths)?;
             print_nodes_config_listing(&file, exists, json)?;
+        }
+        NodesCommand::Plan { requirements, json } => {
+            crate::remote_shell::print_automatic_placement_plan(paths, &requirements, json).await?;
         }
     }
     Ok(())

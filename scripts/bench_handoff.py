@@ -13,10 +13,11 @@ import json
 import os
 import platform
 import random
-import re
 import shutil
 import statistics
 import subprocess
+import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,11 +55,11 @@ def write_text_files(root, files, file_bytes):
     return names
 
 
-def write_binary_assets(root, assets, asset_bytes):
+def write_binary_assets(root, assets, asset_bytes, directories):
     rng = random.Random(903)
     names = []
     for index in range(assets):
-        directory = root / 'assets'
+        directory = root / directories[index % len(directories)]
         directory.mkdir(exist_ok=True)
         path = directory / f'asset{index:03d}.bin'
         path.write_bytes(rng.randbytes(asset_bytes))
@@ -82,7 +83,7 @@ def fixture(root, spec):
     root.mkdir(parents=True)
     git(root, ['init', '-q', '-b', 'main'])
     names = write_text_files(root, spec['files'], spec['file_bytes'])
-    names += write_binary_assets(root, spec['assets'], spec['asset_bytes'])
+    names += write_binary_assets(root, spec['assets'], spec['asset_bytes'], spec['binary_dirs'])
     (root / '.gitignore').write_text('build/\n*.tmp\n')
     names.append('.gitignore')
     add_batches(root, names)
@@ -115,20 +116,41 @@ def fixture(root, spec):
     marker.write_text(json.dumps(wanted))
 
 
+def dirty_binary(path, payload, mode):
+    if mode == 0:
+        with path.open('ab') as output:
+            output.write(payload)
+    elif mode == 1:
+        with path.open('r+b') as output:
+            output.seek(max(0, path.stat().st_size // 2 - len(payload) // 2))
+            output.write(payload)
+    else:
+        original = path.read_bytes()
+        midpoint = len(original) // 2
+        path.write_bytes(original[:midpoint] + payload + original[midpoint:])
+
+
 def apply_dirty_state(root, spec):
     tracked = git(root, ['ls-files']).stdout.decode().splitlines()
     rng = random.Random(2000 + spec['files'])
-    for relative in rng.sample(tracked, min(spec['dirty_files'], len(tracked))):
+    for dirty_index, relative in enumerate(rng.sample(tracked, min(spec['dirty_files'], len(tracked)))):
         path = root / relative
-        with path.open('ab') as output:
-            if path.suffix == '.txt':
+        if path.suffix == '.txt':
+            with path.open('ab') as output:
                 output.write(b'uncommitted handoff state\n' * 32)
-            else:
-                output.write(rng.randbytes(spec['binary_dirty_bytes']))
+        else:
+            dirty_binary(
+                path,
+                rng.randbytes(spec['binary_dirty_bytes']),
+                (dirty_index + spec['files']) % 3,
+            )
     first_binary = next((root / name for name in tracked if name.endswith('.bin')), None)
     if first_binary is not None:
-        with first_binary.open('ab') as output:
-            output.write(rng.randbytes(spec['binary_dirty_bytes']))
+        dirty_binary(
+            first_binary,
+            rng.randbytes(spec['binary_dirty_bytes']),
+            (spec['files'] + 2) % 3,
+        )
     for index in range(spec['untracked_files']):
         path = root / f'notes/untracked{index:02d}.txt'
         path.parent.mkdir(exist_ok=True)
@@ -166,19 +188,27 @@ def write_transcript(path, wanted):
 
 
 def measure(command):
-    started = time.perf_counter()
-    timed_command = ['/usr/bin/time', '-l', *command]
-    proc = subprocess.run(timed_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    wall = time.perf_counter() - started
-    rss_match = re.search(rb'(\d+)\s+maximum resident set size', proc.stderr)
-    peak_rss_bytes = int(rss_match.group(1)) if rss_match else 0
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        started = time.perf_counter()
+        proc = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+        _, status, usage = os.wait4(proc.pid, 0)
+        wall = time.perf_counter() - started
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        stdout.seek(0)
+        stderr.seek(0)
+        stdout_bytes = stdout.read()
+        stderr_bytes = stderr.read()
+    peak_rss_bytes = usage.ru_maxrss
+    if sys.platform != 'darwin':
+        peak_rss_bytes *= 1024
     if proc.returncode != 0:
-        stderr = proc.stderr.decode(errors='replace')
-        raise RuntimeError(f"{' '.join(map(str, command))} failed: {stderr}")
+        raise RuntimeError(
+            f"{' '.join(map(str, command))} failed: {stderr_bytes.decode(errors='replace')}"
+        )
     return {
         'wall_s': wall,
         'peak_rss_bytes': peak_rss_bytes,
-        'stdout': proc.stdout,
+        'stdout': stdout_bytes,
     }
 
 
@@ -201,7 +231,7 @@ def verify_restore(target, expected_hashes):
     if 'handoff_benchmark_feature' not in feature.read_text():
         raise RuntimeError('restored worktree is missing the committed feature payload')
     dirty = list((target / 'src').rglob('file*.txt'))
-    if not dirty or not any('uncommitted handoff state' in path.read_text(errors='ignore') for path in dirty[:200]):
+    if not dirty or not any('uncommitted handoff state' in path.read_text(errors='ignore') for path in dirty):
         raise RuntimeError('restored worktree is missing dirty tracked state')
     if not any((target / 'notes').glob('untracked*.txt')):
         raise RuntimeError('restored worktree is missing untracked state')
@@ -305,12 +335,16 @@ def main():
             'history_commits': 10, 'dirty_files': 5, 'untracked_files': 6,
             'transcript_bytes': 128 * 1024,
             'binary_dirty_bytes': 4 * 1024, 'untracked_binary_bytes': 16 * 1024,
+            # Split assets across the first and last lexical paths in git diff order.
+            'binary_dirs': ['assets', 'zz-assets'],
         },
         'medium': {
             'files': 1400, 'file_bytes': 2800, 'assets': 18, 'asset_bytes': 512 * 1024,
             'history_commits': 34, 'dirty_files': 18, 'untracked_files': 18,
             'transcript_bytes': 512 * 1024,
             'binary_dirty_bytes': 16 * 1024, 'untracked_binary_bytes': 64 * 1024,
+            # Binary-first ordering measures the most favorable handoff scan shape.
+            'binary_dirs': ['assets'],
         },
     }
     if args.large:
@@ -319,6 +353,8 @@ def main():
             'history_commits': 56, 'dirty_files': 28, 'untracked_files': 28,
             'transcript_bytes': 4 * 1024 * 1024,
             'binary_dirty_bytes': 32 * 1024, 'untracked_binary_bytes': 128 * 1024,
+            # Binary-last ordering avoids overfitting binary-delta latency to path order.
+            'binary_dirs': ['zz-assets'],
         }
 
     binary = Path(args.binary).resolve()
@@ -390,7 +426,7 @@ def main():
         'machine': platform.machine(),
         'binary': str(binary),
         'baseline_version_max_rss_bytes': baseline_rss,
-        'method': 'median wall time; macOS maximum resident set size reported by /usr/bin/time -l; content verified after every restore',
+        'method': 'median direct wall time; macOS maximum resident set size from wait4; content verified after every restore; binary path ordering and mutation shapes vary by workload',
         'rows': rows,
         'summary': summarize(rows),
     }
