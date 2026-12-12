@@ -635,6 +635,15 @@ fn static_requirement_matches(
     }
 }
 
+fn static_requirements_match(
+    target: &crate::hosts::NodePlacementTarget,
+    requirements: &[String],
+) -> bool {
+    requirements
+        .iter()
+        .all(|requirement| static_requirement_matches(target, requirement))
+}
+
 fn static_requirement_mismatches(
     target: &crate::hosts::NodePlacementTarget,
     requirements: &[String],
@@ -985,6 +994,7 @@ struct AutoProbeBatch {
     statically_filtered: Vec<AutoStaticFilter>,
     probed_hosts: Vec<String>,
     capacity_limits: HashMap<String, usize>,
+    matched_count: usize,
     probe_budget: Duration,
     outcomes: Vec<AutoProbeOutcome>,
 }
@@ -997,6 +1007,7 @@ struct AutoPlacementInputs {
 async fn automatic_placement_inputs(
     paths: &Paths,
     requirements: &[String],
+    include_static_details: bool,
 ) -> eyre::Result<AutoPlacementInputs> {
     let targets = hosts::node_placement_targets(paths).await?;
     if targets.is_empty() {
@@ -1007,10 +1018,10 @@ async fn automatic_placement_inputs(
     let mut matched = Vec::new();
     let mut statically_filtered = Vec::new();
     for target in targets {
-        let mismatches = static_requirement_mismatches(&target, requirements);
-        if mismatches.is_empty() {
+        if static_requirements_match(&target, requirements) {
             matched.push(target);
-        } else {
+        } else if include_static_details {
+            let mismatches = static_requirement_mismatches(&target, requirements);
             statically_filtered.push(AutoStaticFilter {
                 name: target.host.name.clone(),
                 mismatches: mismatches.join(", "),
@@ -1026,25 +1037,32 @@ async fn automatic_placement_inputs(
 async fn probe_matched_auto_hosts(
     inputs: AutoPlacementInputs,
     requirements: &[String],
+    include_plan_details: bool,
 ) -> AutoProbeBatch {
     use futures_util::StreamExt as _;
-    let probed_hosts = inputs
-        .matched
-        .iter()
-        .map(|target| target.host.name.clone())
-        .collect();
-    let capacity_limits = inputs
-        .matched
-        .iter()
-        .filter_map(|target| {
-            let limit = target
-                .declared
-                .as_ref()
-                .and_then(|declared| declared.max_concurrency)?;
-            Some((target.host.name.clone(), limit))
-        })
-        .collect();
-    let probe_budget = auto_probe_budget(inputs.matched.len());
+    let matched_count = inputs.matched.len();
+    let (probed_hosts, capacity_limits) = if include_plan_details {
+        let probed_hosts = inputs
+            .matched
+            .iter()
+            .map(|target| target.host.name.clone())
+            .collect();
+        let capacity_limits = inputs
+            .matched
+            .iter()
+            .filter_map(|target| {
+                let limit = target
+                    .declared
+                    .as_ref()
+                    .and_then(|declared| declared.max_concurrency)?;
+                Some((target.host.name.clone(), limit))
+            })
+            .collect();
+        (probed_hosts, capacity_limits)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+    let probe_budget = auto_probe_budget(matched_count);
     let mut pending = futures_util::stream::iter(
         inputs
             .matched
@@ -1061,14 +1079,15 @@ async fn probe_matched_auto_hosts(
         statically_filtered: inputs.statically_filtered,
         probed_hosts,
         capacity_limits,
+        matched_count,
         probe_budget,
         outcomes,
     }
 }
 
 async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Result<AutoProbeBatch> {
-    let inputs = automatic_placement_inputs(paths, requirements).await?;
-    Ok(probe_matched_auto_hosts(inputs, requirements).await)
+    let inputs = automatic_placement_inputs(paths, requirements, true).await?;
+    Ok(probe_matched_auto_hosts(inputs, requirements, true).await)
 }
 
 async fn validate_cached_auto_host(
@@ -1109,7 +1128,7 @@ async fn select_auto_host(
     paths: &Paths,
     requirements: &[String],
 ) -> eyre::Result<AutoHostSelection> {
-    let inputs = automatic_placement_inputs(paths, requirements).await?;
+    let inputs = automatic_placement_inputs(paths, requirements, false).await?;
     let cached = cached_auto_host_candidate(paths, &inputs.matched, requirements)
         .map(|(target_index, score)| (inputs.matched[target_index].clone(), score));
     let batch = if let Some((target, score)) = cached {
@@ -1128,7 +1147,7 @@ async fn select_auto_host(
             _ = &mut grace => {}
         }
 
-        let live = probe_matched_auto_hosts(inputs, requirements);
+        let live = probe_matched_auto_hosts(inputs, requirements, false);
         tokio::pin!(live);
         if validation_finished {
             live.await
@@ -1144,7 +1163,7 @@ async fn select_auto_host(
             }
         }
     } else {
-        probe_matched_auto_hosts(inputs, requirements).await
+        probe_matched_auto_hosts(inputs, requirements, false).await
     };
     finish_auto_host_selection(batch, requirements)
 }
@@ -1153,7 +1172,7 @@ fn finish_auto_host_selection(
     batch: AutoProbeBatch,
     requirements: &[String],
 ) -> eyre::Result<AutoHostSelection> {
-    if batch.probed_hosts.is_empty() {
+    if batch.matched_count == 0 {
         eyre::bail!(
             "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
             requirements.join(" ")
@@ -1169,12 +1188,7 @@ fn finish_auto_host_selection(
             outcome => rejections.push(outcome),
         }
     }
-    let Some(selected) = best_auto_host(
-        probes
-            .iter()
-            .map(|(name, score, _)| (name.as_str(), *score)),
-    )
-    .map(str::to_owned) else {
+    if probes.is_empty() {
         let mut incompatible = Vec::new();
         let mut at_capacity = Vec::new();
         let mut misconfigured = Vec::new();
@@ -1210,13 +1224,13 @@ fn finish_auto_host_selection(
             &misconfigured,
             &unreachable,
         ));
-    };
-    let (_, score, client) = probes
+    }
+    let (name, score, client) = probes
         .into_iter()
-        .find(|(name, _, _)| name == &selected)
-        .expect("selected host probe exists");
+        .min_by_key(|(_, score, _)| *score)
+        .expect("non-empty probes include a best host");
     Ok(AutoHostSelection {
-        name: selected,
+        name,
         score,
         client,
         cached: false,
@@ -1255,6 +1269,7 @@ async fn automatic_placement_plan(
         statically_filtered,
         probed_hosts,
         capacity_limits,
+        matched_count: _,
         probe_budget,
         outcomes,
     } = batch;
@@ -3073,6 +3088,56 @@ mod tests {
             "placement-cache-bench healthy cached-median-ms={healthy_cached_median_ms:.3} live-median-ms={healthy_live_median_ms:.3} speedup={:.2}x",
             healthy_live_median_ms / healthy_cached_median_ms
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_selection_inputs_skip_static_plan_details() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![
+            crate::hosts::RemoteHost {
+                name: "cpu-only".into(),
+                endpoint: "tcp://127.0.0.1:1".into(),
+                tags: vec!["cpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+            crate::hosts::RemoteHost {
+                name: "gpu-builder".into(),
+                endpoint: "tcp://127.0.0.1:2".into(),
+                tags: vec!["gpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+        ];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        let requirements = vec!["tag:gpu".to_owned()];
+
+        let selection = automatic_placement_inputs(&paths, &requirements, false)
+            .await
+            .unwrap();
+        assert_eq!(selection.matched.len(), 1);
+        assert!(selection.statically_filtered.is_empty());
+
+        let plan = automatic_placement_inputs(&paths, &requirements, true)
+            .await
+            .unwrap();
+        assert_eq!(plan.matched.len(), 1);
+        assert_eq!(plan.statically_filtered.len(), 1);
+        assert_eq!(plan.statically_filtered[0].name, "cpu-only");
+        assert_eq!(plan.statically_filtered[0].mismatches, "tag:gpu");
     }
 
     #[tokio::test]
