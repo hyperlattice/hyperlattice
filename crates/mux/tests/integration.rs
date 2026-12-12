@@ -5933,7 +5933,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     spawn.argv = vec![
         "/bin/bash".into(),
         "-c".into(),
-        "printf stream-one; sleep 0.05; python3 -c \"import sys;sys.stdout.buffer.write(b'x'*500+b'stream-two');sys.stdout.flush()\"".into(),
+        "printf stream-one; sleep 0.05; for i in $(seq 1 500); do printf x; done; printf stream-two".into(),
     ];
     spawn.stream_output = true;
     let Response::CreatedSession(created) = client

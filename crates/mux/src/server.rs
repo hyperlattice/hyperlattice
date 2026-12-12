@@ -2064,6 +2064,7 @@ const OUTPUT_BATCH_RETAIN_BYTES: usize = 4 * 1024;
 struct OutputBatchState {
     pending: Vec<u8>,
     pending_offset: Option<u64>,
+    flush_at: Option<std::time::Instant>,
     last_write: Option<std::time::Instant>,
 }
 
@@ -2516,10 +2517,11 @@ impl PaneHandle {
         {
             let batch = output.batch_mut();
             first_chunk = batch.pending.is_empty();
+            let now = std::time::Instant::now();
             if first_chunk {
                 batch.pending_offset = Some(offset);
+                batch.flush_at = Some(now + OUTPUT_BATCH_IDLE);
             }
-            let now = std::time::Instant::now();
             let continuation = batch
                 .last_write
                 .is_some_and(|last_write| now.duration_since(last_write) < OUTPUT_BATCH_IDLE);
@@ -2533,7 +2535,8 @@ impl PaneHandle {
                     self.publish_output_locked(&batch.pending, pending_offset);
                     batch.pending.clear();
                     batch.pending_offset = None;
-                    self.output_batch_pending.store(true, Ordering::Release);
+                    batch.flush_at = None;
+                    self.output_batch_pending.store(false, Ordering::Release);
                 } else {
                     self.output_batch_pending.store(true, Ordering::Release);
                 }
@@ -2553,6 +2556,7 @@ impl PaneHandle {
                 self.publish_output_locked(&batch.pending, offset);
                 batch.pending.clear();
                 batch.pending_offset = None;
+                batch.flush_at = None;
             }
             release_batch = batch.pending.capacity() > OUTPUT_BATCH_RETAIN_BYTES;
         }
@@ -3781,9 +3785,7 @@ fn spawn_output_flush_monitor(state: &Arc<ServerState>) {
                 if let Some(batch) = output.batch.as_deref()
                     && !batch.pending.is_empty()
                 {
-                    let deadline = batch
-                        .last_write
-                        .map(|last_write| last_write + OUTPUT_BATCH_IDLE);
+                    let deadline = batch.flush_at;
                     if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                         pane.output_flush_scheduled.store(false, Ordering::Release);
                         pane.flush_output_batch_locked(&mut output);
