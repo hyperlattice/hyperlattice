@@ -521,6 +521,73 @@ fn peer_placement_blocker(
     None
 }
 
+fn apply_peer_probe(
+    status: &mut remote::DaemonPeerStatus,
+    probe: Result<remote::EngineServerFrame>,
+) {
+    status.checked = chrono::Utc::now();
+    match probe {
+        Ok(remote::EngineServerFrame::HelloOk {
+            node,
+            node_name,
+            capabilities,
+            load,
+            sessions,
+            ..
+        }) => {
+            status.node = Some(node);
+            status.node_name = Some(node_name);
+            status.capabilities = Some(capabilities);
+            status.load = Some(load);
+            status.sessions = sessions;
+            status.connected = true;
+            status.error = None;
+        }
+        Ok(_) => {
+            status.connected = false;
+            status.error = Some("unexpected remote engine peer response".into());
+        }
+        Err(error) => {
+            status.connected = false;
+            status.error = Some(error.to_string());
+        }
+    }
+}
+
+async fn refresh_connected_peer_statuses(
+    peers: &[DaemonPeer],
+    statuses: &mut [remote::DaemonPeerStatus],
+) {
+    use futures_util::StreamExt as _;
+
+    // Disconnected peers are already retried by the daemon watcher; probing the
+    // connected set keeps placement latency bounded while refreshing the load
+    // values that determine the decision.
+    let probes = futures_util::stream::iter(
+        peers
+            .iter()
+            .filter(|peer| {
+                statuses
+                    .iter()
+                    .any(|status| status.name == peer.name && status.connected)
+            })
+            .map(|peer| async move {
+                (
+                    peer.name.clone(),
+                    remote::ping_remote(&peer.endpoint, &peer.token).await,
+                )
+            }),
+    )
+    .buffer_unordered(16)
+    .collect::<Vec<_>>()
+    .await;
+    for (name, probe) in probes {
+        if let Some(status) = statuses.iter_mut().find(|status| status.name == name) {
+            apply_peer_probe(status, probe);
+        }
+    }
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -597,6 +664,8 @@ async fn choose_node_endpoint_inner(
             statuses = remote::read_daemon_peer_status(&daemon_root(paths));
         }
     }
+    refresh_connected_peer_statuses(&peers, &mut statuses).await;
+
     let mut unavailable_peers = Vec::new();
     for peer in peers {
         let status = statuses.iter().find(|status| status.name == peer.name);
@@ -2510,6 +2579,120 @@ mod tests {
             &capabilities,
             &load
         ));
+    }
+
+    #[test]
+    fn peer_probe_refresh_replaces_stale_status() {
+        let mut status = remote::DaemonPeerStatus {
+            name: "builder".into(),
+            endpoint: "ssh://builder".into(),
+            node: None,
+            node_name: None,
+            connected: true,
+            capabilities: None,
+            load: None,
+            sessions: Vec::new(),
+            checked: chrono::Utc::now() - chrono::Duration::seconds(30),
+            error: Some("stale".into()),
+        };
+        let node = NodeId::from_u128(42);
+        let load = NodeLoad {
+            active_turns: 2,
+            sessions: 3,
+            cpu_load: Some(0.25),
+            ..NodeLoad::default()
+        };
+        apply_peer_probe(
+            &mut status,
+            Ok(remote::EngineServerFrame::HelloOk {
+                protocol: remote::REMOTE_ENGINE_PROTOCOL,
+                node,
+                node_name: "builder-node".into(),
+                latest_seq: 7,
+                capabilities: NodeCapabilities::default(),
+                load: load.clone(),
+                sessions: Vec::new(),
+                snapshot: None,
+                epoch: None,
+            }),
+        );
+        assert_eq!(status.node, Some(node));
+        assert_eq!(status.node_name.as_deref(), Some("builder-node"));
+        assert_eq!(status.load, Some(load));
+        assert!(status.connected);
+        assert_eq!(status.error, None);
+
+        apply_peer_probe(&mut status, Err(eyre!("connection reset")));
+        assert!(!status.connected);
+        assert_eq!(status.error.as_deref(), Some("connection reset"));
+    }
+
+    #[tokio::test]
+    async fn peer_probe_refresh_uses_live_connected_peers_only() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = tokio::sync::mpsc::unbounded_channel();
+        let node = NodeId::from_u128(43);
+        let server = tokio::spawn(remote::serve_remote_engine(
+            listener,
+            "token".into(),
+            node,
+            "fresh-builder".into(),
+            hl_engine::EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let peers = vec![
+            DaemonPeer {
+                name: "builder".into(),
+                endpoint,
+                token: "token".into(),
+            },
+            DaemonPeer {
+                name: "offline".into(),
+                endpoint: "ssh://offline".into(),
+                token: "token".into(),
+            },
+        ];
+        let mut statuses = vec![
+            remote::DaemonPeerStatus {
+                name: "builder".into(),
+                endpoint: peers[0].endpoint.clone(),
+                node: None,
+                node_name: None,
+                connected: true,
+                capabilities: None,
+                load: None,
+                sessions: Vec::new(),
+                checked: chrono::Utc::now() - chrono::Duration::seconds(30),
+                error: None,
+            },
+            remote::DaemonPeerStatus {
+                name: "offline".into(),
+                endpoint: peers[1].endpoint.clone(),
+                node: None,
+                node_name: None,
+                connected: false,
+                capabilities: None,
+                load: None,
+                sessions: Vec::new(),
+                checked: chrono::Utc::now(),
+                error: Some("already disconnected".into()),
+            },
+        ];
+        refresh_connected_peer_statuses(&peers, &mut statuses).await;
+        assert_eq!(statuses[0].node, Some(node));
+        assert_eq!(statuses[0].node_name.as_deref(), Some("fresh-builder"));
+        assert!(statuses[0].capabilities.is_some());
+        assert!(statuses[0].load.is_some());
+        assert_eq!(statuses[1].error.as_deref(), Some("already disconnected"));
+        server.abort();
     }
 
     #[test]
