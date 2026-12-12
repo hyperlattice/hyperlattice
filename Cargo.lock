@@ -1383,6 +1383,7 @@ dependencies = [
  "sha2",
  "shell-words",
  "similar",
+ "sonic-rs",
  "stats_alloc",
  "tempfile",
  "tokio",
