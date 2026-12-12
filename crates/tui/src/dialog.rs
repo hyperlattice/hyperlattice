@@ -713,7 +713,7 @@ mod tests {
             vec![Effect::Engine(EngineCommand::RespondQuestion {
                 session,
                 request: RequestId::new("q1"),
-                answers: vec![("Retry".into(), "Linear".into())],
+                answers: vec![("Retry".into(), "Linear".into())].into(),
             })]
         );
         assert!(render(&state).contains("Retry: Linear"));
@@ -752,7 +752,7 @@ mod tests {
                 session,
                 event: AgentEvent::QuestionResolved {
                     id: request,
-                    answers: vec![("Retry".into(), "Exponential".into())],
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
                 },
             }),
         );
@@ -793,7 +793,7 @@ mod tests {
                 session,
                 event: AgentEvent::QuestionResolved {
                     id: request,
-                    answers: vec![("Retry".into(), "Exponential".into())],
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
                 },
             }),
         );
