@@ -940,6 +940,16 @@ fn decode_program_status_text(encoded: &[u8], max_bytes: usize) -> Option<String
     )
 }
 impl Window {
+    fn visit_visible_rects<'a>(&'a self, area: Rect, mut visit: impl FnMut(&'a PaneId, Rect)) {
+        if let Some(zoomed) = &self.zoomed {
+            // A tiny unzoomed split can omit its second pane entirely.
+            // Zoom projects the selected pane directly into the full area.
+            visit(zoomed, area);
+        } else {
+            crate::model::visit_layout_rects(&self.layout, area, visit);
+        }
+    }
+
     fn focus_pane(&mut self, pane: &PaneId) {
         if self.focused == *pane {
             return;
@@ -6183,6 +6193,27 @@ fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str)
 }
 
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
+    if let Some((session, window)) = update_focus(state, session_target, target)? {
+        resize_window_panes(state, &session, &window);
+    }
+    Ok(())
+}
+
+fn focus_named_pane(
+    session: &SessionId,
+    window: &mut Window,
+    pane: &PaneId,
+) -> Option<(SessionId, WindowId)> {
+    let zoomed = window.zoomed.is_some();
+    window.focus_pane(pane);
+    (zoomed && window.zoomed.is_none()).then(|| (session.clone(), window.id.clone()))
+}
+
+fn update_focus(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    target: &str,
+) -> Result<Option<(SessionId, WindowId)>> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
     let Inner {
@@ -6208,25 +6239,25 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         if let Some(pane) = directional_pane(&window.layout, &window.focused, area, direction)
             && window.focused != pane
         {
-            window.focus_pane(&pane);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &pane));
         }
-        return Ok(());
+        return Ok(None);
     }
     if target == "last-pane" {
         let window = &mut session.windows[session.active_window];
         let Some(previous) = window.previous_focused.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         if !window.layout.contains(&previous) {
             window.previous_focused = None;
-            return Ok(());
+            return Ok(None);
         }
         if window.focused != previous {
-            window.focus_pane(&previous);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &previous));
         }
-        return Ok(());
+        return Ok(None);
     }
     if target == "next" || target == "prev" {
         if session.windows.is_empty() {
@@ -6244,17 +6275,17 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             } else {
                 (index + panes.len() - 1) % panes.len()
             };
-            window.focus_pane(&panes[next]);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &panes[next]));
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Ok(index) = target.parse::<usize>()
         && (1..=session.windows.len()).contains(&index)
     {
         session.active_window = index - 1;
         session.revision += 1;
-        return Ok(());
+        return Ok(None);
     }
     if target.len() == 6 {
         let window_matches = indexed_window_matches(session, target).unwrap_or_default();
@@ -6297,14 +6328,17 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
                 .find(|id| pane_matches.contains(id));
             if let Some(pane) = pane {
                 session.active_window = window_index;
-                session.windows[window_index].focus_pane(&pane);
                 session.revision += 1;
-                return Ok(());
+                return Ok(focus_named_pane(
+                    &session_id,
+                    &mut session.windows[window_index],
+                    &pane,
+                ));
             }
         } else if let Some(window_index) = best_window {
             session.active_window = window_index;
             session.revision += 1;
-            return Ok(());
+            return Ok(None);
         }
     } else {
         for (window_index, window) in session.windows.iter().enumerate() {
@@ -6314,27 +6348,37 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             {
                 session.active_window = window_index;
                 session.revision += 1;
-                return Ok(());
+                return Ok(None);
             }
             let panes = window.layout.pane_ids();
             if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
                 session.active_window = window_index;
-                session.windows[window_index].focus_pane(pane);
                 session.revision += 1;
-                return Ok(());
+                return Ok(focus_named_pane(
+                    &session_id,
+                    &mut session.windows[window_index],
+                    pane,
+                ));
             }
         }
     }
     drop(inner);
     let pane = resolve_pane(state, Some(target), session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
-    let session = inner.sessions.get_mut(&pane.session_id()).unwrap();
+    let pane_session = pane.session_id();
+    let session = inner
+        .sessions
+        .get_mut(&pane_session)
+        .ok_or_else(|| eyre!("session not found"))?;
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
             session.active_window = window_index;
-            session.windows[window_index].focus_pane(&pane.id);
             session.revision += 1;
-            return Ok(());
+            return Ok(focus_named_pane(
+                &pane_session,
+                &mut session.windows[window_index],
+                &pane.id,
+            ));
         }
     }
     bail!("pane is not placed in a window")
@@ -6417,6 +6461,12 @@ fn apply_layout(
 }
 
 fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_id: &WindowId) {
+    // Do not let a split/layout update apply stale dimensions after a pin.
+    let Ok(update) = viewport_update_lock(state, session_id) else {
+        return;
+    };
+    let _guard = update.lock().unwrap();
+
     let sizes = {
         let inner = state.inner.read().unwrap();
         let Some(session) = inner.sessions.get(session_id) else {
@@ -6435,25 +6485,16 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
             cols: session.cols,
             rows: session.rows,
         };
-        layout_rects(&window.layout, area)
-            .into_iter()
-            .filter_map(|(pane, mut rect)| {
-                if let Some(zoomed) = &window.zoomed {
-                    if zoomed == &pane {
-                        rect = area;
-                    } else {
-                        return None;
-                    }
-                }
-                Some((pane, rect.rows.max(1), rect.cols.max(1)))
-            })
-            .collect::<Vec<_>>()
+        let mut panes = Vec::new();
+        window.visit_visible_rects(area, |pane, rect| {
+            if let Some(handle) = inner.panes.get(pane) {
+                panes.push((Arc::clone(handle), rect.rows.max(1), rect.cols.max(1)));
+            }
+        });
+        panes
     };
-    for (pane, rows, cols) in sizes {
-        let handle = state.inner.read().unwrap().panes.get(&pane).cloned();
-        if let Some(handle) = handle {
-            let _ = handle.resize(rows, cols);
-        }
+    for (handle, rows, cols) in sizes {
+        let _ = handle.resize(rows, cols);
     }
 }
 
@@ -6543,9 +6584,19 @@ fn apply_window_size(
     rows: u16,
     cols: u16,
 ) -> Result<()> {
-    let update = viewport_update_lock(state, session_id)?;
+    let update = {
+        let inner = state.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        if rows == 0 || cols == 0 || session.fixed_viewport {
+            return Ok(());
+        }
+        Arc::clone(&session.viewport_update)
+    };
     let _guard = update.lock().unwrap();
-    if rows == 0 || cols == 0 || session_viewport(state, session_id)?.fixed {
+    if session_viewport(state, session_id)?.fixed {
         return Ok(());
     }
     resize_session_panes(state, session_id, rows, cols)?;
@@ -6570,29 +6621,21 @@ fn resize_session_panes(
             cols,
             rows,
         };
-        let mut sizes = HashMap::new();
+        let mut sizes = HashMap::with_capacity(session.pane_window_index.len());
         for window in &session.windows {
-            for (pane, mut rect) in layout_rects(&window.layout, area) {
-                if let Some(zoomed) = &window.zoomed {
-                    if zoomed == &pane {
-                        rect = area;
-                    } else {
-                        continue;
-                    }
+            window.visit_visible_rects(area, |pane, rect| {
+                if let Some(handle) = inner.panes.get(pane) {
+                    sizes.insert(
+                        pane,
+                        (Arc::clone(handle), rect.rows.max(1), rect.cols.max(1)),
+                    );
                 }
-                sizes.insert(pane, (rect.rows.max(1), rect.cols.max(1)));
-            }
+            });
         }
-        sizes
+        sizes.into_values().collect::<Vec<_>>()
     };
-    for (pane, (rows, cols)) in panes {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane).cloned()
-        };
-        if let Some(handle) = handle {
-            handle.resize(rows, cols)?;
-        }
+    for (handle, rows, cols) in panes {
+        handle.resize(rows, cols)?;
     }
     if let Some(session) = state.inner.write().unwrap().sessions.get_mut(session_id) {
         session.rows = rows;
@@ -7360,7 +7403,7 @@ fn build_snapshot(
     session_id: &SessionId,
     unchanged_key: Option<&SnapshotCacheKey>,
 ) -> Option<(SnapshotCacheKey, SnapshotBuild)> {
-    let (revision, window_id, session_label, window_label, focused, zoomed, area, pane_handles) = {
+    let (revision, window_id, session_label, window_label, focused, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -7370,7 +7413,11 @@ fn build_snapshot(
             cols: session.cols,
             rows: session.rows,
         };
-        let pane_rects = layout_rects(&window.layout, area);
+        let pane_rects = if let Some(zoomed) = &window.zoomed {
+            vec![(zoomed.clone(), area)]
+        } else {
+            layout_rects(&window.layout, area)
+        };
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
@@ -7388,8 +7435,7 @@ fn build_snapshot(
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.focused.clone(),
-            window.zoomed.clone(),
+            window.zoomed.as_ref().unwrap_or(&window.focused).clone(),
             area,
             pane_handles,
         )
@@ -7410,17 +7456,7 @@ fn build_snapshot(
     }
     let handles = pane_handles;
     let mut panes = Vec::with_capacity(handles.len());
-    for (pane_id, mut rect, handle, pane_dirty) in handles {
-        if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
-            rect = Rect::default();
-        } else if zoomed.as_ref() == Some(&pane_id) {
-            rect = Rect {
-                x: 0,
-                y: 0,
-                cols: area.cols,
-                rows: area.rows,
-            };
-        }
+    for (pane_id, rect, handle, pane_dirty) in handles {
         let mut core = handle.core.lock().unwrap();
         let rows = match &core.formatted_rows {
             Some((cached_dirty, cached_rows, cached_cols, rows))

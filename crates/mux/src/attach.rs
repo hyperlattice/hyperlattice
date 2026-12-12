@@ -64,6 +64,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut resize_settle = None;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
@@ -73,11 +74,28 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     break;
                 }
                 if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-                    draw(&snapshot, latest.as_ref(), viewer_size)?;
+                    if resize_settle.is_none() {
+                        draw(&snapshot, latest.as_ref(), viewer_size)?;
+                    } else if viewer_fits(&snapshot, viewer_size) {
+                        resize_settle = None;
+                        draw(&snapshot, None, viewer_size)?;
+                    }
                     latest = Some(snapshot);
                 }
             }
-            key = events.next() => {
+            () = async {
+                if let Some(deadline) = resize_settle {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                resize_settle = None;
+                if let Some(snapshot) = latest.as_ref() {
+                    draw(snapshot, None, viewer_size)?;
+                }
+            }
+            key = events.next(), if resize_settle.is_none() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
@@ -101,10 +119,16 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
-                        viewer_size = (cols, rows);
+                        let previous_size = std::mem::replace(&mut viewer_size, (cols, rows));
                         if let Some(snapshot) = latest.as_ref() {
-                            // A pinned session may not emit a new snapshot for a local resize.
-                            draw(snapshot, None, viewer_size)?;
+                            if viewer_fits(snapshot, previous_size) && !viewer_fits(snapshot, viewer_size) {
+                                // Wait briefly for a follow-client frame before polling keys.
+                                // A pinned daemon may send nothing, so keep the wait bounded.
+                                resize_settle = Some(tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(150));
+                            } else {
+                                draw(snapshot, None, viewer_size)?;
+                            }
                         }
                         let client = Arc::clone(&client);
                         let session = session.to_owned();

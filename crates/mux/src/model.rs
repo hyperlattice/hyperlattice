@@ -329,12 +329,22 @@ pub fn even_layout(panes: &[PaneId], preset: LayoutPreset) -> Option<Layout> {
 }
 
 pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
-    fn walk(layout: &Layout, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
+    let mut out = Vec::new();
+    visit_layout_rects(layout, area, |id, rect| out.push((id.clone(), rect)));
+    out
+}
+
+pub(crate) fn visit_layout_rects<'a>(
+    layout: &'a Layout,
+    area: Rect,
+    mut visit: impl FnMut(&'a PaneId, Rect),
+) {
+    fn walk<'a>(layout: &'a Layout, area: Rect, visit: &mut impl FnMut(&'a PaneId, Rect)) {
         if area.is_empty() {
             return;
         }
         match layout {
-            Layout::Pane(id) => out.push((id.clone(), area)),
+            Layout::Pane(id) => visit(id, area),
             Layout::Split {
                 axis,
                 ratio,
@@ -343,7 +353,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
             } => match axis {
                 SplitAxis::Horizontal => {
                     if area.cols < 3 {
-                        first_rect_fallback(area, out, first, second, true);
+                        first_rect_fallback(area, visit, first, second, true);
                         return;
                     }
                     let usable = area.cols.saturating_sub(1);
@@ -358,7 +368,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                             cols: first_cols,
                             rows: area.rows,
                         },
-                        out,
+                        visit,
                     );
                     walk(
                         second,
@@ -368,12 +378,12 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                             cols: second_cols,
                             rows: area.rows,
                         },
-                        out,
+                        visit,
                     );
                 }
                 SplitAxis::Vertical => {
                     if area.rows < 3 {
-                        first_rect_fallback(area, out, first, second, false);
+                        first_rect_fallback(area, visit, first, second, false);
                         return;
                     }
                     let usable = area.rows.saturating_sub(1);
@@ -388,7 +398,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                             cols: area.cols,
                             rows: first_rows,
                         },
-                        out,
+                        visit,
                     );
                     walk(
                         second,
@@ -398,18 +408,18 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                             cols: area.cols,
                             rows: second_rows,
                         },
-                        out,
+                        visit,
                     );
                 }
             },
         }
     }
 
-    fn first_rect_fallback(
+    fn first_rect_fallback<'a>(
         area: Rect,
-        out: &mut Vec<(PaneId, Rect)>,
-        first: &Layout,
-        second: &Layout,
+        visit: &mut impl FnMut(&'a PaneId, Rect),
+        first: &'a Layout,
+        second: &'a Layout,
         horizontal: bool,
     ) {
         if horizontal {
@@ -420,7 +430,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                     cols: first_cols.min(area.cols),
                     ..area
                 },
-                out,
+                visit,
             );
             if area.cols > first_cols {
                 walk(
@@ -430,7 +440,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                         cols: area.cols - first_cols,
                         ..area
                     },
-                    out,
+                    visit,
                 );
             }
         } else {
@@ -441,7 +451,7 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                     rows: first_rows.min(area.rows),
                     ..area
                 },
-                out,
+                visit,
             );
             if area.rows > first_rows {
                 walk(
@@ -451,15 +461,13 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                         rows: area.rows - first_rows,
                         ..area
                     },
-                    out,
+                    visit,
                 );
             }
         }
     }
 
-    let mut out = Vec::new();
-    walk(layout, area, &mut out);
-    out
+    walk(layout, area, &mut visit);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

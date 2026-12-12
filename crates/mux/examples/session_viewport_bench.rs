@@ -52,16 +52,34 @@ fn size(i: usize, workload: usize) -> (u16, u16) {
             }
         }
         // Mixed viewports across a laptop, a desktop, and two splits.
-        _ => [(24, 80), (42, 144), (18, 57), (37, 119), (25, 92)][i % 5],
+        1 => [(24, 80), (42, 144), (18, 57), (37, 119), (25, 92)][i % 5],
+        // Holdout: short drags, pauses, and a change of viewer.
+        _ => {
+            let drag = (i % 32).min(9) as u16;
+            let (rows, cols) = [(22, 68), (39, 134), (30, 103)][(i / 32) % 3];
+            (rows + drag / 3, cols + drag * 2)
+        }
     }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let rounds = 7;
+    let isolate = match std::env::args().nth(1).as_deref() {
+        None => None,
+        Some("holdout-fixed") => Some(true),
+        Some("holdout-follow") => Some(false),
+        Some(_) => panic!("expected holdout-fixed or holdout-follow"),
+    };
+    let rounds = if isolate.is_some() { 1 } else { 7 };
+    let counts: &[usize] = if isolate.is_some() {
+        &[11]
+    } else {
+        &[1, 8, 24]
+    };
+    let workloads = if isolate.is_some() { 2..3 } else { 0..2 };
     let requests = 240;
     println!("panes,workload,round,mode,p50_us,p95_us,alloc_bytes_per_request");
-    for total in [1, 8, 24] {
+    for &total in counts {
         let root = tempfile::tempdir().unwrap();
         let server = tokio::spawn(run_server(root.path().to_path_buf(), 40));
         let first = connect(root.path()).await;
@@ -94,9 +112,12 @@ async fn main() {
                 .unwrap();
         }
 
-        for workload in 0..2 {
+        for workload in workloads.clone() {
             for round in 0..rounds {
                 for fixed in [round % 2 != 0, round % 2 == 0] {
+                    if isolate.is_some_and(|only| only != fixed) {
+                        continue;
+                    }
                     let mode = if fixed {
                         SessionViewportMode::Fixed {
                             rows: 30,
@@ -153,6 +174,19 @@ async fn main() {
                         (last.rows, last.cols, last.fixed),
                         (expected.0, expected.1, fixed)
                     );
+                    let Response::Panes(panes) = first
+                        .request(Request::ListPanes {
+                            since_revision: None,
+                            session: Some(session.clone()),
+                        })
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("unexpected pane list");
+                    };
+                    assert_eq!(panes.len(), total);
+                    assert!(panes.iter().all(|pane| pane.rows == expected.0));
+
                     latencies.sort_unstable_by(f64::total_cmp);
                     let mode = if fixed { "fixed" } else { "follow" };
                     println!(
@@ -170,5 +204,11 @@ async fn main() {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+    if isolate.is_some()
+        && let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(line) = status.lines().find(|line| line.starts_with("VmHWM:"))
+    {
+        eprintln!("{line}");
     }
 }
