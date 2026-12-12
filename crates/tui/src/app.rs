@@ -1945,6 +1945,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
         }
+        EngineEvent::SessionReverted { session, .. } => {
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
+        }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
@@ -2030,6 +2035,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             touches_active = active == Some(*session);
             match event {
                 AgentEvent::TurnEnded(reason) => {
+                    state
+                        .submitted_resolutions
+                        .retain(|(submitted_session, _), _| submitted_session != session);
                     if *reason == StopReason::Cancelled {
                         follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
                     } else {
@@ -2122,12 +2130,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         proposal: proposal.clone(),
                     }));
                 }
-                AgentEvent::Error(_) if !touches_active => {
-                    follow_ups.push(Action::Effect(Effect::Alert));
-                    follow_ups.push(notice(
-                        NoticeLevel::Error,
-                        format!("{} failed", title(*session)),
-                    ));
+                AgentEvent::Error(_) => {
+                    state
+                        .submitted_resolutions
+                        .retain(|(submitted_session, _), _| submitted_session != session);
+                    if !touches_active {
+                        follow_ups.push(Action::Effect(Effect::Alert));
+                        follow_ups.push(notice(
+                            NoticeLevel::Error,
+                            format!("{} failed", title(*session)),
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -6262,6 +6275,74 @@ mod tests {
         );
 
         assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn ending_a_turn_drops_unresolved_resolution_submissions() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+        assert!(!state.submitted_resolutions.is_empty());
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::Cancelled),
+            }),
+        );
+
+        assert!(state.submitted_resolutions.is_empty());
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: RequestId::new("turn0-permission"),
+                    option: "reject-once".into(),
+                },
+            }),
+        );
+        assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn reverting_a_session_drops_unresolved_resolution_submissions() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+        assert!(!state.submitted_resolutions.is_empty());
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 0 }),
+        );
+
+        assert!(state.submitted_resolutions.is_empty());
+    }
+
+    #[test]
+    fn failing_a_session_drops_unresolved_resolution_submissions() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+        assert!(!state.submitted_resolutions.is_empty());
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "failed".into(),
+                    retryable: false,
+                }),
+            }),
+        );
+
+        assert!(state.submitted_resolutions.is_empty());
     }
 
     #[test]
