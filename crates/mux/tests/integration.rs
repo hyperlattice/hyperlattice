@@ -3867,18 +3867,30 @@ async fn windows_reorder_without_losing_active_window() {
 #[tokio::test]
 async fn server_status_reports_memory_usage() {
     let (_temp, client) = server_client().await;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    #[cfg(not(target_os = "linux"))]
+    {
         let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
         else {
             panic!("unexpected response");
         };
         assert!(status.pid > 0);
-        if cfg!(not(target_os = "linux")) || status.memory_bytes.is_some_and(|bytes| bytes > 0) {
-            break;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let Response::ServerStatus(status) =
+                client.request(Request::ServerStatus).await.unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            assert!(status.pid > 0);
+            if status.memory_bytes.is_some_and(|bytes| bytes > 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "memory usage did not populate");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(Instant::now() < deadline, "memory usage did not populate");
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

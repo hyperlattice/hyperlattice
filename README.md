@@ -103,6 +103,14 @@ hyperlattice exec "Build the workspace" --account codex-alt --node auto
 
 Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
+Portable handoffs can also move the workspace state. In the TUI, `/handoff local` creates a fresh macOS worktree containing the current commit, dirty tracked files and untracked files, then imports the bounded transcript into a replacement chat. `/handoff <ssh-host>` sends the same package to a registered SSH node. The lower-level commands are:
+
+```sh
+hyperlattice handoff create ./repo ./session.hlhandoff --transcript ./transcript.jsonl
+hyperlattice handoff restore ./session.hlhandoff ./restored-worktree
+hyperlattice handoff inspect ./session.hlhandoff
+```
+
 ## Terminal multiplexor
 
 The mux server keeps terminal programs running after you detach. Create a session, run a command in a split, and attach to it from another terminal.

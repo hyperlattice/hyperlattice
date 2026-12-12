@@ -9,6 +9,7 @@ pub mod context_cli;
 pub mod daemon;
 pub(crate) mod dialog;
 pub mod export;
+pub mod handoff_cli;
 pub(crate) mod header;
 pub mod headless;
 pub(crate) mod help;
