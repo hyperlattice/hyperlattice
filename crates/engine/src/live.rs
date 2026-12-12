@@ -3244,12 +3244,8 @@ impl Live {
         if let Some(queue) = queued {
             self.turn_queues.insert(id, queue);
         }
-        if let Some(agent) = self.agents.remove(&session) {
-            self.agents.insert(id, agent);
-        }
-        if self.active_turns.remove(&session) {
-            self.active_turns.insert(id);
-        }
+        self.agents.remove(&session);
+        self.active_turns.remove(&session);
         if let Some(config) = self.configs.remove(&session) {
             self.configs.insert(id, config);
         }
