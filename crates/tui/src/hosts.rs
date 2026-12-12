@@ -14,7 +14,7 @@ use hl_mux::model::{NodeInfo, SessionInfo};
 use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{NodeStatus, Request, Response, ServerStatus};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -1176,18 +1176,37 @@ impl<'a> From<&'a DeclaredNodeCapabilities> for CachedDeclaredNodeCapabilities<'
     }
 }
 
+enum CachedNodeIdentity<'a> {
+    Shared(&'a Arc<NodeInfo>),
+    Direct(&'a NodeInfo),
+}
+
+// Delegating inside `Option` preserves the exact `Option<Arc<NodeInfo>>` wire layout;
+// a derived enum representation would insert an extra variant tag.
+impl Serialize for CachedNodeIdentity<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Shared(node) => node.serialize(serializer),
+            Self::Direct(node) => node.serialize(serializer),
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Serialize)]
 pub struct CachedNodeReport<'a> {
     name: &'a str,
     aliases: &'a [String],
-    endpoint: &'a Arc<str>,
+    endpoint: &'a str,
     source: NodeSource,
     auth_method: NodeAuthMethod,
     declared: Option<CachedDeclaredNodeCapabilities<'a>>,
     speculative: bool,
     online: bool,
-    node: &'a Option<Arc<NodeInfo>>,
+    node: Option<CachedNodeIdentity<'a>>,
     sessions: Option<usize>,
     panes: Option<usize>,
     active_panes: Option<usize>,
@@ -1203,13 +1222,13 @@ impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
         Self {
             name: &value.name,
             aliases: &value.aliases,
-            endpoint: &value.endpoint,
+            endpoint: value.endpoint.as_ref(),
             source: value.source,
             auth_method: value.auth_method,
             declared: value.declared.as_ref().map(Into::into),
             speculative: value.speculative,
             online: value.online,
-            node: &value.node,
+            node: value.node.as_ref().map(CachedNodeIdentity::Shared),
             sessions: value.sessions,
             panes: value.panes,
             active_panes: value.active_panes,
@@ -1217,6 +1236,36 @@ impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
             rtt_ms: value.rtt_ms,
             error: &value.error,
             cached: value.cached,
+            probed_at: &value.probed_at,
+        }
+    }
+}
+
+impl<'a> From<&'a HostSessionsReport> for CachedNodeReport<'a> {
+    fn from(value: &'a HostSessionsReport) -> Self {
+        Self {
+            name: &value.name,
+            aliases: &value.aliases,
+            endpoint: &value.endpoint,
+            source: value.source,
+            auth_method: value.auth_method,
+            declared: value.declared.as_ref().map(Into::into),
+            speculative: value.speculative,
+            online: value.online,
+            node: value.node.as_ref().map(CachedNodeIdentity::Direct),
+            sessions: value.online.then_some(value.sessions.len()),
+            panes: value.online.then(|| {
+                value
+                    .sessions
+                    .iter()
+                    .map(|session| session.panes)
+                    .sum::<usize>()
+            }),
+            active_panes: value.active_panes,
+            memory_bytes: value.memory_bytes,
+            rtt_ms: value.rtt_ms,
+            error: &value.error,
+            cached: false,
             probed_at: &value.probed_at,
         }
     }
@@ -1244,6 +1293,22 @@ impl<'a> From<&'a SessionInfo> for CachedSessionInfo<'a> {
     }
 }
 
+struct CachedSessionList<'a>(&'a [SessionInfo]);
+
+// Serialize the borrowed slice as a plain sequence so no per-report mirror vector is needed.
+impl Serialize for CachedSessionList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for session in self.0 {
+            seq.serialize_element(&CachedSessionInfo::from(session))?;
+        }
+        seq.end()
+    }
+}
+
 #[doc(hidden)]
 #[derive(Serialize)]
 pub struct CachedHostSessionsReport<'a> {
@@ -1258,7 +1323,7 @@ pub struct CachedHostSessionsReport<'a> {
     node: &'a Option<NodeInfo>,
     active_panes: Option<usize>,
     memory_bytes: Option<u64>,
-    sessions: Vec<CachedSessionInfo<'a>>,
+    sessions: CachedSessionList<'a>,
     session_revision: u64,
     rtt_ms: Option<f64>,
     error: &'a Option<String>,
@@ -1280,13 +1345,45 @@ impl<'a> From<&'a HostSessionsReport> for CachedHostSessionsReport<'a> {
             node: &value.node,
             active_panes: value.active_panes,
             memory_bytes: value.memory_bytes,
-            sessions: value.sessions.iter().map(Into::into).collect(),
+            sessions: CachedSessionList(&value.sessions),
             session_revision: value.session_revision,
             rtt_ms: value.rtt_ms,
             error: &value.error,
             cached: value.cached,
             probed_at: &value.probed_at,
         }
+    }
+}
+
+#[doc(hidden)]
+pub enum CachedNodeReportSource<'a> {
+    Nodes(&'a [NodeReport]),
+    HostSessions(&'a [HostSessionsReport]),
+}
+
+impl Serialize for CachedNodeReportSource<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let len = match self {
+            Self::Nodes(reports) => reports.len(),
+            Self::HostSessions(reports) => reports.len(),
+        };
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        match self {
+            Self::Nodes(reports) => {
+                for report in *reports {
+                    seq.serialize_element(&CachedNodeReport::from(report))?;
+                }
+            }
+            Self::HostSessions(reports) => {
+                for report in *reports {
+                    seq.serialize_element(&CachedNodeReport::from(report))?;
+                }
+            }
+        }
+        seq.end()
     }
 }
 
@@ -1306,6 +1403,43 @@ impl Serialize for HostSessionCacheEntry<'_> {
                 CachedHostSessionsReport::from(report.as_ref()).serialize(serializer)
             }
         }
+    }
+}
+
+#[doc(hidden)]
+pub struct CachedHostSessionReportList<'a>(&'a [HostSessionsReport]);
+
+impl<'a> From<&'a [HostSessionsReport]> for CachedHostSessionReportList<'a> {
+    fn from(reports: &'a [HostSessionsReport]) -> Self {
+        Self(reports)
+    }
+}
+
+impl Serialize for CachedHostSessionReportList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for report in self.0 {
+            seq.serialize_element(&CachedHostSessionsReport::from(report))?;
+        }
+        seq.end()
+    }
+}
+
+struct CachedMergedHostSessionReportList<'a>(&'a [HostSessionCacheEntry<'a>]);
+
+impl Serialize for CachedMergedHostSessionReportList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for entry in self.0 {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
     }
 }
 
@@ -1374,15 +1508,22 @@ fn legacy_node_cache_file(paths: &Paths) -> std::path::PathBuf {
     paths.data.join("node-cache.json")
 }
 
-fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
-    let cached = reports
-        .iter()
-        .map(CachedNodeReport::from)
-        .collect::<Vec<_>>();
-    let bytes = encode_compressed_cache(&cached, NODE_CACHE_MAGIC)?;
+fn write_cached_node_cache<T: Serialize + ?Sized>(paths: &Paths, cached: &T) -> Result<()> {
+    let bytes = encode_compressed_cache(cached, NODE_CACHE_MAGIC)?;
     write_owner_only_atomic(&node_cache_file(paths), &bytes)?;
     remove_legacy_cache(&legacy_node_cache_file(paths));
     Ok(())
+}
+
+fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+    write_cached_node_cache(paths, &CachedNodeReportSource::Nodes(reports))
+}
+
+fn write_node_cache_from_host_sessions(
+    paths: &Paths,
+    reports: &[HostSessionsReport],
+) -> Result<()> {
+    write_cached_node_cache(paths, &CachedNodeReportSource::HostSessions(reports))
 }
 
 fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
@@ -2616,6 +2757,16 @@ fn legacy_host_session_cache_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Result<()> {
+    let needs_previous = reports.iter().any(|report| !report.online);
+    if !needs_previous {
+        let bytes = encode_compressed_cache(
+            &CachedHostSessionReportList::from(reports),
+            HOST_SESSION_CACHE_MAGIC,
+        )?;
+        write_owner_only_atomic(&host_session_cache_file(paths), &bytes)?;
+        remove_legacy_cache(&legacy_host_session_cache_file(paths));
+        return Ok(());
+    }
     let previous = read_host_session_cache(paths).unwrap_or_default();
     let mut previous_by_name = std::collections::HashMap::<&str, &HostSessionsReport>::new();
     for candidate in &previous {
@@ -2647,7 +2798,10 @@ fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Re
             merged.push(HostSessionCacheEntry::Current(report));
         }
     }
-    let bytes = encode_compressed_cache(&merged, HOST_SESSION_CACHE_MAGIC)?;
+    let bytes = encode_compressed_cache(
+        &CachedMergedHostSessionReportList(&merged),
+        HOST_SESSION_CACHE_MAGIC,
+    )?;
     write_owner_only_atomic(&host_session_cache_file(paths), &bytes)?;
     remove_legacy_cache(&legacy_host_session_cache_file(paths));
     Ok(())
@@ -2761,15 +2915,12 @@ async fn host_sessions(
 ) -> Result<Vec<HostSessionsReport>> {
     let reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
     let _ = write_host_session_cache(paths, &reports);
-    let nodes = reports
-        .iter()
-        .map(node_report_from_sessions)
-        .collect::<Vec<_>>();
-    let _ = write_node_cache(paths, &nodes);
+    let _ = write_node_cache_from_host_sessions(paths, &reports);
     print_host_sessions(&reports, json, show_all)?;
     Ok(reports)
 }
 
+#[cfg(test)]
 fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
     NodeReport {
         name: report.name.clone(),
@@ -2803,11 +2954,7 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     let _guard = REFRESH_LOCK.lock().await;
     let reports = probe_host_session_reports(paths, Duration::from_secs(1), 16, false).await?;
     write_host_session_cache(paths, &reports)?;
-    let nodes = reports
-        .iter()
-        .map(node_report_from_sessions)
-        .collect::<Vec<_>>();
-    write_node_cache(paths, &nodes)
+    write_node_cache_from_host_sessions(paths, &reports)
 }
 
 pub fn print_nodes(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
@@ -3896,6 +4043,42 @@ cache_seconds = 30
         assert!(cached[0].node.is_some());
         assert_eq!(cached[0].active_panes, Some(1));
         assert_eq!(node_report_from_sessions(&cached[0]).active_panes, Some(1));
+    }
+
+    #[test]
+    fn host_session_node_cache_matches_materialized_node_reports() {
+        let report = HostSessionsReport {
+            name: "builder".into(),
+            aliases: vec!["builder-alias".into()],
+            endpoint: "ssh://builder".into(),
+            source: NodeSource::Registry,
+            auth_method: NodeAuthMethod::Ssh,
+            declared: None,
+            speculative: false,
+            online: true,
+            node: Some(NodeInfo::new("builder")),
+            active_panes: Some(1),
+            memory_bytes: Some(1024),
+            sessions: Vec::new(),
+            session_revision: 3,
+            rtt_ms: Some(2.5),
+            error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        };
+        let materialized = node_report_from_sessions(&report);
+        let materialized_cache = vec![CachedNodeReport::from(&materialized)];
+        let direct_cache = vec![CachedNodeReport::from(&report)];
+
+        let expected = encode_compressed_cache(&materialized_cache, NODE_CACHE_MAGIC).unwrap();
+        let direct = encode_compressed_cache(&direct_cache, NODE_CACHE_MAGIC).unwrap();
+        assert_eq!(direct, expected);
+        let decoded =
+            decode_compressed_cache::<Vec<NodeReport>>(&direct, NODE_CACHE_MAGIC).unwrap();
+        assert_eq!(decoded[0].name, "builder");
+        assert_eq!(decoded[0].endpoint.as_ref(), "ssh://builder");
+        assert_eq!(decoded[0].active_panes, Some(1));
+        assert!(decoded[0].node.is_some());
     }
 
     #[test]

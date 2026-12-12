@@ -1,8 +1,8 @@
 use bincode::Options as _;
 use hl_mux::model::{NodeInfo, PaneId, SessionId, SessionInfo};
 use hyperlattice::hosts::{
-    CachedHostSessionsReport as BenchHostSessionsReport, CachedNodeReport as BenchNodeReport,
-    HostSessionsReport, NodeReport,
+    CachedHostSessionReportList as BenchHostSessionReportList,
+    CachedNodeReportSource as BenchNodeReportSource, HostSessionsReport, NodeReport,
 };
 use hyperlattice::node_config::{DeclaredNodeCapabilities, NodeAuthMethod, NodeSource};
 use serde::{Serialize, de::DeserializeOwned};
@@ -234,24 +234,91 @@ fn host_session_report(index: usize) -> HostSessionsReport {
     }
 }
 
-fn report_rows<J, B>(label: &str, json_values: &[J], binary_values: &[B], iterations: usize)
-where
+fn materialized_node_report(report: &HostSessionsReport) -> NodeReport {
+    NodeReport {
+        name: report.name.clone(),
+        aliases: report.aliases.clone(),
+        endpoint: report.endpoint.clone().into(),
+        source: report.source,
+        auth_method: report.auth_method,
+        declared: report.declared.clone(),
+        speculative: report.speculative,
+        online: report.online,
+        node: report.node.clone().map(Arc::new),
+        sessions: report.online.then_some(report.sessions.len()),
+        panes: report.online.then(|| {
+            report
+                .sessions
+                .iter()
+                .map(|session| session.panes)
+                .sum::<usize>()
+        }),
+        active_panes: report.active_panes,
+        memory_bytes: report.memory_bytes,
+        rtt_ms: report.rtt_ms,
+        error: report.error.clone(),
+        cached: false,
+        probed_at: report.probed_at,
+    }
+}
+
+fn projection_row(label: &str, reports: &[HostSessionsReport], iterations: usize) {
+    let streaming = encode_frame(&BenchNodeReportSource::HostSessions(reports));
+    let materialized = measure(iterations, || {
+        let nodes = reports
+            .iter()
+            .map(materialized_node_report)
+            .collect::<Vec<_>>();
+        encode_frame(&BenchNodeReportSource::Nodes(&nodes))
+    });
+    let streamed = measure(iterations, || {
+        encode_frame(&BenchNodeReportSource::HostSessions(reports))
+    });
+    assert_eq!(
+        streaming,
+        encode_frame(&BenchNodeReportSource::Nodes(
+            &reports
+                .iter()
+                .map(materialized_node_report)
+                .collect::<Vec<_>>()
+        ))
+    );
+    println!(
+        "{label}: materialized-projection={:.1}us/{:.0}alloc/{:.1}KiB streaming-projection={:.1}us/{:.0}alloc/{:.1}KiB ({:.2}x faster, {:.2}x less allocation traffic)",
+        materialized.nanoseconds / 1_000.0,
+        materialized.allocations,
+        materialized.bytes_allocated / 1024.0,
+        streamed.nanoseconds / 1_000.0,
+        streamed.allocations,
+        streamed.bytes_allocated / 1024.0,
+        materialized.nanoseconds / streamed.nanoseconds,
+        materialized.bytes_allocated / streamed.bytes_allocated,
+    );
+}
+
+fn report_rows<'a, J, B>(
+    label: &str,
+    json_values: &'a [J],
+    iterations: usize,
+    wrap: impl Fn(&'a [J]) -> B,
+) where
     J: Serialize + DeserializeOwned,
     B: Serialize,
 {
+    let binary_values = wrap(json_values);
     let json = serde_json::to_vec(json_values).unwrap();
-    let raw_bincode = encode_bincode(binary_values);
-    let compressed = encode_compressed(binary_values);
+    let raw_bincode = encode_bincode(&binary_values);
+    let compressed = encode_compressed(&binary_values);
     let json_encode = measure(iterations, || serde_json::to_vec(json_values).unwrap());
     let json_decode = measure(iterations, || {
         serde_json::from_slice::<Vec<J>>(&json).unwrap()
     });
-    let bincode_encode = measure(iterations, || encode_bincode(binary_values));
+    let bincode_encode = measure(iterations, || encode_bincode(&wrap(json_values)));
     let bincode_decode = measure(iterations, || decode_bincode::<Vec<J>>(&raw_bincode));
-    let compressed_encode = measure(iterations, || encode_compressed(binary_values));
+    let compressed_encode = measure(iterations, || encode_compressed(&wrap(json_values)));
     let compressed_decode = measure(iterations, || decode_compressed::<Vec<J>>(&compressed));
-    let frame = encode_frame(binary_values);
-    let frame_encode = measure(iterations, || encode_frame(binary_values));
+    let frame = encode_frame(&binary_values);
+    let frame_encode = measure(iterations, || encode_frame(&wrap(json_values)));
     let frame_decode = measure(iterations, || decode_frame::<Vec<J>>(&frame));
     println!(
         "{label}: json={}B bincode={}B lz4-block={}B lz4-frame={}B ({:.1}x smaller than json)",
@@ -296,18 +363,19 @@ where
 fn main() {
     for count in [100usize, 1_000, 5_000] {
         let nodes = (0..count).map(node_report).collect::<Vec<_>>();
-        let cached_nodes = nodes.iter().map(BenchNodeReport::from).collect::<Vec<_>>();
-        report_rows(&format!("node-reports[{count}]"), &nodes, &cached_nodes, 30);
+        report_rows(
+            &format!("node-reports[{count}]"),
+            &nodes,
+            30,
+            BenchNodeReportSource::Nodes,
+        );
         let sessions = (0..count).map(host_session_report).collect::<Vec<_>>();
-        let cached_sessions = sessions
-            .iter()
-            .map(BenchHostSessionsReport::from)
-            .collect::<Vec<_>>();
         report_rows(
             &format!("host-session-reports[{count}]"),
             &sessions,
-            &cached_sessions,
             20,
+            BenchHostSessionReportList::from,
         );
+        projection_row(&format!("host-to-node-projection[{count}]"), &sessions, 20);
     }
 }
