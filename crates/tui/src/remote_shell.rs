@@ -773,6 +773,26 @@ fn summarize_failure_list(values: &[String]) -> String {
     summary
 }
 
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/' | ':')
+        })
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn automatic_placement_plan_command(requirements: &[String]) -> String {
+    let mut command = "hyperlattice nodes plan".to_owned();
+    for requirement in requirements {
+        command.push_str(" --require ");
+        command.push_str(&shell_quote(requirement));
+    }
+    command
+}
+
 fn automatic_placement_failure(
     requirements: &[String],
     incompatible: &[String],
@@ -780,6 +800,7 @@ fn automatic_placement_failure(
     misconfigured: &[String],
     unreachable: &[String],
 ) -> String {
+    let plan_command = automatic_placement_plan_command(requirements);
     let mut details = Vec::new();
     if !incompatible.is_empty() {
         details.push(format!(
@@ -806,18 +827,20 @@ fn automatic_placement_failure(
             requirements.join(" ")
         };
         return format!(
-            "no reachable host matches {}; {} (run `hyperlattice nodes plan` for a placement breakdown)",
+            "no reachable host matches {}; {} (run `{plan_command}` for a placement breakdown)",
             requirements,
             details.join("; ")
         );
     }
     if !unreachable.is_empty() {
         return format!(
-            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes plan` for a placement breakdown",
+            "`--node auto` could not reach any static, registered, or discovered host ({}); run `{plan_command}` for a placement breakdown",
             summarize_failure_list(unreachable)
         );
     }
-    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes plan` for a placement breakdown".into()
+    format!(
+        "`--node auto` could not reach any static, registered, or discovered host; run `{plan_command}` for a placement breakdown"
+    )
 }
 
 struct AutoHostSelection {
@@ -2577,7 +2600,21 @@ mod tests {
         );
         assert_eq!(
             error,
-            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan` for a placement breakdown)"
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan --require tag:gpu` for a placement breakdown)"
+        );
+    }
+
+    #[test]
+    fn automatic_placement_plan_command_quotes_requirements_for_copying() {
+        let command = automatic_placement_plan_command(&[
+            "tag:gpu".into(),
+            "repo:owner/repo".into(),
+            "provider:two words".into(),
+            "tag:it's".into(),
+        ]);
+        assert_eq!(
+            command,
+            "hyperlattice nodes plan --require tag:gpu --require repo:owner/repo --require 'provider:two words' --require 'tag:it'\\''s'"
         );
     }
 
