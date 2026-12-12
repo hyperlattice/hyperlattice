@@ -116,7 +116,10 @@ struct NodeProbeArgs {
     no_autostart: bool,
     #[arg(long, help = "Read the last probe results without contacting nodes")]
     cached: bool,
-    #[arg(long, help = "Fail when any node is offline")]
+    #[arg(
+        long,
+        help = "Fail when a local, configured, registered, or known node is offline"
+    )]
     strict: bool,
     #[arg(long, help = "Continuously refresh the live node table")]
     watch: bool,
@@ -131,6 +134,11 @@ struct NodeProbeArgs {
         help = "Skip Tailscale peer discovery even when nodes.toml enables it"
     )]
     no_discover: bool,
+    #[arg(
+        long,
+        help = "Include unavailable speculative Tailscale candidates in the table"
+    )]
+    all: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -831,12 +839,15 @@ async fn run_cli(args: Args) -> Result<()> {
                     print!("\x1b[2J\x1b[H");
                     let (reports, warnings) = hosts::nodes_probe(
                         &paths,
-                        false,
-                        timeout,
-                        probe.jobs,
-                        !probe.no_autostart,
-                        false,
-                        discovery_override,
+                        hosts::NodeProbeOptions {
+                            json: false,
+                            timeout,
+                            jobs: probe.jobs,
+                            autostart: !probe.no_autostart,
+                            cached: false,
+                            discovery_override,
+                            show_all: probe.all,
+                        },
                     )
                     .await?;
                     if warnings != printed_warnings {
@@ -845,7 +856,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         }
                         printed_warnings = warnings.clone();
                     }
-                    if probe.strict && reports.iter().any(|report| !report.online) {
+                    if probe.strict && reports.iter().any(|report| report.strict_failure()) {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -853,18 +864,21 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             let (reports, warnings) = hosts::nodes_probe(
                 &paths,
-                probe.json,
-                timeout,
-                probe.jobs,
-                !probe.no_autostart,
-                probe.cached,
-                discovery_override,
+                hosts::NodeProbeOptions {
+                    json: probe.json,
+                    timeout,
+                    jobs: probe.jobs,
+                    autostart: !probe.no_autostart,
+                    cached: probe.cached,
+                    discovery_override,
+                    show_all: probe.all,
+                },
             )
             .await?;
             for warning in &warnings {
                 eprintln!("warning: {warning}");
             }
-            if probe.strict && reports.iter().any(|report| !report.online) {
+            if probe.strict && reports.iter().any(|report| report.strict_failure()) {
                 bail!("one or more mux nodes are offline");
             }
             return Ok(());

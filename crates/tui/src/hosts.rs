@@ -1,10 +1,12 @@
+pub use crate::node_config::NodeSource;
 use crate::node_config::{
     ConfiguredNode, DEFAULT_TAILSCALE_PORT, DeclaredNodeCapabilities, DiscoveryConfig,
-    NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodeAuthMethod, NodeSource, NodesFile, effective_auth,
+    NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodeAuthMethod, NodesFile, effective_auth,
     parse_nodes_file, valid_node_name, validate_endpoint,
 };
 use crate::paths::Paths;
 use clap::Subcommand;
+use compact_str::CompactString;
 use eyre::{Result, bail, eyre};
 use hl_mux::client::MuxClient;
 use hl_mux::model::{NodeInfo, SessionInfo};
@@ -16,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -192,7 +195,22 @@ pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
             println!("wrote {}", path.display());
         }
         NodesCommand::Validate { json } => {
-            let (file, exists) = load_nodes_config(paths)?;
+            let loaded = load_nodes_config(paths);
+            if let Err(error) = loaded {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": nodes_config_file(paths),
+                            "configured": nodes_config_file(paths).exists(),
+                            "valid": false,
+                            "error": error.to_string(),
+                        }))?
+                    );
+                }
+                return Err(error);
+            }
+            let (file, exists) = loaded.unwrap();
             let auth = file
                 .nodes
                 .iter()
@@ -253,12 +271,11 @@ pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
 }
 
 pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
-    let config = load_nodes_config(paths).ok().map(|(config, _)| config);
-    if let Some(config) = &config
-        && let Some(node) = config
-            .nodes
-            .iter()
-            .find(|node| node.enabled && node.name.eq_ignore_ascii_case(name))
+    let (config, _) = load_nodes_config(paths)?;
+    if let Some(node) = config
+        .nodes
+        .iter()
+        .find(|node| node.enabled && node.name.eq_ignore_ascii_case(name))
     {
         let (host, _, pre_error) = configured_remote_host(node)?;
         if let Some(error) = pre_error {
@@ -269,9 +286,10 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     if let Some(host) = load(paths)?.get(name).cloned() {
         return Ok(host);
     }
-    if let Some(config) = &config
+    if config.discovery.tailscale
         && let Ok(bytes) = std::fs::read(tailscale_discovery_cache_file(paths))
         && let Some(cache) = decode_tailscale_discovery_cache(&bytes)
+        && discovery_cache_age_valid(cache.fetched_at, config.discovery.cache_seconds)
         && let Some(peer) = cache
             .peers
             .iter()
@@ -279,8 +297,8 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
         && let Some(ip) = peer.preferred_ip
     {
         return Ok(RemoteHost {
-            name: peer.registry_name.to_owned(),
-            endpoint: format!("tcp://{ip}:{}", config.discovery.port),
+            name: peer.registry_name.to_string(),
+            endpoint: tcp_endpoint_for_ip(ip, config.discovery.port),
             token: None,
             tailscale: true,
         });
@@ -345,6 +363,12 @@ pub struct NodeReport {
     pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl NodeReport {
+    pub fn strict_failure(&self) -> bool {
+        !self.online && (self.source != NodeSource::Discovered || self.node.is_some())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NodeTarget {
     index: usize,
@@ -354,6 +378,7 @@ struct NodeTarget {
     auth: NodeAuthMethod,
     declared: Option<DeclaredNodeCapabilities>,
     pre_error: Option<String>,
+    probe_timeout: Option<Duration>,
 }
 
 impl NodeTarget {
@@ -462,24 +487,27 @@ fn node_tags_text(report: &NodeReport) -> String {
 fn print_aligned_table(headers: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = headers
         .iter()
-        .map(|header| header.chars().count())
+        .map(|header| UnicodeWidthStr::width(*header))
         .collect();
     for row in rows {
         for (index, value) in row.iter().enumerate() {
             if index + 1 < headers.len() {
-                widths[index] = widths[index].max(value.chars().count());
+                widths[index] = widths[index].max(UnicodeWidthStr::width(value.as_str()));
             }
         }
     }
-    let print_row = |row: &[String]| {
+    let mut line = String::new();
+    let mut print_row = |row: &[String]| {
+        line.clear();
         for (index, value) in row.iter().enumerate() {
-            if index + 1 == headers.len() {
-                print!("{value}");
-            } else {
-                print!("{value:width$}  ", width = widths[index]);
+            line.push_str(value);
+            if index + 1 < headers.len() {
+                let padding =
+                    widths[index].saturating_sub(UnicodeWidthStr::width(value.as_str())) + 2;
+                line.extend(std::iter::repeat_n(' ', padding));
             }
         }
-        println!();
+        println!("{line}");
     };
     print_row(
         &headers
@@ -492,28 +520,57 @@ fn print_aligned_table(headers: &[&str], rows: &[Vec<String>]) {
     }
 }
 
-fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
+fn hides_unavailable_discovered_candidate(report: &NodeReport) -> bool {
+    report.source == NodeSource::Discovered && !report.online && report.node.is_none()
+}
+
+fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    let online = reports.iter().filter(|report| report.online).count();
-    let static_nodes = reports
+    let hidden = if show_all {
+        0
+    } else {
+        reports
+            .iter()
+            .filter(|report| hides_unavailable_discovered_candidate(report))
+            .count()
+    };
+    let visible = reports
+        .iter()
+        .filter(|report| show_all || !hides_unavailable_discovered_candidate(report))
+        .collect::<Vec<_>>();
+    let online = visible.iter().filter(|report| report.online).count();
+    let static_nodes = visible
         .iter()
         .filter(|report| report.source == NodeSource::Static)
         .count();
-    let discovered = reports
+    let discovered = visible
         .iter()
         .filter(|report| report.source == NodeSource::Discovered)
         .count();
     println!(
-        "{} nodes ({} online, {} static, {} discovered)",
-        reports.len(),
+        "{} {} ({} online, {} static, {} discovered)",
+        visible.len(),
+        if visible.len() == 1 { "node" } else { "nodes" },
         online,
         static_nodes,
         discovered
     );
-    let rows = reports
+    if hidden > 0 {
+        println!(
+            "{} unavailable speculative Tailscale {} hidden; use --all to show {}",
+            hidden,
+            if hidden == 1 {
+                "candidate"
+            } else {
+                "candidates"
+            },
+            if hidden == 1 { "it" } else { "them" }
+        );
+    }
+    let rows = visible
         .iter()
         .map(|report| {
             vec![
@@ -554,7 +611,7 @@ fn print_node_reports(reports: &[NodeReport], json: bool) -> Result<()> {
         ],
         &rows,
     );
-    for report in reports {
+    for report in visible {
         if let Some(error) = &report.error {
             println!("  {} error: {error}", report.name);
         }
@@ -580,14 +637,14 @@ fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
     Ok(())
 }
 
-fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
+fn cached_nodes(paths: &Paths, json: bool, show_all: bool) -> Result<Vec<NodeReport>> {
     let bytes = std::fs::read(node_cache_file(paths))
         .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
     let mut reports: Vec<NodeReport> = serde_json::from_slice(&bytes)?;
     for report in &mut reports {
         report.cached = true;
     }
-    print_node_reports(&reports, json)?;
+    print_node_reports(&reports, json, show_all)?;
     Ok(reports)
 }
 
@@ -602,32 +659,47 @@ pub struct TailscalePeer {
     pub tags: Vec<String>,
 }
 
-fn registry_name(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len().min(64));
+fn registry_name_bytes(raw: &str) -> ([u8; 64], usize) {
+    let mut output = [0_u8; 64];
+    let mut len = 0_usize;
     let mut last_dash = false;
     for byte in raw.bytes().map(|byte| byte.to_ascii_lowercase()) {
         let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
         let byte = if valid { byte } else { b'-' };
         if byte == b'-' {
-            if output.is_empty() || last_dash {
+            if len == 0 || last_dash {
                 continue;
             }
             last_dash = true;
         } else {
             last_dash = false;
         }
-        if output.len() < 64 {
-            output.push(byte as char);
+        if len < output.len() {
+            output[len] = byte;
+            len += 1;
         }
     }
-    while output.ends_with('-') {
-        output.pop();
+    while len > 0 && output[len - 1] == b'-' {
+        len -= 1;
     }
-    if output.is_empty() {
-        "tailscale-peer".into()
-    } else {
-        output
+    if len == 0 {
+        const FALLBACK: &[u8] = b"tailscale-peer";
+        output[..FALLBACK.len()].copy_from_slice(FALLBACK);
+        len = FALLBACK.len();
     }
+    (output, len)
+}
+
+fn registry_name(raw: &str) -> String {
+    let (output, len) = registry_name_bytes(raw);
+    std::str::from_utf8(&output[..len])
+        .expect("registry names are ASCII")
+        .to_owned()
+}
+
+fn compact_registry_name(raw: &str) -> CompactString {
+    let (output, len) = registry_name_bytes(raw);
+    CompactString::new(std::str::from_utf8(&output[..len]).expect("registry names are ASCII"))
 }
 
 struct TailscaleStatus<T> {
@@ -733,7 +805,7 @@ pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
         tags: Vec<Cow<'a, str>>,
     }
 
-    let status: TailscaleStatus<Peer<'_>> = serde_json::from_slice(bytes)?;
+    let status: TailscaleStatus<Peer<'_>> = sonic_rs::from_slice(bytes)?;
     let mut peers = Vec::with_capacity(status.peers.len());
     for peer in status.peers {
         let dns_name = peer
@@ -766,188 +838,250 @@ pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
                 .collect(),
         });
     }
-    peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
+    peers.sort_unstable_by(|left, right| left.registry_name.cmp(&right.registry_name));
     Ok(peers)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailscaleDiscoveryPeer {
-    pub registry_name: String,
-    pub os: Option<String>,
+    pub registry_name: CompactString,
+    pub os: Option<CompactString>,
     pub online: bool,
-    pub preferred_ip: Option<String>,
+    pub preferred_ip: Option<CompactString>,
+}
+
+struct CompactText(CompactString);
+
+impl<'de> Deserialize<'de> for CompactText {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CompactTextVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CompactTextVisitor {
+            type Value = CompactText;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(CompactText(CompactString::new(value)))
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                value: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(CompactText(CompactString::new(value)))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(CompactText(CompactString::new(value)))
+            }
+        }
+
+        deserializer.deserialize_str(CompactTextVisitor)
+    }
+}
+
+struct DnsName(CompactString);
+
+impl<'de> Deserialize<'de> for DnsName {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        fn dns_name(value: &str) -> DnsName {
+            let name = value
+                .trim_end_matches('.')
+                .split('.')
+                .next()
+                .unwrap_or_default();
+            DnsName(CompactString::new(name))
+        }
+
+        struct DnsNameVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DnsNameVisitor {
+            type Value = DnsName;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tailscale DNS name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(dns_name(value))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(dns_name(value))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(dns_name(&value))
+            }
+        }
+
+        deserializer.deserialize_str(DnsNameVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for TailscaleDiscoveryPeer {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        enum Field {
+            HostName,
+            DnsName,
+            Os,
+            Online,
+            Ips,
+            Ignored,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct FieldVisitor;
+
+                impl serde::de::Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a tailscale peer field")
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                        Ok(match value {
+                            "HostName" => Field::HostName,
+                            "DNSName" => Field::DnsName,
+                            "OS" => Field::Os,
+                            "Online" => Field::Online,
+                            "TailscaleIPs" => Field::Ips,
+                            _ => Field::Ignored,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct PreferredIp(Option<CompactString>);
+
+        impl<'de> Deserialize<'de> for PreferredIp {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct PreferredIpVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for PreferredIpVisitor {
+                    type Value = PreferredIp;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a list of tailscale IP addresses")
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let mut first = None;
+                        let mut first_is_ipv4 = false;
+                        let mut later_ipv4 = None;
+                        while let Some(ip) = seq.next_element::<CompactText>()? {
+                            let ip = ip.0;
+                            let ipv4 = ip.parse::<std::net::Ipv4Addr>().is_ok();
+                            if first.is_none() {
+                                first_is_ipv4 = ipv4;
+                                first = Some(ip);
+                            } else if ipv4 && !first_is_ipv4 && later_ipv4.is_none() {
+                                later_ipv4 = Some(ip);
+                            }
+                        }
+                        let preferred = if first_is_ipv4 {
+                            first
+                        } else {
+                            later_ipv4.or(first)
+                        };
+                        Ok(PreferredIp(preferred))
+                    }
+                }
+
+                deserializer.deserialize_seq(PreferredIpVisitor)
+            }
+        }
+
+        struct PeerVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PeerVisitor {
+            type Value = TailscaleDiscoveryPeer;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tailscale peer object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut host_name = None;
+                let mut dns_name = None;
+                let mut os = None;
+                let mut online = false;
+                let mut preferred_ip = None;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::HostName => {
+                            host_name = map.next_value::<Option<CompactText>>()?.map(|text| text.0);
+                        }
+                        Field::DnsName => {
+                            dns_name = map.next_value::<Option<DnsName>>()?.map(|text| text.0);
+                        }
+                        Field::Os => {
+                            os = map.next_value::<Option<CompactText>>()?.map(|text| text.0);
+                        }
+                        Field::Online => online = map.next_value()?,
+                        Field::Ips => {
+                            preferred_ip = map.next_value::<PreferredIp>()?.0;
+                        }
+                        Field::Ignored => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let dns_name = dns_name.as_deref().filter(|name| !name.is_empty());
+                let host_name = host_name.as_deref().filter(|name| !name.is_empty());
+                let name = host_name.or(dns_name).unwrap_or("tailscale-peer");
+                Ok(TailscaleDiscoveryPeer {
+                    registry_name: compact_registry_name(name),
+                    os,
+                    online,
+                    preferred_ip,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PeerVisitor)
+    }
 }
 
 pub fn parse_tailscale_discovery(bytes: &[u8]) -> Result<Vec<TailscaleDiscoveryPeer>> {
-    use std::borrow::Cow;
-
-    struct Peer<'a> {
-        host_name: Option<Cow<'a, str>>,
-        dns_name: Option<Cow<'a, str>>,
-        os: Option<Cow<'a, str>>,
-        online: bool,
-        preferred_ip: Option<Cow<'a, str>>,
-    }
-
-    impl<'de> Deserialize<'de> for Peer<'de> {
-        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            enum Field {
-                HostName,
-                DnsName,
-                Os,
-                Online,
-                Ips,
-                Ignored,
-            }
-
-            impl<'de> Deserialize<'de> for Field {
-                fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-                where
-                    D: serde::Deserializer<'de>,
-                {
-                    struct FieldVisitor;
-
-                    impl serde::de::Visitor<'_> for FieldVisitor {
-                        type Value = Field;
-
-                        fn expecting(
-                            &self,
-                            formatter: &mut std::fmt::Formatter<'_>,
-                        ) -> std::fmt::Result {
-                            formatter.write_str("a tailscale peer field")
-                        }
-
-                        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
-                            Ok(match value {
-                                "HostName" => Field::HostName,
-                                "DNSName" => Field::DnsName,
-                                "OS" => Field::Os,
-                                "Online" => Field::Online,
-                                "TailscaleIPs" => Field::Ips,
-                                _ => Field::Ignored,
-                            })
-                        }
-                    }
-
-                    deserializer.deserialize_identifier(FieldVisitor)
-                }
-            }
-
-            struct PreferredIp<'a>(Option<Cow<'a, str>>);
-
-            impl<'de> Deserialize<'de> for PreferredIp<'de> {
-                fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-                where
-                    D: serde::Deserializer<'de>,
-                {
-                    struct PreferredIpVisitor;
-
-                    impl<'de> serde::de::Visitor<'de> for PreferredIpVisitor {
-                        type Value = PreferredIp<'de>;
-
-                        fn expecting(
-                            &self,
-                            formatter: &mut std::fmt::Formatter<'_>,
-                        ) -> std::fmt::Result {
-                            formatter.write_str("a list of tailscale IP addresses")
-                        }
-
-                        fn visit_seq<A>(
-                            self,
-                            mut seq: A,
-                        ) -> std::result::Result<Self::Value, A::Error>
-                        where
-                            A: serde::de::SeqAccess<'de>,
-                        {
-                            let mut first = None;
-                            let mut first_ipv4 = None;
-                            while let Some(ip) = seq.next_element::<Cow<'de, str>>()? {
-                                let ipv4 = ip.parse::<std::net::Ipv4Addr>().is_ok();
-                                if first.is_none() {
-                                    first = Some(ip.clone());
-                                }
-                                if ipv4 && first_ipv4.is_none() {
-                                    first_ipv4 = Some(ip);
-                                }
-                            }
-                            Ok(PreferredIp(first_ipv4.or(first)))
-                        }
-                    }
-
-                    deserializer.deserialize_seq(PreferredIpVisitor)
-                }
-            }
-
-            struct PeerVisitor;
-
-            impl<'de> serde::de::Visitor<'de> for PeerVisitor {
-                type Value = Peer<'de>;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a tailscale peer object")
-                }
-
-                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-                where
-                    A: serde::de::MapAccess<'de>,
-                {
-                    let mut host_name = None;
-                    let mut dns_name = None;
-                    let mut os = None;
-                    let mut online = false;
-                    let mut preferred_ip = None;
-                    while let Some(field) = map.next_key::<Field>()? {
-                        match field {
-                            Field::HostName => host_name = map.next_value()?,
-                            Field::DnsName => dns_name = map.next_value()?,
-                            Field::Os => os = map.next_value()?,
-                            Field::Online => online = map.next_value()?,
-                            Field::Ips => {
-                                preferred_ip = map.next_value::<PreferredIp<'de>>()?.0;
-                            }
-                            Field::Ignored => {
-                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    Ok(Peer {
-                        host_name,
-                        dns_name,
-                        os,
-                        online,
-                        preferred_ip,
-                    })
-                }
-            }
-
-            deserializer.deserialize_map(PeerVisitor)
-        }
-    }
-
-    let status: TailscaleStatus<Peer<'_>> = serde_json::from_slice(bytes)?;
-    let mut peers = Vec::with_capacity(status.peers.len());
-    for peer in status.peers {
-        let dns_name = peer
-            .dns_name
-            .as_deref()
-            .map(|name| name.trim_end_matches('.'))
-            .filter(|name| !name.is_empty());
-        let host_name = peer.host_name.as_deref().filter(|name| !name.is_empty());
-        let dns_fallback = dns_name
-            .and_then(|name| name.split('.').next())
-            .filter(|name| !name.is_empty());
-        let name = host_name.or(dns_fallback).unwrap_or("tailscale-peer");
-        peers.push(TailscaleDiscoveryPeer {
-            registry_name: registry_name(name),
-            os: peer.os.as_deref().map(str::to_owned),
-            online: peer.online,
-            preferred_ip: peer.preferred_ip.as_deref().map(str::to_owned),
-        });
-    }
-    peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
+    let status: TailscaleStatus<TailscaleDiscoveryPeer> = sonic_rs::from_slice(bytes)?;
+    let mut peers = status.peers;
+    peers.sort_unstable_by(|left, right| left.registry_name.cmp(&right.registry_name));
     Ok(peers)
 }
 
@@ -1060,16 +1194,17 @@ impl CachedTailscalePeer<'_> {
     #[doc(hidden)]
     pub fn to_owned_peer(&self) -> TailscaleDiscoveryPeer {
         TailscaleDiscoveryPeer {
-            registry_name: self.registry_name.to_owned(),
-            os: self.os.map(str::to_owned),
+            registry_name: CompactString::new(self.registry_name),
+            os: self.os.map(CompactString::new),
             online: self.online,
-            preferred_ip: self.preferred_ip.map(str::to_owned),
+            preferred_ip: self.preferred_ip.map(CompactString::new),
         }
     }
 }
 
-#[doc(hidden)]
-pub fn decode_tailscale_discovery_cache(bytes: &[u8]) -> Option<CachedTailscaleDiscovery<'_>> {
+fn decode_tailscale_discovery_header(
+    bytes: &[u8],
+) -> Option<(chrono::DateTime<chrono::Utc>, Option<&str>, usize, usize)> {
     let mut position = 0;
     if take(bytes, &mut position, 8)? != TAILSCALE_DISCOVERY_CACHE_MAGIC {
         return None;
@@ -1086,33 +1221,67 @@ pub fn decode_tailscale_discovery_cache(bytes: &[u8]) -> Option<CachedTailscaleD
     if peer_count > bytes.len().saturating_sub(position) / 4 {
         return None;
     }
+    Some((fetched_at, error, position, peer_count))
+}
+
+fn take_cached_tailscale_peer<'a>(
+    bytes: &'a [u8],
+    position: &mut usize,
+) -> Option<CachedTailscalePeer<'a>> {
+    let online = match *take(bytes, position, 1)?.first()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let registry_name = take_short_string(bytes, position)??;
+    if !valid_node_name(registry_name) {
+        return None;
+    }
+    let os = take_short_string(bytes, position)?;
+    if os.is_some_and(|os| os.chars().any(char::is_control)) {
+        return None;
+    }
+    let preferred_ip = take_short_string(bytes, position)?;
+    if preferred_ip.is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_err()) {
+        return None;
+    }
+    Some(CachedTailscalePeer {
+        registry_name,
+        os,
+        online,
+        preferred_ip,
+    })
+}
+
+#[doc(hidden)]
+pub fn decode_tailscale_discovery_cache(bytes: &[u8]) -> Option<CachedTailscaleDiscovery<'_>> {
+    let (fetched_at, error, mut position, peer_count) = decode_tailscale_discovery_header(bytes)?;
     let mut peers = Vec::with_capacity(peer_count);
     for _ in 0..peer_count {
-        let online = match *take(bytes, &mut position, 1)?.first()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let registry_name = take_short_string(bytes, &mut position)??;
-        if !valid_node_name(registry_name) {
-            return None;
-        }
-        let os = take_short_string(bytes, &mut position)?;
-        if os.is_some_and(|os| os.chars().any(char::is_control)) {
-            return None;
-        }
-        let preferred_ip = take_short_string(bytes, &mut position)?;
-        if preferred_ip.is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_err()) {
-            return None;
-        }
-        peers.push(CachedTailscalePeer {
-            registry_name,
-            os,
-            online,
-            preferred_ip,
-        });
+        peers.push(take_cached_tailscale_peer(bytes, &mut position)?);
     }
     (position == bytes.len()).then_some(CachedTailscaleDiscovery {
+        fetched_at,
+        error,
+        peers,
+    })
+}
+
+#[doc(hidden)]
+pub struct OwnedTailscaleDiscovery<'a> {
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+    pub error: Option<&'a str>,
+    pub peers: Vec<TailscaleDiscoveryPeer>,
+}
+
+#[doc(hidden)]
+pub fn decode_tailscale_discovery_cache_owned(bytes: &[u8]) -> Option<OwnedTailscaleDiscovery<'_>> {
+    let (fetched_at, error, mut position, peer_count) = decode_tailscale_discovery_header(bytes)?;
+    let mut peers = Vec::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        peers.push(take_cached_tailscale_peer(bytes, &mut position)?.to_owned_peer());
+    }
+    (position == bytes.len()).then_some(OwnedTailscaleDiscovery {
         fetched_at,
         error,
         peers,
@@ -1132,28 +1301,125 @@ fn write_tailscale_discovery_cache_bytes(paths: &Paths, bytes: &[u8]) -> Result<
     Ok(())
 }
 
-async fn tailscale_status_peers(
+fn discovery_cache_age_valid(
+    fetched_at: chrono::DateTime<chrono::Utc>,
+    cache_seconds: u32,
+) -> bool {
+    if cache_seconds == 0 {
+        return false;
+    }
+    let age_millis = (chrono::Utc::now() - fetched_at).num_milliseconds();
+    (-5_000..=i64::from(cache_seconds) * 1_000).contains(&age_millis)
+}
+
+#[derive(Clone)]
+struct MemoizedTailscaleDiscovery {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    fetched_at: chrono::DateTime<chrono::Utc>,
+    peers: Arc<Vec<TailscaleDiscoveryPeer>>,
+    error: Option<Arc<str>>,
+}
+
+fn memoized_tailscale_discovery() -> &'static std::sync::Mutex<
+    std::collections::HashMap<std::path::PathBuf, MemoizedTailscaleDiscovery>,
+> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, MemoizedTailscaleDiscovery>>,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn diagnostic_text(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len().min(512));
+    let mut pending_space = false;
+    for character in raw.chars() {
+        if character.is_whitespace() || character.is_control() {
+            pending_space = !output.is_empty();
+            continue;
+        }
+        if output.len() + character.len_utf8() + usize::from(pending_space) > 512 {
+            break;
+        }
+        if pending_space {
+            output.push(' ');
+            pending_space = false;
+        }
+        output.push(character);
+    }
+    if output.is_empty() {
+        "unknown error".into()
+    } else {
+        output
+    }
+}
+
+type SharedTailscaleDiscovery = (Arc<Vec<TailscaleDiscoveryPeer>>, Option<Arc<str>>);
+
+fn read_tailscale_discovery_cache(
+    path: &Path,
+    cache_seconds: u32,
+) -> Option<SharedTailscaleDiscovery> {
+    if cache_seconds == 0 {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    let len = metadata.len();
+    let modified = metadata.modified().ok();
+    if let Some(memo) = memoized_tailscale_discovery()
+        .lock()
+        .unwrap()
+        .get(path)
+        .filter(|memo| {
+            memo.len == len
+                && memo.modified == modified
+                && discovery_cache_age_valid(memo.fetched_at, cache_seconds)
+        })
+        .cloned()
+    {
+        return Some((memo.peers, memo.error));
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    let cache = decode_tailscale_discovery_cache_owned(&bytes)?;
+    if !discovery_cache_age_valid(cache.fetched_at, cache_seconds) {
+        return None;
+    }
+    let peers = if cache.error.is_none() {
+        cache.peers
+    } else {
+        Vec::new()
+    };
+    let memo = MemoizedTailscaleDiscovery {
+        len,
+        modified,
+        fetched_at: cache.fetched_at,
+        peers: Arc::new(peers),
+        error: cache.error.map(|error| Arc::from(diagnostic_text(error))),
+    };
+    let result = (Arc::clone(&memo.peers), memo.error.clone());
+    let mut memos = memoized_tailscale_discovery().lock().unwrap();
+    if memos.len() >= 64 {
+        memos.clear();
+    }
+    memos.insert(path.to_path_buf(), memo);
+    Some(result)
+}
+
+#[doc(hidden)]
+pub async fn tailscale_status_peers(
     paths: &Paths,
     discovery: &DiscoveryConfig,
-) -> (Vec<TailscaleDiscoveryPeer>, Option<String>) {
-    let now = chrono::Utc::now();
-    if discovery.cache_seconds > 0
-        && let Ok(bytes) = std::fs::read(tailscale_discovery_cache_file(paths))
-        && let Some(cache) = decode_tailscale_discovery_cache(&bytes)
-    {
-        let age = (now - cache.fetched_at).num_seconds().max(0);
-        if age <= i64::from(discovery.cache_seconds) {
-            let peers = if cache.error.is_none() {
-                cache
-                    .peers
-                    .iter()
-                    .map(CachedTailscalePeer::to_owned_peer)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            return (peers, cache.error.map(str::to_owned));
-        }
+) -> SharedTailscaleDiscovery {
+    let cache_path = tailscale_discovery_cache_file(paths);
+    if let Some(cached) = read_tailscale_discovery_cache(&cache_path, discovery.cache_seconds) {
+        return cached;
+    }
+
+    static TAILSCALE_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = TAILSCALE_STATUS_LOCK.lock().await;
+    if let Some(cached) = read_tailscale_discovery_cache(&cache_path, discovery.cache_seconds) {
+        return cached;
     }
 
     let binary = tailscale_binary();
@@ -1168,32 +1434,35 @@ async fn tailscale_status_peers(
                 Ok(peers) => (peers, None),
                 Err(error) => (
                     Vec::new(),
-                    Some(format!("could not parse tailscale status: {error}")),
+                    Some(diagnostic_text(&format!(
+                        "could not parse tailscale status: {error}"
+                    ))),
                 ),
             }
         }
         Ok(Ok(output)) => (
             Vec::new(),
-            Some(format!(
+            Some(diagnostic_text(&format!(
                 "tailscale status failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
+                String::from_utf8_lossy(&output.stderr)
+            ))),
         ),
         Ok(Err(error)) => (
             Vec::new(),
-            Some(format!(
+            Some(diagnostic_text(&format!(
                 "could not run `{} status --json`: {error}",
                 binary.display()
-            )),
+            ))),
         ),
         Err(_) => (
             Vec::new(),
             Some("tailscale status timed out after 1.2s".into()),
         ),
     };
-    let cache = encode_tailscale_discovery_cache(now, &result.0, result.1.as_deref());
+    let cache =
+        encode_tailscale_discovery_cache(chrono::Utc::now(), &result.0, result.1.as_deref());
     let _ = write_tailscale_discovery_cache_bytes(paths, &cache);
-    result
+    (Arc::new(result.0), result.1.map(Arc::from))
 }
 
 fn tailscale_endpoint_for_port(peer: &TailscalePeer, port: u16) -> Option<String> {
@@ -1201,7 +1470,7 @@ fn tailscale_endpoint_for_port(peer: &TailscalePeer, port: u16) -> Option<String
         .iter()
         .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
         .or(peer.ips.first())
-        .map(|ip| format!("tcp://{ip}:{port}"))
+        .map(|ip| tcp_endpoint_for_ip(ip, port))
 }
 
 fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize, usize, usize)> {
@@ -1512,7 +1781,16 @@ fn configured_node_target(node: &ConfiguredNode, autostart: bool) -> Result<Node
         auth,
         declared: node.capabilities(),
         pre_error,
+        probe_timeout: None,
     })
+}
+
+fn tcp_endpoint_for_ip(ip: &str, port: u16) -> String {
+    if ip.contains(':') {
+        format!("tcp://[{ip}]:{port}")
+    } else {
+        format!("tcp://{ip}:{port}")
+    }
 }
 
 fn discovered_node_target(
@@ -1520,11 +1798,11 @@ fn discovered_node_target(
     discovery: &DiscoveryConfig,
     autostart: bool,
 ) -> Option<NodeTarget> {
-    let endpoint = format!("tcp://{}:{}", peer.preferred_ip.as_deref()?, discovery.port);
+    let endpoint = tcp_endpoint_for_ip(peer.preferred_ip.as_deref()?, discovery.port);
     Some(NodeTarget {
         index: 0,
         host: Some(RemoteHost {
-            name: peer.registry_name.clone(),
+            name: peer.registry_name.to_string(),
             endpoint,
             token: None,
             tailscale: true,
@@ -1533,10 +1811,11 @@ fn discovered_node_target(
         source: NodeSource::Discovered,
         auth: NodeAuthMethod::Tailscale,
         declared: peer.os.as_ref().map(|os| DeclaredNodeCapabilities {
-            os: Some(os.clone()),
+            os: Some(os.to_string()),
             ..DeclaredNodeCapabilities::default()
         }),
         pre_error: (!peer.online).then(|| "tailscale peer is offline".into()),
+        probe_timeout: Some(Duration::from_millis(u64::from(discovery.probe_timeout_ms))),
     })
 }
 
@@ -1584,6 +1863,7 @@ async fn node_targets(
             auth: NodeAuthMethod::Local,
             declared: None,
             pre_error: None,
+            probe_timeout: None,
         },
     );
 
@@ -1610,6 +1890,7 @@ async fn node_targets(
                 auth,
                 declared: None,
                 pre_error: None,
+                probe_timeout: None,
             },
         );
     }
@@ -1619,13 +1900,13 @@ async fn node_targets(
     if discover {
         let (peers, warning) = tailscale_status_peers(paths, &config.discovery).await;
         if let Some(warning) = warning {
-            warnings.push(warning);
+            warnings.push(warning.to_string());
         }
-        for peer in peers {
+        for peer in peers.iter() {
             if config.discovery.online_only && !peer.online {
                 continue;
             }
-            if let Some(target) = discovered_node_target(&peer, &config.discovery, autostart) {
+            if let Some(target) = discovered_node_target(peer, &config.discovery, autostart) {
                 push_node_target(&mut targets, &mut names, &mut endpoints, target);
             }
         }
@@ -1697,6 +1978,9 @@ async fn probe_host_sessions(
         .as_ref()
         .map(|host| host.endpoint.clone())
         .unwrap_or_else(|| "local".into());
+    let timeout_duration = target
+        .probe_timeout
+        .map_or(timeout_duration, |cap| timeout_duration.min(cap));
     let probe = probe_host_sessions_inner(root, target.clone(), prior);
     match tokio::time::timeout(timeout_duration, probe).await {
         Ok(report) => report,
@@ -2065,24 +2349,31 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     write_node_cache(paths, &nodes)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct NodeProbeOptions {
+    pub json: bool,
+    pub timeout: Duration,
+    pub jobs: usize,
+    pub autostart: bool,
+    pub cached: bool,
+    pub discovery_override: Option<bool>,
+    pub show_all: bool,
+}
+
 pub async fn nodes_probe(
     paths: &Paths,
-    json: bool,
-    timeout: Duration,
-    jobs: usize,
-    autostart: bool,
-    cached: bool,
-    discovery_override: Option<bool>,
+    options: NodeProbeOptions,
 ) -> Result<(Vec<NodeReport>, Vec<String>)> {
-    if cached {
-        return cached_nodes(paths, json).map(|reports| (reports, Vec::new()));
+    if options.cached {
+        return cached_nodes(paths, options.json, options.show_all)
+            .map(|reports| (reports, Vec::new()));
     }
     let (session_reports, warnings) = probe_host_session_reports_with_warnings(
         paths,
-        timeout,
-        jobs,
-        autostart,
-        discovery_override,
+        options.timeout,
+        options.jobs,
+        options.autostart,
+        options.discovery_override,
     )
     .await?;
     let _ = write_host_session_cache(paths, &session_reports);
@@ -2091,7 +2382,7 @@ pub async fn nodes_probe(
         .map(node_report_from_sessions)
         .collect::<Vec<_>>();
     let _ = write_node_cache(paths, &reports);
-    print_node_reports(&reports, json)?;
+    print_node_reports(&reports, options.json, options.show_all)?;
     Ok((reports, warnings))
 }
 
@@ -2103,9 +2394,20 @@ pub async fn nodes(
     autostart: bool,
     cached: bool,
 ) -> Result<Vec<NodeReport>> {
-    nodes_probe(paths, json, timeout, jobs, autostart, cached, None)
-        .await
-        .map(|(reports, _)| reports)
+    nodes_probe(
+        paths,
+        NodeProbeOptions {
+            json,
+            timeout,
+            jobs,
+            autostart,
+            cached,
+            discovery_override: None,
+            show_all: false,
+        },
+    )
+    .await
+    .map(|(reports, _)| reports)
 }
 
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
@@ -2562,6 +2864,12 @@ cache_seconds = 60
             "tcp://100.64.0.4:7412"
         );
         assert!(online.pre_error.is_none());
+        assert_eq!(
+            online.probe_timeout,
+            Some(Duration::from_millis(
+                crate::node_config::DEFAULT_DISCOVERY_PROBE_TIMEOUT_MS.into()
+            ))
+        );
         let offline = plan
             .targets
             .iter()
@@ -2628,6 +2936,95 @@ token_env = "HYPERLATTICE_TEST_TOKEN_THAT_IS_NOT_SET"
         assert!(discovered.tailscale);
         let error = resolve(&paths, "missing-token").unwrap_err().to_string();
         assert!(error.contains("HYPERLATTICE_TEST_TOKEN_THAT_IS_NOT_SET"));
+
+        let stale = encode_tailscale_discovery_cache(
+            chrono::Utc::now() - chrono::Duration::seconds(120),
+            &peers,
+            None,
+        );
+        write_tailscale_discovery_cache_bytes(&paths, &stale).unwrap();
+        assert!(resolve(&paths, "discovered-box").is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_discovery_does_not_resolve_cached_peers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"
+version = 1
+[discovery]
+tailscale = false
+port = 7412
+"#,
+        )
+        .unwrap();
+        let peers = vec![TailscaleDiscoveryPeer {
+            registry_name: "discovered-box".into(),
+            os: Some("linux".into()),
+            online: true,
+            preferred_ip: Some("fd7a:115c:a1e0::10".into()),
+        }];
+        let cache = encode_tailscale_discovery_cache(chrono::Utc::now(), &peers, None);
+        write_tailscale_discovery_cache_bytes(&paths, &cache).unwrap();
+        assert!(resolve(&paths, "discovered-box").is_err());
+    }
+
+    #[test]
+    fn discovery_cache_rejects_expired_and_far_future_snapshots() {
+        let now = chrono::Utc::now();
+        assert!(discovery_cache_age_valid(now, 15));
+        assert!(discovery_cache_age_valid(
+            now - chrono::Duration::seconds(14),
+            15
+        ));
+        assert!(!discovery_cache_age_valid(
+            now - chrono::Duration::seconds(16),
+            15
+        ));
+        assert!(!discovery_cache_age_valid(
+            now + chrono::Duration::seconds(6),
+            15
+        ));
+        assert!(!discovery_cache_age_valid(now, 0));
+    }
+
+    #[test]
+    fn discovery_diagnostics_are_single_line_and_control_free() {
+        let diagnostic = diagnostic_text("  tailscale failed:\u{1b}[31m bad\npeer\tstate  ");
+        assert_eq!(diagnostic, "tailscale failed: [31m bad peer state");
+        let long = diagnostic_text(&"x".repeat(700));
+        assert_eq!(long.len(), 512);
+        assert!(long.chars().all(|character| !character.is_control()));
+    }
+
+    #[test]
+    fn discovery_parser_accepts_null_optional_fields_and_ipv6_only_peers() {
+        let peers = parse_tailscale_discovery(
+            br#"{"Peer":{"nodekey:1":{"HostName":null,"DNSName":"fallback.tailnet.ts.net.","OS":null,"Online":true,"TailscaleIPs":["fd7a:115c:a1e0::10"],"Unknown":{"nested":["ignored",1]}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].registry_name, "fallback");
+        assert_eq!(peers[0].os, None);
+        assert_eq!(peers[0].preferred_ip.as_deref(), Some("fd7a:115c:a1e0::10"));
+    }
+
+    #[test]
+    fn tcp_endpoints_bracket_ipv6_literals() {
+        assert_eq!(
+            tcp_endpoint_for_ip("fd7a:115c:a1e0::10", 7411),
+            "tcp://[fd7a:115c:a1e0::10]:7411"
+        );
+        assert_eq!(
+            tcp_endpoint_for_ip("100.64.0.10", 7411),
+            "tcp://100.64.0.10:7411"
+        );
     }
 
     #[test]
@@ -2729,7 +3126,10 @@ token_env = "HYPERLATTICE_TEST_TOKEN_THAT_IS_NOT_SET"
         assert_eq!(decoded.peers.len(), 1);
         assert_eq!(decoded.peers[0].registry_name, "builder");
         assert_eq!(decoded.peers[0].preferred_ip, Some("100.64.0.2"));
+        let owned = decode_tailscale_discovery_cache_owned(&bytes).unwrap();
+        assert_eq!(owned.peers, peers);
         assert!(decode_tailscale_discovery_cache(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_tailscale_discovery_cache_owned(&bytes[..bytes.len() - 1]).is_none());
         let mut corrupt = bytes.clone();
         corrupt[0] ^= 0xff;
         assert!(decode_tailscale_discovery_cache(&corrupt).is_none());
@@ -2769,6 +3169,52 @@ cache_seconds = 60
         assert!(registry_name(&"x".repeat(200)).len() <= 64);
     }
 
+    #[test]
+    fn compact_registry_names_match_legacy_sanitization() {
+        fn legacy(raw: &str) -> String {
+            let mut output = String::new();
+            let mut last_dash = false;
+            for byte in raw.bytes().map(|byte| byte.to_ascii_lowercase()) {
+                let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+                let byte = if valid { byte } else { b'-' };
+                if byte == b'-' {
+                    if output.is_empty() || last_dash {
+                        continue;
+                    }
+                    last_dash = true;
+                } else {
+                    last_dash = false;
+                }
+                if output.len() < 64 {
+                    output.push(byte as char);
+                }
+            }
+            while output.ends_with('-') {
+                output.pop();
+            }
+            if output.is_empty() {
+                "tailscale-peer".into()
+            } else {
+                output
+            }
+        }
+
+        for sample in [
+            "",
+            "---",
+            "Workbox 2",
+            "caf\u{e9} box",
+            "a very/long host name",
+            "name---with----dashes",
+            "-leading-and-trailing-",
+            "................",
+            &"x".repeat(200),
+            &format!("{} trailing", "x".repeat(100)),
+        ] {
+            assert_eq!(compact_registry_name(sample), legacy(sample));
+        }
+    }
+
     fn cached_report(name: &str, panes: usize, memory_bytes: u64, age_seconds: i64) -> NodeReport {
         cached_report_with_tags(name, panes, memory_bytes, age_seconds, &[])
     }
@@ -2803,6 +3249,37 @@ cache_seconds = 60
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
+    }
+
+    #[test]
+    fn only_unavailable_speculative_discovered_candidates_are_hidden() {
+        let mut report = cached_report("candidate", 1, 128, 0);
+        report.source = NodeSource::Discovered;
+        report.online = false;
+        assert!(!hides_unavailable_discovered_candidate(&report));
+        report.node = None;
+        assert!(hides_unavailable_discovered_candidate(&report));
+        report.online = true;
+        assert!(!hides_unavailable_discovered_candidate(&report));
+        report.online = false;
+        report.source = NodeSource::Registry;
+        assert!(!hides_unavailable_discovered_candidate(&report));
+        report.source = NodeSource::Static;
+        assert!(!hides_unavailable_discovered_candidate(&report));
+    }
+
+    #[test]
+    fn strict_failures_include_known_nodes_but_not_speculative_candidates() {
+        let mut report = cached_report("candidate", 1, 128, 0);
+        report.online = false;
+        report.source = NodeSource::Discovered;
+        assert!(report.strict_failure());
+        report.node = None;
+        assert!(!report.strict_failure());
+        report.source = NodeSource::Registry;
+        assert!(report.strict_failure());
+        report.online = true;
+        assert!(!report.strict_failure());
     }
 
     #[test]

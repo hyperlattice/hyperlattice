@@ -151,6 +151,85 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert!(text.contains("three"));
     assert!(!text.contains("one"));
 
+    std::fs::write(
+        home.path().join("nodes.toml"),
+        r#"
+version = 1
+[discovery]
+tailscale = true
+online_only = true
+port = 7411
+cache_seconds = 60
+probe_timeout_ms = 1000
+"#,
+    )
+    .unwrap();
+    let discovery_peers = vec![hyperlattice::hosts::TailscaleDiscoveryPeer {
+        registry_name: "fake-candidate".into(),
+        os: Some("linux".into()),
+        online: true,
+        preferred_ip: Some("127.0.0.2".into()),
+    }];
+    std::fs::write(
+        home.path().join("tailscale-discovery-cache.bin"),
+        hyperlattice::hosts::encode_tailscale_discovery_cache(
+            chrono::Utc::now(),
+            &discovery_peers,
+            None,
+        ),
+    )
+    .unwrap();
+    let strict = hyperlattice(
+        home.path(),
+        &["nodes", "--strict", "--no-autostart", "--timeout", "200ms"],
+    );
+    assert!(
+        strict.status.success(),
+        "strict nodes failed: {}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    let table = String::from_utf8_lossy(&strict.stdout);
+    assert!(!table.contains("fake-candidate"));
+    assert!(table.contains("1 unavailable speculative Tailscale candidate hidden"));
+    let all = hyperlattice(
+        home.path(),
+        &[
+            "nodes",
+            "--all",
+            "--strict",
+            "--no-autostart",
+            "--timeout",
+            "200ms",
+        ],
+    );
+    assert!(
+        all.status.success(),
+        "strict nodes --all failed: {}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    assert!(String::from_utf8_lossy(&all.stdout).contains("fake-candidate"));
+    let json = hyperlattice(
+        home.path(),
+        &["nodes", "--json", "--no-autostart", "--timeout", "200ms"],
+    );
+    assert!(json.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "fake-candidate" && row["online"] == false)
+    );
+
+    std::fs::remove_file(home.path().join("nodes.toml")).unwrap();
+    std::fs::remove_file(home.path().join("tailscale-discovery-cache.bin")).unwrap();
+    let refresh = hyperlattice(home.path(), &["nodes", "--json", "--no-autostart"]);
+    assert!(
+        refresh.status.success(),
+        "node cache refresh failed: {}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+
     daemon.kill().unwrap();
     let _ = daemon.wait();
 
@@ -210,4 +289,15 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert_eq!(validation["valid"], true);
     assert_eq!(validation["configured"], true);
     assert_eq!(validation["discovery"]["cache_seconds"], 15);
+
+    std::fs::write(
+        home.path().join("nodes.toml"),
+        "[[nodes]]\nname = \"bad\"\nendpoint = \"tcp://198.51.100.2:7411\"\n",
+    )
+    .unwrap();
+    let invalid = hyperlattice(home.path(), &["nodes", "validate", "--json"]);
+    assert!(!invalid.status.success());
+    let validation: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(validation["valid"], false);
+    assert!(validation["error"].as_str().unwrap().contains("needs auth"));
 }

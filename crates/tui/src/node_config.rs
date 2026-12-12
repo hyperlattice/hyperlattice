@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 pub const NODES_FILE_NAME: &str = "nodes.toml";
 pub const DEFAULT_TAILSCALE_PORT: u16 = 7411;
 pub const DEFAULT_DISCOVERY_CACHE_SECONDS: u32 = 15;
+pub const DEFAULT_DISCOVERY_PROBE_TIMEOUT_MS: u32 = 1_000;
 
 fn default_true() -> bool {
     true
@@ -17,6 +18,10 @@ fn default_discovery_port() -> u16 {
 
 fn default_discovery_cache_seconds() -> u32 {
     DEFAULT_DISCOVERY_CACHE_SECONDS
+}
+
+fn default_discovery_probe_timeout_ms() -> u32 {
+    DEFAULT_DISCOVERY_PROBE_TIMEOUT_MS
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +108,7 @@ impl DeclaredNodeCapabilities {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfiguredNode {
     pub name: String,
     pub endpoint: String,
@@ -141,6 +147,7 @@ impl ConfiguredNode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default)]
     pub tailscale: bool,
@@ -150,6 +157,8 @@ pub struct DiscoveryConfig {
     pub port: u16,
     #[serde(default = "default_discovery_cache_seconds")]
     pub cache_seconds: u32,
+    #[serde(default = "default_discovery_probe_timeout_ms")]
+    pub probe_timeout_ms: u32,
 }
 
 impl Default for DiscoveryConfig {
@@ -159,11 +168,13 @@ impl Default for DiscoveryConfig {
             online_only: true,
             port: DEFAULT_TAILSCALE_PORT,
             cache_seconds: DEFAULT_DISCOVERY_CACHE_SECONDS,
+            probe_timeout_ms: DEFAULT_DISCOVERY_PROBE_TIMEOUT_MS,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodesFile {
     #[serde(default)]
     pub version: u32,
@@ -235,10 +246,18 @@ pub fn validate_endpoint(endpoint: &str) -> Result<()> {
         && !address.contains('/')
         && !address.bytes().any(|byte| byte.is_ascii_whitespace())
         && address.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty()
+            let valid_host = if host.contains(':') {
+                host.strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .is_some_and(|host| host.parse::<core::net::Ipv6Addr>().is_ok())
+            } else {
+                !host.contains(['[', ']'])
+            };
+            valid_host
+                && !host.is_empty()
                 && !port.is_empty()
                 && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok()
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
         });
     if !valid {
         bail!("invalid tcp mux endpoint; use tcp://host:port");
@@ -298,6 +317,9 @@ pub fn validate_nodes_file(file: &NodesFile) -> Result<()> {
     if file.discovery.cache_seconds > 3600 {
         bail!("nodes.toml discovery.cache_seconds must be at most 3600");
     }
+    if !(100..=10_000).contains(&file.discovery.probe_timeout_ms) {
+        bail!("nodes.toml discovery.probe_timeout_ms must be between 100 and 10000");
+    }
     let mut names = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
     for node in &file.nodes {
@@ -321,6 +343,14 @@ pub fn validate_nodes_file(file: &NodesFile) -> Result<()> {
                 "nodes.toml node {} has invalid token_env {:?}; use uppercase environment variable syntax",
                 node.name,
                 token_env
+            );
+        }
+        if node.token_env.is_some()
+            && !matches!(node.auth, ConfiguredAuth::Auto | ConfiguredAuth::TokenEnv)
+        {
+            bail!(
+                "nodes.toml node {} sets token_env but does not use token-env auth",
+                node.name
             );
         }
         effective_auth(node)?;
@@ -349,9 +379,20 @@ pub fn validate_nodes_file(file: &NodesFile) -> Result<()> {
 }
 
 pub fn parse_nodes_file(text: &str) -> Result<NodesFile> {
-    let file: NodesFile =
+    let mut file: NodesFile =
         toml::from_str(text).map_err(|error| eyre!("invalid nodes.toml: {error}"))?;
     validate_nodes_file(&file)?;
+    for node in &mut file.nodes {
+        node.tags = clean_list(&node.tags, "tag", &node.name)?;
+        node.repositories = clean_list(&node.repositories, "repository", &node.name)?;
+        node.providers = clean_list(&node.providers, "provider", &node.name)?;
+        if let Some(os) = &mut node.os {
+            *os = os.trim().to_owned();
+        }
+        if let Some(arch) = &mut node.arch {
+            *arch = arch.trim().to_owned();
+        }
+    }
     Ok(file)
 }
 
@@ -368,6 +409,8 @@ online_only = true
 port = 7411
 # Reuse tailscale status results for this many seconds.
 cache_seconds = 15
+# Cap speculative probes of unregistered peers; use a static node for slow links.
+probe_timeout_ms = 1000
 
 # Declarative static nodes are probed before entries in hosts.json and before
 # discovered Tailscale peers. Uncomment and edit this example:
@@ -492,6 +535,75 @@ token_env = "HYPERLATTICE_BUILDER_MUX_TOKEN"
     #[test]
     fn rejects_out_of_range_tcp_ports() {
         assert!(validate_endpoint("tcp://127.0.0.1:65535").is_ok());
+        assert!(validate_endpoint("tcp://127.0.0.1:0").is_err());
         assert!(validate_endpoint("tcp://127.0.0.1:65536").is_err());
+        assert!(validate_endpoint("tcp://[fd7a:115c:a1e0::2]:7411").is_ok());
+        assert!(validate_endpoint("tcp://fd7a:115c:a1e0::2:7411").is_err());
+        assert!(validate_endpoint("tcp://[fd7a:115c:a1e0::2:7411").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_config_keys() {
+        assert!(
+            parse_nodes_file(
+                r#"
+[discovery]
+tailscale = true
+unknown_key = true
+"#,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_nodes_file(
+                r#"
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.2:7411"
+repository = ["hyperlattice"]
+"#,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_nodes_file(
+                r#"
+[discovery]
+probe_timeout_ms = 10
+"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn normalizes_capability_lists_and_rejects_mismatched_token_env() {
+        let file = parse_nodes_file(
+            r#"
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.2:7411"
+tags = [" linux ", "GPU", "gpu"]
+repositories = [" hyperlattice "]
+providers = [" codex ", "codex"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(file.nodes[0].tags, vec!["linux", "GPU"]);
+        assert_eq!(file.nodes[0].repositories, vec!["hyperlattice"]);
+        assert_eq!(file.nodes[0].providers, vec!["codex"]);
+
+        assert!(
+            parse_nodes_file(
+                r#"
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.2:7411"
+auth = "tailscale"
+token_env = "HYPERLATTICE_MUX_TOKEN"
+"#,
+            )
+            .is_err()
+        );
     }
 }
