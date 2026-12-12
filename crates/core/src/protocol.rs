@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+// Bincode encodes enum variants by declaration index. Append new variants; never insert
+// them before existing variants in a released protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineCommand {
     AddProject {
@@ -305,6 +307,8 @@ pub struct HistorySearchHit {
     pub snippet: Option<String>,
 }
 
+// Bincode encodes enum variants by declaration index. Append new variants; never insert
+// them before existing variants in a released protocol.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EngineEvent {
     Snapshot(Snapshot),
@@ -489,6 +493,8 @@ pub fn apply_turn_queue_changes(entries: &mut Vec<TurnQueueEntry>, changes: &[Tu
     }
 }
 
+// Bincode encodes struct fields in declaration order without names. Compatibility-sensitive
+// additions belong at the end and still require a protocol/journal version decision.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
