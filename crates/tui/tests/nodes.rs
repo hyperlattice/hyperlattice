@@ -175,6 +175,38 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert!(text.contains("three"));
     assert!(!text.contains("one"));
 
+    std::fs::write(
+        home.path().join("nodes.toml"),
+        format!(
+            r##"
+version = 1
+
+[[nodes]]
+name = "capped-builder"
+endpoint = "{endpoint}"
+auth = "token-env"
+token_env = "HL_TEST_PLAN_TOKEN"
+max_concurrency = 4
+"##
+        ),
+    )
+    .unwrap();
+    let capped_plan = hyperlattice_env(
+        home.path(),
+        &["nodes", "plan", "--json"],
+        &[("HL_TEST_PLAN_TOKEN", std::path::Path::new(token))],
+    );
+    assert!(
+        capped_plan.status.success(),
+        "capped nodes plan failed: {}",
+        String::from_utf8_lossy(&capped_plan.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&capped_plan.stdout).unwrap();
+    assert_eq!(plan_json["selected"], "capped-builder");
+    assert_eq!(plan_json["rows"][0]["result"], "selected");
+    assert_eq!(plan_json["rows"][0]["max_concurrency"], 4);
+    std::fs::remove_file(home.path().join("nodes.toml")).unwrap();
+
     daemon.kill().unwrap();
     let _ = daemon.wait();
 
