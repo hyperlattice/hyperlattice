@@ -3,8 +3,8 @@ use crate::live::{self, LiveOptions};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
-    NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, SessionId,
-    SessionMeta, SessionStatus, UsageState,
+    NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
+    SessionId, SessionMeta, SessionStatus, UsageState,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 9;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 10;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -881,6 +881,14 @@ fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool 
     true
 }
 
+type PendingRequestKey = (SessionId, RequestId);
+
+#[derive(Clone, Debug)]
+enum PendingRequest {
+    Permission { options: HashSet<String> },
+    Question { headers: HashSet<String> },
+}
+
 struct Hub {
     token: String,
     node: NodeId,
@@ -891,6 +899,7 @@ struct Hub {
     broadcast: broadcast::Sender<u64>,
     commands: mpsc::UnboundedSender<EngineCommand>,
     processed_commands: RwLock<HashMap<String, u64>>,
+    pending_requests: RwLock<HashMap<PendingRequestKey, PendingRequest>>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     sessions: RwLock<HashSet<SessionId>>,
@@ -910,7 +919,96 @@ struct Hub {
 }
 
 impl Hub {
+    fn track_request_event(&self, event: &EngineEvent) {
+        let EngineEvent::Agent { session, event } = event else {
+            return;
+        };
+        match event {
+            AgentEvent::PermissionRequest { id, options, .. } => {
+                let mut pending = self.pending_requests.write().unwrap();
+                if pending.len() < 4096 || pending.contains_key(&(*session, id.clone())) {
+                    pending.entry((*session, id.clone())).or_insert_with(|| {
+                        PendingRequest::Permission {
+                            options: options.iter().map(|option| option.id.clone()).collect(),
+                        }
+                    });
+                }
+            }
+            AgentEvent::QuestionRequest { id, questions, .. } => {
+                let mut pending = self.pending_requests.write().unwrap();
+                if pending.len() < 4096 || pending.contains_key(&(*session, id.clone())) {
+                    pending.entry((*session, id.clone())).or_insert_with(|| {
+                        PendingRequest::Question {
+                            headers: questions
+                                .iter()
+                                .map(|question| question.header.clone())
+                                .collect(),
+                        }
+                    });
+                }
+            }
+            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .remove(&(*session, id.clone()));
+            }
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .retain(|(pending_session, _), _| pending_session != session);
+            }
+            _ => {}
+        }
+    }
+
+    fn accept_permission_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        let key = (session, request.clone());
+        let mut pending = self.pending_requests.write().unwrap();
+        let valid = matches!(
+            pending.get(&key),
+            Some(PendingRequest::Permission { options })
+                if !option.is_empty() && options.contains(option)
+        );
+        if valid {
+            pending.remove(&key);
+        }
+        valid
+    }
+
+    fn accept_question_response(
+        &self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        let key = (session, request.clone());
+        let mut pending = self.pending_requests.write().unwrap();
+        let valid = match pending.get(&key) {
+            Some(PendingRequest::Question { headers }) => {
+                answers.len() == headers.len()
+                    && answers.iter().all(|(header, answer)| {
+                        headers.contains(header)
+                            && !answer.trim().is_empty()
+                            && answers.iter().filter(|(other, _)| other == header).count() == 1
+                    })
+            }
+            _ => false,
+        };
+        if valid {
+            pending.remove(&key);
+        }
+        valid
+    }
+
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
+        self.track_request_event(event);
         match event {
             EngineEvent::Snapshot(snapshot) => {
                 *self.sessions.write().unwrap() =
@@ -1000,6 +1098,10 @@ impl Hub {
                 self.session_meta.write().unwrap().remove(session);
                 self.session_native.write().unwrap().remove(session);
                 self.pending_handoffs.write().unwrap().remove(session);
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .retain(|(pending_session, _), _| pending_session != session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -1016,6 +1118,10 @@ impl Hub {
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
                 self.pending_handoffs.write().unwrap().remove(old);
+                self.pending_requests
+                    .write()
+                    .unwrap()
+                    .retain(|(pending_session, _), _| pending_session != old);
             }
             _ => {}
         }
@@ -1304,6 +1410,7 @@ async fn serve_remote_engine_inner(
         broadcast,
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
+        pending_requests: RwLock::new(HashMap::new()),
         capabilities: RwLock::new(NodeCapabilities {
             tags: extras.node_tags,
             ..local_capabilities()
@@ -2428,6 +2535,58 @@ async fn handle_client_with_first_payload(
                     match command {
                         EngineCommand::HandoffSession { session, node } => {
                             request_handoff(Arc::clone(&hub), session, node);
+                        }
+                        EngineCommand::RespondPermission {
+                            session,
+                            request,
+                            option,
+                        } => {
+                            if hub.accept_permission_response(session, &request, &option) {
+                                let command = EngineCommand::RespondPermission {
+                                    session,
+                                    request: request.clone(),
+                                    option: option.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::PermissionResolved {
+                                            id: request,
+                                            option,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        EngineCommand::RespondQuestion {
+                            session,
+                            request,
+                            answers,
+                        } => {
+                            if hub.accept_question_response(session, &request, &answers) {
+                                let command = EngineCommand::RespondQuestion {
+                                    session,
+                                    request: request.clone(),
+                                    answers: answers.clone(),
+                                };
+                                if hub.commands.send(command).is_err() {
+                                    return Ok(());
+                                }
+                                append_hub_event(
+                                    &hub,
+                                    EngineEvent::Agent {
+                                        session,
+                                        event: AgentEvent::QuestionResolved {
+                                            id: request,
+                                            answers,
+                                        },
+                                    },
+                                );
+                            }
                         }
                         command => {
                             if hub.commands.send(command).is_err() {
@@ -4821,6 +4980,292 @@ mod tests {
                 ..
             }
         ));
+        server.abort();
+    }
+
+    async fn next_server_event(stream: &mut Transport) -> EngineEvent {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::Event { event, .. } => return event,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn wait_command_ack(stream: &mut Transport, wanted: u64) {
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::CommandAck { id } if id == wanted => return,
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::Event { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    async fn remote_request_test_server() -> (
+        String,
+        tokio::task::JoinHandle<Result<()>>,
+        mpsc::UnboundedSender<EngineEvent>,
+        mpsc::UnboundedReceiver<EngineCommand>,
+    ) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(82),
+            "requests".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        (endpoint, server, engine_outbox, engine_inbox)
+    }
+
+    #[tokio::test]
+    async fn concurrent_permission_responses_are_atomic_and_broadcast_the_winner() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(201);
+        let request = RequestId::new("permission-race");
+        let options = vec![
+            hl_core::PermissionOption {
+                id: "allow-once".into(),
+                label: "Allow once".into(),
+                kind: hl_core::PermissionKind::AllowOnce,
+            },
+            hl_core::PermissionOption {
+                id: "reject-once".into(),
+                label: "Reject".into(),
+                kind: hl_core::PermissionKind::RejectOnce,
+            },
+        ];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "first-client", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "second-client", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: request.clone(),
+                    tool_call: None,
+                    title: "Run tests".into(),
+                    detail: None,
+                    options,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            next_server_event(&mut first).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            next_server_event(&mut second).await,
+            EngineEvent::Agent {
+                event: AgentEvent::PermissionRequest { .. },
+                ..
+            }
+        ));
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "reject-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondPermission {
+                    session,
+                    request: request.clone(),
+                    option: "allow-once".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondPermission {
+            option: winning_option,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a permission response");
+        };
+        assert!(matches!(
+            winning_option.as_str(),
+            "reject-once" | "allow-once"
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionResolved { id, option },
+                    ..
+                } if id == request && option == winning_option
+            ));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_question_responses_are_atomic_validated_and_broadcast() {
+        let (endpoint, server, engine_outbox, mut engine_inbox) =
+            remote_request_test_server().await;
+        let session = hl_core::SessionId::from_u128(202);
+        let request = RequestId::new("question-race");
+        let questions = vec![hl_core::AgentQuestion {
+            header: "Strategy".into(),
+            question: "Which backoff?".into(),
+            options: vec![hl_core::QuestionOption {
+                label: "Exponential".into(),
+                description: "Doubles each wait".into(),
+            }],
+            multi_select: false,
+        }];
+        let (mut first, _hello) =
+            connect_and_hello(&endpoint, "token", "first", "question-first", None)
+                .await
+                .unwrap();
+        let (mut second, _hello) =
+            connect_and_hello(&endpoint, "token", "second", "question-second", None)
+                .await
+                .unwrap();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions,
+                },
+            })
+            .unwrap();
+        let _ = next_server_event(&mut first).await;
+        let _ = next_server_event(&mut second).await;
+
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Wrong header".into(), "invalid".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_command_ack(&mut first, 1).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        write_frame(
+            &mut second,
+            &EngineClientFrame::Command {
+                id: 1,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Exponential".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut first,
+            &EngineClientFrame::Command {
+                id: 2,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Linear".into())],
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EngineCommand::RespondQuestion {
+            answers: winning_answers,
+            ..
+        } = forwarded
+        else {
+            panic!("forwarded command was not a question response");
+        };
+        assert!(
+            winning_answers == vec![("Strategy".to_owned(), "Exponential".to_owned())]
+                || winning_answers == vec![("Strategy".to_owned(), "Linear".to_owned())]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
+                .await
+                .is_err()
+        );
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                next_server_event(stream).await,
+                EngineEvent::Agent {
+                    event: AgentEvent::QuestionResolved { id, answers },
+                    ..
+                } if id == request && answers == winning_answers
+            ));
+        }
         server.abort();
     }
 
