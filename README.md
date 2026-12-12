@@ -79,6 +79,18 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
+Workers can also be placed on the best federated daemon node. Constraints are repeatable and can match tags, repositories, OS/architecture, providers, accounts, and minimum quota headroom:
+
+```sh
+hyperlattice orchestrate spawn build \
+  --node auto \
+  --require tag:linux \
+  --require repo:hyperlattice \
+  --require provider:codex \
+  --require quota:20 \
+  --prompt "Build the workspace"
+```
+
 ## Distributed engine daemon
 
 Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
@@ -87,6 +99,7 @@ Run the engine as a daemon to keep chats going across clients and machines. Clie
 hyperlattice daemon start
 hyperlattice daemon connect --node builder
 hyperlattice daemon place --provider codex
+hyperlattice daemon place --require tag:linux --require repo:hyperlattice --require quota:20
 ```
 
 Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.

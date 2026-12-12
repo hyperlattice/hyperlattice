@@ -1,4 +1,4 @@
-use crate::{NodeId, SharedText, UsageState};
+use crate::{NodeId, NodeStatus, SharedText, UsageState, UsageWindow};
 use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
 use schemars::JsonSchema;
@@ -81,6 +81,59 @@ impl NodeAdvertisement {
             observed_at: Utc::now(),
         }
     }
+}
+
+impl From<&NodeStatus> for NodeAdvertisement {
+    fn from(status: &NodeStatus) -> Self {
+        let mut accounts = Vec::new();
+        if status.load.accounts.is_empty() {
+            for (provider, headroom) in &status.load.provider_headroom {
+                accounts.push(NodeAccountCapability {
+                    slug: provider.clone(),
+                    provider: provider.clone(),
+                    usage: Some(usage_for_headroom(*headroom)),
+                });
+            }
+        } else {
+            for account in &status.load.accounts {
+                accounts.push(NodeAccountCapability {
+                    slug: account.slug.clone(),
+                    provider: account.provider.clone(),
+                    usage: Some(usage_for_headroom(account.quota_headroom_pct)),
+                });
+            }
+        }
+        Self {
+            id: status.node,
+            name: status.name.to_string(),
+            endpoint: None,
+            online: status.online,
+            os: status.capabilities.os.clone(),
+            arch: status.capabilities.arch.clone(),
+            tags: status.capabilities.tags.iter().cloned().collect(),
+            repos: status.capabilities.repositories.iter().cloned().collect(),
+            accounts,
+            max_concurrency: status
+                .capabilities
+                .max_concurrency
+                .clamp(1, u32::MAX as usize) as u32,
+            active_turns: status.load.active_turns.min(u32::MAX as usize) as u32,
+            cpu_load: status.load.cpu_load.unwrap_or(0.0),
+            memory_load: status.load.memory_load.unwrap_or(0.0),
+            observed_at: Utc::now(),
+        }
+    }
+}
+
+fn usage_for_headroom(headroom: f32) -> UsageState {
+    if headroom <= 0.0 {
+        return UsageState::SignedOut;
+    }
+    UsageState::Fresh(vec![UsageWindow {
+        label: "advertised".into(),
+        used_pct: (100.0 - headroom).clamp(0.0, 100.0),
+        resets_at: None,
+    }])
 }
 
 /// Hard placement constraints. Values are matched case-insensitively after
@@ -295,21 +348,119 @@ impl Bitset {
             .sum()
     }
 
-    fn ones(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words
-            .iter()
-            .enumerate()
-            .flat_map(|(word_index, word)| {
-                let mut remaining = *word;
-                std::iter::from_fn(move || {
-                    if remaining == 0 {
-                        return None;
+    fn ones(&self) -> BitsetOnes<'_> {
+        BitsetOnes {
+            words: &self.words,
+            word_index: 0,
+            remaining: 0,
+            remaining_base: 0,
+        }
+    }
+}
+
+struct BitsetOnes<'a> {
+    words: &'a [u64],
+    word_index: usize,
+    remaining: u64,
+    remaining_base: usize,
+}
+
+impl Iterator for BitsetOnes<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.remaining != 0 {
+                let bit = self.remaining.trailing_zeros() as usize;
+                self.remaining &= self.remaining - 1;
+                return Some(self.remaining_base + bit);
+            }
+            if self.word_index >= self.words.len() {
+                return None;
+            }
+            self.remaining = self.words[self.word_index];
+            self.remaining_base = self.word_index * 64;
+            self.word_index += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CandidateSet {
+    Sparse(Vec<u32>),
+    Dense(Bitset),
+}
+
+enum CandidateSetOnes<'a> {
+    Sparse(std::iter::Copied<std::slice::Iter<'a, u32>>),
+    Dense(BitsetOnes<'a>),
+}
+
+impl Iterator for CandidateSetOnes<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Sparse(iter) => iter.next().map(|index| index as usize),
+            Self::Dense(iter) => iter.next(),
+        }
+    }
+}
+
+impl CandidateSet {
+    fn new(bits: usize) -> Self {
+        let _ = bits;
+        Self::Sparse(Vec::new())
+    }
+
+    fn insert(&mut self, bit: usize, capacity: usize) {
+        match self {
+            Self::Sparse(indices) => {
+                if indices.last().is_none_or(|last| (*last as usize) < bit) {
+                    indices.push(bit as u32);
+                } else if let Err(position) = indices.binary_search(&(bit as u32)) {
+                    indices.insert(position, bit as u32);
+                }
+                let dense_bytes = capacity.div_ceil(64) * 8;
+                if indices.len() * 4 > dense_bytes {
+                    let mut dense = Bitset::new(capacity);
+                    for index in indices.drain(..) {
+                        dense.insert(index as usize);
                     }
-                    let bit = remaining.trailing_zeros() as usize;
-                    remaining &= remaining - 1;
-                    Some(word_index * 64 + bit)
-                })
-            })
+                    *self = Self::Dense(dense);
+                }
+            }
+            Self::Dense(set) => set.insert(bit),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        match self {
+            Self::Sparse(indices) => indices.binary_search(&(bit as u32)).is_ok(),
+            Self::Dense(set) => set.contains(bit),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Sparse(indices) => indices.len(),
+            Self::Dense(set) => set.len(),
+        }
+    }
+
+    fn ones(&self) -> CandidateSetOnes<'_> {
+        match self {
+            Self::Sparse(indices) => CandidateSetOnes::Sparse(indices.iter().copied()),
+            Self::Dense(set) => CandidateSetOnes::Dense(set.ones()),
+        }
+    }
+
+    fn memory(&self) -> usize {
+        match self {
+            Self::Sparse(indices) => indices.capacity() * 4,
+            Self::Dense(set) => set.words.len() * 8,
+        }
     }
 }
 
@@ -406,7 +557,7 @@ fn usage_usable(usage: Option<&UsageState>) -> bool {
 
 fn ordered_candidates(
     nodes: &[CompactNode],
-    include: Option<&Bitset>,
+    include: Option<&CandidateSet>,
     account: Option<&str>,
     provider: Option<&str>,
 ) -> Vec<u32> {
@@ -438,13 +589,13 @@ fn ordered_candidates(
 /// scans the most selective matching candidate set.
 pub struct NodeIndex {
     nodes: Vec<CompactNode>,
-    all: Bitset,
-    tags: HashMap<Arc<str>, Bitset>,
-    repos: HashMap<Arc<str>, Bitset>,
-    os: HashMap<Arc<str>, Bitset>,
-    arch: HashMap<Arc<str>, Bitset>,
-    accounts: HashMap<Arc<str>, Bitset>,
-    providers: HashMap<Arc<str>, Bitset>,
+    all: CandidateSet,
+    tags: HashMap<Arc<str>, CandidateSet>,
+    repos: HashMap<Arc<str>, CandidateSet>,
+    os: HashMap<Arc<str>, CandidateSet>,
+    arch: HashMap<Arc<str>, CandidateSet>,
+    accounts: HashMap<Arc<str>, CandidateSet>,
+    providers: HashMap<Arc<str>, CandidateSet>,
     base_order: Vec<u32>,
     account_orders: HashMap<Arc<str>, Vec<u32>>,
     provider_orders: HashMap<Arc<str>, Vec<u32>>,
@@ -468,36 +619,36 @@ impl NodeIndex {
         let len = advertisements.len();
         let mut interner = Interner::default();
         let mut nodes = Vec::with_capacity(len);
-        let mut all = Bitset::new(len);
-        let mut tags = HashMap::<Arc<str>, Bitset>::new();
-        let mut repos = HashMap::<Arc<str>, Bitset>::new();
-        let mut os = HashMap::<Arc<str>, Bitset>::new();
-        let mut arch = HashMap::<Arc<str>, Bitset>::new();
-        let mut accounts = HashMap::<Arc<str>, Bitset>::new();
-        let mut providers = HashMap::<Arc<str>, Bitset>::new();
+        let mut all = CandidateSet::new(len);
+        let mut tags = HashMap::<Arc<str>, CandidateSet>::new();
+        let mut repos = HashMap::<Arc<str>, CandidateSet>::new();
+        let mut os = HashMap::<Arc<str>, CandidateSet>::new();
+        let mut arch = HashMap::<Arc<str>, CandidateSet>::new();
+        let mut accounts = HashMap::<Arc<str>, CandidateSet>::new();
+        let mut providers = HashMap::<Arc<str>, CandidateSet>::new();
 
         for (index, node) in advertisements.iter().enumerate() {
-            all.insert(index);
+            all.insert(index, len);
             let os_key = interner.intern(&normalize(&node.os));
             let arch_key = interner.intern(&normalize(&node.arch));
             os.entry(os_key.clone())
-                .or_insert_with(|| Bitset::new(len))
-                .insert(index);
+                .or_insert_with(|| CandidateSet::new(len))
+                .insert(index, len);
             arch.entry(arch_key.clone())
-                .or_insert_with(|| Bitset::new(len))
-                .insert(index);
+                .or_insert_with(|| CandidateSet::new(len))
+                .insert(index, len);
             for tag in &node.tags {
                 let key = interner.intern(&normalize(tag));
                 tags.entry(key)
-                    .or_insert_with(|| Bitset::new(len))
-                    .insert(index);
+                    .or_insert_with(|| CandidateSet::new(len))
+                    .insert(index, len);
             }
             for repo in &node.repos {
                 let key = interner.intern(&normalize(repo));
                 repos
                     .entry(key)
-                    .or_insert_with(|| Bitset::new(len))
-                    .insert(index);
+                    .or_insert_with(|| CandidateSet::new(len))
+                    .insert(index, len);
             }
             let mut compact_accounts = Vec::with_capacity(node.accounts.len());
             for account in &node.accounts {
@@ -507,12 +658,12 @@ impl NodeIndex {
                 if usable {
                     accounts
                         .entry(slug.clone())
-                        .or_insert_with(|| Bitset::new(len))
-                        .insert(index);
+                        .or_insert_with(|| CandidateSet::new(len))
+                        .insert(index, len);
                     providers
                         .entry(provider.clone())
-                        .or_insert_with(|| Bitset::new(len))
-                        .insert(index);
+                        .or_insert_with(|| CandidateSet::new(len))
+                        .insert(index, len);
                 }
                 compact_accounts.push(CompactAccount {
                     slug,
@@ -603,7 +754,7 @@ impl NodeIndex {
             .copied()
             .unwrap_or(&self.all);
         let candidates = scan.len();
-        scan.words.len() * 8
+        scan.memory()
             + candidates * std::mem::size_of::<CompactNode>()
             + candidates * sets.len() * 8
     }
@@ -638,7 +789,7 @@ impl NodeIndex {
         .into_iter()
         .map(|map| {
             map_estimate(map, |key: &Arc<str>| key.len())
-                + map.values().map(|set| set.words.len() * 8).sum::<usize>()
+                + map.values().map(CandidateSet::memory).sum::<usize>()
         })
         .sum::<usize>();
         let orders = self.base_order.len() * 4
@@ -652,10 +803,10 @@ impl NodeIndex {
                 .values()
                 .map(|order| order.len() * 4)
                 .sum::<usize>();
-        std::mem::size_of::<Self>() + nodes + bitsets + orders + self.all.words.len() * 8
+        std::mem::size_of::<Self>() + nodes + bitsets + orders + self.all.memory()
     }
 
-    fn indexed_sets<'a>(&'a self, request: &'a PlacementRequest) -> Option<Vec<&'a Bitset>> {
+    fn indexed_sets<'a>(&'a self, request: &'a PlacementRequest) -> Option<Vec<&'a CandidateSet>> {
         let mut sets = Vec::with_capacity(
             request.tags.len()
                 + request.repos.len()
@@ -977,6 +1128,26 @@ mod tests {
         request.parse_requirement("provider:codex").unwrap();
         let outcome = index.place(&request);
         assert_eq!(outcome.decision.unwrap().node_name, "second");
+    }
+
+
+    #[test]
+    fn dense_candidate_sets_iterate_each_matching_node_once() {
+        let nodes: Vec<_> = (0..10)
+            .map(|index| {
+                let mut node = node(&format!("dense-{index}"));
+                node.tags.insert("linux".into());
+                node.active_turns = index % 4;
+                node
+            })
+            .collect();
+        let index = NodeIndex::build(&nodes).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("tag:linux").unwrap();
+        assert_eq!(index.tags["linux"].len(), 10);
+        assert!(index.select(&request).is_some());
+        let outcome = index.place(&request);
+        assert_eq!(outcome.decision.unwrap().node_name, "dense-0");
     }
 
     #[test]
