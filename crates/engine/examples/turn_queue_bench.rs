@@ -7,8 +7,11 @@ use hl_engine::remote::{RemoteClientOptions, connect_remote, serve_remote_engine
 use serde::Serialize;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Stats};
 use std::hint::black_box;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 #[global_allocator]
@@ -150,6 +153,66 @@ fn clone_memory() {
     }
 }
 
+fn tcp_target(endpoint: &str) -> &str {
+    endpoint.strip_prefix("tcp://").unwrap_or(endpoint)
+}
+
+async fn spawn_counting_proxy(target: &str) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&bytes);
+    let target = target.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                continue;
+            };
+            let counted = Arc::clone(&counted);
+            let target = target.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(tcp_target(&target)).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let upstream = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                });
+                let downstream = tokio::spawn(async move {
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while let Ok(read) = server_read.read(&mut buffer).await {
+                        if read == 0 {
+                            break;
+                        }
+                        counted.fetch_add(read, Ordering::Relaxed);
+                        if client_write.write_all(&buffer[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let _ = upstream.await;
+                downstream.abort();
+            });
+        }
+    });
+    (endpoint, bytes)
+}
+
+async fn wait_wire_idle(bytes: &AtomicUsize) {
+    let mut last = bytes.load(Ordering::Relaxed);
+    loop {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let current = bytes.load(Ordering::Relaxed);
+        if current == last {
+            return;
+        }
+        last = current;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MutationWorkload {
     Reorder,
@@ -244,18 +307,20 @@ async fn remote_propagation(
     engine_outbox
         .send(EngineEvent::Snapshot(Snapshot::default()))
         .unwrap();
+    let (client_endpoint, server_wire_bytes) = spawn_counting_proxy(&endpoint).await;
 
     let client_count = clients;
     let mut clients: Vec<_> = (0..client_count)
         .map(|index| {
             connect_remote(RemoteClientOptions {
-                endpoint: endpoint.clone(),
+                endpoint: client_endpoint.clone(),
                 token: "bench-token".into(),
                 client: format!("bench-client-{index}"),
             })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_wire_idle(&server_wire_bytes).await;
 
     let session = SessionId::from_u128(92);
     let mut queue_state = entries(queue_len, 0);
@@ -278,6 +343,7 @@ async fn remote_propagation(
     let mut naive_replay_events = 1usize;
     for round in 0..rounds {
         let final_marker = format!("round-{round}-mutation-{mutations}");
+        let round_wire_start = server_wire_bytes.load(Ordering::Relaxed);
         let mut final_sent = None;
         let mut naive_round_bytes = 0;
         let mut naive_round_wire_bytes = 0;
@@ -361,32 +427,27 @@ async fn remote_propagation(
         let start = final_sent.expect("every round sends a final mutation");
         let mut counts = Vec::new();
         let mut bytes_seen = Vec::new();
-        let mut wire_bytes_seen = Vec::new();
         for client in &mut clients {
-            let (count, bytes, wire_bytes) =
-                collect_round(&mut client.events, session, &final_marker).await;
-            let (count, bytes, wire_bytes) = if round == 0 {
-                (
-                    count.saturating_sub(1),
-                    bytes.saturating_sub(setup_bytes),
-                    wire_bytes.saturating_sub(setup_wire_bytes),
-                )
+            let (count, bytes, _) = collect_round(&mut client.events, session, &final_marker).await;
+            let (count, bytes) = if round == 0 {
+                (count.saturating_sub(1), bytes.saturating_sub(setup_bytes))
             } else {
-                (count, bytes, wire_bytes)
+                (count, bytes)
             };
             counts.push(count);
             bytes_seen.push(bytes);
-            wire_bytes_seen.push(wire_bytes);
         }
         latencies.push(start.elapsed().as_secs_f64() * 1000.0);
         live_counts.push(counts.iter().sum::<usize>() as f64 / counts.len() as f64);
         let median_round_bytes = bytes_seen.iter().sum::<usize>() as f64 / bytes_seen.len() as f64;
         live_bytes.push(median_round_bytes);
         live_byte_ratios.push(naive_round_bytes as f64 / median_round_bytes.max(1.0));
-        let median_round_wire_bytes =
-            wire_bytes_seen.iter().sum::<usize>() as f64 / wire_bytes_seen.len() as f64;
-        live_wire_bytes.push(median_round_wire_bytes);
-        live_wire_ratios.push(naive_round_wire_bytes as f64 / median_round_wire_bytes.max(1.0));
+        let measured_wire = server_wire_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(round_wire_start) as f64
+            / client_count as f64;
+        live_wire_bytes.push(measured_wire);
+        live_wire_ratios.push(naive_round_wire_bytes as f64 / measured_wire.max(1.0));
     }
     latencies.sort_by(f64::total_cmp);
     live_counts.sort_by(f64::total_cmp);
@@ -401,17 +462,21 @@ async fn remote_propagation(
     let median_live_wire_bytes = live_wire_bytes[live_wire_bytes.len() / 2];
     let median_wire_reduction = live_wire_ratios[live_wire_ratios.len() / 2];
 
+    let replay_wire_start = server_wire_bytes.load(Ordering::Relaxed);
     let mut late = connect_remote(RemoteClientOptions {
-        endpoint,
+        endpoint: client_endpoint,
         token: "bench-token".into(),
         client: "late-client".into(),
     });
-    let (late_events, late_bytes, late_wire_bytes) = collect_round(
+    let (late_events, late_bytes, _) = collect_round(
         &mut late.events,
         session,
         &format!("round-{}-mutation-{mutations}", rounds - 1),
     )
     .await;
+    let late_wire_bytes = server_wire_bytes
+        .load(Ordering::Relaxed)
+        .saturating_sub(replay_wire_start);
     let naive_live_events = mutations;
     println!(
         "remote workload={} clients={client_count} queue_entries={queue_len} mutations_per_round={mutations} median_final_propagation_ms={median_latency:.3} median_live_events_per_client={median_live:.1} median_live_event_bytes_per_round={median_live_bytes:.0} median_live_wire_bytes_per_round={median_live_wire_bytes:.0} naive_live_events={naive_live_events} live_event_reduction={:.1}x event_byte_reduction={median_byte_reduction:.1}x wire_byte_reduction={median_wire_reduction:.1}x late_replay_queue_events={late_events} late_replay_bytes={late_bytes} late_replay_wire_bytes={late_wire_bytes} naive_replay_events={naive_replay_events} naive_replay_bytes={naive_replay_bytes} naive_replay_wire_bytes={naive_replay_wire_bytes} replay_event_reduction={:.1}x replay_byte_reduction={:.1}x replay_wire_reduction={:.1}x",
