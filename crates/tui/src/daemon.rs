@@ -595,6 +595,51 @@ async fn refresh_connected_peer_statuses(
     }
 }
 
+async fn wait_for_local_placement_hello(
+    endpoint: &str,
+    token: &str,
+    constraints: &PlacementConstraints,
+    started: chrono::DateTime<chrono::Utc>,
+    mut hello: EngineServerFrame,
+) -> Result<EngineServerFrame> {
+    for _ in 0..30 {
+        let ready = matches!(
+            &hello,
+            EngineServerFrame::HelloOk {
+                capabilities,
+                load,
+                ..
+            } if local_placement_ready(constraints, capabilities, load)
+        );
+        if ready || !local_placement_in_startup_grace(started, chrono::Utc::now()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        hello = remote::ping_remote(endpoint, token).await?;
+    }
+    Ok(hello)
+}
+
+async fn wait_for_peer_statuses(
+    root: &Path,
+    peers: &[DaemonPeer],
+    mut statuses: Vec<remote::DaemonPeerStatus>,
+) -> Vec<remote::DaemonPeerStatus> {
+    if !peers.is_empty() {
+        for _ in 0..30 {
+            if peers
+                .iter()
+                .all(|peer| statuses.iter().any(|status| status.name == peer.name))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            statuses = remote::read_daemon_peer_status(root);
+        }
+    }
+    statuses
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -621,22 +666,20 @@ async fn choose_node_endpoint_inner(
     connect_or_start(paths, adopt).await?;
     let file = read_file(paths)?;
     let constraints = placement.constraints()?;
-    let mut hello = remote::ping_remote(&file.endpoint, &file.token).await?;
-    for _ in 0..30 {
-        let ready = matches!(
-            &hello,
-            EngineServerFrame::HelloOk {
-                capabilities,
-                load,
-                ..
-            } if local_placement_ready(&constraints, capabilities, load)
-        );
-        if ready || !local_placement_in_startup_grace(file.started, chrono::Utc::now()) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        hello = remote::ping_remote(&file.endpoint, &file.token).await?;
-    }
+    let peers = load_peers(paths);
+    let daemon_root = daemon_root(paths);
+    let statuses = remote::read_daemon_peer_status(&daemon_root);
+    let hello = remote::ping_remote(&file.endpoint, &file.token).await?;
+    let local_wait = wait_for_local_placement_hello(
+        &file.endpoint,
+        &file.token,
+        &constraints,
+        file.started,
+        hello,
+    );
+    let peer_wait = wait_for_peer_statuses(&daemon_root, &peers, statuses);
+    let (hello, _) = tokio::join!(local_wait, peer_wait);
+    let hello = hello?;
     let EngineServerFrame::HelloOk {
         node,
         node_name,
@@ -657,20 +700,7 @@ async fn choose_node_endpoint_inner(
     let mut endpoints = std::collections::HashMap::new();
     endpoints.insert(node, ("local".to_owned(), file.endpoint.clone(), true));
 
-    let peers = load_peers(paths);
-    let mut statuses = remote::read_daemon_peer_status(&daemon_root(paths));
-    if !peers.is_empty() {
-        for _ in 0..30 {
-            if peers
-                .iter()
-                .all(|peer| statuses.iter().any(|status| status.name == peer.name))
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            statuses = remote::read_daemon_peer_status(&daemon_root(paths));
-        }
-    }
+    let mut statuses = remote::read_daemon_peer_status(&daemon_root);
     refresh_connected_peer_statuses(&peers, &mut statuses).await;
 
     let mut unavailable_peers = Vec::new();
@@ -2567,6 +2597,35 @@ mod tests {
             started,
             started + chrono::Duration::seconds(3)
         ));
+    }
+
+    #[tokio::test]
+    async fn long_running_local_daemon_does_not_reprobe_before_peer_placement() {
+        let constraints = PlacementConstraints {
+            provider: Some("missing".into()),
+            ..PlacementConstraints::default()
+        };
+        let hello = remote::EngineServerFrame::HelloOk {
+            protocol: remote::REMOTE_ENGINE_PROTOCOL,
+            node: NodeId::from_u128(60),
+            node_name: "local".into(),
+            latest_seq: 0,
+            capabilities: NodeCapabilities::default(),
+            load: NodeLoad::default(),
+            sessions: Vec::new(),
+            snapshot: None,
+            epoch: None,
+        };
+        let hello = wait_for_local_placement_hello(
+            "tcp://127.0.0.1:1",
+            "token",
+            &constraints,
+            chrono::Utc::now() - chrono::Duration::seconds(10),
+            hello,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(hello, remote::EngineServerFrame::HelloOk { .. }));
     }
 
     #[test]
