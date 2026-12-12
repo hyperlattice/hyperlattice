@@ -915,6 +915,7 @@ fn request_token_hash(text: &str) -> u128 {
 enum PendingRequest {
     Permission { options: Box<[u128]> },
     Question { headers: Box<[u128]> },
+    Resolved { broadcast: bool },
 }
 
 #[doc(hidden)]
@@ -924,7 +925,59 @@ pub struct RequestResolver {
 }
 
 impl RequestResolver {
-    pub fn track_event(&mut self, event: &EngineEvent) {
+    fn make_room_for_request(&mut self, session: SessionId, request: &RequestId) {
+        if self.pending.len() >= MAX_PENDING_REQUESTS
+            && !self.pending.contains_key(&(session, request.clone()))
+        {
+            self.pending
+                .retain(|_, pending| !matches!(pending, PendingRequest::Resolved { .. }));
+        }
+    }
+
+    fn track_request(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        pending: impl FnOnce() -> PendingRequest,
+    ) {
+        self.make_room_for_request(session, request);
+        if self.pending.len() < MAX_PENDING_REQUESTS
+            || self.pending.contains_key(&(session, request.clone()))
+        {
+            self.pending
+                .entry((session, request.clone()))
+                .or_insert_with(pending);
+        }
+    }
+
+    fn record_resolution(&mut self, session: SessionId, request: &RequestId) -> bool {
+        self.make_room_for_request(session, request);
+        let full = self.pending.len() >= MAX_PENDING_REQUESTS;
+        match self.pending.entry((session, request.clone())) {
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                PendingRequest::Resolved { broadcast } => {
+                    if *broadcast {
+                        false
+                    } else {
+                        *broadcast = true;
+                        true
+                    }
+                }
+                pending => {
+                    *pending = PendingRequest::Resolved { broadcast: true };
+                    true
+                }
+            },
+            Entry::Vacant(entry) => {
+                if !full {
+                    entry.insert(PendingRequest::Resolved { broadcast: true });
+                }
+                true
+            }
+        }
+    }
+
+    pub fn track_event(&mut self, event: &EngineEvent) -> bool {
         match event {
             EngineEvent::SessionRemoved(session)
             | EngineEvent::SessionReverted { session, .. }
@@ -933,51 +986,38 @@ impl RequestResolver {
             _ => {}
         }
         let EngineEvent::Agent { session, event } = event else {
-            return;
+            return true;
         };
         match event {
             AgentEvent::PermissionRequest { id, options, .. } => {
-                if options.is_empty() {
-                    return;
-                }
-                if self.pending.len() < MAX_PENDING_REQUESTS
-                    || self.pending.contains_key(&(*session, id.clone()))
-                {
-                    self.pending
-                        .entry((*session, id.clone()))
-                        .or_insert_with(|| PendingRequest::Permission {
-                            options: options
-                                .iter()
-                                .map(|option| request_token_hash(&option.id))
-                                .collect(),
-                        });
+                if !options.is_empty() {
+                    self.track_request(*session, id, || PendingRequest::Permission {
+                        options: options
+                            .iter()
+                            .map(|option| request_token_hash(&option.id))
+                            .collect(),
+                    });
                 }
             }
             AgentEvent::QuestionRequest { id, questions, .. } => {
-                if questions.is_empty() {
-                    return;
-                }
-                if self.pending.len() < MAX_PENDING_REQUESTS
-                    || self.pending.contains_key(&(*session, id.clone()))
-                {
-                    self.pending
-                        .entry((*session, id.clone()))
-                        .or_insert_with(|| PendingRequest::Question {
-                            headers: questions
-                                .iter()
-                                .map(|question| request_token_hash(&question.header))
-                                .collect(),
-                        });
+                if !questions.is_empty() {
+                    self.track_request(*session, id, || PendingRequest::Question {
+                        headers: questions
+                            .iter()
+                            .map(|question| request_token_hash(&question.header))
+                            .collect(),
+                    });
                 }
             }
             AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
-                self.pending.remove(&(*session, id.clone()));
+                return self.record_resolution(*session, id);
             }
             AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
                 self.clear_session(*session);
             }
             _ => {}
         }
+        true
     }
 
     pub fn accept_permission_response(
@@ -988,7 +1028,7 @@ impl RequestResolver {
     ) -> bool {
         let key = (session, request.clone());
         match self.pending.entry(key) {
-            Entry::Occupied(entry)
+            Entry::Occupied(mut entry)
                 if !option.is_empty()
                     && matches!(
                         entry.get(),
@@ -996,7 +1036,7 @@ impl RequestResolver {
                             if options.contains(&request_token_hash(option))
                     ) =>
             {
-                entry.remove();
+                entry.insert(PendingRequest::Resolved { broadcast: false });
                 true
             }
             _ => false,
@@ -1011,7 +1051,7 @@ impl RequestResolver {
     ) -> bool {
         let key = (session, request.clone());
         match self.pending.entry(key) {
-            Entry::Occupied(entry)
+            Entry::Occupied(mut entry)
                 if match entry.get() {
                     PendingRequest::Question { headers } => {
                         answers.len() == headers.len()
@@ -1025,7 +1065,7 @@ impl RequestResolver {
                     _ => false,
                 } =>
             {
-                entry.remove();
+                entry.insert(PendingRequest::Resolved { broadcast: false });
                 true
             }
             _ => false,
@@ -1033,7 +1073,10 @@ impl RequestResolver {
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending
+            .values()
+            .filter(|pending| !matches!(pending, PendingRequest::Resolved { .. }))
+            .count()
     }
 
     fn clear_session(&mut self, session: SessionId) {
@@ -1079,8 +1122,8 @@ impl Hub {
         self.append_event(seq, event)
     }
 
-    fn track_request_event(&self, event: &EngineEvent) {
-        self.pending_requests.write().unwrap().track_event(event);
+    fn track_request_event(&self, event: &EngineEvent) -> bool {
+        self.pending_requests.write().unwrap().track_event(event)
     }
 
     fn accept_permission_response(
@@ -1108,7 +1151,9 @@ impl Hub {
     }
 
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
-        self.track_request_event(event);
+        if !self.track_request_event(event) {
+            return Ok(());
+        }
         match event {
             EngineEvent::Snapshot(snapshot) => {
                 *self.sessions.write().unwrap() =
@@ -5563,6 +5608,69 @@ mod tests {
                 ("Second".into(), "two".into())
             ]
         ));
+    }
+
+    #[test]
+    fn request_resolver_broadcasts_a_resolution_only_once() {
+        let session = hl_core::SessionId::from_u128(80);
+        let request = RequestId::new("resolver-first-win");
+        let mut resolver = RequestResolver::default();
+        assert!(resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: request.clone(),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: vec![hl_core::PermissionOption {
+                    id: "allow-once".into(),
+                    label: "Allow once".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+        }));
+        assert!(resolver.accept_permission_response(session, &request, "allow-once"));
+        let resolution = EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionResolved {
+                id: request,
+                option: "allow-once".into(),
+            },
+        };
+        assert!(resolver.track_event(&resolution));
+        assert!(!resolver.track_event(&resolution));
+        assert!(!resolver.track_event(&resolution));
+    }
+
+    #[test]
+    fn request_resolver_evicts_resolved_entries_before_pending_requests() {
+        let session = hl_core::SessionId::from_u128(81);
+        let mut resolver = RequestResolver::default();
+        let resolved = RequestId::new("resolver-eviction-resolved");
+        assert!(resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionResolved {
+                id: resolved,
+                option: "allow-once".into(),
+            },
+        }));
+        for index in 0..MAX_PENDING_REQUESTS {
+            resolver.track_event(&EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new(format!("resolver-eviction-{index}")),
+                    tool_call: None,
+                    title: "Run".into(),
+                    detail: None,
+                    options: vec![hl_core::PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: hl_core::PermissionKind::AllowOnce,
+                    }],
+                },
+            });
+        }
+        assert_eq!(resolver.pending_len(), MAX_PENDING_REQUESTS);
     }
 
     #[test]
