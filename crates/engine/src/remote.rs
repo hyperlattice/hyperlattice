@@ -35,7 +35,12 @@ const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
 const JOURNAL_EVENT_LIMIT: usize = 4096;
 const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
-const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN2";
+const JOURNAL_MAGIC_V2: &[u8; 8] = b"HLENJRN2";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN3";
+const JOURNAL_RECORD_ORDINARY: u8 = 1;
+const JOURNAL_RECORD_CRITICAL: u8 = 2;
+const JOURNAL_RECORD_BASE: u8 = 4;
+const JOURNAL_RECORD_HEADER_BYTES: usize = 16;
 const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const JOURNAL_CRITICAL_BYTE_LIMIT: usize = JOURNAL_BYTE_LIMIT / 4;
 const CLIENT_QUEUE: usize = 4096;
@@ -541,10 +546,22 @@ impl JournalEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalStorageFormat {
+    V2,
+    V3,
+}
+
+struct JournalRecord {
+    entry: Arc<JournalEntry>,
+    flags: u8,
+}
+
 struct JournalStorage {
     path: PathBuf,
     file: std::fs::File,
     len: u64,
+    format: JournalStorageFormat,
     pending: Vec<u8>,
 }
 
@@ -573,6 +590,7 @@ impl JournalStorage {
             path: path.to_path_buf(),
             len,
             file,
+            format: JournalStorageFormat::V3,
             pending: Vec::new(),
         })
     }
@@ -582,6 +600,7 @@ impl JournalStorage {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(JOURNAL_MAGIC)?;
         self.len = JOURNAL_MAGIC.len() as u64;
+        self.format = JournalStorageFormat::V3;
         self.pending.clear();
         Ok(())
     }
@@ -610,19 +629,26 @@ impl JournalStorage {
         self.write_header()
     }
 
-    fn append(&mut self, seq: u64, frame: &[u8]) -> std::io::Result<()> {
+    fn append(&mut self, seq: u64, frame: &[u8], flags: u8) -> std::io::Result<()> {
         self.pending.extend_from_slice(&seq.to_le_bytes());
         self.pending
             .extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        let header_bytes = if self.format == JournalStorageFormat::V3 {
+            self.pending.push(flags);
+            self.pending.extend_from_slice(&[0; 3]);
+            JOURNAL_RECORD_HEADER_BYTES
+        } else {
+            12
+        };
         self.pending.extend_from_slice(frame);
-        self.len += 8 + 4 + frame.len() as u64;
+        self.len += header_bytes as u64 + frame.len() as u64;
         if self.pending.len() >= JOURNAL_WRITE_BATCH_BYTES {
             self.flush()?;
         }
         Ok(())
     }
 
-    fn compact(&mut self, entries: &[Arc<JournalEntry>]) -> std::io::Result<()> {
+    fn compact(&mut self, records: &[JournalRecord]) -> std::io::Result<()> {
         self.flush()?;
         let tmp = self.path.with_extension("journal.tmp");
         {
@@ -635,10 +661,11 @@ impl JournalStorage {
             }
             let mut tmp_file = options.open(&tmp)?;
             tmp_file.write_all(JOURNAL_MAGIC)?;
-            for entry in entries {
-                tmp_file.write_all(&entry.seq.to_le_bytes())?;
-                tmp_file.write_all(&(entry.frame.len() as u32).to_le_bytes())?;
-                tmp_file.write_all(&entry.frame)?;
+            for record in records {
+                tmp_file.write_all(&record.entry.seq.to_le_bytes())?;
+                tmp_file.write_all(&(record.entry.frame.len() as u32).to_le_bytes())?;
+                tmp_file.write_all(&[record.flags, 0, 0, 0])?;
+                tmp_file.write_all(&record.entry.frame)?;
             }
             tmp_file.sync_all()?;
         }
@@ -650,10 +677,11 @@ impl JournalStorage {
         std::fs::rename(&tmp, &self.path)?;
         let (file, _) = Self::open_file(&self.path)?;
         self.file = file;
+        self.format = JournalStorageFormat::V3;
         self.len = JOURNAL_MAGIC.len() as u64
-            + entries
+            + records
                 .iter()
-                .map(|entry| 8 + 4 + entry.frame.len() as u64)
+                .map(|record| JOURNAL_RECORD_HEADER_BYTES as u64 + record.entry.frame.len() as u64)
                 .sum::<u64>();
         Ok(())
     }
@@ -867,24 +895,48 @@ impl Journal {
         };
         let mut magic = [0_u8; 8];
         storage.file.seek(SeekFrom::Start(0))?;
-        if storage.file.read_exact(&mut magic).is_err() || magic != *JOURNAL_MAGIC {
+        if storage.file.read_exact(&mut magic).is_err()
+            || (magic != *JOURNAL_MAGIC && magic != *JOURNAL_MAGIC_V2)
+        {
             storage.write_header()?;
+        }
+        if magic == *JOURNAL_MAGIC_V2 {
+            storage.format = JournalStorageFormat::V2;
         }
         let mut valid_len = JOURNAL_MAGIC.len() as u64;
         let mut last_seq = 0;
         loop {
-            let mut header = [0_u8; 12];
-            if let Err(error) = storage.file.read_exact(&mut header) {
+            let mut header = [0_u8; JOURNAL_RECORD_HEADER_BYTES];
+            let header_bytes = if storage.format == JournalStorageFormat::V3 {
+                JOURNAL_RECORD_HEADER_BYTES
+            } else {
+                12
+            };
+            if let Err(error) = storage.file.read_exact(&mut header[..header_bytes]) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
                 return Err(error.into());
             }
             let seq = u64::from_le_bytes(header[..8].try_into()?);
-            let len = u32::from_le_bytes(header[8..].try_into()?) as usize;
+            let len = u32::from_le_bytes(header[8..12].try_into()?) as usize;
             if !(5..=MAX_REMOTE_FRAME + 4).contains(&len) || seq <= last_seq {
                 break;
             }
+            let stored_flags = if storage.format == JournalStorageFormat::V3 {
+                let flags = header[12];
+                if flags == 0
+                    || flags
+                        & !(JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
+                        != 0
+                    || header[13..JOURNAL_RECORD_HEADER_BYTES] != [0; 3]
+                {
+                    break;
+                }
+                flags
+            } else {
+                0
+            };
             let mut frame = vec![0_u8; len];
             if let Err(error) = storage.file.read_exact(&mut frame) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -899,8 +951,28 @@ impl Journal {
                 ReplayClass::Critical(action) => action,
                 _ => CriticalJournalAction::None,
             };
+            let expected_archive_flags = match critical_action {
+                CriticalJournalAction::TrackBase => JOURNAL_RECORD_BASE,
+                CriticalJournalAction::Track(_) => JOURNAL_RECORD_CRITICAL,
+                CriticalJournalAction::Clear(_) | CriticalJournalAction::None => 0,
+            };
+            let flags = if storage.format == JournalStorageFormat::V3 {
+                if stored_flags & (JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
+                    != expected_archive_flags
+                {
+                    break;
+                }
+                stored_flags
+            } else {
+                JOURNAL_RECORD_ORDINARY | expected_archive_flags
+            };
             let replaces_state = critical_action == CriticalJournalAction::TrackBase;
-            journal.push_in_memory(entry, replaces_state, critical_action);
+            journal.push_record_in_memory(
+                entry,
+                replaces_state,
+                critical_action,
+                flags & JOURNAL_RECORD_ORDINARY != 0,
+            );
             valid_len = storage.file.stream_position()?;
         }
         if valid_len != storage.len {
@@ -913,21 +985,29 @@ impl Journal {
             .as_ref()
             .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
         {
-            let entries = journal.retained_entries();
+            let records = journal.retained_records();
             if let Some(storage) = &mut journal.storage {
-                storage.compact(&entries)?;
+                storage.compact(&records)?;
             }
         }
         Ok(journal)
     }
 
-    fn retained_entries(&self) -> Vec<Arc<JournalEntry>> {
+    fn retained_records(&self) -> Vec<JournalRecord> {
         let base_len = usize::from(self.base_entry.is_some());
         let mut retained =
             Vec::with_capacity(base_len + self.entries.len() + self.critical_entries.len());
+        let ordinary_seqs: HashSet<u64> = self.entries.iter().map(|entry| entry.seq).collect();
         let base_seq = self.base_entry.as_ref().map(|base| base.seq);
         if let Some(base) = &self.base_entry {
-            retained.push(Arc::clone(base));
+            let mut flags = JOURNAL_RECORD_BASE;
+            if ordinary_seqs.contains(&base.seq) {
+                flags |= JOURNAL_RECORD_ORDINARY;
+            }
+            retained.push(JournalRecord {
+                entry: Arc::clone(base),
+                flags,
+            });
         }
         let mut critical = self.critical_entries.iter().peekable();
         for entry in &self.entries {
@@ -935,18 +1015,48 @@ impl Journal {
                 continue;
             }
             while let Some(next) = critical.next_if(|critical| critical.entry.seq < entry.seq) {
-                retained.push(Arc::clone(&next.entry));
+                let mut flags = JOURNAL_RECORD_CRITICAL;
+                if ordinary_seqs.contains(&next.entry.seq) {
+                    flags |= JOURNAL_RECORD_ORDINARY;
+                }
+                retained.push(JournalRecord {
+                    entry: Arc::clone(&next.entry),
+                    flags,
+                });
             }
-            if critical
+            let duplicated_critical = critical
                 .peek()
-                .is_some_and(|critical| critical.entry.seq == entry.seq)
-            {
+                .is_some_and(|critical| critical.entry.seq == entry.seq);
+            if duplicated_critical {
                 critical.next();
             }
-            retained.push(Arc::clone(entry));
+            let mut flags = JOURNAL_RECORD_ORDINARY;
+            if duplicated_critical {
+                flags |= JOURNAL_RECORD_CRITICAL;
+            }
+            retained.push(JournalRecord {
+                entry: Arc::clone(entry),
+                flags,
+            });
         }
-        retained.extend(critical.map(|critical| Arc::clone(&critical.entry)));
+        retained.extend(critical.map(|critical| {
+            let mut flags = JOURNAL_RECORD_CRITICAL;
+            if ordinary_seqs.contains(&critical.entry.seq) {
+                flags |= JOURNAL_RECORD_ORDINARY;
+            }
+            JournalRecord {
+                entry: Arc::clone(&critical.entry),
+                flags,
+            }
+        }));
         retained
+    }
+
+    fn retained_entries(&self) -> Vec<Arc<JournalEntry>> {
+        self.retained_records()
+            .into_iter()
+            .map(|record| record.entry)
+            .collect()
     }
 
     fn push_in_memory(
@@ -954,6 +1064,16 @@ impl Journal {
         entry: Arc<JournalEntry>,
         replaces_state: bool,
         critical_action: CriticalJournalAction,
+    ) {
+        self.push_record_in_memory(entry, replaces_state, critical_action, true);
+    }
+
+    fn push_record_in_memory(
+        &mut self,
+        entry: Arc<JournalEntry>,
+        replaces_state: bool,
+        critical_action: CriticalJournalAction,
+        ordinary: bool,
     ) {
         if replaces_state {
             self.entries.clear();
@@ -1001,13 +1121,15 @@ impl Journal {
             }
             CriticalJournalAction::None => {}
         }
-        self.bytes += entry.frame.len();
-        self.entries.push_back(entry);
-        while self.entries.len() > JOURNAL_EVENT_LIMIT
-            || (self.bytes > JOURNAL_BYTE_LIMIT && self.entries.len() > 1)
-        {
-            if let Some(entry) = self.entries.pop_front() {
-                self.bytes = self.bytes.saturating_sub(entry.frame.len());
+        if ordinary {
+            self.bytes += entry.frame.len();
+            self.entries.push_back(entry);
+            while self.entries.len() > JOURNAL_EVENT_LIMIT
+                || (self.bytes > JOURNAL_BYTE_LIMIT && self.entries.len() > 1)
+            {
+                if let Some(entry) = self.entries.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(entry.frame.len());
+                }
             }
         }
     }
@@ -1028,7 +1150,16 @@ impl Journal {
             storage.clear()?;
         }
         if let Some(storage) = &mut self.storage {
-            storage.append(entry.seq, &entry.frame)?;
+            let archive_flags = match critical_action {
+                CriticalJournalAction::TrackBase => JOURNAL_RECORD_BASE,
+                CriticalJournalAction::Track(_) => JOURNAL_RECORD_CRITICAL,
+                CriticalJournalAction::Clear(_) | CriticalJournalAction::None => 0,
+            };
+            storage.append(
+                entry.seq,
+                &entry.frame,
+                JOURNAL_RECORD_ORDINARY | archive_flags,
+            )?;
             if replaces_state || flush {
                 storage.flush()?;
             }
@@ -1039,9 +1170,9 @@ impl Journal {
             .as_ref()
             .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
         {
-            let entries = self.retained_entries();
+            let records = self.retained_records();
             if let Some(storage) = &mut self.storage {
-                storage.compact(&entries)?;
+                storage.compact(&records)?;
             }
         }
         Ok(())
@@ -5893,7 +6024,7 @@ mod tests {
             journal.entries.iter().all(|entry| entry.seq != 1),
             "the test setup must evict the original request"
         );
-        let retained = journal.retained_entries();
+        let retained = journal.retained_records();
         journal
             .storage
             .as_mut()
@@ -5917,6 +6048,112 @@ mod tests {
             &RequestId::new("compaction-question"),
             &answers,
         ));
+    }
+
+    #[test]
+    fn version_two_journals_still_load_and_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(94);
+        let request_event = journal_test_question(session, "v2-question");
+        let first = journal_test_frame(1, request_event.clone());
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(JOURNAL_MAGIC_V2).unwrap();
+            file.write_all(&first.seq.to_le_bytes()).unwrap();
+            file.write_all(&(first.frame.len() as u32).to_le_bytes())
+                .unwrap();
+            file.write_all(&first.frame).unwrap();
+        }
+
+        let mut journal = Journal::load(&path).unwrap();
+        assert_eq!(
+            journal.storage.as_ref().unwrap().format,
+            JournalStorageFormat::V2
+        );
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
+        let second_event = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("after migration".into()),
+        };
+        journal
+            .push_with_flush(
+                journal_test_frame(2, second_event),
+                false,
+                true,
+                CriticalJournalAction::None,
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert!(journal.get(1).is_some());
+        assert!(journal.get(2).is_some());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
+    }
+
+    #[test]
+    fn compacted_journal_reload_preserves_the_ordinary_window_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(93);
+        let request_event = journal_test_question(session, "boundary-question");
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push_with_flush(
+                journal_test_frame(1, request_event.clone()),
+                false,
+                false,
+                critical_journal_action(&request_event),
+            )
+            .unwrap();
+        let mut seq = 2_u64;
+        while journal.entries.front().is_some_and(|entry| entry.seq == 1) && seq < 6_000 {
+            let mut frame = vec![0_u8; 5_000];
+            frame[..8].copy_from_slice(&seq.to_le_bytes());
+            journal
+                .push(Arc::new(JournalEntry::new(seq, Arc::new(frame))), false)
+                .unwrap();
+            seq += 1;
+        }
+        assert!(
+            journal.entries.iter().all(|entry| entry.seq != 1),
+            "the test setup must evict the original request"
+        );
+        assert!(
+            journal.entries.len() < JOURNAL_EVENT_LIMIT,
+            "the byte-limited window must leave spare event slots for this regression"
+        );
+        let ordinary_before: Vec<u64> = journal.entries.iter().map(|entry| entry.seq).collect();
+        let retained = journal.retained_records();
+        journal
+            .storage
+            .as_mut()
+            .unwrap()
+            .compact(&retained)
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        let ordinary_after: Vec<u64> = journal.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(ordinary_after, ordinary_before);
+        assert!(journal.get(1).is_none());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
     }
 
     #[tokio::test]
