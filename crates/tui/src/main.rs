@@ -14,6 +14,7 @@ use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
+use hyperlattice::nodes;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -112,6 +113,11 @@ enum CliCommand {
     Hosts {
         #[command(subcommand)]
         command: hosts::HostsCommand,
+    },
+    #[command(about = "Inspect static and Tailscale-discovered distributed nodes")]
+    Nodes {
+        #[command(subcommand)]
+        command: nodes::NodesCommand,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -756,6 +762,10 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Hosts { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
+        }
+        Some(CliCommand::Nodes { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return nodes::run(&paths, command).await;
         }
         Some(CliCommand::Orchestrate { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;

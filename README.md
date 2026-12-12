@@ -98,6 +98,17 @@ hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
 hyperlattice mux --host builder ls
 ```
 
+For a Tailscale mesh, initialize `nodes.toml`, inspect discovered peers, and verify a peer identity before trusting it.
+
+```sh
+hyperlattice nodes init
+hyperlattice nodes discover
+hyperlattice nodes ls
+hyperlattice nodes auth builder
+```
+
+Static `[[node]]` entries in `nodes.toml` can declare `ssh://` or `tcp://` endpoints plus OS, architecture, tag, and repository capabilities. Discovery results are cached briefly so offline inspection remains fast.
+
 ## Settings
 
 Use `--home <absolute-folder>` to run with separate config and data. Edit `keybindings.toml` in the config directory to change shortcuts.

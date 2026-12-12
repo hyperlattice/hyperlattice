@@ -3,6 +3,7 @@ pub mod agent;
 pub mod capabilities;
 mod codec;
 pub mod ids;
+pub mod node;
 pub mod orchestration;
 pub mod orchestration_codec;
 pub mod orchestration_context_codec;
@@ -26,6 +27,7 @@ pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{
     AccountId, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId, WorkerId,
 };
+pub use node::{NodeCapabilities, NodeId, NodeName, NodeRecord, NodeSource, valid_node_name};
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextEntrySummary, ContextScope, ContextUpdate,
     ContextUpdateKind, HandoffRecord, ORCHESTRATION_SCHEMA_VERSION, OrchestrationEvent,
