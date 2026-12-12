@@ -698,9 +698,9 @@ pub struct NodeIndex {
     accounts: HashMap<u32, CandidateSet>,
     providers: HashMap<u32, CandidateSet>,
     base_order: Vec<u32>,
-    account_orders: HashMap<u32, Vec<u32>>,
-    provider_orders: HashMap<u32, Vec<u32>>,
-    account_provider_orders: HashMap<u64, Vec<u32>>,
+    account_orders: HashMap<u32, Arc<Vec<u32>>>,
+    provider_orders: HashMap<u32, Arc<Vec<u32>>>,
+    account_provider_orders: HashMap<u64, Arc<Vec<u32>>>,
 }
 
 impl NodeIndex {
@@ -745,6 +745,8 @@ impl NodeIndex {
         let mut accounts = HashMap::<u32, CandidateSet>::new();
         let mut providers = HashMap::<u32, CandidateSet>::new();
         let mut account_provider_sets = HashMap::<u64, CandidateSet>::new();
+        let mut provider_accounts = HashMap::<u32, HashSet<u32>>::new();
+        let mut account_providers = HashMap::<u32, HashSet<u32>>::new();
 
         let mut names = HashSet::with_capacity(len);
         for (index, node) in advertisements.iter().enumerate() {
@@ -792,6 +794,14 @@ impl NodeIndex {
                         .entry(account_provider_key(slug, provider))
                         .or_insert_with(|| CandidateSet::new(len))
                         .insert(index, len);
+                    provider_accounts
+                        .entry(provider)
+                        .or_insert_with(HashSet::new)
+                        .insert(slug);
+                    account_providers
+                        .entry(slug)
+                        .or_insert_with(HashSet::new)
+                        .insert(provider);
                 }
                 account_data.push(CompactAccount::new(
                     slug,
@@ -820,40 +830,67 @@ impl NodeIndex {
         }
 
         let base_order = ordered_candidates(&nodes, &account_data, None, None, None);
-        let account_orders = accounts
+        let account_orders: HashMap<u32, Arc<Vec<u32>>> = accounts
             .iter()
             .map(|(account, set)| {
                 (
                     *account,
-                    ordered_candidates(&nodes, &account_data, Some(set), Some(*account), None),
+                    Arc::new(ordered_candidates(
+                        &nodes,
+                        &account_data,
+                        Some(set),
+                        Some(*account),
+                        None,
+                    )),
                 )
+            })
+            .collect();
+        let account_provider_orders: HashMap<u64, Arc<Vec<u32>>> = account_provider_sets
+            .iter()
+            .map(|(key, set)| {
+                let account = (key >> 32) as u32;
+                let provider = *key as u32;
+                let single_provider = account_providers
+                    .get(&account)
+                    .is_some_and(|providers| providers.len() == 1);
+                let order = account_orders
+                    .get(&account)
+                    .filter(|order| single_provider && order.len() == set.len())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Arc::new(ordered_candidates(
+                            &nodes,
+                            &account_data,
+                            Some(set),
+                            Some(account),
+                            Some(provider),
+                        ))
+                    });
+                (*key, order)
             })
             .collect();
         let provider_orders = providers
             .iter()
             .map(|(provider, set)| {
-                (
-                    *provider,
-                    ordered_candidates(&nodes, &account_data, Some(set), None, Some(*provider)),
-                )
-            })
-            .collect();
-
-        let account_provider_orders = account_provider_sets
-            .iter()
-            .map(|(key, set)| {
-                let account = (key >> 32) as u32;
-                let provider = *key as u32;
-                (
-                    *key,
-                    ordered_candidates(
+                let shared_pair = provider_accounts
+                    .get(provider)
+                    .filter(|slugs| slugs.len() == 1)
+                    .and_then(|slugs| slugs.iter().next())
+                    .and_then(|slug| {
+                        account_provider_orders.get(&account_provider_key(*slug, *provider))
+                    })
+                    .filter(|order| order.len() == set.len())
+                    .cloned();
+                let order = shared_pair.unwrap_or_else(|| {
+                    Arc::new(ordered_candidates(
                         &nodes,
                         &account_data,
                         Some(set),
-                        Some(account),
-                        Some(provider),
-                    ),
-                )
+                        None,
+                        Some(*provider),
+                    ))
+                });
+                (*provider, order)
             })
             .collect();
 
@@ -960,22 +997,16 @@ impl NodeIndex {
         .into_iter()
         .map(|map| map_estimate(map) + map.values().map(CandidateSet::memory).sum::<usize>())
         .sum::<usize>();
-        let orders = self.base_order.len() * 4
-            + self
-                .account_orders
-                .values()
-                .map(|order| order.len() * 4)
-                .sum::<usize>()
-            + self
-                .provider_orders
-                .values()
-                .map(|order| order.len() * 4)
-                .sum::<usize>()
-            + self
-                .account_provider_orders
-                .values()
-                .map(|order| order.len() * 4)
-                .sum::<usize>();
+        let mut shared_orders = HashMap::new();
+        for order in self
+            .account_orders
+            .values()
+            .chain(self.provider_orders.values())
+            .chain(self.account_provider_orders.values())
+        {
+            shared_orders.insert(Arc::as_ptr(order) as usize, order.len() * 4);
+        }
+        let orders = self.base_order.len() * 4 + shared_orders.values().sum::<usize>();
         std::mem::size_of::<Self>()
             + nodes
             + account_data
@@ -1034,7 +1065,7 @@ impl NodeIndex {
         )
     }
 
-    fn priority_order(&self, request: &PlacementRequest) -> Option<&Vec<u32>> {
+    fn priority_order(&self, request: &PlacementRequest) -> Option<&[u32]> {
         let account = match &request.account {
             Some(account) => Some(self.interner.lookup(account)?),
             None => None,
@@ -1046,15 +1077,22 @@ impl NodeIndex {
         if let (Some(account), Some(provider)) = (account, provider) {
             return self
                 .account_provider_orders
-                .get(&account_provider_key(account, provider));
+                .get(&account_provider_key(account, provider))
+                .map(|order| order.as_slice());
         }
         if let Some(account) = account {
-            return self.account_orders.get(&account);
+            return self
+                .account_orders
+                .get(&account)
+                .map(|order| order.as_slice());
         }
         if let Some(provider) = provider {
-            return self.provider_orders.get(&provider);
+            return self
+                .provider_orders
+                .get(&provider)
+                .map(|order| order.as_slice());
         }
-        Some(&self.base_order)
+        Some(self.base_order.as_slice())
     }
 
     fn passes_dynamic_hard(&self, index: usize, request: &PlacementRequest) -> bool {
@@ -1467,6 +1505,21 @@ mod tests {
     }
 
     #[test]
+    fn exact_priority_orders_do_not_use_other_provider_quota() {
+        let mut wrong = node("wrong");
+        wrong.accounts.push(account("main", "codex", 90.0));
+        wrong.accounts.push(account("main", "claude", 0.0));
+        let mut right = node("right");
+        right.accounts.push(account("main", "codex", 80.0));
+        right.accounts.push(account("main", "claude", 100.0));
+        let index = NodeIndex::build(&[wrong, right]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("account:main").unwrap();
+        request.parse_requirement("provider:codex").unwrap();
+        assert_eq!(index.select(&request), Some(1));
+    }
+
+    #[test]
     fn exact_account_provider_pairs_must_come_from_the_same_account() {
         let mut mixed = node("mixed");
         mixed.accounts.push(account("main", "claude", 0.0));
@@ -1523,6 +1576,24 @@ mod tests {
 
         let untied = index.select(&PlacementRequest::default()).unwrap();
         assert_eq!(index.nodes[untied].name.as_ref(), "alpha");
+    }
+
+    #[test]
+    fn equivalent_account_provider_priority_orders_are_shared() {
+        let mut node = node("shared");
+        node.accounts.push(account("codex-main", "codex", 20.0));
+        let index = NodeIndex::build(&[node]).unwrap();
+        let account = index.interner.lookup("codex-main").unwrap();
+        let provider = index.interner.lookup("codex").unwrap();
+        let pair = account_provider_key(account, provider);
+        assert!(std::sync::Arc::ptr_eq(
+            &index.account_orders[&account],
+            &index.account_provider_orders[&pair]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &index.provider_orders[&provider],
+            &index.account_provider_orders[&pair]
+        ));
     }
 
     #[test]
