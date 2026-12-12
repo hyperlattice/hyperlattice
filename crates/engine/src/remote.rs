@@ -37,6 +37,9 @@ const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
 const JOURNAL_MAGIC_V2: &[u8; 8] = b"HLENJRN2";
 const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN3";
+// V3 records extend V2's sequence/length header with archive membership flags
+// and three reserved bytes. The flags let compaction archive critical frames
+// without making them part of the ordinary replay window after a reload.
 const JOURNAL_RECORD_ORDINARY: u8 = 1;
 const JOURNAL_RECORD_CRITICAL: u8 = 2;
 const JOURNAL_RECORD_BASE: u8 = 4;
@@ -5582,7 +5585,12 @@ mod tests {
         };
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry::new(1, frame(1))), false)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(1, frame(1))),
+                false,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
@@ -5590,7 +5598,12 @@ mod tests {
         assert_eq!(journal.latest_seq(), 1);
         assert_eq!(journal.replay(None).len(), 1);
         journal
-            .push(Arc::new(JournalEntry::new(2, frame(2))), true)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(2, frame(2))),
+                true,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
@@ -5671,8 +5684,14 @@ mod tests {
             ),
             (5, EngineEvent::SessionRemoved(SessionId::from_u128(78))),
         ] {
+            let critical_action = critical_journal_action(&event);
             journal
-                .push(Arc::new(JournalEntry::new(seq, frame(seq, event))), false)
+                .push_with_flush(
+                    Arc::new(JournalEntry::new(seq, frame(seq, event))),
+                    false,
+                    false,
+                    critical_action,
+                )
                 .unwrap();
         }
         drop(journal);
@@ -7261,7 +7280,12 @@ mod tests {
         );
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry::new(41, frame)), false)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(41, frame)),
+                false,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
