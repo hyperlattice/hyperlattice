@@ -1318,6 +1318,21 @@ mod tests {
     }
 
     #[test]
+    fn stream_pane_require_unwatched_defaults_to_shared_streams() {
+        let request: Request = serde_json::from_str(
+            r#"{"StreamPane":{"pane":"pane:00000000-0000-0000-0000-000000000002","session":null,"rows":null,"cols":null,"compressed":false,"since_output_offset":null,"after":null}}"#,
+        )
+        .unwrap();
+        let Request::StreamPane {
+            require_unwatched, ..
+        } = request
+        else {
+            panic!("unexpected request variant");
+        };
+        assert!(!require_unwatched);
+    }
+
+    #[test]
     fn pane_list_revisions_serialize_as_exact_strings() {
         let result = PaneListResult {
             revision: u64::MAX,

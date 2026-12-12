@@ -430,6 +430,10 @@ pub fn is_dragging(state: &State) -> bool {
     state.dragging || state.split_drag.is_some()
 }
 
+pub fn tab_count(state: &State) -> usize {
+    state.tabs.len()
+}
+
 pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
     state
         .tabs

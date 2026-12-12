@@ -630,6 +630,7 @@ async fn event_loop(
         } else if app::chat_session_settled(state)
             && let Some((restored_shells, _)) = pending_restore.take()
         {
+            let restore_tab_base = shell::tab_count(&state.terminal);
             let (ordered, active_tab) = order_restored_shells(restored_shells);
             for restored in mark_restore_tab_boundaries(ordered) {
                 let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
@@ -637,7 +638,7 @@ async fn event_loop(
             if let Some(active_tab) = active_tab {
                 let _ = actions.send(Action::Command(crate::commands::Command::with_arg(
                     "terminal.selectTab",
-                    (active_tab + 1).to_string(),
+                    (restore_tab_base + active_tab + 1).to_string(),
                 )));
             }
         }
