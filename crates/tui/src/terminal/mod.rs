@@ -181,6 +181,12 @@ struct Tab {
     orchestrator: Option<PaneId>,
 }
 
+struct ScrollbackViewportRestore {
+    offset: usize,
+    scrollback_rows: Option<usize>,
+    anchor: Vec<String>,
+}
+
 struct Pane {
     id: PaneId,
     kind: PaneKind,
@@ -192,7 +198,7 @@ struct Pane {
     requirements: Vec<String>,
     mux_session: Option<String>,
     mux_pane: Option<String>,
-    restore_scrollback_offset: Option<(usize, Option<usize>)>,
+    restore_scrollback_offset: Option<ScrollbackViewportRestore>,
     scrollback_replay_complete: bool,
     connection: PaneConnection,
     latency_ms: Option<u32>,
@@ -1344,6 +1350,48 @@ fn search_result_action(found: bool, repeated: bool) -> Action {
     })
 }
 
+const VIEWPORT_ANCHOR_ROWS: usize = 8;
+
+fn viewport_anchor(screen: &vt100::Screen) -> Vec<String> {
+    let (rows, cols) = screen.size();
+    let immutable_rows = usize::from(rows)
+        .min(screen.scrollback())
+        .min(VIEWPORT_ANCHOR_ROWS);
+    if immutable_rows < 3 {
+        return Vec::new();
+    }
+    let anchor: Vec<String> = screen.rows(0, cols).take(immutable_rows).collect();
+    if anchor.iter().all(|row| row.trim().is_empty()) {
+        Vec::new()
+    } else {
+        anchor
+    }
+}
+
+fn anchored_scrollback_offset(screen: &vt100::Screen, anchor: &[String]) -> Option<usize> {
+    if anchor.len() < 3 || screen.scrollback() != 0 {
+        return None;
+    }
+    let (_, cols) = screen.size();
+    let mut rows: Vec<String> = screen
+        .scrollback_rows_detailed(0, cols)
+        .map(|(row, _)| row)
+        .collect();
+    rows.extend(screen.rows(0, cols));
+    if rows.len() < anchor.len() {
+        return None;
+    }
+    let mut matches = rows
+        .windows(anchor.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == anchor).then_some(index));
+    let index = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    screen.scrollback_rows().checked_sub(index)
+}
+
 fn replacement_parser_preserving_scrollback(
     existing: Option<&mut vt100::Parser<Replies>>,
     rows: u16,
@@ -2312,10 +2360,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(pane) = state.active() {
                 pane.manual_label = restored.manual_label;
                 pane.defer_layout = restored.defer_layout;
-                pane.restore_scrollback_offset = (restored.scrollback_offset > 0).then_some((
-                    restored.scrollback_offset,
-                    (restored.scrollback_rows > 0).then_some(restored.scrollback_rows),
-                ));
+                pane.restore_scrollback_offset =
+                    (restored.scrollback_offset > 0).then_some(ScrollbackViewportRestore {
+                        offset: restored.scrollback_offset,
+                        scrollback_rows: (restored.scrollback_rows > 0)
+                            .then_some(restored.scrollback_rows),
+                        anchor: Vec::new(),
+                    });
                 if let Some(cwd) = restored.cwd {
                     pane.cwd = Some(cwd);
                 }
@@ -2461,15 +2512,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
                 if matches!(connection, PaneConnection::Live) {
-                    if let Some((offset, scrollback_rows)) = pane.restore_scrollback_offset.take()
+                    if let Some(restore) = pane.restore_scrollback_offset.take()
                         && let Some(parser) = pane.parser.as_mut()
                     {
-                        let disconnected_rows = scrollback_rows
+                        let disconnected_rows = restore
+                            .scrollback_rows
                             .map(|rows| parser.screen().scrollback_rows().saturating_sub(rows))
                             .unwrap_or(0);
-                        parser
-                            .screen_mut()
-                            .set_scrollback(offset + disconnected_rows);
+                        let offset = anchored_scrollback_offset(parser.screen(), &restore.anchor)
+                            .unwrap_or(restore.offset + disconnected_rows);
+                        parser.screen_mut().set_scrollback(offset);
                     }
                 } else {
                     if matches!(
@@ -2480,14 +2532,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         pane.restore_scrollback_offset = pane
                             .parser
                             .as_ref()
-                            .map(|parser| {
-                                (
-                                    parser.screen().scrollback(),
-                                    pane.scrollback_replay_complete
-                                        .then(|| parser.screen().scrollback_rows()),
-                                )
+                            .map(|parser| ScrollbackViewportRestore {
+                                offset: parser.screen().scrollback(),
+                                scrollback_rows: pane
+                                    .scrollback_replay_complete
+                                    .then(|| parser.screen().scrollback_rows()),
+                                anchor: viewport_anchor(parser.screen()),
                             })
-                            .filter(|(offset, _)| *offset > 0);
+                            .filter(|restore| restore.offset > 0);
                     }
                     pane.latency_ms = None;
                 }
@@ -3117,8 +3169,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{
         Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell, RestoredSplit,
-        RestoredSplitAxis, RestoredTabSplit, parse_attach_target, parse_spawn_target,
-        search_scrollback, shell_split_layouts,
+        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, parse_attach_target,
+        parse_spawn_target, search_scrollback, shell_split_layouts,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
@@ -3329,7 +3381,11 @@ mod tests {
             .map(|parser| parser.screen().scrollback_rows())
             .unwrap();
         if let Some(pane) = state.terminal.by_id(pane) {
-            pane.restore_scrollback_offset = Some((5, Some(baseline_rows)));
+            pane.restore_scrollback_offset = Some(ScrollbackViewportRestore {
+                offset: 5,
+                scrollback_rows: Some(baseline_rows),
+                anchor: Vec::new(),
+            });
         }
 
         let bytes = (0..20)
@@ -3368,6 +3424,82 @@ mod tests {
             parser.map(|parser| parser.screen().scrollback()),
             Some(5 + restored_rows.saturating_sub(baseline_rows))
         );
+    }
+
+    #[test]
+    fn restored_shell_anchors_viewport_when_scrollback_evicts_rows() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 8,
+                scrollback_rows: 0,
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        state.terminal.by_id(pane).unwrap().scrollback = 60;
+        let resync = |pane, lines: usize| {
+            let bytes = (0..lines)
+                .map(|line| format!("saturated line {line}\r\n"))
+                .collect::<String>()
+                .into_bytes();
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            })
+        };
+        update(&mut state, resync(pane, 80));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let before_rows: Vec<String> = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .map(|parser| parser.screen().rows(0, 100).collect())
+            .unwrap();
+
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Reconnecting,
+            }),
+        );
+        update(&mut state, resync(pane, 120));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .unwrap();
+        let after_rows: Vec<String> = parser.screen().rows(0, 100).collect();
+        assert_eq!(after_rows, before_rows);
+        assert!(parser.screen().scrollback() > 8);
     }
 
     #[test]
