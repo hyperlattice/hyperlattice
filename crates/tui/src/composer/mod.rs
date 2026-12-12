@@ -317,6 +317,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
+            "composer.queueInspect",
+            "Composer: inspect queued follow-ups",
+        ),
+        (
             "composer.steerQueued",
             "Composer: send the oldest queued follow-up now",
         ),
@@ -2201,6 +2205,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return queue_overview(state, cx.active);
                 }
                 return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+            }
+            "composer.queueInspect" => {
+                return queue_overview(state, command.target.or(cx.active));
             }
             "composer.queueMove" => {
                 return move_queued(state, command.target.or(cx.active), command.arg);
@@ -6081,6 +6088,27 @@ mod tests {
             "expected one queue removal effect: {effects:?}"
         );
         assert_eq!(state.composer.input.lines().join("\n"), "shared follow-up");
+    }
+
+    #[test]
+    fn alt_q_inspects_the_queue_without_queuing_the_current_draft() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue shared follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "draft in progress");
+
+        let effects = press(&mut state, "alt+q");
+
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(render(&state).contains("Queued follow-ups"));
+        assert_eq!(state.composer.input.lines().join("\n"), "draft in progress");
+        assert_eq!(
+            super::queued(&state.composer, state.model.active.unwrap()),
+            1
+        );
     }
 
     #[test]

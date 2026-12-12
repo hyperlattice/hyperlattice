@@ -69,7 +69,7 @@ Loopback final-state propagation stayed sub-millisecond for bursts and below 3 m
 
 ## UX changes exercised by the implementation
 
-The shared queue is host-authoritative and visible on every attached client. Clients optimistically show their own submissions as `you · sending` until the host acknowledges them, then keep them marked `you`; shell and client-only slash work remains marked `this client`. Operators can inspect, search, and act on ordering and kind with `/queue`; the picker now offers edit, send/steer-now, move up/down/front/end, remove, and copy actions for the selected entry. Numeric `/queue-move`, `/queue-remove`, and `/queue-edit` commands remain available, with editing defaulting to the newest prompt.
+The shared queue is host-authoritative and visible on every attached client. Clients optimistically show their own submissions as `you · sending` until the host acknowledges them, then keep them marked `you`; shell and client-only slash work remains marked `this client`. Operators can inspect, search, and act on ordering and kind with `/queue` or `Alt+Q`; the picker now offers edit, send/steer-now, move up/down/front/end, remove, and copy actions for the selected entry. Numeric `/queue-move`, `/queue-remove`, and `/queue-edit` commands remain available, with editing defaulting to the newest prompt.
 
 Known UX trade-offs are explicit rather than hidden by the benchmark: shell/slash follow-ups remain client-local and cannot be reordered across host-shared entries; cancellation restoration for non-prompt compact/review work is still limited; and clients that did not originate a prompt can restore its text but not its attachments after cancellation because attachments are deliberately not broadcast.
 
