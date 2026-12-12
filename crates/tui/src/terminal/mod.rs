@@ -655,6 +655,16 @@ pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
     Some((pane.id, pane.kind))
 }
 
+pub fn replace_session(state: &mut State, old: SessionId, new: SessionId) {
+    for tab in &mut state.tabs {
+        for pane in &mut tab.panes {
+            if pane.session == Some(old) {
+                pane.session = Some(new);
+            }
+        }
+    }
+}
+
 pub fn orchestrated_sessions(state: &State, orchestrator_session: SessionId) -> Vec<SessionId> {
     let mut workers = Vec::new();
     for tab in &state.tabs {

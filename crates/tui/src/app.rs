@@ -1968,9 +1968,50 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if state.history_loading.remove(old) {
                 state.history_loading.insert(new.id);
             }
-            state
-                .submitted_resolutions
-                .retain(|(submitted_session, _), _| submitted_session != old);
+            if state.main_session == Some(*old) {
+                state.main_session = Some(new.id);
+            }
+            if state.restore_session == Some(*old) {
+                state.restore_session = Some(new.id);
+            }
+            if let Some(prompt) = state.last_prompts.remove(old) {
+                state.last_prompts.insert(new.id, prompt);
+            }
+            if let Some(echoes) = state.pending_prompt_echoes.remove(old) {
+                state.pending_prompt_echoes.insert(new.id, echoes);
+            }
+            if let Some(tier) = state.context_alerts.remove(old) {
+                state.context_alerts.insert(new.id, tier);
+            }
+            if let Some(hit) = state.recall_hits.remove(old) {
+                state.recall_hits.insert(new.id, hit);
+            }
+            if let Some(pending) = &mut state.pending_recall_load
+                && pending.session == *old
+            {
+                pending.session = new.id;
+            }
+            if let Some(pending) = &mut state.pending_handoff
+                && pending.session == *old
+            {
+                pending.session = new.id;
+            }
+            for pending in &mut state.pending_handoff_archives {
+                if pending.source == *old {
+                    pending.source = new.id;
+                }
+            }
+            let submitted = std::mem::take(&mut state.submitted_resolutions);
+            state.submitted_resolutions = submitted
+                .into_iter()
+                .map(|((session, request), resolution)| {
+                    (
+                        (if session == *old { new.id } else { session }, request),
+                        resolution,
+                    )
+                })
+                .collect();
+            terminal::replace_session(&mut state.terminal, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
@@ -9563,6 +9604,11 @@ mod tests {
 
         state.history_complete.insert(old);
         state.history_loading.insert(old);
+        state.main_session = Some(old);
+        state
+            .last_prompts
+            .insert(old, ("last prompt".into(), Vec::new()));
+        state.context_alerts.insert(old, 2);
         let effects = update(
             &mut state,
             Action::Engine(EngineEvent::SessionReplaced {
@@ -9573,6 +9619,12 @@ mod tests {
         assert!(effects.contains(&Effect::SavePrefs));
         assert!(state.history_complete.contains(&replacement.id));
         assert!(state.history_loading.contains(&replacement.id));
+        assert_eq!(state.main_session, Some(replacement.id));
+        assert_eq!(
+            state.last_prompts[&replacement.id].0.as_str(),
+            "last prompt"
+        );
+        assert_eq!(state.context_alerts[&replacement.id], 2);
         assert!(!state.history_complete.contains(&old));
         assert!(!state.history_loading.contains(&old));
         let saved = state.prefs();
