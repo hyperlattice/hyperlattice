@@ -1085,6 +1085,12 @@ impl World {
                         self.emit_turn_queue(session);
                         return;
                     };
+                    let attachments_unchanged = attachments
+                        .as_ref()
+                        .is_none_or(|attachments| attachments.len() == *attachment_count);
+                    if *control == text && attachments_unchanged {
+                        return;
+                    }
                     *control = text;
                     if let Some(attachments) = attachments {
                         *attachment_count = attachments.len();

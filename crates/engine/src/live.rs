@@ -933,6 +933,12 @@ impl Live {
                 );
                 return;
             };
+            let attachments_unchanged = attachments
+                .as_ref()
+                .is_none_or(|attachments| attachments == control_attachments);
+            if *control_text == text && attachments_unchanged {
+                return;
+            }
             *control_text = text;
             if let Some(attachments) = attachments {
                 *control_attachments = attachments;
@@ -4660,6 +4666,35 @@ mod tests {
         };
         assert_eq!(text, "attachments replaced");
         assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn editing_a_shared_prompt_without_changes_does_not_broadcast() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 89);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8901);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "already current".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::EditQueuedPrompt {
+            session,
+            id,
+            text: "already current".into(),
+            attachments: None,
+        });
+
+        assert!(
+            queue_events(&mut events, &mut queue_state).is_empty(),
+            "unchanged edits should not broadcast redundant queue state"
+        );
     }
 
     #[test]
