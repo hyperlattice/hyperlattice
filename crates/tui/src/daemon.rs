@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     NodeCapabilities, NodeId, NodeLoad, NodeName, NodeStatus, PlacementConstraints, PlacementScore,
-    ProviderId, SessionId, placement_outcome_with_tie_seed,
+    ProviderId, SessionId, placement_decision_with_tie_seed, placement_outcome_with_tie_seed,
 };
 use hl_engine::accounts::Profiles;
 use hl_engine::live::LiveOptions;
@@ -842,9 +842,13 @@ async fn choose_node_endpoint_inner(
         let leases = active_placement_leases(&daemon_root);
         apply_placement_leases(&mut nodes, &leases);
     }
-    let outcome = placement_outcome_with_tie_seed(&nodes, &constraints, tie_seed)
+    let decision = placement_decision_with_tie_seed(&nodes, &constraints, tie_seed)
         .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
-    let Some(decision) = outcome.decision else {
+    let Some(decision) = decision else {
+        // Diagnostics are rare and operator-facing, so rebuild the detailed
+        // outcome only after the fast successful-placement path misses.
+        let outcome = placement_outcome_with_tie_seed(&nodes, &constraints, tie_seed)
+            .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
         let reasons = outcome
             .rejections
             .iter()

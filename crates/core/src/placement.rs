@@ -1316,6 +1316,28 @@ impl NodeIndex {
         best.map(|(index, _)| index)
     }
 
+    fn decision_at(&self, index: usize, request: &PlacementRequest) -> PlacementDecision {
+        let node = &self.nodes[index];
+        PlacementDecision {
+            node: node.id,
+            node_name: node.name.to_string(),
+            score: self.candidate_score(index, request),
+            quota_account: self.candidate_quota_account(index, request),
+            matched_constraints: request.constraint_labels(),
+        }
+    }
+
+    /// Selects a node and returns only the winning decision. Unlike `place`,
+    /// this does not scan or format rejected alternatives; use it on latency
+    /// sensitive launch paths and call `place` only when failure diagnostics
+    /// are needed.
+    pub fn select_decision(&self, request: &PlacementRequest) -> Option<PlacementDecision> {
+        let mut normalized = request.clone();
+        normalized.dedupe();
+        self.select(&normalized)
+            .map(|index| self.decision_at(index, &normalized))
+    }
+
     /// Places a workload and returns an operator-facing explanation for both the
     /// selected node and rejected alternatives.
     pub fn place(&self, request: &PlacementRequest) -> PlacementOutcome {
@@ -1350,16 +1372,7 @@ impl NodeIndex {
                 });
             }
         }
-        let decision = selected.map(|index| {
-            let node = &self.nodes[index];
-            PlacementDecision {
-                node: node.id,
-                node_name: node.name.to_string(),
-                score: self.candidate_score(index, &normalized),
-                quota_account: self.candidate_quota_account(index, &normalized),
-                matched_constraints: normalized.constraint_labels(),
-            }
-        });
+        let decision = selected.map(|index| self.decision_at(index, &normalized));
         PlacementOutcome {
             decision,
             nodes_total: self.nodes.len(),
