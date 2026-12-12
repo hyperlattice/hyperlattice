@@ -759,6 +759,29 @@ fn append_capture_vt_row<'a>(
     append_capture_vt_line_ending(out, wrapped, unwrap);
 }
 
+fn capture_vt_line_ending_len(wrapped: bool, unwrap: bool) -> usize {
+    if unwrap && wrapped { 0 } else { 2 }
+}
+
+fn full_capture_vt_capacity(screen: &vt100::Screen, rows: u16, cols: u16, unwrap: bool) -> usize {
+    let row_len = |len: Option<usize>, wrapped: bool| {
+        len.unwrap_or(usize::from(cols)) + capture_vt_line_ending_len(wrapped, unwrap)
+    };
+    let scrollback = screen
+        .scrollback_row_views()
+        .map(|row| row_len(row.plain_contents_len(cols), row.wrapped()))
+        .sum::<usize>();
+    let visible = (0..rows)
+        .map(|row| {
+            row_len(
+                screen.plain_row_contents_len(row, cols),
+                screen.row_wrapped(row),
+            )
+        })
+        .sum::<usize>();
+    scrollback + visible + 2
+}
+
 pub fn capture_vt_limited(
     screen: &vt100::Screen,
     trim: bool,
@@ -767,7 +790,11 @@ pub fn capture_vt_limited(
 ) -> Vec<u8> {
     let (rows, cols) = screen.size();
     if !trim {
-        let mut out = Vec::with_capacity((rows as usize + 1) * (cols as usize + 2));
+        let mut out = if lines.is_none() {
+            Vec::with_capacity(full_capture_vt_capacity(screen, rows, cols, unwrap))
+        } else {
+            Vec::with_capacity((rows as usize + 1) * (cols as usize + 2))
+        };
         let visible_skip = if let Some(lines) = lines {
             let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
             for row in scrollback_tail_views(screen, scrollback_take) {

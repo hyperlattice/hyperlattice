@@ -65,6 +65,31 @@ pub struct RestoredShell {
     pub active_in_tab: bool,
     pub active_tab: bool,
     pub tab_zoomed: bool,
+    pub defer_layout: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoredSplitAxis {
+    Columns,
+    Rows,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoredSplit {
+    Leaf(usize),
+    Pair {
+        axis: RestoredSplitAxis,
+        first: Box<RestoredSplit>,
+        second: Box<RestoredSplit>,
+        first_weight: u16,
+        second_weight: u16,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredTabSplit {
+    pub tab: usize,
+    pub split: RestoredSplit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +190,7 @@ struct Pane {
     latency_ms: Option<u32>,
     scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
+    defer_layout: bool,
     ended: bool,
     pending_input: Vec<String>,
     search_query: Option<String>,
@@ -237,6 +263,7 @@ impl State {
             latency_ms: None,
             scrollback: SCROLLBACK,
             parser: None,
+            defer_layout: false,
             ended: false,
             pending_input: Vec::new(),
             search_query: None,
@@ -281,6 +308,7 @@ pub enum Msg {
         command: String,
     },
     RestoreShell(RestoredShell),
+    RestoreTabSplits(Vec<RestoredTabSplit>),
     Output {
         pane: PaneId,
         bytes: bytes::Bytes,
@@ -468,6 +496,131 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             tab_zoomed: tab.zoomed,
         })
         .collect()
+}
+
+fn restore_ordered_pane_indices(tab: &Tab) -> std::collections::HashMap<PaneId, usize> {
+    let mut order: Vec<PaneId> = tab
+        .panes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != tab.active)
+        .map(|(_, pane)| pane.id)
+        .collect();
+    if let Some(active) = tab.panes.get(tab.active) {
+        order.push(active.id);
+    }
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect()
+}
+
+fn encode_existing_split(
+    splits: &Splits<PaneId>,
+    indices: &std::collections::HashMap<PaneId, usize>,
+) -> Option<RestoredSplit> {
+    match splits {
+        Splits::Pane(id) => indices.get(id).copied().map(RestoredSplit::Leaf),
+        Splits::Pair {
+            axis,
+            first,
+            second,
+            first_weight,
+            second_weight,
+        } => Some(RestoredSplit::Pair {
+            axis: match axis {
+                SplitAxis::Columns => RestoredSplitAxis::Columns,
+                SplitAxis::Rows => RestoredSplitAxis::Rows,
+            },
+            first: Box::new(encode_existing_split(first, indices)?),
+            second: Box::new(encode_existing_split(second, indices)?),
+            first_weight: *first_weight,
+            second_weight: *second_weight,
+        }),
+    }
+}
+
+pub fn layout_restore_pending(state: &State) -> bool {
+    state
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.panes)
+        .any(|pane| pane.defer_layout)
+}
+
+pub fn shell_split_layouts(state: &State) -> Vec<(usize, RestoredSplit)> {
+    state
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| {
+            tab.panes.len() > 1
+                && tab
+                    .panes
+                    .iter()
+                    .all(|pane| pane.kind == PaneKind::Shell && !pane.ended)
+        })
+        .filter_map(|(index, tab)| {
+            let indices = restore_ordered_pane_indices(tab);
+            encode_existing_split(&tab.splits, &indices).map(|split| (index, split))
+        })
+        .collect()
+}
+
+fn validate_restored_split(split: &RestoredSplit, pane_count: usize, seen: &mut [bool]) -> bool {
+    match split {
+        RestoredSplit::Leaf(index) => {
+            if *index >= pane_count || seen[*index] {
+                return false;
+            }
+            seen[*index] = true;
+            true
+        }
+        RestoredSplit::Pair {
+            first,
+            second,
+            first_weight,
+            second_weight,
+            ..
+        } => {
+            *first_weight > 0
+                && *second_weight > 0
+                && validate_restored_split(first, pane_count, seen)
+                && validate_restored_split(second, pane_count, seen)
+        }
+    }
+}
+
+fn restored_split_leaf_count(split: &RestoredSplit) -> usize {
+    match split {
+        RestoredSplit::Leaf(_) => 1,
+        RestoredSplit::Pair { first, second, .. } => {
+            restored_split_leaf_count(first) + restored_split_leaf_count(second)
+        }
+    }
+}
+
+fn decode_restored_split(split: &RestoredSplit, panes: &[Pane]) -> Option<Splits<PaneId>> {
+    match split {
+        RestoredSplit::Leaf(index) => panes.get(*index).map(|pane| Splits::Pane(pane.id)),
+        RestoredSplit::Pair {
+            axis,
+            first,
+            second,
+            first_weight,
+            second_weight,
+        } => Some(Splits::Pair {
+            axis: match axis {
+                RestoredSplitAxis::Columns => SplitAxis::Columns,
+                RestoredSplitAxis::Rows => SplitAxis::Rows,
+            },
+            first: Box::new(decode_restored_split(first, panes)?),
+            second: Box::new(decode_restored_split(second, panes)?),
+            first_weight: *first_weight,
+            second_weight: *second_weight,
+        }),
+    }
 }
 
 pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
@@ -677,6 +830,9 @@ fn sync_layout(
     let (Some(tab), Some(area)) = (state.tabs.get_mut(state.tab), area) else {
         return Vec::new();
     };
+    if tab.panes.iter().any(|pane| pane.defer_layout) {
+        return Vec::new();
+    }
     reconcile_splits(tab);
     let pane_count = tab.panes.len();
     let zoomed = tab.zoomed;
@@ -757,6 +913,23 @@ fn sync_layout(
             }
         }
     }
+    actions
+}
+
+fn sync_all_layouts(
+    state: &mut State,
+    area: Option<Rect>,
+    dock: TerminalDock,
+    chat_shown: bool,
+) -> Vec<Action> {
+    let current = state.tab;
+    let tabs = state.tabs.len();
+    let mut actions = Vec::new();
+    for tab in 0..tabs {
+        state.tab = tab;
+        actions.extend(sync_layout(state, area, dock, chat_shown));
+    }
+    state.tab = current.min(state.tabs.len().saturating_sub(1));
     actions
 }
 
@@ -2033,6 +2206,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Layout(area) => {
             return sync_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
         }
+        Msg::RestoreTabSplits(restored_splits) => {
+            for tab in &mut state.tabs {
+                for pane in &mut tab.panes {
+                    pane.defer_layout = false;
+                }
+            }
+            for restored in restored_splits {
+                let Some(tab) = state.tabs.get_mut(restored.tab) else {
+                    continue;
+                };
+                let mut seen = vec![false; tab.panes.len()];
+                if restored_split_leaf_count(&restored.split) != tab.panes.len()
+                    || !validate_restored_split(&restored.split, tab.panes.len(), &mut seen)
+                {
+                    continue;
+                }
+                if let Some(splits) = decode_restored_split(&restored.split, &tab.panes) {
+                    tab.splits = splits;
+                }
+            }
+            return sync_all_layouts(
+                state,
+                cx.layout.terminal,
+                cx.layout.terminal_dock,
+                cx.layout.chat_shown,
+            );
+        }
         Msg::RestoreShell(restored) => {
             let mux_identity = restored.mux_session.clone().zip(restored.mux_pane.clone());
             if restored.new_tab && !state.tabs.is_empty() {
@@ -2067,17 +2267,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if let Some(pane) = state.active() {
                 pane.manual_label = restored.manual_label;
+                pane.defer_layout = restored.defer_layout;
                 if let Some(cwd) = restored.cwd {
                     pane.cwd = Some(cwd);
                 }
             }
             let mut actions = vec![Action::Focus(Focus::Terminal)];
-            actions.extend(sync_layout(
-                state,
-                cx.layout.terminal,
-                cx.layout.terminal_dock,
-                cx.layout.chat_shown,
-            ));
+            if !restored.defer_layout {
+                actions.extend(sync_layout(
+                    state,
+                    cx.layout.terminal,
+                    cx.layout.terminal_dock,
+                    cx.layout.chat_shown,
+                ));
+            }
             return actions;
         }
         Msg::Picked { tag, value } if tag == "rename" => {
@@ -2810,13 +3013,21 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell,
-        parse_attach_target, parse_spawn_target, search_scrollback,
+        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell, RestoredSplit,
+        RestoredSplitAxis, RestoredTabSplit, parse_attach_target, parse_spawn_target,
+        search_scrollback, shell_split_layouts,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
     use hl_core::EngineCommand;
     use std::path::PathBuf;
+
+    fn assert_split_pane(split: &crate::layout::Splits<PaneId>, expected: PaneId) {
+        let crate::layout::Splits::Pane(id) = split else {
+            panic!("expected a leaf pane");
+        };
+        assert_eq!(*id, expected);
+    }
 
     #[test]
     fn restored_shell_spawn_carries_exact_mux_identity() {
@@ -2835,6 +3046,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                defer_layout: false,
             })),
         );
         let spawn = effects.iter().find_map(|effect| match effect {
@@ -2895,6 +3107,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed,
+                defer_layout: false,
             }))
         };
         update(&mut state, restored(0, true, true));
@@ -2906,6 +3119,245 @@ mod tests {
         assert_eq!(state.terminal.tabs[1].panes.len(), 1);
         assert!(state.terminal.tabs[0].zoomed);
         assert!(!state.terminal.tabs[1].zoomed);
+    }
+
+    #[test]
+    fn restored_tab_splits_reconstruct_custom_layouts() {
+        let mut state = booted(100, 30);
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                defer_layout: false,
+            }))
+        };
+        update(&mut state, restored(true));
+        update(&mut state, restored(false));
+        update(&mut state, restored(false));
+        let ids = state.terminal.tabs[0]
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .collect::<Vec<_>>();
+        let split = RestoredSplit::Pair {
+            axis: RestoredSplitAxis::Columns,
+            first: Box::new(RestoredSplit::Leaf(0)),
+            second: Box::new(RestoredSplit::Pair {
+                axis: RestoredSplitAxis::Rows,
+                first: Box::new(RestoredSplit::Leaf(1)),
+                second: Box::new(RestoredSplit::Leaf(2)),
+                first_weight: 2,
+                second_weight: 1,
+            }),
+            first_weight: 3,
+            second_weight: 1,
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreTabSplits(vec![RestoredTabSplit {
+                tab: 0,
+                split,
+            }])),
+        );
+        let crate::layout::Splits::Pair {
+            axis,
+            first,
+            second,
+            first_weight,
+            second_weight,
+        } = &state.terminal.tabs[0].splits
+        else {
+            panic!("restored layout is not a split");
+        };
+        assert_eq!(*axis, crate::layout::SplitAxis::Columns);
+        assert_eq!(*first_weight, 3);
+        assert_eq!(*second_weight, 1);
+        assert_split_pane(first, ids[0]);
+        let crate::layout::Splits::Pair {
+            axis: second_axis,
+            first: second_first,
+            second: second_second,
+            first_weight: nested_first_weight,
+            second_weight: nested_second_weight,
+        } = &**second
+        else {
+            panic!("restored nested layout is not a split");
+        };
+        assert_eq!(*second_axis, crate::layout::SplitAxis::Rows);
+        assert_eq!(*nested_first_weight, 2);
+        assert_eq!(*nested_second_weight, 1);
+        assert_split_pane(second_first, ids[1]);
+        assert_split_pane(second_second, ids[2]);
+    }
+
+    #[test]
+    fn deferred_restored_shells_spawn_once_after_their_split_is_restored() {
+        let mut state = booted(100, 30);
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                defer_layout: true,
+            }))
+        };
+        let first = update(&mut state, restored(true));
+        let second = update(&mut state, restored(false));
+        assert!(
+            !first
+                .iter()
+                .chain(&second)
+                .any(|effect| matches!(effect, Effect::Terminal(Operation::Spawn { .. })))
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::RestoreTabSplits(vec![RestoredTabSplit {
+                tab: 0,
+                split: RestoredSplit::Pair {
+                    axis: RestoredSplitAxis::Columns,
+                    first: Box::new(RestoredSplit::Leaf(0)),
+                    second: Box::new(RestoredSplit::Leaf(1)),
+                    first_weight: 2,
+                    second_weight: 1,
+                },
+            }])),
+        );
+        let spawns = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Terminal(Operation::Spawn { .. })))
+            .count();
+        assert_eq!(spawns, 2);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Terminal(Operation::Resize { .. })))
+        );
+    }
+
+    #[test]
+    fn invalid_restored_splits_fall_back_to_the_generated_layout() {
+        let mut state = booted(100, 30);
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                defer_layout: true,
+            }))
+        };
+        update(&mut state, restored(true));
+        update(&mut state, restored(false));
+
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::RestoreTabSplits(vec![RestoredTabSplit {
+                tab: 0,
+                split: RestoredSplit::Pair {
+                    axis: RestoredSplitAxis::Columns,
+                    first: Box::new(RestoredSplit::Leaf(0)),
+                    second: Box::new(RestoredSplit::Leaf(0)),
+                    first_weight: 1,
+                    second_weight: 1,
+                },
+            }])),
+        );
+        let spawns = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Terminal(Operation::Spawn { .. })))
+            .count();
+        assert_eq!(spawns, 2);
+        assert!(
+            state.terminal.tabs[0]
+                .panes
+                .iter()
+                .all(|pane| !pane.defer_layout)
+        );
+    }
+
+    #[test]
+    fn shell_split_layouts_use_the_order_restoration_will_recreate() {
+        let mut state = booted(100, 30);
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                defer_layout: false,
+            }))
+        };
+        update(&mut state, restored(true));
+        update(&mut state, restored(false));
+        update(&mut state, restored(false));
+        let ids = state.terminal.tabs[0]
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .collect::<Vec<_>>();
+        let tab = &mut state.terminal.tabs[0];
+        tab.active = 1;
+        tab.splits = crate::layout::Splits::Pair {
+            axis: crate::layout::SplitAxis::Columns,
+            first: Box::new(crate::layout::Splits::Pane(ids[0])),
+            second: Box::new(crate::layout::Splits::Pair {
+                axis: crate::layout::SplitAxis::Rows,
+                first: Box::new(crate::layout::Splits::Pane(ids[1])),
+                second: Box::new(crate::layout::Splits::Pane(ids[2])),
+                first_weight: 1,
+                second_weight: 1,
+            }),
+            first_weight: 1,
+            second_weight: 1,
+        };
+
+        let layouts = shell_split_layouts(&state.terminal);
+        let expected = RestoredSplit::Pair {
+            axis: RestoredSplitAxis::Columns,
+            first: Box::new(RestoredSplit::Leaf(0)),
+            second: Box::new(RestoredSplit::Pair {
+                axis: RestoredSplitAxis::Rows,
+                first: Box::new(RestoredSplit::Leaf(2)),
+                second: Box::new(RestoredSplit::Leaf(1)),
+                first_weight: 1,
+                second_weight: 1,
+            }),
+            first_weight: 1,
+            second_weight: 1,
+        };
+        assert_eq!(layouts, vec![(0, expected)]);
     }
 
     #[test]
@@ -2924,6 +3376,7 @@ mod tests {
                 active_in_tab,
                 active_tab,
                 tab_zoomed: false,
+                defer_layout: false,
             }))
         };
         update(&mut state, restored(0, true, false, true));
@@ -4564,6 +5017,7 @@ old-two
                 manual_label: false,
                 cwd: None,
                 parser: None,
+                defer_layout: false,
                 host: None,
                 requirements: Vec::new(),
                 mux_session: None,
