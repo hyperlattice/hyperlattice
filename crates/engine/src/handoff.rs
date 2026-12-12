@@ -1658,8 +1658,62 @@ fn read_head_branch(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn config_values(config: &str, section: &str, key: &str) -> Vec<String> {
+    let mut active = false;
+    let mut values = Vec::new();
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            active = line == section;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|quoted| quoted.strip_suffix('"'))
+            .unwrap_or(value);
+        values.push(value.to_owned());
+    }
+    values
+}
+
+fn read_standard_upstream_head(root: &Path) -> Option<String> {
+    let branch = read_head_branch(root)?;
+    let git_dir = worktree_git_dir(root)?;
+    let commit_dir = common_git_dir(&git_dir);
+    let config = std::fs::read_to_string(commit_dir.join("config")).ok()?;
+    let branch_section = format!("[branch \"{branch}\"]");
+    let remote = config_values(&config, &branch_section, "remote").pop()?;
+    let merge = config_values(&config, &branch_section, "merge").pop()?;
+    if remote == "." {
+        let reference = merge.strip_prefix("refs/heads/")?;
+        return read_reference(&commit_dir, &format!("refs/heads/{reference}"), 0);
+    }
+    let source_branch = merge.strip_prefix("refs/heads/")?;
+    let remote_section = format!("[remote \"{remote}\"]");
+    let expected_fetch = format!("+refs/heads/*:refs/remotes/{remote}/*");
+    if config_values(&config, &remote_section, "fetch") != [expected_fetch] {
+        return None;
+    }
+    read_reference(
+        &commit_dir,
+        &format!("refs/remotes/{remote}/{source_branch}"),
+        0,
+    )
+}
+
 fn read_upstream_head(root: &Path) -> Option<String> {
-    git_stdout(root, &["rev-parse", "@{upstream}"]).filter(|commit| valid_commit_id(commit))
+    read_standard_upstream_head(root).or_else(|| {
+        git_stdout(root, &["rev-parse", "@{upstream}"]).filter(|commit| valid_commit_id(commit))
+    })
 }
 
 fn read_reference(commit_dir: &Path, reference: &str, depth: usize) -> Option<String> {
