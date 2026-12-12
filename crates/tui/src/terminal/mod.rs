@@ -167,6 +167,7 @@ pub struct State {
     dragging: bool,
     split_drag: Option<usize>,
     broadcast: bool,
+    window_focused: bool,
     remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
@@ -254,6 +255,7 @@ impl State {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            window_focused: true,
             remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
@@ -2523,9 +2525,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Connection { pane, connection } => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .is_some_and(|active| active.id == pane);
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
                 if matches!(connection, PaneConnection::Live) {
+                    let mut focus_reporting = false;
                     if let Some(restore) = pane.restore_scrollback_offset.take()
                         && let Some(parser) = pane.parser.as_mut()
                     {
@@ -2536,6 +2544,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         let offset = anchored_scrollback_offset(parser.screen(), &restore.anchor)
                             .unwrap_or(restore.offset + disconnected_rows);
                         parser.screen_mut().set_scrollback(offset);
+                        focus_reporting = parser.screen().focus_reporting();
+                    } else if let Some(parser) = pane.parser.as_ref() {
+                        focus_reporting = parser.screen().focus_reporting();
+                    }
+                    if active && focus_reporting {
+                        return vec![effect(Operation::Write {
+                            pane: pane.id,
+                            bytes: if state.window_focused {
+                                b"\x1b[I".to_vec()
+                            } else {
+                                b"\x1b[O".to_vec()
+                            },
+                        })];
                     }
                 } else {
                     if matches!(
@@ -2668,6 +2689,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Focus(focused) => {
+            state.window_focused = focused;
             let bytes = if focused {
                 b"\x1b[I".as_slice()
             } else {
@@ -4392,6 +4414,17 @@ mod tests {
                 scrollback_complete: true,
             }),
         );
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("reconnect did not synchronize shell focus: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[I");
         for (focused, expected) in [(true, b"\x1b[I".as_slice()), (false, b"\x1b[O".as_slice())] {
             let effects = update(&mut state, Action::Terminal(Msg::Focus(focused)));
             let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
@@ -4399,6 +4432,17 @@ mod tests {
             };
             assert_eq!(bytes, expected);
         }
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("reconnect did not restore unfocused shell state: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[O");
     }
 
     #[test]
@@ -5898,6 +5942,7 @@ old-two
             dragging: false,
             split_drag: None,
             broadcast: false,
+            window_focused: true,
             remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,
