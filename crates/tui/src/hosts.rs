@@ -1,3 +1,6 @@
+use crate::node_config::{
+    NODES_FILE_NAME, NODES_FILE_TEMPLATE, NodesFile, effective_auth, parse_nodes_file,
+};
 use crate::paths::Paths;
 use bincode::Options as _;
 use clap::Subcommand;
@@ -144,6 +147,211 @@ fn save(paths: &Paths, hosts: &BTreeMap<String, RemoteHost>) -> Result<()> {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::rename(tmp, hosts_file(paths))?;
+    Ok(())
+}
+
+pub fn nodes_config_file(paths: &Paths) -> std::path::PathBuf {
+    paths.config.join(NODES_FILE_NAME)
+}
+
+fn load_nodes_config(paths: &Paths) -> Result<(NodesFile, bool)> {
+    let path = nodes_config_file(paths);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((NodesFile::default(), false));
+        }
+        Err(error) => bail!("could not read {}: {error}", path.display()),
+    };
+    let file = parse_nodes_file(&text).map_err(|error| eyre!("{}: {error}", path.display()))?;
+    Ok((file, true))
+}
+
+pub fn write_nodes_config_template(paths: &Paths, force: bool) -> Result<std::path::PathBuf> {
+    let path = nodes_config_file(paths);
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; use `hyperlattice nodes init --force` to replace it",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(&paths.config)?;
+    let tmp = paths.config.join("nodes.toml.tmp");
+    std::fs::write(&tmp, NODES_FILE_TEMPLATE)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodesCommand {
+    #[command(about = "Write an annotated nodes.toml template")]
+    Init {
+        #[arg(long, help = "Replace an existing nodes.toml")]
+        force: bool,
+    },
+    #[command(about = "Validate nodes.toml without contacting any node")]
+    Validate {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+    #[command(
+        visible_alias = "list",
+        about = "List nodes.toml entries without probing them"
+    )]
+    Ls {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
+}
+
+fn print_nodes_config_listing(file: &NodesFile, exists: bool, json: bool) -> Result<()> {
+    let auth = file
+        .nodes
+        .iter()
+        .map(|node| {
+            effective_auth(node)
+                .map(|auth| auth.as_str())
+                .unwrap_or("invalid")
+        })
+        .collect::<Vec<_>>();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "configured": exists,
+                "discovery": file.discovery,
+                "nodes": file.nodes,
+                "auth": auth,
+            }))?
+        );
+        return Ok(());
+    }
+    if !exists {
+        println!("no nodes.toml configured");
+        return Ok(());
+    }
+    println!("NAME\tENDPOINT\tAUTH\tTAGS\tREPOSITORIES\tPROVIDERS\tMAX\tSTATE");
+    for (node, auth) in file.nodes.iter().zip(auth) {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            node.name,
+            node.endpoint,
+            auth,
+            if node.tags.is_empty() {
+                "-".into()
+            } else {
+                node.tags.join(",")
+            },
+            if node.repositories.is_empty() {
+                "-".into()
+            } else {
+                node.repositories.join(",")
+            },
+            if node.providers.is_empty() {
+                "-".into()
+            } else {
+                node.providers.join(",")
+            },
+            node.max_concurrency
+                .map_or_else(|| "-".into(), |max| max.to_string()),
+            if node.enabled { "enabled" } else { "disabled" },
+        );
+    }
+    if file.nodes.is_empty() {
+        println!("(no static nodes)");
+    }
+    Ok(())
+}
+
+pub fn run_nodes_command(paths: &Paths, command: NodesCommand) -> Result<()> {
+    match command {
+        NodesCommand::Init { force } => {
+            let path = write_nodes_config_template(paths, force)?;
+            println!("wrote {}", path.display());
+        }
+        NodesCommand::Validate { json } => {
+            let loaded = load_nodes_config(paths);
+            if let Err(error) = loaded {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": nodes_config_file(paths),
+                            "configured": nodes_config_file(paths).exists(),
+                            "valid": false,
+                            "error": error.to_string(),
+                        }))?
+                    );
+                }
+                return Err(error);
+            }
+            let (file, exists) = loaded.unwrap();
+            let auth = file
+                .nodes
+                .iter()
+                .map(|node| {
+                    effective_auth(node)
+                        .map(|auth| auth.as_str())
+                        .unwrap_or("invalid")
+                })
+                .collect::<Vec<_>>();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": nodes_config_file(paths),
+                        "configured": exists,
+                        "valid": true,
+                        "discovery": file.discovery,
+                        "nodes": file.nodes.len(),
+                        "auth": auth,
+                    }))?
+                );
+            } else {
+                println!("nodes.toml valid: {}", nodes_config_file(paths).display());
+                println!(
+                    "discovery: tailscale {}, online-only {}, port {}, cache {}s, probe cap {}ms",
+                    if file.discovery.tailscale {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if file.discovery.online_only {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    file.discovery.port,
+                    file.discovery.cache_seconds,
+                    file.discovery.probe_timeout_ms
+                );
+                println!("static nodes: {}", file.nodes.len());
+                for (node, auth) in file.nodes.iter().zip(auth) {
+                    println!(
+                        "  {}  {}  {}{}",
+                        node.name,
+                        node.endpoint,
+                        auth,
+                        if node.enabled { "" } else { "  disabled" }
+                    );
+                }
+                if !exists {
+                    println!(
+                        "no nodes.toml found; registry hosts and local probing remain enabled"
+                    );
+                }
+            }
+        }
+        NodesCommand::Ls { json } => {
+            let (file, exists) = load_nodes_config(paths)?;
+            print_nodes_config_listing(&file, exists, json)?;
+        }
+    }
     Ok(())
 }
 

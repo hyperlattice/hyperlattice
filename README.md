@@ -145,6 +145,27 @@ hyperlattice nodes
 
 Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale.
 
+Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattice nodes init` writes an annotated owner-only template, `nodes validate` checks the schema without contacting any machine, and `nodes ls` lists configured entries without probing them. Token values are never stored in the file; token-authenticated entries name an environment variable with `token_env` instead.
+
+```toml
+version = 1
+
+[discovery]
+tailscale = true
+port = 7411
+cache_seconds = 15
+probe_timeout_ms = 1000
+
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.20:7411"
+auth = "tailscale"
+tags = ["linux", "gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 8
+```
+
 ## Settings
 
 Use `--home <absolute-folder>` to run with separate config and data. Edit `keybindings.toml` in the config directory to change shortcuts.
