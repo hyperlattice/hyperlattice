@@ -427,7 +427,7 @@ probe_timeout_ms = 1000
 # tags = ["linux", "gpu", "heavy"]
 # os = "linux"
 # arch = "x86_64"
-# repositories = ["hyperlattice"]
+# repositories = ["hyperlattice/hyperlattice"]
 # providers = ["codex"]
 # max_concurrency = 8
 #
@@ -456,7 +456,7 @@ name = "buildbox"
 endpoint = "tcp://100.64.0.2:7412"
 auth = "tailscale"
 tags = ["linux", "gpu"]
-repositories = ["hyperlattice"]
+repositories = ["hyperlattice/hyperlattice"]
 providers = ["codex"]
 max_concurrency = 8
 [[nodes]]
@@ -475,7 +475,7 @@ endpoint = "ssh://builder@example.com/127.0.0.1:7411"
         assert_eq!(effective_auth(&file.nodes[1]).unwrap(), NodeAuthMethod::Ssh);
         assert_eq!(
             file.nodes[0].capabilities().unwrap().repositories,
-            vec!["hyperlattice"]
+            vec!["hyperlattice/hyperlattice"]
         );
     }
 
