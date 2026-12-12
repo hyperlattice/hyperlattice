@@ -529,6 +529,70 @@ pub struct NodeReport {
     pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+// These placement decode mirrors must preserve the exact positional cache layout.
+// CompactString fields are wire-compatible substitutions for String/Arc<str> fields.
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementDeclaredCapabilities {
+    #[serde(default)]
+    pub tags: Vec<CompactString>,
+    #[serde(default)]
+    pub os: Option<CompactString>,
+    #[serde(default)]
+    pub arch: Option<CompactString>,
+    #[serde(default)]
+    pub repositories: Vec<CompactString>,
+    #[serde(default)]
+    pub providers: Vec<CompactString>,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementNodeId(pub CompactString);
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementNodeInfo {
+    pub id: NodePlacementNodeId,
+    pub name: CompactString,
+    pub os: CompactString,
+    pub arch: CompactString,
+    #[serde(default)]
+    pub tags: Vec<CompactString>,
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementCacheEntry {
+    pub name: CompactString,
+    #[serde(default)]
+    pub aliases: Vec<CompactString>,
+    pub endpoint: CompactString,
+    #[serde(default)]
+    pub source: NodeSource,
+    #[serde(default)]
+    pub auth_method: NodeAuthMethod,
+    #[serde(default)]
+    pub declared: Option<NodePlacementDeclaredCapabilities>,
+    #[serde(default)]
+    pub speculative: bool,
+    pub online: bool,
+    pub node: Option<NodePlacementNodeInfo>,
+    pub sessions: Option<usize>,
+    pub panes: Option<usize>,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+    pub rtt_ms: Option<f64>,
+    pub error: Option<CompactString>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Clone, Debug)]
 struct NodeTarget {
     index: usize,
@@ -1620,10 +1684,10 @@ pub(crate) fn read_node_cache_bytes(paths: &Paths) -> Result<Vec<u8>> {
 }
 
 #[doc(hidden)]
-pub fn fold_node_cache<A>(
+pub fn fold_node_cache<T: DeserializeOwned, A>(
     paths: &Paths,
     acc: A,
-    fold: impl FnMut(&mut A, NodeReport),
+    fold: impl FnMut(&mut A, T),
 ) -> Result<A> {
     match std::fs::File::open(node_cache_file(paths)) {
         Ok(file) => return fold_cache_file(file, NODE_CACHE_MAGIC, acc, fold),
@@ -4206,6 +4270,39 @@ cache_seconds = 30
         assert_eq!(decoded[0].endpoint.as_ref(), "ssh://builder");
         assert_eq!(decoded[0].active_panes, Some(1));
         assert!(decoded[0].node.is_some());
+    }
+
+    #[test]
+    fn placement_cache_entries_stream_compressed_and_legacy_json_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let report = cached_report_with_tags("builder", 3, 20_000_000, 5, &["gpu"]);
+        write_node_cache(&paths, std::slice::from_ref(&report)).unwrap();
+
+        let compressed: Vec<NodePlacementCacheEntry> =
+            fold_node_cache(&paths, Vec::new(), |entries, entry| entries.push(entry)).unwrap();
+        assert_eq!(compressed.len(), 1);
+        assert_eq!(compressed[0].name, "builder");
+        assert_eq!(
+            compressed[0].node.as_ref().map(|node| node.os.as_str()),
+            Some("macos")
+        );
+        assert_eq!(compressed[0].active_panes.or(compressed[0].panes), Some(3));
+
+        std::fs::remove_file(node_cache_file(&paths)).unwrap();
+        std::fs::write(
+            legacy_node_cache_file(&paths),
+            serde_json::to_vec(&[report]).unwrap(),
+        )
+        .unwrap();
+        let legacy: Vec<NodePlacementCacheEntry> =
+            fold_node_cache(&paths, Vec::new(), |entries, entry| entries.push(entry)).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].name, "builder");
+        assert_eq!(legacy[0].panes, Some(3));
     }
 
     #[test]

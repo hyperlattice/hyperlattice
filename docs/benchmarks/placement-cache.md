@@ -17,13 +17,13 @@ The degraded case is a tail-latency scenario, not a universal speedup claim. Its
 
 ## Cache scan memory
 
-The committed `node_cache_bench` example also compares the previous materialize-then-scan cache read with the streaming scan used by automatic placement. Both variants read the same compressed cache file in release mode; the materializing baseline reads the file into memory and decodes every `NodeReport` before scanning, while the streaming path decodes one report at a time from the lz4 frame. Peak memory is a sampled allocation watermark, so it is approximate rather than a strict RSS bound.
+The committed `node_cache_bench` example also compares the previous materialize-then-scan cache read with the streaming scan used by automatic placement. Both variants read the same compressed cache file in release mode; the materializing baseline reads the file into memory and decodes every `NodeReport` before scanning, while the streaming path decodes one lightweight placement entry at a time from the lz4 frame. Peak memory is a sampled allocation watermark, so it is approximate rather than a strict RSS bound.
 
 | Cached node reports | Materializing scan | Streaming scan | Scan speedup | Peak-memory reduction |
 | ---: | ---: | ---: | ---: | ---: |
-| 100 | 260.1 us / 198.2 KiB peak | 213.2 us / 128.4 KiB peak | 1.22x | 1.5x |
-| 1,000 | 2558.4 us / 895.8 KiB peak | 2098.8 us / 128.5 KiB peak | 1.22x | 7.0x |
-| 5,000 | 12929.6 us / 4398.5 KiB peak | 10479.1 us / 128.6 KiB peak | 1.23x | 34.2x |
-| 25,000 | 70784.9 us / 27655.1 KiB peak | 53371.5 us / 128.6 KiB peak | 1.33x | 215.0x |
+| 100 | 258.0 us / 198.8 KiB peak | 165.0 us / 128.2 KiB peak | 1.56x | 1.6x |
+| 1,000 | 2530.1 us / 895.2 KiB peak | 1586.3 us / 128.3 KiB peak | 1.60x | 7.0x |
+| 5,000 | 13025.3 us / 4399.9 KiB peak | 7965.1 us / 128.3 KiB peak | 1.64x | 34.3x |
+| 25,000 | 69995.5 us / 27654.8 KiB peak | 40993.0 us / 128.3 KiB peak | 1.71x | 215.5x |
 
-The memory reduction is asymptotic: small caches do not benefit much because the streaming lz4 decoder has a fixed buffering floor, while the materializing representation grows with cache size. The 215x figure is therefore a 25,000-node stress result, not a universal memory claim. Streaming scan latency is only modestly better in this synthetic mixed-source fixture; the main automatic-placement latency win remains avoided network fan-out.
+The memory reduction is asymptotic: small caches do not benefit much because the streaming lz4 decoder has a fixed buffering floor, while the materializing representation grows with cache size. The 215.5x figure is therefore a 25,000-node stress result, not a universal memory claim. Streaming scan latency is only modestly better in this synthetic mixed-source fixture; the main automatic-placement latency win remains avoided network fan-out. At 25,000 reports the lightweight streaming mirror also used 3.52x fewer allocations and 6.41x less gross allocation traffic than materializing full reports.

@@ -900,7 +900,7 @@ fn cached_auto_host_candidate(
         .collect::<Vec<_>>();
     let mut candidates = Vec::new();
     let mut cache_usable = true;
-    hosts::fold_node_cache(paths, (), |_, report| {
+    hosts::fold_node_cache(paths, (), |_, report: hosts::NodePlacementCacheEntry| {
         if !cache_usable {
             return;
         }
