@@ -157,6 +157,7 @@ fn styled_attrs(cells: &[crate::Cell; 128]) -> crate::attrs::Attrs {
     *cells[0].attrs()
 }
 
+#[derive(Clone)]
 enum CellIter<'a> {
     Cells {
         iter: std::slice::Iter<'a, crate::Cell>,
@@ -632,7 +633,7 @@ impl Row {
         self.plain = true;
     }
 
-    pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
+    pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> + Clone {
         match &self.storage {
             RowStorage::Fresh(cols) => CellIter::Empty {
                 remaining: usize::from(*cols),

@@ -694,18 +694,22 @@ fn push_hyperlink(out: &mut Vec<u8>, hyperlink: Option<&str>) {
     out.extend_from_slice(b"\x1b\\");
 }
 
-fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
-    let mut end = cells.len();
-    while end > 0 {
-        let cell = cells[end - 1];
+fn render_vt_row<'a>(
+    out: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a vt100::Cell> + Clone,
+    width: u16,
+) {
+    let cells = cells.take(usize::from(width));
+    let mut end = 0;
+    let mut index = 0;
+    for cell in cells.clone() {
+        index += 1;
         if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            break;
+            end = index;
         }
-        end -= 1;
     }
     let mut active = HtmlCellStyle::default();
-    for cell in &cells[..end] {
+    for cell in cells.take(end) {
         if cell.is_wide_continuation() {
             continue;
         }
@@ -740,6 +744,19 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     capture_vt_limited(screen, trim, unwrap, None)
 }
 
+fn append_capture_vt_row<'a>(
+    out: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a vt100::Cell> + Clone,
+    cols: u16,
+    wrapped: bool,
+    unwrap: bool,
+) {
+    render_vt_row(out, cells, cols);
+    if !(unwrap && wrapped) {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 pub fn capture_vt_limited(
     screen: &vt100::Screen,
     trim: bool,
@@ -747,6 +764,38 @@ pub fn capture_vt_limited(
     lines: Option<usize>,
 ) -> Vec<u8> {
     let (rows, cols) = screen.size();
+    if !trim {
+        let mut out = Vec::with_capacity((rows as usize + 1) * (cols as usize + 2));
+        let visible_skip = if let Some(lines) = lines {
+            let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
+            for row in scrollback_tail_views(screen, scrollback_take) {
+                append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+            }
+            visible_skip
+        } else {
+            for row in screen.scrollback_row_views() {
+                append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+            }
+            0
+        };
+        for row in (visible_skip as u16)..rows {
+            if let Some(cells) = screen.row_cells(row) {
+                append_capture_vt_row(&mut out, cells, cols, screen.row_wrapped(row), unwrap);
+            } else {
+                append_capture_vt_row(
+                    &mut out,
+                    std::iter::empty(),
+                    cols,
+                    screen.row_wrapped(row),
+                    unwrap,
+                );
+            }
+        }
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
+        return out;
+    }
     let mut rendered = Vec::new();
     let visible_skip = if let Some(lines) = lines {
         let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);

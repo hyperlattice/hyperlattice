@@ -89,7 +89,7 @@ pub struct ScrollbackRow<'a> {
 
 impl<'a> ScrollbackRow<'a> {
     /// Returns the row's cells.
-    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + '_ {
+    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + Clone + '_ {
         self.row.cells()
     }
 
@@ -738,7 +738,7 @@ impl Screen {
 
     /// Returns the cells in a visible row.
     #[must_use]
-    pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
+    pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + Clone + '_> {
         self.grid().visible_row(row).map(crate::row::Row::cells)
     }
 
@@ -762,7 +762,7 @@ impl Screen {
     pub fn scrollback_row_cells(
         &self,
         row: usize,
-    ) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
+    ) -> Option<impl Iterator<Item = &crate::Cell> + Clone + '_> {
         self.grid()
             .scrollback_row(row)
             .map(crate::row::Row::cells)
