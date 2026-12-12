@@ -140,19 +140,30 @@ fn session_counts(client: &MuxClient, runtime: &tokio::runtime::Runtime) -> (usi
 }
 
 fn main() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (_temp, client) = runtime.block_on(async {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("mux");
-        std::fs::create_dir_all(&root).unwrap();
-        tokio::spawn(hl_mux::server::run_server(root.clone(), 4096));
-        let client = loop {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _temp = tempfile::tempdir().unwrap();
+    let root = _temp.path().join("mux");
+    std::fs::create_dir_all(&root).unwrap();
+    let server_root = root.clone();
+    let server_thread = std::thread::spawn(move || {
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(error) = server_runtime.block_on(hl_mux::server::run_server(server_root, 4096)) {
+            eprintln!("benchmark mux server failed: {error}");
+        }
+    });
+    let client = runtime.block_on(async {
+        loop {
             if let Ok(client) = MuxClient::connect_root(&root, false).await {
                 break client;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
-        (temp, client)
+        }
     });
 
     let scales = [
@@ -163,7 +174,6 @@ fn main() {
     ];
     let mut session_ids = Vec::new();
     let mut extra_panes = 0;
-    let root = _temp.path().join("mux");
 
     for (target_sessions, target_extra_panes, iterations) in scales {
         runtime.block_on(add_sessions(
@@ -217,4 +227,5 @@ fn main() {
             .await;
         let _ = client.request(Request::ServerStop).await;
     });
+    let _ = server_thread.join();
 }
