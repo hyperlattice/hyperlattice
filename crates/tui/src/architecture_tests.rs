@@ -133,6 +133,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "orchestrate/print.rs",
             "orchestrate/spawn.rs",
             "orchestrate/wait.rs",
+            "nodes.rs",
             "output.rs",
             "paths.rs",
             "prefs.rs",

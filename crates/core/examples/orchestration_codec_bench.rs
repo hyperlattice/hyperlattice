@@ -27,6 +27,7 @@ fn descriptor(worker: WorkerId, index: usize) -> WorkerDescriptor {
         owns: vec![Arc::from("crates/**")],
         worktree: None,
         branch: Some(Arc::from(format!("worker-{index}"))),
+        placement: None,
     }
 }
 

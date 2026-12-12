@@ -840,6 +840,7 @@ mod tests {
             owns: vec![Arc::from("crates/core/**")],
             worktree: Some(PathBuf::from("/tmp/worktree")),
             branch: Some(Arc::from("orchestration")),
+            placement: None,
         }
     }
 
