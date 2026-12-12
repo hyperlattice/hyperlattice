@@ -1240,6 +1240,57 @@ mod tests {
         assert!(vt.ends_with(b"\r\n"));
     }
 
+    fn reference_capture_vt(screen: &vt100::Screen, unwrap: bool) -> Vec<u8> {
+        let (rows, cols) = screen.size();
+        let mut rendered = Vec::new();
+        for row in screen.scrollback_row_views() {
+            let mut bytes = Vec::new();
+            render_vt_row(&mut bytes, row.cells(), cols);
+            rendered.push((bytes, row.wrapped()));
+        }
+        for row in 0..rows {
+            let mut bytes = Vec::new();
+            if let Some(cells) = screen.row_cells(row) {
+                render_vt_row(&mut bytes, cells, cols);
+            }
+            rendered.push((bytes, screen.row_wrapped(row)));
+        }
+        let mut out = Vec::new();
+        for (row, wrapped) in rendered {
+            out.extend_from_slice(&row);
+            if !(unwrap && wrapped) {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn capture_vt_fast_paths_match_row_rendering() {
+        let cases: &[(u16, u16, &[u8])] = &[
+            (3, 8, b"ab  cd"),
+            (4, 10, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n"),
+            (3, 12, b"\x1b[31mred\x1b[0m plain"),
+            (3, 12, "unicode 🙂 e\u{301}".as_bytes()),
+            (2, 8, b"wrap around text"),
+            (3, 12, b"\x1b[41m   "),
+        ];
+        for (rows, cols, input) in cases {
+            let mut parser = vt100::Parser::new(*rows, *cols, 10);
+            parser.process(input);
+            for unwrap in [false, true] {
+                assert_eq!(
+                    capture_vt_limited(parser.screen(), false, unwrap, None),
+                    reference_capture_vt(parser.screen(), unwrap),
+                    "rows={rows} cols={cols} unwrap={unwrap} input={input:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
         let mut parser = vt100::Parser::new(3, 8, 10);
