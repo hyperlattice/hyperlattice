@@ -903,6 +903,13 @@ pub struct RequestResolver {
 
 impl RequestResolver {
     pub fn track_event(&mut self, event: &EngineEvent) {
+        match event {
+            EngineEvent::SessionRemoved(session)
+            | EngineEvent::SessionReverted { session, .. }
+            | EngineEvent::SessionCleared { session } => self.clear_session(*session),
+            EngineEvent::SessionReplaced { old, .. } => self.clear_session(*old),
+            _ => {}
+        }
         let EngineEvent::Agent { session, event } = event else {
             return;
         };
@@ -1019,6 +1026,7 @@ struct Hub {
     node_name: String,
     epoch: u64,
     next_seq: AtomicU64,
+    append_order: Mutex<()>,
     journal: RwLock<Journal>,
     broadcast: broadcast::Sender<u64>,
     commands: mpsc::UnboundedSender<EngineCommand>,
@@ -1043,6 +1051,12 @@ struct Hub {
 }
 
 impl Hub {
+    fn append_ordered_event(&self, event: &EngineEvent) -> Result<()> {
+        let _order = self.append_order.lock().unwrap();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.append_event(seq, event)
+    }
+
     fn track_request_event(&self, event: &EngineEvent) {
         self.pending_requests.write().unwrap().track_event(event);
     }
@@ -1467,6 +1481,7 @@ async fn serve_remote_engine_inner(
         node_name,
         epoch: uuid::Uuid::new_v4().as_u128() as u64,
         next_seq: AtomicU64::new(next_seq),
+        append_order: Mutex::new(()),
         journal: RwLock::new(journal),
         broadcast,
         commands: engine.commands.clone(),
@@ -1515,14 +1530,12 @@ async fn serve_remote_engine_inner(
                 if coalesce_delta_events(&mut event, &next) {
                     continue;
                 }
-                let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
-                if let Err(error) = forward_hub.append_event(seq, &event) {
+                if let Err(error) = forward_hub.append_ordered_event(&event) {
                     eprintln!("could not encode remote engine event: {error}");
                 }
                 event = next;
             }
-            let seq = forward_hub.next_seq.fetch_add(1, Ordering::Relaxed);
-            if let Err(error) = forward_hub.append_event(seq, &event) {
+            if let Err(error) = forward_hub.append_ordered_event(&event) {
                 eprintln!("could not encode remote engine event: {error}");
             }
         }
@@ -1671,8 +1684,7 @@ impl PeerStatusWriter {
 }
 
 fn append_hub_event(hub: &Hub, event: EngineEvent) {
-    let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
-    if let Err(error) = hub.append_event(seq, &event) {
+    if let Err(error) = hub.append_ordered_event(&event) {
         eprintln!("could not encode remote engine peer event: {error}");
     }
 }
@@ -3357,6 +3369,68 @@ mod tests {
     fn frame_roundtrip(frame: EngineClientFrame) {
         let bytes = encode_frame(&frame).unwrap();
         assert!(bytes.len() > 4);
+    }
+
+    fn test_hub() -> Hub {
+        let (commands, _commands_inbox) = mpsc::unbounded_channel();
+        let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
+        Hub {
+            token: "token".into(),
+            node: NodeId::from_u128(81),
+            node_name: "ordering".into(),
+            epoch: 1,
+            next_seq: AtomicU64::new(1),
+            append_order: Mutex::new(()),
+            journal: RwLock::new(Journal::default()),
+            broadcast,
+            commands,
+            processed_commands: RwLock::new(HashMap::new()),
+            pending_requests: RwLock::new(RequestResolver::default()),
+            capabilities: RwLock::new(local_capabilities()),
+            session_status: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashSet::new()),
+            session_meta: RwLock::new(HashMap::new()),
+            session_native: RwLock::new(HashMap::new()),
+            pending_handoffs: RwLock::new(HashMap::new()),
+            active_handoffs: RwLock::new(HashSet::new()),
+            peers: RwLock::new(HashMap::new()),
+            accounts: RwLock::new(HashMap::new()),
+            account_capabilities: RwLock::new(HashMap::new()),
+            usage: RwLock::new(HashMap::new()),
+            projects: RwLock::new(HashMap::new()),
+            workspace: RwLock::new(None),
+            snapshot_ready: AtomicBool::new(false),
+            shutdown: Notify::new(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn concurrent_appends_keep_the_journal_ordered_and_searchable() {
+        let hub = Arc::new(test_hub());
+        const WORKERS: usize = 8;
+        const EVENTS_PER_WORKER: usize = 48;
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let hub = Arc::clone(&hub);
+                scope.spawn(move || {
+                    for index in 0..EVENTS_PER_WORKER {
+                        hub.append_ordered_event(&EngineEvent::Notice(Notice {
+                            level: NoticeLevel::Info,
+                            text: format!("worker-{worker}-{index}"),
+                        }))
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let journal = hub.journal.read().unwrap();
+        let seqs: Vec<_> = journal.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs.len(), WORKERS * EVENTS_PER_WORKER);
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        for seq in 1..=(WORKERS * EVENTS_PER_WORKER) as u64 {
+            assert!(journal.get(seq).is_some(), "missing journal sequence {seq}");
+        }
     }
 
     #[test]
@@ -5119,6 +5193,37 @@ mod tests {
                 ("Second".into(), "two".into())
             ]
         ));
+    }
+
+    #[test]
+    fn request_resolver_drops_prompts_when_session_history_is_invalidated() {
+        let session = hl_core::SessionId::from_u128(79);
+        for terminal in [
+            EngineEvent::SessionCleared { session },
+            EngineEvent::SessionReverted { session, turn: 0 },
+            EngineEvent::SessionRemoved(session),
+        ] {
+            let request = RequestId::new("invalidated-permission");
+            let mut resolver = RequestResolver::default();
+            resolver.track_event(&EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: request.clone(),
+                    tool_call: None,
+                    title: "Run".into(),
+                    detail: None,
+                    options: vec![hl_core::PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: hl_core::PermissionKind::AllowOnce,
+                    }],
+                },
+            });
+            assert_eq!(resolver.pending_len(), 1);
+            resolver.track_event(&terminal);
+            assert_eq!(resolver.pending_len(), 0);
+            assert!(!resolver.accept_permission_response(session, &request, "allow-once"));
+        }
     }
 
     #[test]
