@@ -61,6 +61,11 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         ),
         literal("Alt+Enter", "New line"),
         literal("Alt+Up", "Edit the last queued prompt"),
+        bound(
+            "composer.queueInspect",
+            "Alt+Q",
+            "Inspect and manage queued prompts",
+        ),
         bound("composer.stash", "Ctrl+S", "Stash or restore the prompt"),
         bound(
             "composer.pasteInline",

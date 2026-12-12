@@ -2272,6 +2272,8 @@ struct PaneHandle {
     stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
+    active_panes: Arc<AtomicUsize>,
+    active_counted: AtomicBool,
 }
 
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
@@ -2460,6 +2462,21 @@ fn compressed_output_seq_frame(
 impl PaneHandle {
     fn session_id(&self) -> SessionId {
         self.session.lock().unwrap().clone()
+    }
+
+    fn activate(&self) {
+        let core = self.core.lock().unwrap();
+        if matches!(core.status, PaneStatus::Running)
+            && !self.active_counted.swap(true, Ordering::Relaxed)
+        {
+            self.active_panes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn deactivate(&self) {
+        if self.active_counted.swap(false, Ordering::Relaxed) {
+            self.active_panes.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn info(&self, idle_timeout: Duration, window: Option<WindowId>) -> PaneInfo {
@@ -2906,6 +2923,7 @@ impl PaneHandle {
         let mut core = self.core.lock().unwrap();
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Closed;
+            self.deactivate();
         }
         self.mark_dirty();
     }
@@ -3249,6 +3267,7 @@ fn note_pane_exited(
         let mut core = handle.core.lock().unwrap();
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Exited(code);
+            handle.deactivate();
         }
         core.parser
             .callbacks_mut()
@@ -3683,6 +3702,7 @@ pub struct ServerState {
     attachments: Mutex<BTreeMap<u64, AttachmentSize>>,
     next_attachment: AtomicU64,
     pane_reaper: std::sync::mpsc::Sender<PaneReaperRegistration>,
+    active_panes: Arc<AtomicUsize>,
     #[cfg(unix)]
     output_queue: PaneOutputHub,
     memory_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
@@ -4083,6 +4103,7 @@ impl ServerState {
             attachments: Mutex::new(BTreeMap::new()),
             next_attachment: AtomicU64::new(1),
             pane_reaper: spawn_pane_reaper(),
+            active_panes: Arc::new(AtomicUsize::new(0)),
             #[cfg(unix)]
             output_queue: spawn_pane_output_workers(),
             memory_cache: Arc::new(Mutex::new(None)),
@@ -4471,7 +4492,7 @@ impl ServerState {
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: None,
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
         }
     }
@@ -4482,7 +4503,7 @@ impl ServerState {
         let dynamic = wire::NodeStatusDynamic {
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: None,
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
         };
         if compact {
@@ -4548,18 +4569,7 @@ impl ServerState {
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: Some(
-                inner
-                    .panes
-                    .values()
-                    .filter(|pane| {
-                        matches!(
-                            pane.core.lock().unwrap().status,
-                            crate::model::PaneStatus::Running
-                        )
-                    })
-                    .count(),
-            ),
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
             resize_policy: Some(self.resize_policy.as_str().into()),
             started: self.started,
@@ -4864,6 +4874,7 @@ fn restore_session_record(
         let mut inner = state.inner.write().unwrap();
         for handle in handles {
             inner.index_pane(&handle);
+            handle.activate();
             inner.panes.insert(handle.id.clone(), handle);
         }
         inner.index_session(&session);
@@ -6203,6 +6214,8 @@ fn spawn_process_with_id(
         stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
+        active_panes: Arc::clone(&state.active_panes),
+        active_counted: AtomicBool::new(false),
     });
     if journal_output {
         handle.stream_journal.lock().unwrap().enable(0);
@@ -6392,6 +6405,7 @@ fn new_session(
         let mut inner = state.inner.write().unwrap();
         inner.index_pane(&pane);
         inner.index_session(&session);
+        pane.activate();
         inner.panes.insert(pane_id.clone(), Arc::clone(&pane));
         inner.sessions.insert(session_id.clone(), session);
     }
@@ -6992,6 +7006,7 @@ fn create_pane(
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
+        pane.activate();
         inner.panes.insert(pane_id.clone(), Arc::clone(&pane));
         Ok((window_id, revision))
     })();
