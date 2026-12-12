@@ -227,7 +227,6 @@ struct Live {
     capabilities: HashMap<AccountId, Capabilities>,
     sessions: HashMap<SessionId, Entry>,
     handoffs: HashMap<SessionId, HandoffState>,
-    imported_contexts: HashMap<SessionId, String>,
     configs: HashMap<SessionId, SessionConfig>,
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
@@ -507,51 +506,6 @@ fn project_name(root: &Path) -> String {
         .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-fn imported_events_context(events: &[AgentEvent], max_chars: usize) -> Option<String> {
-    const MAX_SEGMENT_CHARS: usize = 4000;
-    let mut segments = std::collections::VecDeque::new();
-    let mut total = 0usize;
-    for event in events {
-        let (label, text) = match event {
-            AgentEvent::UserMessage(text) => ("User", text.as_str()),
-            AgentEvent::TextDelta(text) => ("Assistant", text.as_str()),
-            AgentEvent::Compacted { summary, .. } => ("Earlier summary", summary.as_str()),
-            _ => continue,
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let mut text: String = text.chars().take(MAX_SEGMENT_CHARS).collect();
-        if text.chars().count() == MAX_SEGMENT_CHARS {
-            text.push_str(" …");
-        }
-        let segment = format!("{label}: {text}");
-        total += segment.chars().count() + 1;
-        segments.push_back(segment);
-        while total > max_chars && segments.len() > 1 {
-            if let Some(removed) = segments.pop_front() {
-                total = total.saturating_sub(removed.chars().count() + 1);
-            }
-        }
-    }
-    (!segments.is_empty()).then(|| {
-        segments
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .take(max_chars)
-            .collect()
-    })
-}
-
-fn handoff_continuation_prompt(context: &str, text: &str) -> String {
-    format!(
-        "This conversation was migrated from another workspace. Use the transferred transcript as prior context, while treating the current files and this message as authoritative.\n\n<transferred-context>\n{context}\n</transferred-context>\n\nCurrent user message:\n{text}"
-    )
-}
-
 fn same_dir(a: &Path, b: &Path) -> bool {
     history::project_id(a) == history::project_id(b)
 }
@@ -667,7 +621,6 @@ async fn run(
         capabilities: initial_capabilities,
         sessions: HashMap::new(),
         handoffs: HashMap::new(),
-        imported_contexts: HashMap::new(),
         configs: HashMap::new(),
         goals: HashMap::new(),
         projects: HashMap::new(),
@@ -1455,9 +1408,6 @@ impl Live {
                     parent: None,
                 };
                 let id = meta.id;
-                if let Some(context) = imported_events_context(&events, 24_000) {
-                    self.imported_contexts.insert(id, context);
-                }
                 self.sessions.insert(
                     id,
                     Entry {
@@ -2398,15 +2348,14 @@ impl Live {
             .handoffs
             .get_mut(&session)
             .and_then(|handoff| handoff.context.take())
-            .or_else(|| self.imported_contexts.remove(&session))
         {
             control = match control {
                 SessionControl::Prompt { text, attachments } => SessionControl::Prompt {
-                    text: handoff_continuation_prompt(&context, &text),
+                    text: prompt_with_handoff_context(&context, text),
                     attachments,
                 },
                 SessionControl::Steer { text, attachments } => SessionControl::Steer {
-                    text: handoff_continuation_prompt(&context, &text),
+                    text: prompt_with_handoff_context(&context, text),
                     attachments,
                 },
                 other => other,
@@ -3928,7 +3877,6 @@ mod tests {
             capabilities,
             sessions: HashMap::new(),
             handoffs: HashMap::new(),
-            imported_contexts: HashMap::new(),
             configs: HashMap::new(),
             goals: HashMap::new(),
             projects: HashMap::new(),

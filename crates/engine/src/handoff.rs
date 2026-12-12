@@ -1080,6 +1080,48 @@ fn repository_key(manifest: &HandoffManifest) -> String {
         .to_owned()
 }
 
+fn local_remote_path(remote: &str) -> Option<PathBuf> {
+    if remote.contains("://")
+        || remote
+            .split('/')
+            .next()
+            .is_some_and(|part| part.contains(':'))
+    {
+        return None;
+    }
+    let path = PathBuf::from(remote);
+    path.exists().then_some(path)
+}
+
+fn clone_local_repository(remote: &Path, repository: &Path) -> Result<(), String> {
+    let parent = repository
+        .parent()
+        .ok_or_else(|| "handoff repository cache path has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(err)?;
+    let temporary = parent.join(format!(".clone-{}", uuid::Uuid::new_v4().simple()));
+    let output = git_command()
+        .args(["clone", "--bare", "--shared", "--quiet"])
+        .arg(remote)
+        .arg(&temporary)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("could not clone the local handoff remote: {error}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(command_error(&output, "git clone local handoff remote"));
+    }
+    if let Err(error) = std::fs::rename(&temporary, repository) {
+        let _ = std::fs::remove_dir_all(&temporary);
+        if repository.exists() {
+            return Ok(());
+        }
+        return Err(format!(
+            "could not install the local handoff repository cache: {error}"
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_repository(path: &Path) -> Result<(), String> {
     if !path.exists() {
         std::fs::create_dir_all(path).map_err(err)?;
@@ -1321,6 +1363,22 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         .repository
         .clone()
         .unwrap_or_else(|| options.cache_dir.join(repository_key(&manifest)));
+    let needs_remote_base = manifest.workspace.bundle == BundleMode::Incremental
+        && manifest
+            .workspace
+            .base
+            .as_deref()
+            .is_some_and(|base| !commit_exists(&repository, base));
+    if needs_remote_base
+        && !repository.exists()
+        && let Some(remote) = manifest
+            .workspace
+            .remote_url
+            .as_deref()
+            .and_then(local_remote_path)
+    {
+        clone_local_repository(&remote, &repository)?;
+    }
     ensure_repository(&repository)?;
     let temp = tempfile::tempdir().map_err(err)?;
     if !commit_exists(&repository, &manifest.workspace.head) {
@@ -1807,6 +1865,7 @@ mod tests {
                 .repository
                 .join(".git/hl-checkout-cache-v2")
                 .is_dir()
+                || restored.repository.join("hl-checkout-cache-v2").is_dir()
         );
         assert_eq!(
             std::fs::read_to_string(target.join("feature.txt")).unwrap(),

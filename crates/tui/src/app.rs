@@ -2379,6 +2379,38 @@ fn command_session_meta<'a>(
     command_session(state, command).and_then(|session| state.model.session(session))
 }
 
+fn portable_handoff_actions(
+    state: &mut AppState,
+    meta: &hl_core::SessionMeta,
+    node: &str,
+) -> Vec<Action> {
+    if state.model.transcripts.contains_key(&meta.id) {
+        return vec![Action::Effect(Effect::CreateHandoff {
+            session: meta.id,
+            node: node.to_owned(),
+            cwd: meta.cwd.clone(),
+            title: meta.title.clone(),
+            provider: state
+                .model
+                .account(meta.account)
+                .map(|account| account.provider.slug().to_owned()),
+        })];
+    }
+    state.pending_handoff = Some(PendingHandoff {
+        session: meta.id,
+        node: node.to_owned(),
+    });
+    vec![
+        notice(
+            NoticeLevel::Info,
+            format!("Loading chat history before handoff to {node}…"),
+        ),
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+            session: meta.id,
+        })),
+    ]
+}
+
 fn handoff_command_actions(state: &mut AppState, command: &Command) -> Option<Vec<Action>> {
     let meta = command_session_meta(state, command).cloned()?;
     let session = meta.id;
@@ -2464,47 +2496,23 @@ fn handoff_command_actions(state: &mut AppState, command: &Command) -> Option<Ve
                 picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
             })
             .collect();
-        items.insert(
-            0,
-            picker::Item::new("auto", "auto").detail("best compatible node with capacity"),
-        );
-        if items.len() == 1 {
-            return Some(vec![notice(
-                NoticeLevel::Info,
-                "Usage: /handoff <node|local>. No online federated nodes are visible yet.",
-            )]);
+        let has_peers = !items.is_empty();
+        if has_peers {
+            items.insert(
+                0,
+                picker::Item::new("auto", "auto").detail("best compatible node with capacity"),
+            );
         }
+        items.push(
+            picker::Item::new("local", "local").detail("fresh portable worktree on this Mac"),
+        );
         return Some(vec![Action::OpenPicker(picker::Spec {
             title: "Hand off chat to node".into(),
             kind: picker::Kind::List(items),
             purpose: Purpose::HandoffSession(session),
         })]);
     };
-    if state.model.transcripts.contains_key(&meta.id) {
-        return Some(vec![Action::Effect(Effect::CreateHandoff {
-            session: meta.id,
-            node: node.to_owned(),
-            cwd: meta.cwd.clone(),
-            title: meta.title.clone(),
-            provider: state
-                .model
-                .account(meta.account)
-                .map(|account| account.provider.slug().to_owned()),
-        })]);
-    }
-    state.pending_handoff = Some(PendingHandoff {
-        session: meta.id,
-        node: node.to_owned(),
-    });
-    Some(vec![
-        notice(
-            NoticeLevel::Info,
-            format!("Loading chat history before handoff to {node}…"),
-        ),
-        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
-            session: meta.id,
-        })),
-    ])
+    Some(portable_handoff_actions(state, &meta, node))
 }
 
 fn next_attention(state: &AppState) -> Option<SessionId> {
@@ -4939,6 +4947,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::MoveSession(session) => value
             .parse()
             .map(|project| engine(EngineCommand::MoveSession { session, project }))
+            .unwrap_or_default(),
+        Purpose::HandoffSession(session) if value == "local" => state
+            .model
+            .session(session)
+            .cloned()
+            .map(|meta| portable_handoff_actions(state, &meta, "local"))
             .unwrap_or_default(),
         Purpose::HandoffSession(session) => engine(EngineCommand::HandoffSession {
             session,
@@ -7901,6 +7915,29 @@ mod tests {
                 session,
                 node: "mars".into(),
             })]
+        );
+    }
+
+    #[test]
+    fn handoff_picker_always_offers_a_local_portable_worktree() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("local"), "{screen}");
+        assert!(
+            screen.contains("fresh portable worktree on this Mac"),
+            "{screen}"
+        );
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::CreateHandoff { session: got, node, .. }
+                    if *got == session && node == "local"
+            )),
+            "{effects:?}"
         );
     }
 
