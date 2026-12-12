@@ -196,6 +196,7 @@ pub struct Model {
     pub(crate) projects: Vec<Project>,
     pub(crate) sessions: Vec<SessionMeta>,
     pub status: StatusMap,
+    pub turn_queues: HashMap<SessionId, Vec<hl_core::TurnQueueEntry>>,
     pub unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
     pub acknowledged_failures: HashSet<SessionId>,
@@ -491,6 +492,7 @@ impl Model {
             projects: Vec::new(),
             sessions: Vec::new(),
             status: StatusMap::default(),
+            turn_queues: HashMap::new(),
             unread: HashSet::new(),
             attention_pending: HashSet::new(),
             acknowledged_failures: HashSet::new(),
@@ -578,6 +580,7 @@ impl Model {
                     })
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
+                self.turn_queues = snapshot.turn_queues.into_iter().collect();
                 self.workspace = snapshot.workspace;
                 self.status.clear();
                 self.snapshot_loaded = true;
@@ -612,10 +615,21 @@ impl Model {
             EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
+                self.turn_queues.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
+            }
+            EngineEvent::TurnQueue { session, entries } => {
+                if entries.is_empty() {
+                    self.turn_queues.remove(&session);
+                } else {
+                    self.turn_queues.insert(session, entries);
+                }
+            }
+            EngineEvent::TurnQueueCancelled { session, .. } => {
+                self.turn_queues.remove(&session);
             }
             EngineEvent::SessionStatus { session, status } => {
                 let was = self.status_of(session);
@@ -1809,6 +1823,7 @@ mod tests {
             sessions: vec![older.clone(), newer],
             usage: Vec::new(),
             capabilities: Vec::new(),
+            turn_queues: Vec::new(),
             workspace: None,
         }));
 
@@ -1848,6 +1863,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             })
         };
@@ -1890,6 +1906,7 @@ mod tests {
                 sessions: sessions.to_vec(),
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             })
         };
@@ -1963,6 +1980,7 @@ mod tests {
             sessions: vec![session],
             usage: Vec::new(),
             capabilities: Vec::new(),
+            turn_queues: Vec::new(),
             workspace: None,
         }));
         assert_eq!(model.session(session_id).unwrap().title, "session-2");
@@ -3457,6 +3475,7 @@ mod tests {
             sessions: vec![waiting.clone(), unread.clone()],
             usage: Vec::new(),
             capabilities: Vec::new(),
+            turn_queues: Vec::new(),
             workspace: None,
         }));
 
@@ -3489,6 +3508,7 @@ mod tests {
             sessions: vec![first.clone(), second.clone()],
             usage: Vec::new(),
             capabilities: Vec::new(),
+            turn_queues: Vec::new(),
             workspace: None,
         }));
 

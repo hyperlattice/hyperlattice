@@ -4,7 +4,7 @@ use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
     NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, SessionId,
-    SessionMeta, SessionStatus, UsageState,
+    SessionMeta, SessionStatus, TurnQueueEntry, UsageState,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 9;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 11;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -779,6 +779,12 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
             },
         )
         | (
+            EngineEvent::TurnQueue { session: first, .. },
+            EngineEvent::TurnQueue {
+                session: second, ..
+            },
+        )
+        | (
             EngineEvent::SessionConfig { session: first, .. },
             EngineEvent::SessionConfig {
                 session: second, ..
@@ -893,6 +899,7 @@ struct Hub {
     processed_commands: RwLock<HashMap<String, u64>>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
     session_native: RwLock<HashMap<SessionId, String>>,
@@ -933,6 +940,7 @@ impl Hub {
                     .map(|project| (project.id, project.clone()))
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
+                *self.turn_queues.write().unwrap() = snapshot.turn_queues.iter().cloned().collect();
                 *self.workspace.write().unwrap() = snapshot.workspace;
                 self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
@@ -994,8 +1002,22 @@ impl Hub {
                     .unwrap()
                     .insert(*session, *status);
             }
+            EngineEvent::TurnQueue { session, entries } => {
+                if entries.is_empty() {
+                    self.turn_queues.write().unwrap().remove(session);
+                } else {
+                    self.turn_queues
+                        .write()
+                        .unwrap()
+                        .insert(*session, entries.clone());
+                }
+            }
+            EngineEvent::TurnQueueCancelled { session, .. } => {
+                self.turn_queues.write().unwrap().remove(session);
+            }
             EngineEvent::SessionRemoved(session) => {
                 self.session_status.write().unwrap().remove(session);
+                self.turn_queues.write().unwrap().remove(session);
                 self.sessions.write().unwrap().remove(session);
                 self.session_meta.write().unwrap().remove(session);
                 self.session_native.write().unwrap().remove(session);
@@ -1015,6 +1037,7 @@ impl Hub {
                 metas.remove(old);
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
+                self.turn_queues.write().unwrap().remove(old);
                 self.pending_handoffs.write().unwrap().remove(old);
             }
             _ => {}
@@ -1144,12 +1167,21 @@ impl Hub {
             .map(|(account, capabilities)| (*account, capabilities.clone()))
             .collect();
         capabilities.sort_by_key(|(account, _)| *account);
+        let mut turn_queues: Vec<_> = self
+            .turn_queues
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(session, entries)| (*session, entries.clone()))
+            .collect();
+        turn_queues.sort_by_key(|(session, _)| *session);
         hl_core::Snapshot {
             accounts,
             projects,
             sessions,
             usage,
             capabilities,
+            turn_queues,
             workspace: *self.workspace.read().unwrap(),
         }
     }
@@ -1309,6 +1341,7 @@ async fn serve_remote_engine_inner(
             ..local_capabilities()
         }),
         session_status: RwLock::new(HashMap::new()),
+        turn_queues: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
         session_native: RwLock::new(HashMap::new()),
@@ -3595,6 +3628,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: Some(project.id),
             }))
             .unwrap();
@@ -3602,6 +3636,18 @@ mod tests {
             .send(EngineEvent::SessionStatus {
                 session: session.id,
                 status: SessionStatus::Running,
+            })
+            .unwrap();
+        let queue_entry = TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(49),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued on another client".into(),
+            attachment_count: 2,
+        };
+        engine_outbox
+            .send(EngineEvent::TurnQueue {
+                session: session.id,
+                entries: vec![queue_entry.clone()],
             })
             .unwrap();
         for index in 0..4097 {
@@ -3655,7 +3701,8 @@ mod tests {
             panic!("expected a synthesized snapshot after journal eviction");
         };
         assert_eq!(snapshot.projects, vec![project]);
-        assert_eq!(snapshot.sessions, vec![session]);
+        assert_eq!(snapshot.sessions, vec![session.clone()]);
+        assert_eq!(snapshot.turn_queues, vec![(session.id, vec![queue_entry])]);
         let payload = read_frame(&mut stream).await.unwrap().unwrap();
         let EngineServerFrame::Event { seq, event } =
             decode_frame::<EngineServerFrame>(&payload).unwrap()
@@ -3676,7 +3723,7 @@ mod tests {
         else {
             panic!("expected the retained journal after the snapshot");
         };
-        assert_eq!(seq, 4);
+        assert_eq!(seq, 5);
         server.abort();
     }
 
@@ -3956,6 +4003,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();
@@ -4098,6 +4146,7 @@ mod tests {
                 sessions: Vec::new(),
                 usage: vec![(target_account.id, UsageState::Fresh(Vec::new()))],
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();
@@ -4207,6 +4256,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();

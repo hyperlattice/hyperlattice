@@ -44,6 +44,7 @@ fn main() {
             sessions: sessions.clone(),
             usage: state.model.usage.clone().into_iter().collect(),
             capabilities: state.model.capabilities.clone().into_iter().collect(),
+            turn_queues: Vec::new(),
             workspace: state.model.workspace,
         }));
     let _ = render(&state);

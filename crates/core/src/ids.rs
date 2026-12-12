@@ -75,6 +75,7 @@ uuid_id!(OrchestrationRunId);
 uuid_id!(ProjectId);
 uuid_id!(WorkerId);
 uuid_id!(SessionId);
+uuid_id!(TurnQueueId);
 string_id!(NodeName);
 string_id!(RequestId);
 string_id!(ToolCallId);

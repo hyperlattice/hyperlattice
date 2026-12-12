@@ -10,9 +10,10 @@ use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
     McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
     SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
-    SubagentInfo, TokenUsage, ToolStatus, UsageState, event_matches_search,
+    SubagentInfo, TokenUsage, ToolStatus, TurnQueueEntry, TurnQueueId, TurnQueueKind, UsageState,
+    event_matches_search,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -52,6 +53,11 @@ enum Control {
     Steer(String),
 }
 
+struct FakeQueuedPrompt {
+    id: TurnQueueId,
+    text: String,
+}
+
 struct World {
     now: DateTime<Utc>,
     step_delay: Duration,
@@ -67,6 +73,8 @@ struct World {
     capabilities: Vec<(AccountId, Capabilities)>,
     usage: Vec<(AccountId, UsageState)>,
     turns: HashMap<SessionId, mpsc::UnboundedSender<Control>>,
+    turn_queues: HashMap<SessionId, VecDeque<FakeQueuedPrompt>>,
+    turn_finished: mpsc::UnboundedSender<SessionId>,
     counter: u32,
 }
 
@@ -85,6 +93,7 @@ async fn run(
         }
     }
     let (waiting, streaming) = (fixture.waiting, fixture.streaming);
+    let (turn_finished, mut turn_finished_rx) = mpsc::unbounded_channel();
     let mut world = World {
         now: options.now,
         step_delay: options.step_delay,
@@ -100,6 +109,8 @@ async fn run(
         capabilities: fixture.snapshot.capabilities.clone(),
         usage: fixture.snapshot.usage.clone(),
         turns: HashMap::new(),
+        turn_queues: HashMap::new(),
+        turn_finished,
         counter: 0,
     };
     for event in fixture.startup_events() {
@@ -125,11 +136,24 @@ async fn run(
     world.start_turn(waiting, None);
     world.start_turn(streaming, Some("profile the request path"));
 
-    while let Some(command) = commands.recv().await {
-        if command == EngineCommand::Shutdown {
-            break;
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    break;
+                };
+                if command == EngineCommand::Shutdown {
+                    break;
+                }
+                world.handle(command);
+            }
+            finished = turn_finished_rx.recv() => {
+                let Some(session) = finished else {
+                    break;
+                };
+                world.start_next_queued(session);
+            }
         }
-        world.handle(command);
     }
 }
 
@@ -303,6 +327,69 @@ impl World {
             .is_some_and(|control| !control.is_closed())
     }
 
+    fn emit_turn_queue(&self, session: SessionId) {
+        let entries = self
+            .turn_queues
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .map(|work| TurnQueueEntry {
+                id: work.id,
+                kind: TurnQueueKind::Prompt,
+                text: work.text.clone(),
+                attachment_count: 0,
+            })
+            .collect();
+        self.emit(EngineEvent::TurnQueue { session, entries });
+    }
+
+    fn enqueue_prompt(&mut self, session: SessionId, id: TurnQueueId, text: String) {
+        self.turn_queues
+            .entry(session)
+            .or_default()
+            .push_back(FakeQueuedPrompt { id, text });
+        self.emit_turn_queue(session);
+    }
+
+    fn submit_prompt(&mut self, session: SessionId, text: String) {
+        let updated_at = self.tick();
+        self.update_session(session, |meta| {
+            meta.updated_at = updated_at;
+            if meta.title == NEW_SESSION_TITLE {
+                meta.title = title_from_prompt(&text);
+            }
+        });
+        self.bump_tokens(session, 1_800, 620);
+        self.start_turn(session, Some(&text));
+    }
+
+    fn start_next_queued(&mut self, session: SessionId) {
+        let Some(work) = self
+            .turn_queues
+            .get_mut(&session)
+            .and_then(VecDeque::pop_front)
+        else {
+            return;
+        };
+        if self
+            .turn_queues
+            .get(&session)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.turn_queues.remove(&session);
+        }
+        self.emit_turn_queue(session);
+        let updated_at = self.tick();
+        self.update_session(session, |meta| {
+            meta.updated_at = updated_at;
+            if meta.title == NEW_SESSION_TITLE {
+                meta.title = title_from_prompt(&work.text);
+            }
+        });
+        self.bump_tokens(session, 1_800, 620);
+        self.start_turn(session, Some(&work.text));
+    }
+
     fn start_events(&mut self, session: SessionId, lead: Vec<AgentEvent>, parked: bool) {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         self.turns.insert(session, control_tx);
@@ -311,6 +398,7 @@ impl World {
         tokio::spawn(play_turn(Turn {
             session,
             events: self.events.clone(),
+            finished: self.turn_finished.clone(),
             control: control_rx,
             lead,
             parked,
@@ -328,6 +416,10 @@ impl World {
                     .entry(session)
                     .or_default()
                     .push(AgentEvent::UserMessage(prompt.to_owned()));
+                self.emit(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage(prompt.to_owned()),
+                });
                 (events, false)
             }
             None => (Vec::new(), true),
@@ -338,6 +430,7 @@ impl World {
         tokio::spawn(play_turn(Turn {
             session,
             events: self.events.clone(),
+            finished: self.turn_finished.clone(),
             control: control_rx,
             lead,
             parked,
@@ -792,23 +885,77 @@ impl World {
             EngineCommand::DeleteSession { session } => {
                 self.sessions.retain(|meta| meta.id != session);
                 self.turns.remove(&session);
+                self.turn_queues.remove(&session);
                 self.histories.remove(&session);
                 self.tokens.remove(&session);
                 self.emit(EngineEvent::SessionRemoved(session));
             }
             EngineCommand::Prompt { session, text, .. } => {
                 if self.turn_is_live(session) {
-                    return self.warn("A turn is already running in this session.");
+                    self.enqueue_prompt(session, TurnQueueId::random(), text);
+                    return;
                 }
-                let updated_at = self.tick();
-                self.update_session(session, |meta| {
-                    meta.updated_at = updated_at;
-                    if meta.title == NEW_SESSION_TITLE {
-                        meta.title = title_from_prompt(&text);
+                self.submit_prompt(session, text);
+            }
+            EngineCommand::QueuePrompt {
+                session, id, text, ..
+            } => {
+                if self.turn_is_live(session) {
+                    self.enqueue_prompt(session, id, text);
+                } else {
+                    self.submit_prompt(session, text);
+                }
+            }
+            EngineCommand::RemoveQueuedPrompt { session, id } => {
+                if let Some(queue) = self.turn_queues.get_mut(&session)
+                    && let Some(index) = queue.iter().position(|work| work.id == id)
+                {
+                    queue.remove(index);
+                    if queue.is_empty() {
+                        self.turn_queues.remove(&session);
                     }
-                });
-                self.bump_tokens(session, 1_800, 620);
-                self.start_turn(session, Some(&text));
+                    self.emit_turn_queue(session);
+                }
+            }
+            EngineCommand::MoveQueuedPrompt {
+                session,
+                id,
+                position,
+            } => {
+                if let Some(queue) = self.turn_queues.get_mut(&session)
+                    && let Some(index) = queue.iter().position(|work| work.id == id)
+                    && let Some(work) = queue.remove(index)
+                {
+                    let position = position.min(queue.len());
+                    queue.insert(position, work);
+                    self.emit_turn_queue(session);
+                }
+            }
+            EngineCommand::SteerQueuedPrompt { session, id } => {
+                let text = {
+                    let Some(queue) = self.turn_queues.get_mut(&session) else {
+                        return;
+                    };
+                    if queue.front().is_none_or(|work| work.id != id) {
+                        return;
+                    }
+                    let text = queue.pop_front().map(|work| work.text);
+                    if queue.is_empty() {
+                        self.turn_queues.remove(&session);
+                    }
+                    text
+                };
+                let Some(text) = text else {
+                    return;
+                };
+                self.emit_turn_queue(session);
+                if let Some(control) = self.turns.get(&session)
+                    && !control.is_closed()
+                {
+                    let _ = control.send(Control::Steer(text));
+                } else {
+                    self.submit_prompt(session, text);
+                }
             }
             EngineCommand::SteerTurn { session, text, .. } => {
                 if let Some(control) = self.turns.get(&session)
@@ -830,6 +977,18 @@ impl World {
                 self.start_events(session, events, false);
             }
             EngineCommand::CancelTurn { session } => {
+                if let Some(queue) = self.turn_queues.remove(&session) {
+                    let entries = queue
+                        .iter()
+                        .map(|work| TurnQueueEntry {
+                            id: work.id,
+                            kind: TurnQueueKind::Prompt,
+                            text: work.text.clone(),
+                            attachment_count: 0,
+                        })
+                        .collect();
+                    self.emit(EngineEvent::TurnQueueCancelled { session, entries });
+                }
                 if let Some(control) = self.turns.get(&session) {
                     let _ = control.send(Control::Cancel);
                 }
@@ -1207,11 +1366,18 @@ fn title_from_prompt(text: &str) -> String {
 struct Turn {
     session: SessionId,
     events: mpsc::UnboundedSender<EngineEvent>,
+    finished: mpsc::UnboundedSender<SessionId>,
     control: mpsc::UnboundedReceiver<Control>,
     lead: Vec<AgentEvent>,
     parked: bool,
     number: u32,
     step_delay: Duration,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.finished.send(self.session);
+    }
 }
 
 impl Turn {

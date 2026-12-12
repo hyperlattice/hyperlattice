@@ -4,7 +4,7 @@ use crate::agent::{
 };
 use crate::capabilities::Capabilities;
 use crate::distributed::{NodeCapabilities, NodeLoad, NodeSessionSummary};
-use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
+use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId, TurnQueueId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
@@ -104,6 +104,25 @@ pub enum EngineCommand {
         session: SessionId,
         text: String,
         attachments: Vec<Attachment>,
+    },
+    QueuePrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    RemoveQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+    },
+    MoveQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        position: usize,
+    },
+    SteerQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
     },
     SteerTurn {
         session: SessionId,
@@ -318,6 +337,14 @@ pub enum EngineEvent {
         session: SessionId,
         status: SessionStatus,
     },
+    TurnQueue {
+        session: SessionId,
+        entries: Vec<TurnQueueEntry>,
+    },
+    TurnQueueCancelled {
+        session: SessionId,
+        entries: Vec<TurnQueueEntry>,
+    },
     SessionConfig {
         session: SessionId,
         config: SessionConfig,
@@ -406,6 +433,21 @@ pub enum EngineEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnQueueKind {
+    Prompt,
+    Compact,
+    Review,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnQueueEntry {
+    pub id: TurnQueueId,
+    pub kind: TurnQueueKind,
+    pub text: String,
+    pub attachment_count: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
@@ -413,6 +455,8 @@ pub struct Snapshot {
     pub sessions: Vec<SessionMeta>,
     pub usage: Vec<(AccountId, UsageState)>,
     pub capabilities: Vec<(AccountId, Capabilities)>,
+    #[serde(default)]
+    pub turn_queues: Vec<(SessionId, Vec<TurnQueueEntry>)>,
     #[serde(default)]
     pub workspace: Option<ProjectId>,
 }
