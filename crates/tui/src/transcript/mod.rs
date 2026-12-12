@@ -241,6 +241,9 @@ impl Transcript {
                 answer: None,
             })),
             AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
+            AgentEvent::QuestionResolved { id, answers } => {
+                self.answer_question(id, answers.clone());
+            }
             AgentEvent::QuestionRequest {
                 id,
                 title,
