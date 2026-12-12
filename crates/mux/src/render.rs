@@ -810,9 +810,36 @@ fn full_capture_vt_capacity(screen: &vt100::Screen, rows: u16, cols: u16) -> usi
 pub fn capture_vt_limited(
     screen: &vt100::Screen,
     trim: bool,
-    _unwrap: bool,
+    unwrap: bool,
     lines: Option<usize>,
 ) -> Vec<u8> {
+    capture_vt_limited_inner(screen, trim, unwrap, lines, true)
+}
+
+fn capture_vt_limited_inner(
+    screen: &vt100::Screen,
+    trim: bool,
+    _unwrap: bool,
+    lines: Option<usize>,
+    compose_alternate: bool,
+) -> Vec<u8> {
+    if compose_alternate
+        && !trim
+        && lines.is_none()
+        && let Some(primary) = screen.primary_screen_state()
+    {
+        let mut out = capture_vt_limited_inner(&primary, trim, _unwrap, lines, false);
+        if screen.alternate_screen_saves_cursor() {
+            out.extend_from_slice(b"\x1b[?1049h");
+        } else {
+            out.extend_from_slice(b"\x1b[?47h");
+        }
+        out.extend_from_slice(b"\x1b[m\x1b[4l\x1b[20l\x1b[?6l\x1b[?7h");
+        out.extend_from_slice(&capture_vt_limited_inner(
+            screen, trim, _unwrap, lines, false,
+        ));
+        return out;
+    }
     let (rows, cols) = screen.size();
     if !trim {
         let mut out = if lines.is_none() {
@@ -1344,6 +1371,11 @@ mod tests {
         assert_eq!(left.newline_mode(), right.newline_mode());
         assert_eq!(left.origin_mode(), right.origin_mode());
         assert_eq!(left.autowrap(), right.autowrap());
+        assert_eq!(left.alternate_screen(), right.alternate_screen());
+        assert_eq!(
+            left.alternate_screen_saves_cursor(),
+            right.alternate_screen_saves_cursor()
+        );
         assert_eq!(left.scrollback_rows(), right.scrollback_rows());
         for (left_row, right_row) in left
             .scrollback_row_views()
@@ -1355,7 +1387,11 @@ mod tests {
         for row in 0..rows {
             assert_eq!(left.row_wrapped(row), right.row_wrapped(row));
             match (left.row_cells(row), right.row_cells(row)) {
-                (Some(left_cells), Some(right_cells)) => assert!(left_cells.eq(right_cells)),
+                (Some(left_cells), Some(right_cells)) => {
+                    let left_cells = left_cells.collect::<Vec<_>>();
+                    let right_cells = right_cells.collect::<Vec<_>>();
+                    assert_eq!(left_cells, right_cells, "row {row} differs");
+                }
                 (None, None) => {}
                 _ => panic!("one replay is missing row {row}"),
             }
@@ -1410,6 +1446,51 @@ mod tests {
         parser.process(b"\x1b[?1h\x1b[?2004h\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l\x1b[1;32m");
         let capture = capture_vt(parser.screen(), false, false);
         assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+    }
+
+    #[test]
+    fn capture_vt_preserves_alternate_screen_and_primary_contents() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"primary one\r\nprimary two");
+        parser.process(b"\x1b[1;33m");
+        parser.process(b"\x1b[?1049h");
+        parser.process(b"\x1b[0malt\r\n    here");
+        parser.process(b"\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+
+        let mut replay = vt100::Parser::new(3, 12, 10);
+        replay.process(&capture);
+        parser.process(b"\x1b[?1049l");
+        replay.process(b"\x1b[?1049l");
+        assert!(!replay.screen().alternate_screen());
+        assert_eq!(parser.screen().contents(), replay.screen().contents());
+        assert_eq!(
+            parser.screen().cursor_position(),
+            replay.screen().cursor_position()
+        );
+        assert_eq!(parser.screen().fgcolor(), replay.screen().fgcolor());
+        assert_eq!(parser.screen().bold(), replay.screen().bold());
+        assert!(replay.screen().contents().contains("primary one"));
+        assert!(!replay.screen().contents().contains("here"));
+    }
+
+    #[test]
+    fn capture_vt_preserves_non_saving_alternate_screen_semantics() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"\x1b[31mprimary");
+        parser.process(b"\x1b[?47h");
+        parser.process(b"\x1b[32malt");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+
+        let mut replay = vt100::Parser::new(3, 12, 10);
+        replay.process(&capture);
+        parser.process(b"\x1b[?47l");
+        replay.process(b"\x1b[?47l");
+        assert_eq!(parser.screen().contents(), replay.screen().contents());
+        assert_eq!(parser.screen().fgcolor(), replay.screen().fgcolor());
+        assert_eq!(replay.screen().fgcolor(), vt100::Color::Idx(2));
     }
 
     #[test]
