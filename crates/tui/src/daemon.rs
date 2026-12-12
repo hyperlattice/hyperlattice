@@ -4,8 +4,9 @@ use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     NodeCapabilities, NodeId, NodeLoad, NodeName, NodeStatus, PlacementConstraints, PlacementScore,
-    SessionId, placement_outcome,
+    ProviderId, SessionId, placement_outcome,
 };
+use hl_engine::accounts::Profiles;
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
 use hl_mux::client::MuxClient;
@@ -66,6 +67,64 @@ impl PlacementOptions {
             && self.provider.is_none()
             && self.requirements.is_empty()
     }
+}
+
+/// Adds placement requirements implied by an explicit account selector.
+///
+/// Provider selectors stay provider-wide; exact account selectors constrain both
+/// the canonical account slug and its provider so a remote node cannot satisfy
+/// one half of the pair with a different account.
+pub fn infer_account_placement(
+    data: PathBuf,
+    adopt: bool,
+    placement: &mut PlacementOptions,
+    account: Option<&str>,
+) -> Result<()> {
+    let Some(selector) = account
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty())
+    else {
+        return Ok(());
+    };
+    let constraints = placement.constraints()?;
+    let mut inferred_provider = None;
+    let mut inferred_account = None;
+    if let Some(provider) = ProviderId::parse(selector) {
+        inferred_provider = Some(provider.slug().to_owned());
+    } else {
+        let profiles = Profiles::load(data, adopt);
+        let wanted = selector.to_ascii_lowercase();
+        let wanted_id = wanted.parse::<hl_core::AccountId>().ok();
+        if let Some(record) = profiles.accounts().iter().find(|record| {
+            wanted_id == Some(record.id)
+                || record.slug.eq_ignore_ascii_case(&wanted)
+                || format!("{} {}", record.provider.name(), record.label)
+                    .eq_ignore_ascii_case(selector)
+        }) {
+            inferred_account = Some(record.slug.clone());
+            inferred_provider = Some(record.provider.slug().to_owned());
+        }
+    }
+
+    if let Some(provider) = inferred_provider {
+        match constraints.provider.as_deref() {
+            Some(existing) if existing.eq_ignore_ascii_case(&provider) => {}
+            Some(existing) => bail!(
+                "account {selector:?} requires provider {provider}, conflicting with placement provider {existing:?}"
+            ),
+            None => placement.requirements.push(format!("provider:{provider}")),
+        }
+    }
+    if let Some(account) = inferred_account {
+        match constraints.account.as_deref() {
+            Some(existing) if existing.eq_ignore_ascii_case(&account) => {}
+            Some(existing) => bail!(
+                "account selector {selector:?} requires account {account}, conflicting with placement account {existing:?}"
+            ),
+            None => placement.requirements.push(format!("account:{account}")),
+        }
+    }
+    Ok(())
 }
 
 pub struct PlacementChoice {
@@ -2646,6 +2705,70 @@ mod tests {
         assert_eq!(
             endpoint_ip("tcp://[fd7a:115c:a1e0::1]:7411"),
             Some(IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap()))
+        );
+    }
+
+    fn inferred_placement(selector: &str, requirements: &[&str]) -> Result<PlacementOptions> {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut placement = PlacementOptions {
+            requirements: requirements
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            ..PlacementOptions::default()
+        };
+        infer_account_placement(
+            temporary.path().to_path_buf(),
+            false,
+            &mut placement,
+            Some(selector),
+        )?;
+        Ok(placement)
+    }
+
+    #[test]
+    fn exec_provider_account_infers_provider_placement() {
+        let placement = inferred_placement("codex", &[]).unwrap();
+        assert_eq!(placement.requirements, vec!["provider:codex"]);
+    }
+
+    #[test]
+    fn exec_exact_account_infers_account_and_provider_placement() {
+        let placement = inferred_placement("codex-alt", &[]).unwrap();
+        assert_eq!(
+            placement.requirements,
+            vec!["provider:codex", "account:codex-alt"]
+        );
+        let display = inferred_placement("Codex Alt", &[]).unwrap();
+        assert_eq!(display.requirements, placement.requirements);
+    }
+
+    #[test]
+    fn exec_account_inference_preserves_matching_constraints() {
+        let placement = inferred_placement(
+            "codex-alt",
+            &["provider:codex", "account:codex-alt", "tag:linux"],
+        )
+        .unwrap();
+        assert_eq!(
+            placement.requirements,
+            vec!["provider:codex", "account:codex-alt", "tag:linux"]
+        );
+    }
+
+    #[test]
+    fn exec_account_inference_rejects_conflicting_constraints() {
+        assert!(
+            inferred_placement("codex-alt", &["provider:claude"])
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting with placement provider")
+        );
+        assert!(
+            inferred_placement("codex-alt", &["account:codex-main"])
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting with placement account")
         );
     }
 
