@@ -279,6 +279,8 @@ pub struct PlacementDecision {
     pub node: NodeId,
     pub node_name: String,
     pub score: PlacementScore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_account: Option<String>,
     pub matched_constraints: Vec<String>,
 }
 
@@ -556,13 +558,13 @@ fn compact_accounts<'a>(
     accounts.get(start..end).unwrap_or(&[])
 }
 
-fn best_quota(
+fn best_account(
     accounts: &[CompactAccount],
     node: &CompactNode,
     account: Option<u32>,
     provider: Option<u32>,
-) -> Option<f32> {
-    let mut best: Option<Option<f32>> = None;
+) -> Option<(u32, Option<f32>)> {
+    let mut best: Option<(u32, Option<f32>)> = None;
     for entry in compact_accounts(accounts, node)
         .iter()
         .filter(|entry| entry.usable)
@@ -570,13 +572,22 @@ fn best_quota(
         .filter(|entry| provider.is_none_or(|wanted| entry.provider == wanted))
     {
         let headroom = entry.quota_headroom_pct();
-        if best.is_none_or(|best_headroom| {
+        if best.is_none_or(|(_, best_headroom)| {
             compare_quota_headroom(headroom, best_headroom) == std::cmp::Ordering::Greater
         }) {
-            best = Some(headroom);
+            best = Some((entry.slug, headroom));
         }
     }
-    best.flatten()
+    best
+}
+
+fn best_quota(
+    accounts: &[CompactAccount],
+    node: &CompactNode,
+    account: Option<u32>,
+    provider: Option<u32>,
+) -> Option<f32> {
+    best_account(accounts, node, account, provider).and_then(|(_, headroom)| headroom)
 }
 
 fn has_account(
@@ -1102,6 +1113,13 @@ impl NodeIndex {
         reasons
     }
 
+    fn candidate_quota_account(&self, index: usize, request: &PlacementRequest) -> Option<String> {
+        let node = &self.nodes[index];
+        let (account, provider) = self.request_keys(request);
+        best_account(&self.account_data, node, account, provider)
+            .map(|(account, _)| self.interner.value(account).to_owned())
+    }
+
     fn candidate_score(&self, index: usize, request: &PlacementRequest) -> PlacementScore {
         let node = &self.nodes[index];
         let (account, provider) = self.request_keys(request);
@@ -1238,6 +1256,7 @@ impl NodeIndex {
                 node: node.id,
                 node_name: node.name.to_string(),
                 score: self.candidate_score(index, &normalized),
+                quota_account: self.candidate_quota_account(index, &normalized),
                 matched_constraints: normalized.constraint_labels(),
             }
         });
@@ -1507,6 +1526,7 @@ mod tests {
         request.parse_requirement("provider:codex").unwrap();
         let decision = index.place(&request).decision.unwrap();
         assert_eq!(decision.score.quota_headroom_pct, None);
+        assert_eq!(decision.quota_account.as_deref(), Some("codex-alt"));
     }
 
     #[test]
