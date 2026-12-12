@@ -1,8 +1,9 @@
 use crate::{NodeId, NodeStatus, SharedText, UsageState, UsageWindow, compare_quota_headroom};
 use chrono::{DateTime, Utc};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -20,6 +21,14 @@ fn is_normalized_atom(value: &str) -> bool {
 
 fn normalize(value: &str) -> String {
     value.trim().to_ascii_lowercase()
+}
+
+fn normalized(value: &str) -> Cow<'_, str> {
+    if is_normalized_atom(value) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(normalize(value))
+    }
 }
 
 /// A signed-in agent account advertised by a node, optionally with its latest
@@ -636,16 +645,32 @@ fn ordered_candidates(
     account: Option<u32>,
     provider: Option<u32>,
 ) -> Vec<u32> {
-    let mut order = include.map_or_else(
-        || (0..nodes.len() as u32).collect::<Vec<_>>(),
-        |set| set.ones().map(|index| index as u32).collect::<Vec<_>>(),
+    let mut order: Vec<(u32, Option<f32>)> = include.map_or_else(
+        || {
+            (0..nodes.len() as u32)
+                .map(|index| {
+                    (
+                        index,
+                        best_quota(account_data, &nodes[index as usize], account, provider),
+                    )
+                })
+                .collect()
+        },
+        |set| {
+            set.ones()
+                .map(|index| {
+                    (
+                        index as u32,
+                        best_quota(account_data, &nodes[index], account, provider),
+                    )
+                })
+                .collect()
+        },
     );
-    order.sort_by(|left, right| {
+    order.sort_unstable_by(|(left, left_quota), (right, right_quota)| {
         let left_node = &nodes[*left as usize];
         let right_node = &nodes[*right as usize];
-        let left_quota = best_quota(account_data, left_node, account, provider);
-        let right_quota = best_quota(account_data, right_node, account, provider);
-        compare_quota_headroom(right_quota, left_quota)
+        compare_quota_headroom(*right_quota, *left_quota)
             .then_with(|| {
                 left_node
                     .concurrency_ratio()
@@ -655,7 +680,7 @@ fn ordered_candidates(
             .then_with(|| left_node.memory_load.cmp(&right_node.memory_load))
             .then_with(|| left_node.name.cmp(&right_node.name))
     });
-    order
+    order.into_iter().map(|(index, _)| index).collect()
 }
 
 /// Compact indexed placement scheduler. Construction interns repeated capability
@@ -680,13 +705,9 @@ pub struct NodeIndex {
 
 impl NodeIndex {
     pub fn build(advertisements: &[NodeAdvertisement]) -> Result<Self, String> {
-        let mut names = BTreeSet::new();
         for node in advertisements {
             if node.name.trim().is_empty() {
                 return Err("node name cannot be empty".into());
-            }
-            if !names.insert(normalize(&node.name)) {
-                return Err(format!("duplicate node name {:?}", node.name));
             }
             if node.max_concurrency == 0 {
                 return Err(format!("node {:?} has zero max_concurrency", node.name));
@@ -710,7 +731,11 @@ impl NodeIndex {
 
         let len = advertisements.len();
         let mut interner = Interner::default();
-        let mut account_data = Vec::new();
+        let account_count = advertisements
+            .iter()
+            .map(|node| node.accounts.len())
+            .sum::<usize>();
+        let mut account_data = Vec::with_capacity(account_count);
         let mut nodes = Vec::with_capacity(len);
         let mut all = CandidateSet::new(len);
         let mut tags = HashMap::<u32, CandidateSet>::new();
@@ -721,10 +746,15 @@ impl NodeIndex {
         let mut providers = HashMap::<u32, CandidateSet>::new();
         let mut account_provider_sets = HashMap::<u64, CandidateSet>::new();
 
+        let mut names = HashSet::with_capacity(len);
         for (index, node) in advertisements.iter().enumerate() {
+            let name: Arc<str> = Arc::from(normalized(&node.name).as_ref());
+            if !names.insert(Arc::clone(&name)) {
+                return Err(format!("duplicate node name {:?}", node.name));
+            }
             all.insert(index, len);
-            let os_key = interner.intern(&normalize(&node.os));
-            let arch_key = interner.intern(&normalize(&node.arch));
+            let os_key = interner.intern(&normalized(&node.os));
+            let arch_key = interner.intern(&normalized(&node.arch));
             os.entry(os_key)
                 .or_insert_with(|| CandidateSet::new(len))
                 .insert(index, len);
@@ -732,13 +762,13 @@ impl NodeIndex {
                 .or_insert_with(|| CandidateSet::new(len))
                 .insert(index, len);
             for tag in &node.tags {
-                let key = interner.intern(&normalize(tag));
+                let key = interner.intern(&normalized(tag));
                 tags.entry(key)
                     .or_insert_with(|| CandidateSet::new(len))
                     .insert(index, len);
             }
             for repo in &node.repos {
-                let key = interner.intern(&normalize(repo));
+                let key = interner.intern(&normalized(repo));
                 repos
                     .entry(key)
                     .or_insert_with(|| CandidateSet::new(len))
@@ -746,8 +776,8 @@ impl NodeIndex {
             }
             let account_start = account_data.len() as u32;
             for account in &node.accounts {
-                let slug = interner.intern(&normalize(&account.slug));
-                let provider = interner.intern(&normalize(&account.provider));
+                let slug = interner.intern(&normalized(&account.slug));
+                let provider = interner.intern(&normalized(&account.provider));
                 let usable = usage_usable(account.usage.as_ref());
                 if usable {
                     accounts
@@ -776,7 +806,7 @@ impl NodeIndex {
             let account_len = (account_data.len() as u32 - account_start) as u16;
             nodes.push(CompactNode {
                 id: node.id,
-                name: Arc::from(normalize(&node.name)),
+                name,
                 online: node.online,
                 os: os_key,
                 arch: arch_key,
