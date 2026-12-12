@@ -608,6 +608,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
     ("ctrl+s", "composer.stash", None, Some("composerFocus")),
     (
+        "alt+q",
+        "composer.queueInspect",
+        None,
+        Some("composerFocus"),
+    ),
+    (
         "ctrl+enter",
         "composer.sendNext",
         None,

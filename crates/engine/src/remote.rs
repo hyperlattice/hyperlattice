@@ -1314,11 +1314,12 @@ fn compact_turn_queue_batch_with_state(
         session: *session,
         changes: acknowledgements,
     });
-    let incremental_len = bincode::serialized_size(event).unwrap_or(u64::MAX);
-    let full_len = bincode::serialized_size(&full).unwrap_or(u64::MAX)
-        + settlement.as_ref().map_or(0, |event| {
-            bincode::serialized_size(event).unwrap_or(u64::MAX)
-        });
+    let encoded_len = |event: &EngineEvent| {
+        encode_frame(&EngineServerFrameRef::Event { seq: 0, event })
+            .map_or(usize::MAX, |frame| frame.len())
+    };
+    let incremental_len = encoded_len(event);
+    let full_len = encoded_len(&full).saturating_add(settlement.as_ref().map_or(0, encoded_len));
     if full_len < incremental_len {
         let mut events: Vec<_> = settlement.into_iter().collect();
         events.push(full);
@@ -1762,7 +1763,11 @@ impl Hub {
                 metas.remove(old);
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
-                self.turn_queues.write().unwrap().remove(old);
+                let mut queues = self.turn_queues.write().unwrap();
+                if let Some(entries) = queues.remove(old) {
+                    queues.insert(new.id, entries);
+                }
+                drop(queues);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
             }
@@ -4139,6 +4144,70 @@ mod tests {
     }
 
     #[test]
+    fn session_replacement_moves_the_shared_queue_in_the_hub() {
+        let hub = test_hub();
+        let old = SessionId::from_u128(8101);
+        let new = SessionMeta {
+            id: SessionId::from_u128(8102),
+            account: AccountId::from_u128(8103),
+            project: ProjectId::from_u128(8104),
+            title: "replacement".into(),
+            cwd: "/tmp/replacement".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(8105),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued across replacement".into(),
+            attachment_count: 0,
+        };
+        hub.append_ordered_event(&EngineEvent::TurnQueue {
+            session: old,
+            entries: vec![entry.clone()],
+        })
+        .unwrap();
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old,
+            new: new.clone(),
+        })
+        .unwrap();
+        hub.append_ordered_event(&EngineEvent::SessionBound {
+            session: new.id,
+            native_id: "replacement-native".into(),
+            resume_session: new.id,
+        })
+        .unwrap();
+
+        assert_eq!(
+            hub.session_native
+                .read()
+                .unwrap()
+                .get(&new.id)
+                .map(String::as_str),
+            Some("replacement-native")
+        );
+        assert!(!hub.turn_queues.read().unwrap().contains_key(&old));
+        assert_eq!(
+            hub.turn_queues.read().unwrap().get(&new.id),
+            Some(&vec![entry.clone()])
+        );
+        let snapshot = hub.snapshot();
+        assert!(
+            snapshot
+                .turn_queues
+                .iter()
+                .any(|(session, entries)| *session == new.id
+                    && entries.len() == 1
+                    && entries[0] == entry)
+        );
+    }
+
+    #[test]
     fn concurrent_appends_keep_the_journal_ordered_and_searchable() {
         let hub = Arc::new(test_hub());
         const WORKERS: usize = 8;
@@ -5263,11 +5332,22 @@ mod tests {
     #[test]
     fn compacted_batches_keep_settlement_ids_for_entries_that_never_became_visible() {
         let session = SessionId::from_u128(9850);
-        let entry = |index: u128| TurnQueueEntry {
-            id: hl_core::TurnQueueId::from_u128(index),
-            kind: hl_core::TurnQueueKind::Prompt,
-            text: format!("transient entry {index}").into(),
-            attachment_count: 0,
+        let entry = |index: u128| {
+            let mut seed = index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let text = (0..192)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    char::from(b'!' + (seed % 90) as u8)
+                })
+                .collect::<String>();
+            TurnQueueEntry {
+                id: hl_core::TurnQueueId::from_u128(index),
+                kind: hl_core::TurnQueueKind::Prompt,
+                text: text.into(),
+                attachment_count: 0,
+            }
         };
         let transient = entry(9851);
         let changes = (0..48)
@@ -5297,7 +5377,7 @@ mod tests {
     }
 
     #[test]
-    fn large_turn_queue_change_batches_convert_to_the_smaller_full_state() {
+    fn compressible_large_turn_queue_change_batches_stay_incremental() {
         let session = SessionId::from_u128(98);
         let initial: Vec<_> = (0..2)
             .map(|index| TurnQueueEntry {
@@ -5307,24 +5387,35 @@ mod tests {
                 attachment_count: 0,
             })
             .collect();
-        let changes: Vec<_> = (0..64)
-            .map(|index| TurnQueueChange::Enqueued {
-                entry: TurnQueueEntry {
-                    id: hl_core::TurnQueueId::from_u128(9800 + index),
-                    kind: hl_core::TurnQueueKind::Prompt,
-                    text: format!("new queue entry {index}").into(),
-                    attachment_count: 0,
-                },
+        let changes: Vec<_> = (0..256u128)
+            .map(|index| {
+                let mut seed = index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let text = (0..192)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'!' + (seed % 90) as u8)
+                    })
+                    .collect::<String>();
+                TurnQueueChange::Enqueued {
+                    entry: TurnQueueEntry {
+                        id: hl_core::TurnQueueId::from_u128(9800 + index),
+                        kind: hl_core::TurnQueueKind::Prompt,
+                        text: text.into(),
+                        attachment_count: 0,
+                    },
+                }
             })
             .collect();
         let event = EngineEvent::TurnQueueChanges { session, changes };
 
         let compacted = compact_turn_queue_batch_with_state(&event, &initial);
         assert_eq!(compacted.len(), 1);
-        let EngineEvent::TurnQueue { entries, .. } = &compacted[0] else {
-            panic!("large batch did not convert to a full queue state")
-        };
-        assert_eq!(entries.len(), 66);
+        assert!(
+            matches!(compacted[0], EngineEvent::TurnQueueChanges { .. }),
+            "compressible structural overhead should stay incremental"
+        );
     }
 
     #[test]
