@@ -214,6 +214,7 @@ pub struct Model {
     pub tags: HashMap<SessionId, Vec<String>>,
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    pub native_ids: HashMap<SessionId, String>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
     history_base_seqs: HashMap<SessionId, u64>,
     pending_history_events: HashMap<SessionId, VecDeque<PendingHistoryEvent>>,
@@ -510,6 +511,7 @@ impl Model {
             tags: HashMap::new(),
             notes: HashMap::new(),
             transcripts: HashMap::new(),
+            native_ids: HashMap::new(),
             history_cursors: HashMap::new(),
             history_base_seqs: HashMap::new(),
             pending_history_events: HashMap::new(),
@@ -622,6 +624,7 @@ impl Model {
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
+                self.native_ids.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
                 self.session_order_revision += 1;
@@ -681,6 +684,9 @@ impl Model {
                 }
                 if let Some(note) = self.notes.remove(&old) {
                     self.notes.entry(id).or_insert(note);
+                }
+                if let Some(native_id) = self.native_ids.remove(&old) {
+                    self.native_ids.insert(id, native_id);
                 }
                 if let Some(cursor) = self.history_cursors.remove(&old) {
                     self.history_cursors.insert(id, cursor);
@@ -1177,10 +1183,14 @@ impl Model {
             EngineEvent::TokenSpend { account, spend } => {
                 self.spend.insert(account, spend);
             }
+            EngineEvent::SessionBound {
+                session, native_id, ..
+            } => {
+                self.native_ids.insert(session, native_id);
+            }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
-            | EngineEvent::SessionBound { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }
@@ -1197,6 +1207,7 @@ impl Model {
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
             .retain(|session, _| known.contains(session));
+        self.native_ids.retain(|session, _| known.contains(session));
         self.history_cursors
             .retain(|session, _| known.contains(session));
         self.history_base_seqs

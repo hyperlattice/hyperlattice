@@ -2518,6 +2518,7 @@ async fn transfer_workspace_handoff(
     events: &[AgentEvent],
     endpoint: &str,
     provider: &str,
+    native_id: Option<&str>,
 ) -> Result<Option<WorkspaceHandoffTransfer>> {
     if !endpoint.starts_with("ssh://") {
         return Ok(None);
@@ -2544,6 +2545,7 @@ async fn transfer_workspace_handoff(
     let cwd = meta.cwd.clone();
     let title = meta.title.clone();
     let provider = provider.to_owned();
+    let native_id = native_id.map(str::to_owned);
     let create_result = tokio::task::spawn_blocking(move || {
         let mut transcript = std::fs::File::open(&transcript_path)
             .map_err(|error| format!("could not open the handoff transcript: {error}"))?;
@@ -2556,6 +2558,7 @@ async fn transfer_workspace_handoff(
                 transcript: Some(crate::handoff::TranscriptInput {
                     title,
                     provider: (!provider.is_empty()).then_some(provider),
+                    native_id,
                     reader: &mut transcript,
                 }),
             },
@@ -2684,6 +2687,7 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
         &events,
         &peer.endpoint,
         source_account.provider.slug(),
+        native_id.as_deref(),
     )
     .await
     .map_err(|error| eyre!("could not transfer the workspace state: {error}"))?;
