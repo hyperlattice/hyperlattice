@@ -769,47 +769,20 @@ fn finish_capture_vt(mut out: Vec<u8>, screen: &vt100::Screen, include_cursor: b
         out.truncate(out.len() - 2);
     }
     if include_cursor {
-        let (row, col) = screen.cursor_position();
-        let (_, cols) = screen.size();
-        if cols > 0 && col == cols {
-            // CUP cannot represent the one-past-the-end column used for a
-            // pending soft wrap. Move to the final printable cell and rewrite
-            // it instead; writing the same cell leaves the screen unchanged
-            // while restoring the pending-wrap cursor state.
-            let mut start_col = cols - 1;
-            let mut cell = screen.cell(row, start_col);
-            if cell.is_some_and(|cell| cell.is_wide_continuation()) && start_col > 0 {
-                start_col -= 1;
-                cell = screen.cell(row, start_col);
-            }
-            out.extend_from_slice(format!("\x1b[{};{}H", row + 1, start_col + 1).as_bytes());
-            if let Some(cell) = cell {
-                let style = HtmlCellStyle::from_cell(cell);
-                if !style.is_default() {
-                    if let Some(hyperlink) = style.hyperlink {
-                        push_hyperlink(&mut out, Some(hyperlink));
-                    }
-                    out.extend_from_slice(b"\x1b[");
-                    out.extend_from_slice(&style_sgr(style));
-                    out.push(b'm');
-                }
-                if cell.has_contents() {
-                    out.extend_from_slice(cell.contents().as_bytes());
-                } else {
-                    out.push(b' ');
-                }
-                if !style.is_default() {
-                    out.extend_from_slice(b"\x1b[0m");
-                    if style.hyperlink.is_some() {
-                        push_hyperlink(&mut out, None);
-                    }
-                }
-            }
-        } else {
-            out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        out.extend_from_slice(&screen.cursor_state_formatted());
+        out.extend_from_slice(&screen.attributes_formatted());
+        out.extend_from_slice(&screen.input_mode_formatted());
+        if screen.insert_mode() {
+            out.extend_from_slice(b"\x1b[4h");
         }
-        if screen.hide_cursor() {
-            out.extend_from_slice(b"\x1b[?25l");
+        if screen.newline_mode() {
+            out.extend_from_slice(b"\x1b[20h");
+        }
+        if screen.origin_mode() {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
+        if !screen.autowrap() {
+            out.extend_from_slice(b"\x1b[?7l");
         }
     }
     out
@@ -1353,6 +1326,24 @@ mod tests {
         assert_eq!(left.contents(), right.contents());
         assert_eq!(left.cursor_position(), right.cursor_position());
         assert_eq!(left.hide_cursor(), right.hide_cursor());
+        assert_eq!(left.application_keypad(), right.application_keypad());
+        assert_eq!(left.application_cursor(), right.application_cursor());
+        assert_eq!(left.bracketed_paste(), right.bracketed_paste());
+        assert_eq!(left.mouse_protocol_mode(), right.mouse_protocol_mode());
+        assert_eq!(
+            left.mouse_protocol_encoding(),
+            right.mouse_protocol_encoding()
+        );
+        assert_eq!(left.fgcolor(), right.fgcolor());
+        assert_eq!(left.bgcolor(), right.bgcolor());
+        assert_eq!(left.bold(), right.bold());
+        assert_eq!(left.italic(), right.italic());
+        assert_eq!(left.underline(), right.underline());
+        assert_eq!(left.inverse(), right.inverse());
+        assert_eq!(left.insert_mode(), right.insert_mode());
+        assert_eq!(left.newline_mode(), right.newline_mode());
+        assert_eq!(left.origin_mode(), right.origin_mode());
+        assert_eq!(left.autowrap(), right.autowrap());
         assert_eq!(left.scrollback_rows(), right.scrollback_rows());
         for (left_row, right_row) in left
             .scrollback_row_views()
@@ -1414,13 +1405,18 @@ mod tests {
     }
 
     #[test]
+    fn capture_vt_preserves_input_modes_and_active_attributes() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"\x1b[?1h\x1b[?2004h\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l\x1b[1;32m");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+    }
+
+    #[test]
     fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"ab  cd");
-        assert_eq!(
-            capture_vt(parser.screen(), false, false),
-            b"ab  cd\r\n\r\n\x1b[1;7H"
-        );
+        assert!(capture_vt(parser.screen(), false, false).starts_with(b"ab  cd\r\n\r\n"));
     }
 
     #[test]

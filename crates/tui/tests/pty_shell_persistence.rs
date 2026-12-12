@@ -177,11 +177,22 @@ fn local_shells_reattach_after_restarting_the_tui() {
         .screen
         .wait_for("PERSIST_42")
         .expect("the shell did not restore and reattach its scrollback");
+    second.screen.send(b"/pane 1\r");
+    std::thread::sleep(Duration::from_millis(300));
     second.screen.send(b"echo INPUT_$((50+3))\r");
     second
         .screen
         .wait_for("INPUT_53")
         .expect("the reattached shell did not echo input at the restored cursor");
+    let screen = second.screen.parser.screen();
+    let echoed = marker_position(screen, "HL_SHELL>echo INPUT").unwrap();
+    let output = marker_position(screen, "INPUT_53").unwrap();
+    assert_eq!(
+        output.0,
+        echoed.0 + 1,
+        "reattached shell input did not continue at the restored cursor\n{}",
+        screen.contents()
+    );
     quit(second);
 
     let after = shell_sessions(&data);
