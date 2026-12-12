@@ -476,6 +476,8 @@ pub struct TurnQueueEntry {
     pub kind: TurnQueueKind,
     pub text: Arc<str>,
     pub attachment_count: usize,
+    /// Host-managed generation for attachment mutations; clients use it to reject stale cached payloads.
+    pub attachment_revision: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +575,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: text.into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let mut entries = vec![
             entry("before"),
@@ -581,6 +584,7 @@ mod tests {
                 kind: TurnQueueKind::Prompt,
                 text: "other".into(),
                 attachment_count: 0,
+                attachment_revision: 0,
             },
         ];
 
