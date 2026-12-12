@@ -1395,27 +1395,63 @@ fn viewport_anchor(screen: &vt100::Screen) -> Vec<u64> {
     }
 }
 
+struct ViewportAnchorSearch<'a> {
+    anchor: &'a [u64],
+    window: std::collections::VecDeque<u64>,
+    rows_seen: usize,
+    first_match: Option<usize>,
+    ambiguous: bool,
+}
+
+impl<'a> ViewportAnchorSearch<'a> {
+    fn new(anchor: &'a [u64]) -> Self {
+        Self {
+            anchor,
+            window: std::collections::VecDeque::with_capacity(anchor.len()),
+            rows_seen: 0,
+            first_match: None,
+            ambiguous: false,
+        }
+    }
+
+    fn push(&mut self, row: u64) {
+        if self.window.len() == self.anchor.len() {
+            self.window.pop_front();
+        }
+        self.window.push_back(row);
+        self.rows_seen += 1;
+        if self.window.len() == self.anchor.len() && self.window.iter().eq(self.anchor.iter()) {
+            let index = self.rows_seen - self.anchor.len();
+            if self.first_match.is_some() {
+                self.ambiguous = true;
+            } else {
+                self.first_match = Some(index);
+            }
+        }
+    }
+
+    fn unique_match(self) -> Option<usize> {
+        if self.ambiguous {
+            None
+        } else {
+            self.first_match
+        }
+    }
+}
+
 fn anchored_scrollback_offset(screen: &vt100::Screen, anchor: &[u64]) -> Option<usize> {
     if anchor.len() < 3 || screen.scrollback() != 0 {
         return None;
     }
     let (_, cols) = screen.size();
-    let mut rows: Vec<u64> = screen
-        .scrollback_rows_detailed(0, cols)
-        .map(|(row, _)| viewport_row_hash(&row))
-        .collect();
-    rows.extend(screen.rows(0, cols).map(|row| viewport_row_hash(&row)));
-    if rows.len() < anchor.len() {
-        return None;
-    }
-    let mut matches = rows
-        .windows(anchor.len())
-        .enumerate()
-        .filter_map(|(index, window)| (window == anchor).then_some(index));
-    let index = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
+    let mut search = ViewportAnchorSearch::new(anchor);
+    screen.fold_scrollback_rows(0, cols, (), |(), row| {
+        search.push(viewport_row_hash(row));
+    });
+    screen.fold_rows(0, cols, (), |(), row| {
+        search.push(viewport_row_hash(row));
+    });
+    let index = search.unique_match()?;
     screen.scrollback_rows().checked_sub(index)
 }
 
