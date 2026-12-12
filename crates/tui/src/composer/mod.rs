@@ -4438,7 +4438,6 @@ fn bar_status(state: &State, model: &Model, active: Option<SessionId>, focus: Fo
     let status = footer_turn_status(state, model, active);
     [mode, status]
         .into_iter()
-        .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
