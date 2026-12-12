@@ -1170,6 +1170,7 @@ pub struct CachedNodeReport<'a> {
     node: &'a Option<Arc<NodeInfo>>,
     sessions: Option<usize>,
     panes: Option<usize>,
+    active_panes: Option<usize>,
     memory_bytes: Option<u64>,
     rtt_ms: Option<f64>,
     error: &'a Option<String>,
@@ -1191,6 +1192,7 @@ impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
             node: &value.node,
             sessions: value.sessions,
             panes: value.panes,
+            active_panes: value.active_panes,
             memory_bytes: value.memory_bytes,
             rtt_ms: value.rtt_ms,
             error: &value.error,
@@ -1234,6 +1236,7 @@ pub struct CachedHostSessionsReport<'a> {
     speculative: bool,
     online: bool,
     node: &'a Option<NodeInfo>,
+    active_panes: Option<usize>,
     memory_bytes: Option<u64>,
     sessions: Vec<CachedSessionInfo<'a>>,
     session_revision: u64,
@@ -1255,6 +1258,7 @@ impl<'a> From<&'a HostSessionsReport> for CachedHostSessionsReport<'a> {
             speculative: value.speculative,
             online: value.online,
             node: &value.node,
+            active_panes: value.active_panes,
             memory_bytes: value.memory_bytes,
             sessions: value.sessions.iter().map(Into::into).collect(),
             session_revision: value.session_revision,
@@ -3881,7 +3885,8 @@ cache_seconds = 30
             config: temp.path().join("config"),
             data: temp.path().join("data"),
         };
-        let report = cached_report("builder", 3, 20_000_000, 5);
+        let mut report = cached_report("builder", 3, 20_000_000, 5);
+        report.active_panes = Some(2);
         write_node_cache(&paths, &[report]).unwrap();
 
         let bytes = std::fs::read(node_cache_file(&paths)).unwrap();
@@ -3902,6 +3907,7 @@ cache_seconds = 30
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].name, "builder");
         assert_eq!(cached[0].panes, Some(3));
+        assert_eq!(cached[0].active_panes, Some(2));
         assert_eq!(cached[0].endpoint.as_ref(), "tcp://builder:7411");
     }
 
@@ -3945,6 +3951,7 @@ cache_seconds = 30
             speculative: false,
             online: true,
             node: Some(NodeInfo::new("legacy-builder")),
+            active_panes: None,
             memory_bytes: None,
             sessions: Vec::new(),
             session_revision: 7,
