@@ -2516,6 +2516,16 @@ struct WorkspaceHandoffTransfer {
     package_bytes: u64,
 }
 
+fn format_transfer_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn handoff_receive_command() -> &'static str {
     "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
 }
@@ -2788,9 +2798,9 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
         },
         |transfer| {
             format!(
-                "; workspace state restored at {} ({} bytes transferred)",
+                "; workspace state restored at {} ({} transferred)",
                 transfer.worktree.display(),
-                transfer.package_bytes
+                format_transfer_size(transfer.package_bytes)
             )
         },
     );

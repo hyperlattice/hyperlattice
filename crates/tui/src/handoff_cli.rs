@@ -83,6 +83,16 @@ pub enum HandoffCommand {
     },
 }
 
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn create_json(summary: &CreateSummary) -> serde_json::Value {
     json!({
         "output": summary.output,
@@ -113,9 +123,9 @@ fn print_create(summary: &CreateSummary, json_output: bool) -> Result<()> {
             BundleMode::Full => "full history",
         };
         println!(
-            "created {} ({} bytes, {}, {} commit {})",
+            "created {} ({}, {}, {} commit {})",
             summary.output.display(),
-            summary.package_bytes,
+            format_size(summary.package_bytes),
             bundle,
             summary
                 .manifest
@@ -127,8 +137,9 @@ fn print_create(summary: &CreateSummary, json_output: bool) -> Result<()> {
         );
         if let Some(session) = &summary.manifest.session {
             println!(
-                "transcript: {} ({} bytes)",
-                session.title, session.transcript_bytes
+                "transcript: {} ({})",
+                session.title,
+                format_size(session.transcript_bytes)
             );
         }
         for warning in &summary.manifest.warnings {
@@ -332,16 +343,17 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
                 println!("bundle: {:?}", manifest.workspace.bundle);
                 if let Some(session) = &manifest.session {
                     println!(
-                        "transcript: {} ({} bytes)",
-                        session.title, session.transcript_bytes
+                        "transcript: {} ({})",
+                        session.title,
+                        format_size(session.transcript_bytes)
                     );
                 }
                 for section in sections {
                     println!(
-                        "section: {} {} -> {} bytes{}",
+                        "section: {} {} -> {}{}",
                         section.name,
-                        section.uncompressed_len,
-                        section.compressed_len,
+                        format_size(section.uncompressed_len),
+                        format_size(section.compressed_len),
                         if section.compressed {
                             " (compressed)"
                         } else {
