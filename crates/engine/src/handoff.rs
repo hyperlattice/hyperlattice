@@ -1411,6 +1411,11 @@ fn write_binary_archive(
 ) -> Result<(u64, usize), String> {
     let mut file = File::create(output).map_err(err)?;
     file.write_all(BINARY_ARCHIVE_MAGIC).map_err(err)?;
+    let batch_root = root.to_path_buf();
+    let (batch_sender, batch_receiver) = std::sync::mpsc::channel();
+    let batch_preload = std::thread::spawn(move || {
+        let _ = batch_sender.send(CatFileBatch::spawn(&batch_root));
+    });
     let mut bases = None;
     let mut count = 0;
     for entry in entries {
@@ -1435,7 +1440,10 @@ fn write_binary_archive(
         file.write_all(&0u64.to_be_bytes()).map_err(err)?;
         let base = if change.operation == BinaryWriteOperation::ReplaceWithBase {
             if bases.is_none() {
-                bases = Some(CatFileBatch::spawn(root)?);
+                let spawned = batch_receiver
+                    .recv()
+                    .map_err(|_| "git cat-file preload worker panicked".to_owned())??;
+                bases = Some(spawned);
             }
             bases
                 .as_mut()
@@ -1485,6 +1493,9 @@ fn write_binary_archive(
             .seek(SeekFrom::Start(end))
             .map_err(err)?;
     }
+    batch_preload
+        .join()
+        .map_err(|_| "git cat-file preload worker panicked".to_owned())?;
     file.write_all(&[0]).map_err(err)?;
     file.flush().map_err(err)?;
     let len = file.metadata().map_err(err)?.len();
@@ -1561,6 +1572,22 @@ fn write_tracked_payloads(
         patch_compressed_len,
         binary_len,
     })
+}
+
+fn create_incremental_git_bundle(root: &Path, output: &Path) -> Result<Option<u64>, String> {
+    let output_command = git_command()
+        .current_dir(root)
+        .arg("bundle")
+        .arg("create")
+        .arg(output)
+        .args(["HEAD", "--not", "@{upstream}"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("could not run git bundle: {error}"))?;
+    if !output_command.status.success() {
+        return Err(command_error(&output_command, "git bundle"));
+    }
+    Ok(Some(std::fs::metadata(output).map_err(err)?.len()))
 }
 
 fn create_git_bundle(
@@ -1729,21 +1756,37 @@ fn write_container(
         let config_root = root.to_path_buf();
         let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
         let base_root = root.to_path_buf();
-        let bundle_thread_path = bundle_path.clone();
-        let base_bundle = scope.spawn(move || {
+        let (base_sender, base_receiver) = std::sync::mpsc::channel();
+        let merge_base = scope.spawn(move || {
             let base = if full_history {
                 None
             } else {
                 git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
             };
-            let bundle_len = create_git_bundle(
-                root,
-                &bundle_thread_path,
-                full_history,
-                base.as_deref(),
-                head,
-            )?;
-            Ok::<_, String>((base, bundle_len))
+            let _ = base_sender.send(base);
+        });
+        let bundle_thread_path = bundle_path.clone();
+        let base_bundle = scope.spawn(move || {
+            if full_history {
+                let bundle_len = create_git_bundle(root, &bundle_thread_path, true, None, head)?;
+                return Ok::<_, String>((None, bundle_len));
+            }
+            let direct = create_incremental_git_bundle(root, &bundle_thread_path);
+            let base = base_receiver
+                .recv()
+                .map_err(|_| "git merge-base worker panicked".to_owned())?;
+            if base.as_deref() == Some(head) {
+                return Ok((base, None));
+            }
+            match direct {
+                Ok(bundle_len) => Ok((base, bundle_len)),
+                Err(error) if base.is_some() => Err(error),
+                Err(_) => {
+                    let bundle_len =
+                        create_git_bundle(root, &bundle_thread_path, false, None, head)?;
+                    Ok((base, bundle_len))
+                }
+            }
         });
         let patch_thread_path = patch_path.clone();
         let binary_thread_path = binary_path.clone();
@@ -1781,6 +1824,9 @@ fn write_container(
         let (base, bundle_len) = base_bundle
             .join()
             .map_err(|_| "git bundle worker panicked".to_owned())??;
+        merge_base
+            .join()
+            .map_err(|_| "git merge-base worker panicked".to_owned())?;
         let patch_encoded = patch
             .join()
             .map_err(|_| "tracked patch worker panicked".to_owned())??;
@@ -3043,6 +3089,35 @@ mod tests {
         )
         .unwrap();
         assert!(!target.join("self.hlhandoff").exists());
+    }
+
+    #[test]
+    fn incremental_handoff_without_an_upstream_falls_back_to_a_full_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        run(
+            &root,
+            &["config", "--unset", &format!("branch.{branch}.remote")],
+        );
+        run(
+            &root,
+            &["config", "--unset", &format!("branch.{branch}.merge")],
+        );
+        std::fs::write(root.join("tracked.txt"), "one\ndirty\n").unwrap();
+        let package = temp.path().join("no-upstream.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: false,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.manifest.workspace.bundle, BundleMode::Full);
+        assert!(summary.package_bytes > 0);
     }
 
     #[test]

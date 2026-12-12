@@ -10,6 +10,7 @@ const MODE_NO_AUTOWRAP: u16 = 0b0100_0000;
 const MODE_INSERT: u16 = 0b1000_0000;
 const MODE_NEWLINE: u16 = 0b1_0000_0000;
 const MODE_ALTERNATE_SAVE_CURSOR: u16 = 0b10_0000_0000;
+const MODE_FOCUS_REPORTING: u16 = 0b100_0000_0000;
 
 const SGR_STACK_BOLD: u32 = 1 << 0;
 const SGR_STACK_FAINT: u32 = 1 << 1;
@@ -563,6 +564,8 @@ impl Screen {
         .write_buf(contents);
         crate::term::BracketedPaste::new(self.mode(MODE_BRACKETED_PASTE))
             .write_buf(contents);
+        crate::term::FocusReporting::new(self.mode(MODE_FOCUS_REPORTING))
+            .write_buf(contents);
         crate::term::MouseProtocolMode::new(
             self.mouse_protocol_mode,
             MouseProtocolMode::None,
@@ -605,6 +608,10 @@ impl Screen {
         if self.mode(MODE_BRACKETED_PASTE) != prev.mode(MODE_BRACKETED_PASTE)
         {
             crate::term::BracketedPaste::new(self.mode(MODE_BRACKETED_PASTE))
+                .write_buf(contents);
+        }
+        if self.mode(MODE_FOCUS_REPORTING) != prev.mode(MODE_FOCUS_REPORTING) {
+            crate::term::FocusReporting::new(self.mode(MODE_FOCUS_REPORTING))
                 .write_buf(contents);
         }
         crate::term::MouseProtocolMode::new(
@@ -957,6 +964,12 @@ impl Screen {
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
         self.mode(MODE_BRACKETED_PASTE)
+    }
+
+    /// Returns whether focus-in and focus-out events should be reported.
+    #[must_use]
+    pub fn focus_reporting(&self) -> bool {
+        self.mode(MODE_FOCUS_REPORTING)
     }
 
     /// Returns whether printable output wraps at the right margin.
@@ -1876,6 +1889,7 @@ impl Screen {
                     self.set_mouse_mode(MouseProtocolMode::ButtonMotion);
                 }
                 [1003] => self.set_mouse_mode(MouseProtocolMode::AnyMotion),
+                [1004] => self.set_mode(MODE_FOCUS_REPORTING),
                 [1005] => {
                     self.set_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }
@@ -1920,6 +1934,7 @@ impl Screen {
                 [1003] => {
                     self.clear_mouse_mode(MouseProtocolMode::AnyMotion);
                 }
+                [1004] => self.clear_mode(MODE_FOCUS_REPORTING),
                 [1005] => {
                     self.clear_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }

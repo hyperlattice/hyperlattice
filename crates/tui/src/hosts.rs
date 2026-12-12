@@ -14,7 +14,7 @@ use hl_mux::model::{NodeInfo, SessionInfo};
 use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{NodeStatus, Request, Response, ServerStatus};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -538,11 +538,11 @@ impl NodeTarget {
 }
 
 const NODE_PROBE_POOL_CAPACITY: usize = 32;
-static NODE_PROBE_POOL_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const NODE_PROBE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PooledMuxConnection {
     client: Arc<MuxClient>,
-    last_used: u64,
+    last_used: Instant,
 }
 
 fn node_probe_connection_pool()
@@ -552,8 +552,14 @@ fn node_probe_connection_pool()
     POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn node_probe_pool_tick() -> u64 {
-    NODE_PROBE_POOL_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+fn prune_node_probe_connection_pool(
+    pool: &mut std::collections::HashMap<u64, PooledMuxConnection>,
+    idle_timeout: Duration,
+) {
+    let now = Instant::now();
+    pool.retain(|_, entry| {
+        entry.client.is_connected() && now.saturating_duration_since(entry.last_used) < idle_timeout
+    });
 }
 
 fn node_probe_connection_key(root: &std::path::Path, target: &NodeTarget) -> u64 {
@@ -573,15 +579,21 @@ async fn connect_node_target(
     root: &std::path::Path,
     target: &NodeTarget,
 ) -> Result<(Arc<MuxClient>, u64), String> {
+    connect_node_target_with_idle_timeout(root, target, NODE_PROBE_POOL_IDLE_TIMEOUT).await
+}
+
+async fn connect_node_target_with_idle_timeout(
+    root: &std::path::Path,
+    target: &NodeTarget,
+    idle_timeout: Duration,
+) -> Result<(Arc<MuxClient>, u64), String> {
     let key = node_probe_connection_key(root, target);
     {
         let mut pool = node_probe_connection_pool().lock().await;
+        prune_node_probe_connection_pool(&mut pool, idle_timeout);
         if let Some(entry) = pool.get_mut(&key) {
-            if entry.client.is_connected() {
-                entry.last_used = node_probe_pool_tick();
-                return Ok((entry.client.clone(), key));
-            }
-            pool.remove(&key);
+            entry.last_used = Instant::now();
+            return Ok((entry.client.clone(), key));
         }
     }
 
@@ -595,6 +607,7 @@ async fn connect_node_target(
     };
     let client = Arc::new(client);
     let mut pool = node_probe_connection_pool().lock().await;
+    prune_node_probe_connection_pool(&mut pool, idle_timeout);
     if pool.len() >= NODE_PROBE_POOL_CAPACITY
         && !pool.contains_key(&key)
         && let Some(oldest) = pool
@@ -608,7 +621,7 @@ async fn connect_node_target(
         key,
         PooledMuxConnection {
             client: client.clone(),
-            last_used: node_probe_pool_tick(),
+            last_used: Instant::now(),
         },
     );
     Ok((client, key))
@@ -1109,24 +1122,31 @@ fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
     lines
 }
 
-fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
+pub fn node_reports_text(reports: &[NodeReport], json: bool, show_all: bool) -> Result<String> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&reports)?);
-        return Ok(());
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&reports)?));
     }
     let visible = reports
         .iter()
         .filter(|report| show_all || !report.speculative || report.online)
         .collect::<Vec<_>>();
-    println!("{}", node_summary_text(reports, visible.len(), show_all));
+    let mut output = String::new();
+    output.push_str(&node_summary_text(reports, visible.len(), show_all));
+    output.push('\n');
     for line in node_table_lines(&visible) {
-        println!("{line}");
+        output.push_str(&line);
+        output.push('\n');
     }
     for report in visible {
         if let Some(error) = &report.error {
-            println!("  error[{}]: {error}", report.name);
+            output.push_str(&format!("  error[{}]: {error}\n", report.name));
         }
     }
+    Ok(output)
+}
+
+fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
+    print!("{}", node_reports_text(reports, json, show_all)?);
     Ok(())
 }
 
@@ -1156,18 +1176,37 @@ impl<'a> From<&'a DeclaredNodeCapabilities> for CachedDeclaredNodeCapabilities<'
     }
 }
 
+enum CachedNodeIdentity<'a> {
+    Shared(&'a Arc<NodeInfo>),
+    Direct(&'a NodeInfo),
+}
+
+// Delegating inside `Option` preserves the exact `Option<Arc<NodeInfo>>` wire layout;
+// a derived enum representation would insert an extra variant tag.
+impl Serialize for CachedNodeIdentity<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Shared(node) => node.serialize(serializer),
+            Self::Direct(node) => node.serialize(serializer),
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Serialize)]
 pub struct CachedNodeReport<'a> {
     name: &'a str,
     aliases: &'a [String],
-    endpoint: &'a Arc<str>,
+    endpoint: &'a str,
     source: NodeSource,
     auth_method: NodeAuthMethod,
     declared: Option<CachedDeclaredNodeCapabilities<'a>>,
     speculative: bool,
     online: bool,
-    node: &'a Option<Arc<NodeInfo>>,
+    node: Option<CachedNodeIdentity<'a>>,
     sessions: Option<usize>,
     panes: Option<usize>,
     active_panes: Option<usize>,
@@ -1183,13 +1222,13 @@ impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
         Self {
             name: &value.name,
             aliases: &value.aliases,
-            endpoint: &value.endpoint,
+            endpoint: value.endpoint.as_ref(),
             source: value.source,
             auth_method: value.auth_method,
             declared: value.declared.as_ref().map(Into::into),
             speculative: value.speculative,
             online: value.online,
-            node: &value.node,
+            node: value.node.as_ref().map(CachedNodeIdentity::Shared),
             sessions: value.sessions,
             panes: value.panes,
             active_panes: value.active_panes,
@@ -1197,6 +1236,36 @@ impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
             rtt_ms: value.rtt_ms,
             error: &value.error,
             cached: value.cached,
+            probed_at: &value.probed_at,
+        }
+    }
+}
+
+impl<'a> From<&'a HostSessionsReport> for CachedNodeReport<'a> {
+    fn from(value: &'a HostSessionsReport) -> Self {
+        Self {
+            name: &value.name,
+            aliases: &value.aliases,
+            endpoint: &value.endpoint,
+            source: value.source,
+            auth_method: value.auth_method,
+            declared: value.declared.as_ref().map(Into::into),
+            speculative: value.speculative,
+            online: value.online,
+            node: value.node.as_ref().map(CachedNodeIdentity::Direct),
+            sessions: value.online.then_some(value.sessions.len()),
+            panes: value.online.then(|| {
+                value
+                    .sessions
+                    .iter()
+                    .map(|session| session.panes)
+                    .sum::<usize>()
+            }),
+            active_panes: value.active_panes,
+            memory_bytes: value.memory_bytes,
+            rtt_ms: value.rtt_ms,
+            error: &value.error,
+            cached: false,
             probed_at: &value.probed_at,
         }
     }
@@ -1224,6 +1293,22 @@ impl<'a> From<&'a SessionInfo> for CachedSessionInfo<'a> {
     }
 }
 
+struct CachedSessionList<'a>(&'a [SessionInfo]);
+
+// Serialize the borrowed slice as a plain sequence so no per-report mirror vector is needed.
+impl Serialize for CachedSessionList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for session in self.0 {
+            seq.serialize_element(&CachedSessionInfo::from(session))?;
+        }
+        seq.end()
+    }
+}
+
 #[doc(hidden)]
 #[derive(Serialize)]
 pub struct CachedHostSessionsReport<'a> {
@@ -1238,7 +1323,7 @@ pub struct CachedHostSessionsReport<'a> {
     node: &'a Option<NodeInfo>,
     active_panes: Option<usize>,
     memory_bytes: Option<u64>,
-    sessions: Vec<CachedSessionInfo<'a>>,
+    sessions: CachedSessionList<'a>,
     session_revision: u64,
     rtt_ms: Option<f64>,
     error: &'a Option<String>,
@@ -1260,13 +1345,45 @@ impl<'a> From<&'a HostSessionsReport> for CachedHostSessionsReport<'a> {
             node: &value.node,
             active_panes: value.active_panes,
             memory_bytes: value.memory_bytes,
-            sessions: value.sessions.iter().map(Into::into).collect(),
+            sessions: CachedSessionList(&value.sessions),
             session_revision: value.session_revision,
             rtt_ms: value.rtt_ms,
             error: &value.error,
             cached: value.cached,
             probed_at: &value.probed_at,
         }
+    }
+}
+
+#[doc(hidden)]
+pub enum CachedNodeReportSource<'a> {
+    Nodes(&'a [NodeReport]),
+    HostSessions(&'a [HostSessionsReport]),
+}
+
+impl Serialize for CachedNodeReportSource<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let len = match self {
+            Self::Nodes(reports) => reports.len(),
+            Self::HostSessions(reports) => reports.len(),
+        };
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        match self {
+            Self::Nodes(reports) => {
+                for report in *reports {
+                    seq.serialize_element(&CachedNodeReport::from(report))?;
+                }
+            }
+            Self::HostSessions(reports) => {
+                for report in *reports {
+                    seq.serialize_element(&CachedNodeReport::from(report))?;
+                }
+            }
+        }
+        seq.end()
     }
 }
 
@@ -1286,6 +1403,43 @@ impl Serialize for HostSessionCacheEntry<'_> {
                 CachedHostSessionsReport::from(report.as_ref()).serialize(serializer)
             }
         }
+    }
+}
+
+#[doc(hidden)]
+pub struct CachedHostSessionReportList<'a>(&'a [HostSessionsReport]);
+
+impl<'a> From<&'a [HostSessionsReport]> for CachedHostSessionReportList<'a> {
+    fn from(reports: &'a [HostSessionsReport]) -> Self {
+        Self(reports)
+    }
+}
+
+impl Serialize for CachedHostSessionReportList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for report in self.0 {
+            seq.serialize_element(&CachedHostSessionsReport::from(report))?;
+        }
+        seq.end()
+    }
+}
+
+struct CachedMergedHostSessionReportList<'a>(&'a [HostSessionCacheEntry<'a>]);
+
+impl Serialize for CachedMergedHostSessionReportList<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for entry in self.0 {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
     }
 }
 
@@ -1354,15 +1508,22 @@ fn legacy_node_cache_file(paths: &Paths) -> std::path::PathBuf {
     paths.data.join("node-cache.json")
 }
 
-fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
-    let cached = reports
-        .iter()
-        .map(CachedNodeReport::from)
-        .collect::<Vec<_>>();
-    let bytes = encode_compressed_cache(&cached, NODE_CACHE_MAGIC)?;
+fn write_cached_node_cache<T: Serialize + ?Sized>(paths: &Paths, cached: &T) -> Result<()> {
+    let bytes = encode_compressed_cache(cached, NODE_CACHE_MAGIC)?;
     write_owner_only_atomic(&node_cache_file(paths), &bytes)?;
     remove_legacy_cache(&legacy_node_cache_file(paths));
     Ok(())
+}
+
+fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+    write_cached_node_cache(paths, &CachedNodeReportSource::Nodes(reports))
+}
+
+fn write_node_cache_from_host_sessions(
+    paths: &Paths,
+    reports: &[HostSessionsReport],
+) -> Result<()> {
+    write_cached_node_cache(paths, &CachedNodeReportSource::HostSessions(reports))
 }
 
 fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
@@ -2596,6 +2757,16 @@ fn legacy_host_session_cache_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Result<()> {
+    let needs_previous = reports.iter().any(|report| !report.online);
+    if !needs_previous {
+        let bytes = encode_compressed_cache(
+            &CachedHostSessionReportList::from(reports),
+            HOST_SESSION_CACHE_MAGIC,
+        )?;
+        write_owner_only_atomic(&host_session_cache_file(paths), &bytes)?;
+        remove_legacy_cache(&legacy_host_session_cache_file(paths));
+        return Ok(());
+    }
     let previous = read_host_session_cache(paths).unwrap_or_default();
     let mut previous_by_name = std::collections::HashMap::<&str, &HostSessionsReport>::new();
     for candidate in &previous {
@@ -2627,7 +2798,10 @@ fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Re
             merged.push(HostSessionCacheEntry::Current(report));
         }
     }
-    let bytes = encode_compressed_cache(&merged, HOST_SESSION_CACHE_MAGIC)?;
+    let bytes = encode_compressed_cache(
+        &CachedMergedHostSessionReportList(&merged),
+        HOST_SESSION_CACHE_MAGIC,
+    )?;
     write_owner_only_atomic(&host_session_cache_file(paths), &bytes)?;
     remove_legacy_cache(&legacy_host_session_cache_file(paths));
     Ok(())
@@ -2741,15 +2915,12 @@ async fn host_sessions(
 ) -> Result<Vec<HostSessionsReport>> {
     let reports = probe_host_session_reports(paths, timeout, jobs, autostart).await?;
     let _ = write_host_session_cache(paths, &reports);
-    let nodes = reports
-        .iter()
-        .map(node_report_from_sessions)
-        .collect::<Vec<_>>();
-    let _ = write_node_cache(paths, &nodes);
+    let _ = write_node_cache_from_host_sessions(paths, &reports);
     print_host_sessions(&reports, json, show_all)?;
     Ok(reports)
 }
 
+#[cfg(test)]
 fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
     NodeReport {
         name: report.name.clone(),
@@ -2783,11 +2954,7 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     let _guard = REFRESH_LOCK.lock().await;
     let reports = probe_host_session_reports(paths, Duration::from_secs(1), 16, false).await?;
     write_host_session_cache(paths, &reports)?;
-    let nodes = reports
-        .iter()
-        .map(node_report_from_sessions)
-        .collect::<Vec<_>>();
-    write_node_cache(paths, &nodes)
+    write_node_cache_from_host_sessions(paths, &reports)
 }
 
 pub fn print_nodes(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
@@ -3879,6 +4046,42 @@ cache_seconds = 30
     }
 
     #[test]
+    fn host_session_node_cache_matches_materialized_node_reports() {
+        let report = HostSessionsReport {
+            name: "builder".into(),
+            aliases: vec!["builder-alias".into()],
+            endpoint: "ssh://builder".into(),
+            source: NodeSource::Registry,
+            auth_method: NodeAuthMethod::Ssh,
+            declared: None,
+            speculative: false,
+            online: true,
+            node: Some(NodeInfo::new("builder")),
+            active_panes: Some(1),
+            memory_bytes: Some(1024),
+            sessions: Vec::new(),
+            session_revision: 3,
+            rtt_ms: Some(2.5),
+            error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        };
+        let materialized = node_report_from_sessions(&report);
+        let materialized_cache = vec![CachedNodeReport::from(&materialized)];
+        let direct_cache = vec![CachedNodeReport::from(&report)];
+
+        let expected = encode_compressed_cache(&materialized_cache, NODE_CACHE_MAGIC).unwrap();
+        let direct = encode_compressed_cache(&direct_cache, NODE_CACHE_MAGIC).unwrap();
+        assert_eq!(direct, expected);
+        let decoded =
+            decode_compressed_cache::<Vec<NodeReport>>(&direct, NODE_CACHE_MAGIC).unwrap();
+        assert_eq!(decoded[0].name, "builder");
+        assert_eq!(decoded[0].endpoint.as_ref(), "ssh://builder");
+        assert_eq!(decoded[0].active_panes, Some(1));
+        assert!(decoded[0].node.is_some());
+    }
+
+    #[test]
     fn node_cache_round_trips_compressed_owner_only_file() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -3972,6 +4175,52 @@ cache_seconds = 30
         write_host_session_cache(&paths, &cached).unwrap();
         assert!(!legacy_host_session_cache_file(&paths).exists());
         assert!(host_session_cache_file(&paths).exists());
+    }
+
+    #[tokio::test]
+    async fn node_probe_pool_expires_idle_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(hl_mux::server::run_server(root.clone(), 4096));
+        loop {
+            if MuxClient::connect_root(&root, false).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let target = NodeTarget {
+            index: 0,
+            name: "pool-test".into(),
+            aliases: Vec::new(),
+            host: None,
+            autostart: false,
+            source: NodeSource::Local,
+            auth_method: NodeAuthMethod::Local,
+            declared: None,
+            probe_timeout: None,
+            pre_error: None,
+            speculative: false,
+        };
+
+        let idle_timeout = Duration::from_millis(100);
+        let (first, key) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        let (reused, _) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+
+        tokio::time::sleep(idle_timeout + Duration::from_millis(50)).await;
+        let (replacement, _) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+
+        let _ = replacement.request(Request::ServerStop).await;
+        let mut pool = node_probe_connection_pool().lock().await;
+        pool.remove(&key);
     }
 
     #[tokio::test]

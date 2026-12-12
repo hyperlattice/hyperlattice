@@ -25,9 +25,10 @@ use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -182,7 +183,8 @@ fn enter_modes() -> io::Result<()> {
         SetTitle("Hyperlattice"),
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableFocusChange
     )?;
     // Push the enhancement flags unconditionally: terminals without
     // support ignore the sequence, and querying first blocks startup for
@@ -203,6 +205,7 @@ pub fn restore_terminal() {
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(stdout(), DisableFocusChange);
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
     let _ = execute!(stdout(), SetTitle("Hyperlattice"));
@@ -461,6 +464,10 @@ fn echo_driven(action: &Action) -> bool {
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
+        // Pure motion only matters as input to a shell that requested it. Any
+        // visible response arrives as shell output, so motion itself must not
+        // invalidate every frame while the pointer moves.
+        Action::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
         _ => true,
     }
 }
@@ -2366,9 +2373,9 @@ async fn pump_input(
                     };
                     let action = match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
-                        Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-                            Action::Mouse(mouse)
-                        }
+                        Event::Mouse(mouse) => Action::Mouse(mouse),
+                        Event::FocusGained => Action::Terminal(shell::Msg::Focus(true)),
+                        Event::FocusLost => Action::Terminal(shell::Msg::Focus(false)),
                         Event::Paste(text) => Action::Paste(text),
                         Event::Resize(width, height) => Action::Resize(width, height),
                         _ => continue,
@@ -2557,6 +2564,16 @@ struct HandoffRunResult {
     local_import: Option<(String, PathBuf, Vec<AgentEvent>)>,
 }
 
+fn format_transfer_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn compact_handoff_output(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
@@ -2700,10 +2717,10 @@ fn create_and_transfer_handoff(
             })?;
         return Ok(HandoffRunResult {
             message: format!(
-                "Handoff restored locally at {} on branch {} ({} bytes transferred in {} ms).",
+                "Handoff restored locally at {} on branch {} ({} transferred in {} ms).",
                 target.display(),
                 restored.branch,
-                summary.package_bytes,
+                format_transfer_size(summary.package_bytes),
                 started.elapsed().as_millis()
             ),
             local_import: Some(local_import),
@@ -2755,8 +2772,8 @@ fn create_and_transfer_handoff(
         .unwrap_or_else(|| format!(": {}", compact_handoff_output(&stdout)));
     Ok(HandoffRunResult {
         message: format!(
-            "Handoff transferred to {node}{detail} ({} bytes in {} ms).",
-            summary.package_bytes,
+            "Handoff transferred to {node}{detail} ({} in {} ms).",
+            format_transfer_size(summary.package_bytes),
             started.elapsed().as_millis()
         ),
         local_import: None,
@@ -4039,6 +4056,25 @@ mod tests {
     }
 
     #[test]
+    fn pure_mouse_motion_does_not_invalidate_frames() {
+        let state = testing::booted(80, 24);
+        let mouse = |kind| ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(!needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::Moved))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::ScrollUp))
+        ));
+    }
+
+    #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
         let mut state = testing::booted(80, 24);
         state.model.status.set_all(hl_core::SessionStatus::Idle);
@@ -4728,6 +4764,13 @@ mod prompt_stash_blob_tests {
             write_prompt_stash_blobs(&blobs, directory.path()).unwrap(),
             vec![relative]
         );
+    }
+
+    #[test]
+    fn handoff_transfer_sizes_are_human_readable() {
+        assert_eq!(format_transfer_size(512), "512 B");
+        assert_eq!(format_transfer_size(1536), "1.5 KiB");
+        assert_eq!(format_transfer_size(3 * 1024 * 1024), "3.0 MiB");
     }
 
     #[test]
