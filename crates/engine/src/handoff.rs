@@ -2896,9 +2896,12 @@ mod tests {
         run(&root, &["add", "base.bin", "space name.bin", "delete.bin"]);
         commit(&root, "binary fixtures");
         run(&root, &["pack-refs", "--all"]);
-        let mut modified = base.clone();
-        modified[1024] ^= 0x5A;
-        modified.extend(pseudo_random(0xA51E_77D3, 32 * 1024));
+        let insertion = pseudo_random(0xA51E_77D3, 32 * 1024);
+        let mut modified = Vec::with_capacity(base.len() + insertion.len());
+        modified.extend_from_slice(&base[..1024]);
+        modified.extend_from_slice(&insertion);
+        modified.extend_from_slice(&base[1024..]);
+        modified[2048] ^= 0x5A;
         std::fs::write(root.join("base.bin"), &modified).unwrap();
         let mut spaced = spaced_base.clone();
         spaced.extend(pseudo_random(0xB7A1_23CC, 4 * 1024));
