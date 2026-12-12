@@ -81,10 +81,14 @@ pub struct CreateOptions<'a> {
     pub transcript: Option<TranscriptInput<'a>>,
 }
 
+pub trait TranscriptReader: Read + Seek + Send {}
+
+impl<T: Read + Seek + Send> TranscriptReader for T {}
+
 pub struct TranscriptInput<'a> {
     pub title: String,
     pub provider: Option<String>,
-    pub reader: &'a mut dyn Read,
+    pub reader: &'a mut dyn TranscriptReader,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +276,16 @@ fn write_section(
     })
 }
 
+fn write_section_file(
+    path: &Path,
+    name: &str,
+    compress: bool,
+    write_data: &mut dyn FnMut(&mut dyn Write) -> Result<(), String>,
+) -> Result<SectionInfo, String> {
+    let mut file = File::create(path).map_err(err)?;
+    write_section(&mut file, name, compress, write_data)
+}
+
 fn scan_sections(file: &mut File) -> Result<Vec<SectionInfo>, String> {
     file.seek(SeekFrom::Start(0)).map_err(err)?;
     let mut magic = [0; 8];
@@ -399,13 +413,47 @@ fn read_manifest(input: &Path, sections: &[SectionInfo]) -> Result<HandoffManife
     copy_section(input, &section, &mut bytes, Some(MAX_MANIFEST_BYTES))?;
     let manifest: HandoffManifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid handoff manifest: {error}"))?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn valid_commit_id(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
     if manifest.version != 1 {
         return Err(format!(
             "unsupported handoff format version {}",
             manifest.version
         ));
     }
-    Ok(manifest)
+    if manifest.id.is_empty()
+        || manifest.id.len() > 128
+        || !manifest
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("handoff manifest contains an unsafe session id".into());
+    }
+    if !valid_commit_id(&manifest.workspace.head) {
+        return Err("handoff manifest contains an invalid HEAD commit".into());
+    }
+    if let Some(base) = manifest.workspace.base.as_deref()
+        && !valid_commit_id(base)
+    {
+        return Err("handoff manifest contains an invalid base commit".into());
+    }
+    if manifest
+        .workspace
+        .remote_url
+        .as_deref()
+        .is_some_and(|remote| remote.starts_with('-'))
+    {
+        return Err("handoff manifest contains an unsafe remote URL".into());
+    }
+    Ok(())
 }
 
 pub fn inspect(input: &Path) -> Result<(HandoffManifest, Vec<SectionInfo>), String> {
@@ -460,6 +508,7 @@ fn write_archive_entry_path(writer: &mut dyn Write, text: &str) -> io::Result<()
 fn write_untracked_archive(
     root: &Path,
     include_ignored: bool,
+    excluded_output: Option<&Path>,
     writer: &mut dyn Write,
 ) -> Result<ArchiveStats, String> {
     writer.write_all(ARCHIVE_MAGIC).map_err(err)?;
@@ -500,6 +549,9 @@ fn write_untracked_archive(
             stats.merge_warning(format!("skipped unsafe untracked path {text}"));
             continue;
         };
+        if excluded_output == Some(relative.as_path()) {
+            continue;
+        }
         let source = root.join(&relative);
         let Ok(metadata) = std::fs::symlink_metadata(&source) else {
             continue;
@@ -717,10 +769,19 @@ fn restore_untracked_archive(
 }
 
 fn normalize_remote_url(root: &Path, url: &str) -> String {
-    if url.contains("://")
-        || url.starts_with("git@")
-        || url.split('/').next().is_some_and(|part| part.contains(':'))
-    {
+    if let Some(scheme_end) = url.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = url[authority_start..]
+            .find('/')
+            .map(|index| authority_start + index)
+            .unwrap_or(url.len());
+        if let Some(at) = url[authority_start..authority_end].find('@') {
+            let userinfo_end = authority_start + at + 1;
+            return format!("{}{}", &url[..authority_start], &url[userinfo_end..]);
+        }
+        return url.to_owned();
+    }
+    if url.starts_with("git@") || url.split('/').next().is_some_and(|part| part.contains(':')) {
         return url.to_owned();
     }
     let candidate = if Path::new(url).is_absolute() {
@@ -795,24 +856,34 @@ pub fn write_transcript_events<W: Write>(
     writer.flush()
 }
 
-fn copy_transcript_bounded(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
-    const CHUNK_BYTES: usize = 16 * 1024;
-    let mut tail = Vec::with_capacity(MAX_TRANSCRIPT_PACKAGE_BYTES * 2);
-    let mut chunk = [0; CHUNK_BYTES];
-    loop {
-        let read = reader.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        tail.extend_from_slice(&chunk[..read]);
-        if tail.len() > MAX_TRANSCRIPT_PACKAGE_BYTES * 2 {
-            let oldest_kept = tail.len() - MAX_TRANSCRIPT_PACKAGE_BYTES;
-            let start = memchr::memchr(b'\n', &tail[oldest_kept..])
-                .map(|index| oldest_kept + index + 1)
-                .unwrap_or(tail.len());
-            tail.drain(..start);
+fn copy_transcript_bounded(
+    reader: &mut dyn TranscriptReader,
+    writer: &mut dyn Write,
+) -> io::Result<u64> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let read_window = (MAX_TRANSCRIPT_PACKAGE_BYTES * 2) as u64;
+    if end > read_window {
+        reader.seek(SeekFrom::Start(end - read_window))?;
+    } else {
+        reader.seek(SeekFrom::Start(0))?;
+    }
+    let mut reader = BufReader::new(reader);
+    if end > read_window {
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(newline) = memchr::memchr(b'\n', available) {
+                reader.consume(newline + 1);
+                break;
+            }
+            let len = available.len();
+            reader.consume(len);
         }
     }
+    let mut tail = Vec::with_capacity(MAX_TRANSCRIPT_PACKAGE_BYTES * 2);
+    reader.read_to_end(&mut tail)?;
     let start = if tail.len() > MAX_TRANSCRIPT_PACKAGE_BYTES {
         let oldest_kept = tail.len() - MAX_TRANSCRIPT_PACKAGE_BYTES;
         memchr::memchr(b'\n', &tail[oldest_kept..])
@@ -899,44 +970,87 @@ fn write_container(
     let mut file = File::create(output).map_err(err)?;
     file.write_all(CONTAINER_MAGIC).map_err(err)?;
     let mut sections = Vec::new();
-    let bundle_path = output.with_file_name("commits.bundle");
     let (bundle_len, transcript_bytes, archive_stats) = std::thread::scope(|scope| {
-        let bundle =
-            scope.spawn(|| create_git_bundle(root, &bundle_path, full_history, base, head));
-        sections.push(write_section(
-            &mut file,
-            SECTION_PATCH,
-            true,
-            &mut |writer| write_git_patch(root, writer),
-        )?);
-        let mut archive_stats = ArchiveStats::default();
-        sections.push(write_section(
-            &mut file,
-            SECTION_UNTRACKED,
-            true,
-            &mut |writer| {
-                archive_stats = write_untracked_archive(root, include_ignored, writer)?;
-                Ok(())
-            },
-        )?);
-        let transcript_bytes = if let Some(input) = transcript.as_mut() {
-            let before = sections.len();
-            sections.push(write_section(
-                &mut file,
-                SECTION_TRANSCRIPT,
+        let section_temp = tempfile::tempdir().map_err(err)?;
+        let bundle_path = section_temp.path().join("commits.bundle");
+        let patch_path = section_temp.path().join("tracked.section");
+        let untracked_path = section_temp.path().join("untracked.section");
+        let transcript_path = section_temp.path().join("transcript.section");
+        let bundle_thread_path = bundle_path.clone();
+        let bundle = scope
+            .spawn(move || create_git_bundle(root, &bundle_thread_path, full_history, base, head));
+        let patch_thread_path = patch_path.clone();
+        let patch = scope.spawn(move || {
+            write_section_file(&patch_thread_path, SECTION_PATCH, true, &mut |writer| {
+                write_git_patch(root, writer)
+            })
+        });
+        let excluded_output = std::fs::canonicalize(output)
+            .ok()
+            .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf));
+        let untracked_thread_path = untracked_path.clone();
+        let untracked = scope.spawn(move || {
+            let mut archive_stats = ArchiveStats::default();
+            let section = write_section_file(
+                &untracked_thread_path,
+                SECTION_UNTRACKED,
                 true,
                 &mut |writer| {
-                    copy_transcript_bounded(input.reader, writer).map_err(err)?;
+                    archive_stats = write_untracked_archive(
+                        root,
+                        include_ignored,
+                        excluded_output.as_deref(),
+                        writer,
+                    )?;
                     Ok(())
                 },
-            )?);
-            sections[before].uncompressed_len
-        } else {
-            0
-        };
+            )?;
+            Ok::<_, String>((section, archive_stats))
+        });
+        let transcript_section = transcript.as_mut().map(|input| {
+            let transcript_thread_path = transcript_path.clone();
+            scope.spawn(move || {
+                write_section_file(
+                    &transcript_thread_path,
+                    SECTION_TRANSCRIPT,
+                    true,
+                    &mut |writer| {
+                        copy_transcript_bounded(input.reader, writer).map_err(err)?;
+                        Ok(())
+                    },
+                )
+            })
+        });
+        let patch_section = patch
+            .join()
+            .map_err(|_| "git patch worker panicked".to_owned())??;
+        let (untracked_section, archive_stats) = untracked
+            .join()
+            .map_err(|_| "untracked archive worker panicked".to_owned())??;
+        let transcript_section = transcript_section
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "transcript worker panicked".to_owned())?
+            })
+            .transpose()?;
         let bundle_len = bundle
             .join()
             .map_err(|_| "git bundle worker panicked".to_owned())??;
+        let mut ordered = vec![
+            (patch_path, patch_section),
+            (untracked_path, untracked_section),
+        ];
+        let mut transcript_bytes = 0;
+        if let Some(section) = transcript_section {
+            transcript_bytes = section.uncompressed_len;
+            ordered.push((transcript_path, section));
+        }
+        for (path, section) in ordered {
+            let mut input = File::open(&path).map_err(err)?;
+            io::copy(&mut input, &mut file).map_err(err)?;
+            sections.push(section);
+        }
         if bundle_len.is_some() {
             sections.push(write_section(
                 &mut file,
@@ -1486,32 +1600,67 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         &manifest.workspace.head,
     )?;
     let mut warnings = manifest.warnings.clone();
-    let result = (|| {
-        if let Some(section) =
-            section_info(&sections, SECTION_PATCH).filter(|section| section.uncompressed_len > 0)
-        {
-            apply_patch_section(input, &section, &options.target)?;
-        }
-        if let Some(section) = section_info(&sections, SECTION_UNTRACKED) {
-            let mut archive = open_section(input, &section)?;
-            restore_untracked_archive(&mut archive, &options.target, false, &mut warnings)?;
-        }
-        Ok(())
-    })();
+    let transcript_section = section_info(&sections, SECTION_TRANSCRIPT);
+    let transcript_output = transcript_section.as_ref().map(|_| {
+        options
+            .transcript_dir
+            .join(format!("{}.jsonl", manifest.id))
+    });
+    let transcript_staging = temp.path().join("transcript.jsonl");
+    let result = std::thread::scope(|scope| {
+        let patch_section =
+            section_info(&sections, SECTION_PATCH).filter(|section| section.uncompressed_len > 0);
+        let patch = patch_section.map(|section| {
+            let target = options.target.clone();
+            scope.spawn(move || apply_patch_section(input, &section, &target))
+        });
+        let untracked_section = section_info(&sections, SECTION_UNTRACKED);
+        let untracked = untracked_section.map(|section| {
+            let target = options.target.clone();
+            scope.spawn(move || {
+                let mut archive = open_section(input, &section)?;
+                let mut warnings = Vec::new();
+                restore_untracked_archive(&mut archive, &target, false, &mut warnings)?;
+                Ok::<_, String>(warnings)
+            })
+        });
+        let transcript = transcript_section.map(|section| {
+            let staging = transcript_staging.clone();
+            scope.spawn(move || extract_section(input, &section, &staging))
+        });
+        let patch_result = patch
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "handoff patch worker panicked".to_owned())?
+            })
+            .transpose();
+        let untracked_result = untracked
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "untracked restore worker panicked".to_owned())?
+            })
+            .transpose();
+        let transcript_result = transcript
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "transcript restore worker panicked".to_owned())?
+            })
+            .transpose();
+        patch_result?;
+        transcript_result?;
+        warnings.extend(untracked_result?.unwrap_or_default());
+        Ok::<_, String>(())
+    });
     if let Err(error) = result {
         remove_created_worktree(&repository, &options.target, &branch);
         return Err(error);
     }
-    let transcript = if section_info(&sections, SECTION_TRANSCRIPT).is_some() {
+    let transcript = if let Some(transcript) = transcript_output {
         std::fs::create_dir_all(&options.transcript_dir).map_err(err)?;
-        let transcript = options
-            .transcript_dir
-            .join(format!("{}.jsonl", manifest.id));
-        extract_section(
-            input,
-            &section_info(&sections, SECTION_TRANSCRIPT).expect("checked above"),
-            &transcript,
-        )?;
+        std::fs::rename(&transcript_staging, &transcript).map_err(err)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1811,7 +1960,7 @@ mod tests {
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("nested/new.txt"), "untracked\n").unwrap();
         let package = temp.path().join("session.hlhandoff");
-        let mut transcript = "title\ntranscript\n".as_bytes();
+        let mut transcript = io::Cursor::new("title\ntranscript\n".as_bytes());
         let summary = create(
             &root,
             &package,
@@ -1853,6 +2002,117 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "title\ntranscript\n");
+    }
+
+    fn package_with_manifest(manifest: serde_json::Value, temp: &Path) -> PathBuf {
+        let package = temp.join("hostile.hlhandoff");
+        let mut file = File::create(&package).unwrap();
+        file.write_all(CONTAINER_MAGIC).unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        write_section(&mut file, SECTION_MANIFEST, false, &mut |writer| {
+            writer.write_all(&bytes).map_err(err)?;
+            Ok(())
+        })
+        .unwrap();
+        write_u16(&mut file, 0).unwrap();
+        package
+    }
+
+    fn hostile_manifest(id: &str, head: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "id": id,
+            "created_at": Utc::now(),
+            "workspace": {
+                "source_root": "/tmp/source",
+                "head": head,
+                "branch": null,
+                "upstream": null,
+                "remote_url": null,
+                "base": null,
+                "bundle": "none",
+                "include_ignored": false
+            },
+            "session": null,
+            "warnings": []
+        })
+    }
+
+    #[test]
+    fn hostile_manifest_ids_and_commits_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let head = "a".repeat(40);
+        for manifest in [
+            hostile_manifest("../escape", &head),
+            hostile_manifest("valid-id", "not-a-commit"),
+        ] {
+            let package = package_with_manifest(manifest, temp.path());
+            assert!(inspect(&package).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_url_credentials_are_not_written_to_the_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run(&root, &["init", "-q"]);
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        run(&root, &["add", "tracked.txt"]);
+        commit(&root, "initial");
+        run(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://token:secret@example.com/org/repo.git",
+            ],
+        );
+        let package = temp.path().join("session.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let remote = summary.manifest.workspace.remote_url.unwrap();
+        assert_eq!(remote, "https://example.com/org/repo.git");
+        assert!(!remote.contains("secret"));
+    }
+
+    #[test]
+    fn handoff_output_inside_the_workspace_is_not_archived_into_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let package = root.join("self.hlhandoff");
+        create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let target = temp.path().join("restored-self");
+        restore(
+            &package,
+            &RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: temp.path().join("cache"),
+                transcript_dir: temp.path().join("transcripts"),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(!target.join("self.hlhandoff").exists());
     }
 
     #[test]
@@ -2071,7 +2331,8 @@ mod tests {
             input.push_str(&format!("{{\"role\":\"user\",\"text\":\"message-{index:04}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n"));
         }
         let mut output = Vec::new();
-        let copied = copy_transcript_bounded(&mut input.as_bytes(), &mut output).unwrap();
+        let copied =
+            copy_transcript_bounded(&mut io::Cursor::new(input.as_bytes()), &mut output).unwrap();
         assert!(copied <= MAX_TRANSCRIPT_PACKAGE_BYTES as u64);
         assert_eq!(copied as usize, output.len());
         assert!(output.ends_with(b"\n"));

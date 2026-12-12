@@ -829,7 +829,8 @@ async fn event_loop(
                         let actions = actions.clone();
                         let paths = paths.clone();
                         tokio::task::spawn_blocking(move || {
-                            run_handoff_effect(
+                            run_handoff_effect(HandoffEffectRequest {
+                                session,
                                 node,
                                 cwd,
                                 title,
@@ -837,7 +838,7 @@ async fn event_loop(
                                 transcript_path,
                                 paths,
                                 actions,
-                            );
+                            });
                         });
                         None
                     }
@@ -867,6 +868,7 @@ async fn event_loop(
                                     cwd,
                                     events,
                                     provider: None,
+                                    archive_source: None,
                                 });
                                 None
                             }
@@ -2240,7 +2242,8 @@ fn compact_handoff_output(text: &str) -> String {
     compact
 }
 
-fn run_handoff_effect(
+struct HandoffEffectRequest {
+    session: hl_core::SessionId,
     node: String,
     cwd: PathBuf,
     title: String,
@@ -2248,7 +2251,19 @@ fn run_handoff_effect(
     transcript_path: PathBuf,
     paths: Paths,
     actions: ActionSender,
-) {
+}
+
+fn run_handoff_effect(request: HandoffEffectRequest) {
+    let HandoffEffectRequest {
+        session,
+        node,
+        cwd,
+        title,
+        provider,
+        transcript_path,
+        paths,
+        actions,
+    } = request;
     let result = create_and_transfer_handoff(
         &node,
         &cwd,
@@ -2265,6 +2280,7 @@ fn run_handoff_effect(
                     cwd,
                     events,
                     provider,
+                    archive_source: Some(session),
                 });
             }
             let _ = actions.send(Action::Notify(Notice {
@@ -2289,6 +2305,7 @@ fn create_and_transfer_handoff(
     transcript_path: &Path,
     paths: &Paths,
 ) -> Result<HandoffRunResult, String> {
+    let started = std::time::Instant::now();
     let outgoing = paths.data.join("handoffs/outgoing");
     std::fs::create_dir_all(&outgoing).map_err(|error| error.to_string())?;
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -2342,9 +2359,10 @@ fn create_and_transfer_handoff(
         let _ = std::fs::remove_file(&package);
         return Ok(HandoffRunResult {
             message: format!(
-                "Handoff restored locally at {} ({} bytes transferred).",
+                "Handoff restored locally at {} ({} bytes transferred in {} ms).",
                 target.display(),
-                summary.package_bytes
+                summary.package_bytes,
+                started.elapsed().as_millis()
             ),
             local_import,
         });
@@ -2396,8 +2414,9 @@ fn create_and_transfer_handoff(
         .unwrap_or_else(|| format!(": {}", compact_handoff_output(&stdout)));
     Ok(HandoffRunResult {
         message: format!(
-            "Handoff transferred to {node}{detail} ({} bytes).",
-            summary.package_bytes
+            "Handoff transferred to {node}{detail} ({} bytes in {} ms).",
+            summary.package_bytes,
+            started.elapsed().as_millis()
         ),
         local_import: None,
     })
