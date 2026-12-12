@@ -6146,6 +6146,43 @@ mod tests {
     }
 
     #[test]
+    fn a_full_host_queue_update_restores_a_rejected_queued_steer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue later follow-up");
+        press(&mut state, "enter");
+        let entry = state.composer.shared_queues.get(&session).unwrap()[0].clone();
+        assert_steer_queued_effect(press(&mut state, "ctrl+enter"), session);
+        assert_eq!(super::queued(&state.composer, session), 0);
+        assert!(
+            state
+                .composer
+                .pending_shared_payloads
+                .contains_key(&entry.id)
+        );
+
+        update(
+            &mut state,
+            Action::Composer(Msg::TurnQueue {
+                session,
+                entries: vec![entry.clone()],
+            }),
+        );
+
+        assert_eq!(super::queued(&state.composer, session), 1);
+        assert!(state.composer.shared_payloads.contains_key(&entry.id));
+        assert!(
+            !state
+                .composer
+                .pending_shared_payloads
+                .contains_key(&entry.id)
+        );
+    }
+
+    #[test]
     fn ctrl_enter_does_not_promote_a_queue_when_the_provider_cannot_steer() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
