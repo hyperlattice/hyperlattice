@@ -462,16 +462,8 @@ fn validate_host_endpoint(endpoint: &str) -> Result<()> {
     validate_endpoint(endpoint)
 }
 
-pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
-    if host.endpoint.starts_with("ssh://") {
-        return if autostart {
-            MuxClient::connect_ssh(&host.endpoint).await
-        } else {
-            MuxClient::connect_ssh_existing(&host.endpoint).await
-        };
-    }
-    let token = host
-        .token
+pub(crate) fn remote_host_token(host: &RemoteHost) -> String {
+    host.token
         .clone()
         .or_else(|| {
             if host.tailscale {
@@ -480,8 +472,18 @@ pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> R
                 std::env::var("HYPERLATTICE_MUX_TOKEN").ok()
             }
         })
-        .unwrap_or_default();
-    MuxClient::connect(&host.endpoint, &token).await
+        .unwrap_or_default()
+}
+
+pub(crate) async fn connect_remote_host(host: &RemoteHost, autostart: bool) -> Result<MuxClient> {
+    if host.endpoint.starts_with("ssh://") {
+        return if autostart {
+            MuxClient::connect_ssh(&host.endpoint).await
+        } else {
+            MuxClient::connect_ssh_existing(&host.endpoint).await
+        };
+    }
+    MuxClient::connect(&host.endpoint, &remote_host_token(host)).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
