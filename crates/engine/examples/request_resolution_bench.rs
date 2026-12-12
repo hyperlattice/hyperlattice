@@ -304,18 +304,24 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
         const CLONES: usize = 1024;
         let mut shared_clones = Vec::with_capacity(CLONES);
         let shared_region = Region::new(GLOBAL);
+        let shared_started = Instant::now();
         for _ in 0..CLONES {
             shared_clones.push(event.clone());
         }
-        let shared_allocated = shared_region.change().bytes_allocated;
+        let shared_clone_ns = shared_started.elapsed().as_nanos() as f64 / CLONES as f64;
+        let shared_stats = shared_region.change();
+        let shared_retained = shared_stats.bytes_allocated - shared_stats.bytes_deallocated;
         drop(shared_clones);
 
         let mut deep_clones = Vec::with_capacity(CLONES);
         let deep_region = Region::new(GLOBAL);
+        let deep_started = Instant::now();
         for _ in 0..CLONES {
             deep_clones.push(payload.to_vec());
         }
-        let deep_allocated = deep_region.change().bytes_allocated;
+        let deep_clone_ns = deep_started.elapsed().as_nanos() as f64 / CLONES as f64;
+        let deep_stats = deep_region.change();
+        let deep_retained = deep_stats.bytes_allocated - deep_stats.bytes_deallocated;
         drop(deep_clones);
 
         rows.push(json!({
@@ -328,11 +334,14 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
             "event_bincode_bytes": event_bincode,
             "event_json_bytes": event_json,
             "event_json_to_bincode_ratio": event_json as f64 / event_bincode as f64,
-            "shared_clone_allocated_bytes_per_clone": shared_allocated as f64 / CLONES as f64,
-            "deep_clone_allocated_bytes_per_clone": deep_allocated as f64 / CLONES as f64,
-            "allocated_bytes_reduction_pct": 100.0 * (deep_allocated - shared_allocated) as f64 / deep_allocated as f64,
-            "deep_to_shared_allocation_ratio": (shared_allocated != 0)
-                .then_some(deep_allocated as f64 / shared_allocated as f64),
+            "shared_clone_ns_per_clone": shared_clone_ns,
+            "deep_clone_ns_per_clone": deep_clone_ns,
+            "deep_to_shared_clone_speedup": deep_clone_ns / shared_clone_ns,
+            "shared_clone_retained_bytes_per_clone": shared_retained as f64 / CLONES as f64,
+            "deep_clone_retained_bytes_per_clone": deep_retained as f64 / CLONES as f64,
+            "retained_bytes_reduction_pct": 100.0 * (deep_retained - shared_retained) as f64 / deep_retained as f64,
+            "deep_to_shared_retained_ratio": (shared_retained != 0)
+                .then_some(deep_retained as f64 / shared_retained as f64),
         }));
     }
     serde_json::Value::Array(rows)
@@ -444,7 +453,7 @@ async fn main() {
         },
         "atomic_question_resolution_note": "turn completion includes the fake backend's scripted post-answer output; use fanout latency for prompt-dismissal UX",
         "wire_and_memory": encoding_report(session),
-        "wire_and_memory_note": "allocation rows measure clone-time heap allocation only, not total retained memory or transport buffers; a null allocation ratio means the shared clone allocated zero bytes per clone",
+        "wire_and_memory_note": "retained-memory rows measure heap retained by live clones, not transport buffers or the rest of the process; a null ratio means the shared clones retained zero heap bytes per clone",
     });
     let text = serde_json::to_string_pretty(&report).unwrap();
     std::fs::write(&output, format!("{text}\n")).unwrap();
