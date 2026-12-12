@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     NodeCapabilities, NodeId, NodeLoad, NodeName, NodeStatus, PlacementConstraints, PlacementScore,
-    ProviderId, SessionId, placement_outcome,
+    ProviderId, SessionId, placement_outcome_with_tie_seed,
 };
 use hl_engine::accounts::Profiles;
 use hl_engine::live::LiveOptions;
@@ -593,6 +593,24 @@ pub async fn choose_node_endpoint(
     adopt: bool,
     placement: &PlacementOptions,
 ) -> Result<PlacementChoice> {
+    choose_node_endpoint_inner(paths, adopt, placement, None).await
+}
+
+pub async fn choose_node_endpoint_for_workload(
+    paths: &Paths,
+    adopt: bool,
+    placement: &PlacementOptions,
+) -> Result<PlacementChoice> {
+    let tie_seed = uuid::Uuid::new_v4().as_u128() as u64;
+    choose_node_endpoint_inner(paths, adopt, placement, Some(tie_seed)).await
+}
+
+async fn choose_node_endpoint_inner(
+    paths: &Paths,
+    adopt: bool,
+    placement: &PlacementOptions,
+    tie_seed: Option<u64>,
+) -> Result<PlacementChoice> {
     connect_or_start(paths, adopt).await?;
     let file = read_file(paths)?;
     let constraints = placement.constraints()?;
@@ -676,7 +694,7 @@ pub async fn choose_node_endpoint(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
-    let outcome = placement_outcome(&nodes, &constraints)
+    let outcome = placement_outcome_with_tie_seed(&nodes, &constraints, tie_seed)
         .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
     let Some(decision) = outcome.decision else {
         let reasons = outcome

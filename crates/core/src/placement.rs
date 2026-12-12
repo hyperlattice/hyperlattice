@@ -131,8 +131,8 @@ fn usage_for_headroom(headroom: f32) -> UsageState {
     }])
 }
 
-/// Hard placement constraints. Values are matched case-insensitively after
-/// trimming whitespace.
+/// Hard placement constraints plus optional scoring hints. Constraint values are
+/// matched case-insensitively after trimming whitespace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacementRequest {
     #[serde(default)]
@@ -149,6 +149,8 @@ pub struct PlacementRequest {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_quota_headroom_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tie_seed: Option<u64>,
     #[serde(default = "default_true")]
     pub require_online: bool,
 }
@@ -163,6 +165,7 @@ impl Default for PlacementRequest {
             account: None,
             provider: None,
             min_quota_headroom_pct: None,
+            tie_seed: None,
             require_online: true,
         }
     }
@@ -611,6 +614,13 @@ fn expanded_load(load: u16) -> f32 {
     f32::from(load) / 65_535.0
 }
 
+fn tie_rank(seed: u64, node: NodeId) -> u64 {
+    // This is only a load-spreading hint: a random seed makes pairwise XOR
+    // ordering symmetric without needing a cryptographic hash.
+    let node = node.0.as_u128();
+    seed ^ (node as u64) ^ ((node >> 64) as u64)
+}
+
 fn account_provider_key(account: u32, provider: u32) -> u64 {
     (u64::from(account) << 32) | u64::from(provider)
 }
@@ -868,15 +878,28 @@ impl NodeIndex {
             let inspected = self
                 .priority_order(request)
                 .map(|order| {
-                    order
-                        .iter()
-                        .position(|index| {
-                            let index = *index as usize;
-                            sets.iter().all(|set| set.contains(index))
-                                && self.passes_dynamic_hard(index, request)
-                        })
-                        .map(|position| position + 1)
-                        .unwrap_or(order.len())
+                    let mut inspected = 0;
+                    let mut best_score = None;
+                    for index in order {
+                        inspected += 1;
+                        let index = *index as usize;
+                        if !sets.iter().all(|set| set.contains(index))
+                            || !self.passes_dynamic_hard(index, request)
+                        {
+                            continue;
+                        }
+                        if request.tie_seed.is_none() {
+                            break;
+                        }
+                        let score = self.candidate_score(index, request);
+                        if best_score.as_ref().is_some_and(|best| {
+                            Self::compare_score_priority(&score, best) == std::cmp::Ordering::Less
+                        }) {
+                            break;
+                        }
+                        best_score = Some(score);
+                    }
+                    inspected
                 })
                 .unwrap_or(0);
             return scan.memory()
@@ -1131,36 +1154,41 @@ impl NodeIndex {
         }
     }
 
+    fn compare_score_priority(left: &PlacementScore, right: &PlacementScore) -> std::cmp::Ordering {
+        compare_quota_headroom(left.quota_headroom_pct, right.quota_headroom_pct)
+            .then_with(|| {
+                left.concurrency_ratio
+                    .total_cmp(&right.concurrency_ratio)
+                    .reverse()
+            })
+            .then_with(|| left.cpu_load.total_cmp(&right.cpu_load).reverse())
+            .then_with(|| left.memory_load.total_cmp(&right.memory_load).reverse())
+    }
+
     fn better(
         &self,
         best: Option<(usize, PlacementScore)>,
         index: usize,
         score: PlacementScore,
+        tie_seed: Option<u64>,
     ) -> Option<(usize, PlacementScore)> {
         let Some((best_index, best_score)) = best else {
             return Some((index, score));
         };
-        let ordering =
-            compare_quota_headroom(score.quota_headroom_pct, best_score.quota_headroom_pct)
-                .then_with(|| {
-                    score
-                        .concurrency_ratio
-                        .total_cmp(&best_score.concurrency_ratio)
+        let ordering = Self::compare_score_priority(&score, &best_score)
+            .then_with(|| {
+                tie_seed.map_or(std::cmp::Ordering::Equal, |seed| {
+                    tie_rank(seed, self.nodes[index].id)
+                        .cmp(&tie_rank(seed, self.nodes[best_index].id))
                         .reverse()
                 })
-                .then_with(|| score.cpu_load.total_cmp(&best_score.cpu_load).reverse())
-                .then_with(|| {
-                    score
-                        .memory_load
-                        .total_cmp(&best_score.memory_load)
-                        .reverse()
-                })
-                .then_with(|| {
-                    self.nodes[index]
-                        .name
-                        .cmp(&self.nodes[best_index].name)
-                        .reverse()
-                });
+            })
+            .then_with(|| {
+                self.nodes[index]
+                    .name
+                    .cmp(&self.nodes[best_index].name)
+                    .reverse()
+            });
         if ordering == std::cmp::Ordering::Greater {
             Some((index, score))
         } else {
@@ -1185,18 +1213,30 @@ impl NodeIndex {
             .min_by_key(|set| set.len())
             .copied()
             .unwrap_or(&self.all);
+        let tie_seed = request.tie_seed;
         if scan.len() * scan.len() > self.nodes.len() {
             let order = self.priority_order(request)?;
+            let mut best = None;
             for index in order {
                 let index = usize::try_from(*index).ok()?;
                 if !sets.iter().all(|set| set.contains(index)) {
                     continue;
                 }
-                if self.passes_dynamic_hard(index, request) {
+                if !self.passes_dynamic_hard(index, request) {
+                    continue;
+                }
+                if request.tie_seed.is_none() {
                     return Some(index);
                 }
+                let score = self.candidate_score(index, request);
+                if let Some((_, best_score)) = best
+                    && Self::compare_score_priority(&score, &best_score) == std::cmp::Ordering::Less
+                {
+                    break;
+                }
+                best = self.better(best, index, score, tie_seed);
             }
-            return None;
+            return best.map(|(index, _)| index);
         }
         let mut best = None;
         for index in scan.ones() {
@@ -1211,7 +1251,7 @@ impl NodeIndex {
                 continue;
             }
             let score = self.candidate_score(index, request);
-            best = self.better(best, index, score);
+            best = self.better(best, index, score, tie_seed);
         }
         best.map(|(index, _)| index)
     }
@@ -1421,6 +1461,42 @@ mod tests {
         assert!(index.select(&request).is_some());
         let outcome = index.place(&request);
         assert_eq!(outcome.decision.unwrap().node_name, "dense-0");
+    }
+
+    #[test]
+    fn tie_breakers_spread_identically_scored_nodes() {
+        let nodes = vec![node("alpha"), node("beta")];
+        let index = NodeIndex::build(&nodes).unwrap();
+        let selected: std::collections::BTreeSet<_> = (0..32)
+            .map(|salt| {
+                let request = PlacementRequest {
+                    tie_seed: Some((salt as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                    ..PlacementRequest::default()
+                };
+                index.select(&request).unwrap()
+            })
+            .collect();
+        assert!(selected.len() > 1);
+
+        let untied = index.select(&PlacementRequest::default()).unwrap();
+        assert_eq!(index.nodes[untied].name.as_ref(), "alpha");
+    }
+
+    #[test]
+    fn tie_breakers_do_not_override_stronger_scores() {
+        let mut strong = node("strong");
+        strong.active_turns = 0;
+        let mut weak = node("weak");
+        weak.active_turns = 3;
+        let index = NodeIndex::build(&[strong, weak]).unwrap();
+        for salt in 0..32 {
+            let request = PlacementRequest {
+                tie_seed: Some((salt as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                ..PlacementRequest::default()
+            };
+            let selected = index.select(&request).unwrap();
+            assert_eq!(index.nodes[selected].name.as_ref(), "strong");
+        }
     }
 
     #[test]
