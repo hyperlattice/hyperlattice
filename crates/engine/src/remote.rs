@@ -37,8 +37,17 @@ const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
 const JOURNAL_EVENT_LIMIT: usize = 4096;
 const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
-const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN2";
+const JOURNAL_MAGIC_V2: &[u8; 8] = b"HLENJRN2";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN3";
+// V3 records extend V2's sequence/length header with archive membership flags
+// and three reserved bytes. The flags let compaction archive critical frames
+// without making them part of the ordinary replay window after a reload.
+const JOURNAL_RECORD_ORDINARY: u8 = 1;
+const JOURNAL_RECORD_CRITICAL: u8 = 2;
+const JOURNAL_RECORD_BASE: u8 = 4;
+const JOURNAL_RECORD_HEADER_BYTES: usize = 16;
 const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const JOURNAL_CRITICAL_BYTE_LIMIT: usize = JOURNAL_BYTE_LIMIT / 4;
 const CLIENT_QUEUE: usize = 4096;
 const CLIENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const EVENT_COALESCE_LIMIT: usize = 1024;
@@ -501,10 +510,15 @@ fn compact_replay(entries: Vec<Arc<JournalEntry>>) -> Vec<Arc<JournalEntry>> {
 enum ReplayClass {
     State(ReplayStateKey),
     TurnQueueChanges(SessionId),
+    Critical(CriticalJournalAction),
     Other,
 }
 
 fn replay_class(event: &EngineEvent) -> ReplayClass {
+    let critical = critical_journal_action(event);
+    if critical != CriticalJournalAction::None {
+        return ReplayClass::Critical(critical);
+    }
     match event {
         EngineEvent::TurnQueueChanges { session, .. } => ReplayClass::TurnQueueChanges(*session),
         event => replay_state_key(event)
@@ -547,10 +561,22 @@ impl JournalEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalStorageFormat {
+    V2,
+    V3,
+}
+
+struct JournalRecord {
+    entry: Arc<JournalEntry>,
+    flags: u8,
+}
+
 struct JournalStorage {
     path: PathBuf,
     file: std::fs::File,
     len: u64,
+    format: JournalStorageFormat,
     pending: Vec<u8>,
 }
 
@@ -579,6 +605,7 @@ impl JournalStorage {
             path: path.to_path_buf(),
             len,
             file,
+            format: JournalStorageFormat::V3,
             pending: Vec::new(),
         })
     }
@@ -588,6 +615,7 @@ impl JournalStorage {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(JOURNAL_MAGIC)?;
         self.len = JOURNAL_MAGIC.len() as u64;
+        self.format = JournalStorageFormat::V3;
         self.pending.clear();
         Ok(())
     }
@@ -616,19 +644,26 @@ impl JournalStorage {
         self.write_header()
     }
 
-    fn append(&mut self, seq: u64, frame: &[u8]) -> std::io::Result<()> {
+    fn append(&mut self, seq: u64, frame: &[u8], flags: u8) -> std::io::Result<()> {
         self.pending.extend_from_slice(&seq.to_le_bytes());
         self.pending
             .extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        let header_bytes = if self.format == JournalStorageFormat::V3 {
+            self.pending.push(flags);
+            self.pending.extend_from_slice(&[0; 3]);
+            JOURNAL_RECORD_HEADER_BYTES
+        } else {
+            12
+        };
         self.pending.extend_from_slice(frame);
-        self.len += 8 + 4 + frame.len() as u64;
+        self.len += header_bytes as u64 + frame.len() as u64;
         if self.pending.len() >= JOURNAL_WRITE_BATCH_BYTES {
             self.flush()?;
         }
         Ok(())
     }
 
-    fn compact(&mut self, entries: &[Arc<JournalEntry>]) -> std::io::Result<()> {
+    fn compact(&mut self, records: &[JournalRecord]) -> std::io::Result<()> {
         self.flush()?;
         let tmp = self.path.with_extension("journal.tmp");
         {
@@ -641,10 +676,11 @@ impl JournalStorage {
             }
             let mut tmp_file = options.open(&tmp)?;
             tmp_file.write_all(JOURNAL_MAGIC)?;
-            for entry in entries {
-                tmp_file.write_all(&entry.seq.to_le_bytes())?;
-                tmp_file.write_all(&(entry.frame.len() as u32).to_le_bytes())?;
-                tmp_file.write_all(&entry.frame)?;
+            for record in records {
+                tmp_file.write_all(&record.entry.seq.to_le_bytes())?;
+                tmp_file.write_all(&(record.entry.frame.len() as u32).to_le_bytes())?;
+                tmp_file.write_all(&[record.flags, 0, 0, 0])?;
+                tmp_file.write_all(&record.entry.frame)?;
             }
             tmp_file.sync_all()?;
         }
@@ -656,10 +692,11 @@ impl JournalStorage {
         std::fs::rename(&tmp, &self.path)?;
         let (file, _) = Self::open_file(&self.path)?;
         self.file = file;
+        self.format = JournalStorageFormat::V3;
         self.len = JOURNAL_MAGIC.len() as u64
-            + entries
+            + records
                 .iter()
-                .map(|entry| 8 + 4 + entry.frame.len() as u64)
+                .map(|record| JOURNAL_RECORD_HEADER_BYTES as u64 + record.entry.frame.len() as u64)
                 .sum::<u64>();
         Ok(())
     }
@@ -690,9 +727,49 @@ fn requires_immediate_journal_flush(event: &EngineEvent) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CriticalJournalAction {
+    #[default]
+    None,
+    TrackBase,
+    Track(SessionId),
+    Clear(SessionId),
+}
+
+fn critical_journal_action(event: &EngineEvent) -> CriticalJournalAction {
+    match event {
+        EngineEvent::Snapshot(_) => CriticalJournalAction::TrackBase,
+        EngineEvent::Agent { session, event } => match event {
+            AgentEvent::PermissionRequest { .. }
+            | AgentEvent::PermissionResolved { .. }
+            | AgentEvent::QuestionRequest { .. }
+            | AgentEvent::QuestionResolved { .. } => CriticalJournalAction::Track(*session),
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                CriticalJournalAction::Clear(*session)
+            }
+            _ => CriticalJournalAction::None,
+        },
+        EngineEvent::SessionRemoved(session)
+        | EngineEvent::SessionReverted { session, .. }
+        | EngineEvent::SessionCleared { session } => CriticalJournalAction::Clear(*session),
+        EngineEvent::SessionReplaced { old, .. } => CriticalJournalAction::Clear(*old),
+        _ => CriticalJournalAction::None,
+    }
+}
+
+struct CriticalJournalEntry {
+    entry: Arc<JournalEntry>,
+    session: SessionId,
+}
+
 #[derive(Default)]
 struct Journal {
     entries: VecDeque<Arc<JournalEntry>>,
+    base_entry: Option<Arc<JournalEntry>>,
+    base_overflowed: bool,
+    critical_entries: VecDeque<CriticalJournalEntry>,
+    critical_bytes: usize,
+    critical_overflowed: bool,
     bytes: usize,
     storage: Option<JournalStorage>,
 }
@@ -823,29 +900,58 @@ impl Journal {
         }
         let mut journal = Journal {
             entries: VecDeque::new(),
+            base_entry: None,
+            base_overflowed: false,
+            critical_entries: VecDeque::new(),
+            critical_bytes: 0,
+            critical_overflowed: false,
             bytes: 0,
             storage: None,
         };
         let mut magic = [0_u8; 8];
         storage.file.seek(SeekFrom::Start(0))?;
-        if storage.file.read_exact(&mut magic).is_err() || magic != *JOURNAL_MAGIC {
+        if storage.file.read_exact(&mut magic).is_err()
+            || (magic != *JOURNAL_MAGIC && magic != *JOURNAL_MAGIC_V2)
+        {
             storage.write_header()?;
+        }
+        if magic == *JOURNAL_MAGIC_V2 {
+            storage.format = JournalStorageFormat::V2;
         }
         let mut valid_len = JOURNAL_MAGIC.len() as u64;
         let mut last_seq = 0;
         loop {
-            let mut header = [0_u8; 12];
-            if let Err(error) = storage.file.read_exact(&mut header) {
+            let mut header = [0_u8; JOURNAL_RECORD_HEADER_BYTES];
+            let header_bytes = if storage.format == JournalStorageFormat::V3 {
+                JOURNAL_RECORD_HEADER_BYTES
+            } else {
+                12
+            };
+            if let Err(error) = storage.file.read_exact(&mut header[..header_bytes]) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
                 return Err(error.into());
             }
             let seq = u64::from_le_bytes(header[..8].try_into()?);
-            let len = u32::from_le_bytes(header[8..].try_into()?) as usize;
+            let len = u32::from_le_bytes(header[8..12].try_into()?) as usize;
             if !(5..=MAX_REMOTE_FRAME + 4).contains(&len) || seq <= last_seq {
                 break;
             }
+            let stored_flags = if storage.format == JournalStorageFormat::V3 {
+                let flags = header[12];
+                if flags == 0
+                    || flags
+                        & !(JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
+                        != 0
+                    || header[13..JOURNAL_RECORD_HEADER_BYTES] != [0; 3]
+                {
+                    break;
+                }
+                flags
+            } else {
+                0
+            };
             let mut frame = vec![0_u8; len];
             if let Err(error) = storage.file.read_exact(&mut frame) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -854,7 +960,34 @@ impl Journal {
                 return Err(error.into());
             }
             last_seq = seq;
-            journal.push_in_memory(Arc::new(JournalEntry::new(seq, Arc::new(frame))), false);
+            let frame = Arc::new(frame);
+            let entry = Arc::new(JournalEntry::new(seq, frame));
+            let critical_action = match entry.replay_class() {
+                ReplayClass::Critical(action) => action,
+                _ => CriticalJournalAction::None,
+            };
+            let expected_archive_flags = match critical_action {
+                CriticalJournalAction::TrackBase => JOURNAL_RECORD_BASE,
+                CriticalJournalAction::Track(_) => JOURNAL_RECORD_CRITICAL,
+                CriticalJournalAction::Clear(_) | CriticalJournalAction::None => 0,
+            };
+            let flags = if storage.format == JournalStorageFormat::V3 {
+                if stored_flags & (JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
+                    != expected_archive_flags
+                {
+                    break;
+                }
+                stored_flags
+            } else {
+                JOURNAL_RECORD_ORDINARY | expected_archive_flags
+            };
+            let replaces_state = critical_action == CriticalJournalAction::TrackBase;
+            journal.push_record_in_memory(
+                entry,
+                replaces_state,
+                critical_action,
+                flags & JOURNAL_RECORD_ORDINARY != 0,
+            );
             valid_len = storage.file.stream_position()?;
         }
         if valid_len != storage.len {
@@ -867,33 +1000,158 @@ impl Journal {
             .as_ref()
             .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
         {
-            let entries: Vec<_> = journal.entries.iter().cloned().collect();
+            let records = journal.retained_records();
             if let Some(storage) = &mut journal.storage {
-                storage.compact(&entries)?;
+                storage.compact(&records)?;
             }
         }
         Ok(journal)
     }
 
-    fn push_in_memory(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) {
+    fn retained_records(&self) -> Vec<JournalRecord> {
+        let base_len = usize::from(self.base_entry.is_some());
+        let mut retained =
+            Vec::with_capacity(base_len + self.entries.len() + self.critical_entries.len());
+        let ordinary_seqs: HashSet<u64> = self.entries.iter().map(|entry| entry.seq).collect();
+        let base_seq = self.base_entry.as_ref().map(|base| base.seq);
+        if let Some(base) = &self.base_entry {
+            let mut flags = JOURNAL_RECORD_BASE;
+            if ordinary_seqs.contains(&base.seq) {
+                flags |= JOURNAL_RECORD_ORDINARY;
+            }
+            retained.push(JournalRecord {
+                entry: Arc::clone(base),
+                flags,
+            });
+        }
+        let mut critical = self.critical_entries.iter().peekable();
+        for entry in &self.entries {
+            if Some(entry.seq) == base_seq {
+                continue;
+            }
+            while let Some(next) = critical.next_if(|critical| critical.entry.seq < entry.seq) {
+                let mut flags = JOURNAL_RECORD_CRITICAL;
+                if ordinary_seqs.contains(&next.entry.seq) {
+                    flags |= JOURNAL_RECORD_ORDINARY;
+                }
+                retained.push(JournalRecord {
+                    entry: Arc::clone(&next.entry),
+                    flags,
+                });
+            }
+            let duplicated_critical = critical
+                .peek()
+                .is_some_and(|critical| critical.entry.seq == entry.seq);
+            if duplicated_critical {
+                critical.next();
+            }
+            let mut flags = JOURNAL_RECORD_ORDINARY;
+            if duplicated_critical {
+                flags |= JOURNAL_RECORD_CRITICAL;
+            }
+            retained.push(JournalRecord {
+                entry: Arc::clone(entry),
+                flags,
+            });
+        }
+        retained.extend(critical.map(|critical| {
+            let mut flags = JOURNAL_RECORD_CRITICAL;
+            if ordinary_seqs.contains(&critical.entry.seq) {
+                flags |= JOURNAL_RECORD_ORDINARY;
+            }
+            JournalRecord {
+                entry: Arc::clone(&critical.entry),
+                flags,
+            }
+        }));
+        retained
+    }
+
+    fn retained_entries(&self) -> Vec<Arc<JournalEntry>> {
+        self.retained_records()
+            .into_iter()
+            .map(|record| record.entry)
+            .collect()
+    }
+
+    fn push_in_memory(
+        &mut self,
+        entry: Arc<JournalEntry>,
+        replaces_state: bool,
+        critical_action: CriticalJournalAction,
+    ) {
+        self.push_record_in_memory(entry, replaces_state, critical_action, true);
+    }
+
+    fn push_record_in_memory(
+        &mut self,
+        entry: Arc<JournalEntry>,
+        replaces_state: bool,
+        critical_action: CriticalJournalAction,
+        ordinary: bool,
+    ) {
         if replaces_state {
             self.entries.clear();
+            self.base_entry = None;
+            self.base_overflowed = false;
+            self.critical_entries.clear();
+            self.critical_bytes = 0;
+            self.critical_overflowed = false;
             self.bytes = 0;
         }
-        self.bytes += entry.frame.len();
-        self.entries.push_back(entry);
-        while self.entries.len() > JOURNAL_EVENT_LIMIT
-            || (self.bytes > JOURNAL_BYTE_LIMIT && self.entries.len() > 1)
-        {
-            if let Some(entry) = self.entries.pop_front() {
-                self.bytes = self.bytes.saturating_sub(entry.frame.len());
+        match critical_action {
+            CriticalJournalAction::TrackBase => {
+                if entry.frame.len() <= JOURNAL_CRITICAL_BYTE_LIMIT {
+                    self.base_entry = Some(Arc::clone(&entry));
+                } else {
+                    self.base_overflowed = true;
+                }
+            }
+            CriticalJournalAction::Track(session) => {
+                self.critical_bytes += entry.frame.len();
+                self.critical_entries.push_back(CriticalJournalEntry {
+                    entry: Arc::clone(&entry),
+                    session,
+                });
+                while self.critical_entries.len() > MAX_PENDING_REQUESTS * 2
+                    || (self.critical_bytes > JOURNAL_CRITICAL_BYTE_LIMIT
+                        && self.critical_entries.len() > 1)
+                {
+                    if let Some(critical) = self.critical_entries.pop_front() {
+                        self.critical_overflowed = true;
+                        self.critical_bytes = self
+                            .critical_bytes
+                            .saturating_sub(critical.entry.frame.len());
+                    }
+                }
+            }
+            CriticalJournalAction::Clear(session) => {
+                self.critical_entries
+                    .retain(|critical| critical.session != session);
+                self.critical_bytes = self
+                    .critical_entries
+                    .iter()
+                    .map(|critical| critical.entry.frame.len())
+                    .sum();
+            }
+            CriticalJournalAction::None => {}
+        }
+        if ordinary {
+            self.bytes += entry.frame.len();
+            self.entries.push_back(entry);
+            while self.entries.len() > JOURNAL_EVENT_LIMIT
+                || (self.bytes > JOURNAL_BYTE_LIMIT && self.entries.len() > 1)
+            {
+                if let Some(entry) = self.entries.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(entry.frame.len());
+                }
             }
         }
     }
 
     #[cfg(test)]
     fn push(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) -> Result<()> {
-        self.push_with_flush(entry, replaces_state, false)
+        self.push_with_flush(entry, replaces_state, false, CriticalJournalAction::None)
     }
 
     fn push_with_flush(
@@ -901,25 +1159,35 @@ impl Journal {
         entry: Arc<JournalEntry>,
         replaces_state: bool,
         flush: bool,
+        critical_action: CriticalJournalAction,
     ) -> Result<()> {
         if replaces_state && let Some(storage) = &mut self.storage {
             storage.clear()?;
         }
         if let Some(storage) = &mut self.storage {
-            storage.append(entry.seq, &entry.frame)?;
+            let archive_flags = match critical_action {
+                CriticalJournalAction::TrackBase => JOURNAL_RECORD_BASE,
+                CriticalJournalAction::Track(_) => JOURNAL_RECORD_CRITICAL,
+                CriticalJournalAction::Clear(_) | CriticalJournalAction::None => 0,
+            };
+            storage.append(
+                entry.seq,
+                &entry.frame,
+                JOURNAL_RECORD_ORDINARY | archive_flags,
+            )?;
             if replaces_state || flush {
                 storage.flush()?;
             }
         }
-        self.push_in_memory(entry, replaces_state);
+        self.push_in_memory(entry, replaces_state, critical_action);
         if self
             .storage
             .as_ref()
             .is_some_and(|storage| storage.len > JOURNAL_COMPACT_BYTES)
         {
-            let entries: Vec<_> = self.entries.iter().cloned().collect();
+            let records = self.retained_records();
             if let Some(storage) = &mut self.storage {
-                storage.compact(&entries)?;
+                storage.compact(&records)?;
             }
         }
         Ok(())
@@ -939,30 +1207,41 @@ impl Journal {
             .cloned()
     }
 
-    fn starts_with_snapshot(&self) -> bool {
-        self.entries.front().is_some_and(|entry| {
-            decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok_and(|frame| {
-                matches!(
-                    frame,
-                    EngineServerFrame::Event {
-                        event: EngineEvent::Snapshot(_),
-                        ..
-                    }
-                )
-            })
+    fn is_snapshot_entry(entry: &JournalEntry) -> bool {
+        decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok_and(|frame| {
+            matches!(
+                frame,
+                EngineServerFrame::Event {
+                    event: EngineEvent::Snapshot(_),
+                    ..
+                }
+            )
         })
+    }
+
+    fn starts_with_snapshot(&self) -> bool {
+        self.entries
+            .front()
+            .is_some_and(|entry| Self::is_snapshot_entry(entry))
+    }
+
+    fn replayable_entries(&self) -> Vec<Arc<JournalEntry>> {
+        if self.critical_entries.is_empty() || self.base_overflowed {
+            return self.entries.iter().cloned().collect();
+        }
+        self.retained_entries()
     }
 
     fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
         let Some(after_seq) = after_seq else {
-            return compact_replay(self.entries.iter().cloned().collect());
+            return compact_replay(self.replayable_entries());
         };
         let contiguous = self
             .entries
             .front()
             .is_some_and(|first| first.seq <= after_seq.saturating_add(1));
         if !contiguous {
-            return compact_replay(self.entries.iter().cloned().collect());
+            return compact_replay(self.replayable_entries());
         }
         compact_replay(
             self.entries
@@ -978,16 +1257,72 @@ impl Journal {
     }
 }
 
+fn critical_recovery_entries(journal: &Journal) -> Vec<Arc<JournalEntry>> {
+    if journal.critical_overflowed {
+        return journal.retained_entries();
+    }
+    journal
+        .critical_entries
+        .iter()
+        .map(|critical| Arc::clone(&critical.entry))
+        .collect()
+}
+
 fn replay_request_resolver(journal: &Journal) -> RequestResolver {
     let mut resolver = RequestResolver::default();
-    for entry in &journal.entries {
-        if let Ok(EngineServerFrame::Event { event, .. }) =
-            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
-        {
-            resolver.track_event(&event);
+    for entry in critical_recovery_entries(journal) {
+        match entry.replay_class() {
+            ReplayClass::Critical(CriticalJournalAction::Track(_)) => {
+                if let Ok(EngineServerFrame::Event { event, .. }) =
+                    decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+                {
+                    resolver.track_event(&event);
+                }
+            }
+            ReplayClass::Critical(CriticalJournalAction::Clear(session)) => {
+                resolver.clear_session(session);
+            }
+            _ => {}
         }
     }
     resolver
+}
+
+fn replay_open_request_frames(journal: &Journal) -> Vec<Arc<JournalEntry>> {
+    let mut pending: HashMap<(SessionId, RequestId), (u64, Arc<JournalEntry>)> = HashMap::new();
+    for entry in critical_recovery_entries(journal) {
+        if let ReplayClass::Critical(CriticalJournalAction::Clear(session)) = entry.replay_class() {
+            pending.retain(|(pending_session, _), _| *pending_session != session);
+            continue;
+        }
+        let entry = &entry;
+        if !matches!(
+            entry.replay_class(),
+            ReplayClass::Critical(CriticalJournalAction::Track(_))
+        ) {
+            continue;
+        }
+        let Ok(EngineServerFrame::Event { event, .. }) =
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        let EngineEvent::Agent { session, event } = &event else {
+            continue;
+        };
+        match event {
+            AgentEvent::PermissionRequest { id, .. } | AgentEvent::QuestionRequest { id, .. } => {
+                pending.insert((*session, id.clone()), (entry.seq, Arc::clone(entry)));
+            }
+            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
+                pending.remove(&(*session, id.clone()));
+            }
+            _ => {}
+        }
+    }
+    let mut pending: Vec<_> = pending.into_values().collect();
+    pending.sort_by_key(|(seq, _)| *seq);
+    pending.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn executable_in_path(binary: &str) -> bool {
@@ -1399,9 +1734,31 @@ fn compact_turn_queue_batch(hub: &Hub, event: &EngineEvent) -> Vec<EngineEvent> 
 fn append_coalesced_event(hub: &Hub, event: &EngineEvent) {
     let _order = hub.append_order.lock().unwrap();
     for event in compact_turn_queue_batch(hub, event) {
+        let snapshot = matches!(event, EngineEvent::Snapshot(_));
         let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = hub.append_event(seq, &event) {
             eprintln!("could not encode remote engine event: {error}");
+        }
+        if !snapshot {
+            continue;
+        }
+        let recovered = std::mem::take(&mut *hub.restart_requests.lock().unwrap());
+        for frame in recovered {
+            let Ok(EngineServerFrame::Event { event, .. }) =
+                decode_encoded_frame::<EngineServerFrame>(&frame.frame)
+            else {
+                continue;
+            };
+            let EngineEvent::Agent { session, .. } = &event else {
+                continue;
+            };
+            if !hub.sessions.read().unwrap().contains(session) {
+                continue;
+            }
+            let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
+            if let Err(error) = hub.append_event(seq, &event) {
+                eprintln!("could not replay recovered request event: {error}");
+            }
         }
     }
 }
@@ -1625,6 +1982,7 @@ struct Hub {
     commands: mpsc::UnboundedSender<EngineCommand>,
     processed_commands: RwLock<HashMap<String, u64>>,
     pending_requests: RwLock<RequestResolver>,
+    restart_requests: Mutex<Vec<Arc<JournalEntry>>>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
@@ -1856,6 +2214,7 @@ impl Hub {
             entry,
             matches!(event, EngineEvent::Snapshot(_)),
             requires_immediate_journal_flush(event),
+            critical_journal_action(event),
         )?;
         let _ = self.broadcast.send(seq);
         Ok(())
@@ -2046,17 +2405,38 @@ impl Hub {
             journal.replay(effective_after),
             &self.turn_queues.read().unwrap(),
         )?;
-        let missing_state_base = self.snapshot_ready.load(Ordering::Relaxed)
-            && match effective_after {
-                Some(after_seq) => journal
-                    .entries
-                    .front()
-                    .is_some_and(|first| first.seq > after_seq.saturating_add(1)),
-                None => !journal.entries.is_empty() && !journal.starts_with_snapshot(),
-            };
+        let snapshot_ready = self.snapshot_ready.load(Ordering::Relaxed);
+        let pinned_base_seq = journal
+            .base_entry
+            .as_ref()
+            .map(|base| base.seq)
+            .filter(|seq| {
+                snapshot_ready
+                    && journal.get(*seq).is_none()
+                    && replay
+                        .first()
+                        .is_some_and(|entry| entry.seq == *seq && Journal::is_snapshot_entry(entry))
+            });
+        if pinned_base_seq.is_some() {
+            replay.remove(0);
+        }
+        let replay_starts_with_snapshot = replay
+            .first()
+            .is_some_and(|entry| Journal::is_snapshot_entry(entry));
+        let missing_state_base = pinned_base_seq.is_some()
+            || (snapshot_ready
+                && !replay_starts_with_snapshot
+                && match effective_after {
+                    Some(after_seq) => journal
+                        .entries
+                        .front()
+                        .is_some_and(|first| first.seq > after_seq.saturating_add(1)),
+                    None => !journal.entries.is_empty() && !journal.starts_with_snapshot(),
+                });
         if missing_state_base {
-            let first_seq =
-                effective_after.map_or(1, |after_seq| after_seq.saturating_add(1).max(1));
+            let first_seq = pinned_base_seq.unwrap_or_else(|| {
+                effective_after.map_or(1, |after_seq| after_seq.saturating_add(1).max(1))
+            });
             let mut recovery = vec![EngineEvent::Snapshot(self.snapshot())];
             let mut statuses: Vec<_> = self
                 .session_status
@@ -2182,6 +2562,7 @@ async fn serve_remote_engine_inner(
     };
     let next_seq = journal.latest_seq().saturating_add(1).max(1);
     let pending_requests = replay_request_resolver(&journal);
+    let restart_requests = replay_open_request_frames(&journal);
     let mut capabilities = NodeCapabilities {
         tags: extras.node_tags,
         ..local_capabilities()
@@ -2203,6 +2584,7 @@ async fn serve_remote_engine_inner(
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
         pending_requests: RwLock::new(pending_requests),
+        restart_requests: Mutex::new(restart_requests),
         capabilities: RwLock::new(capabilities),
         session_status: RwLock::new(HashMap::new()),
         turn_queues: RwLock::new(HashMap::new()),
@@ -4539,6 +4921,7 @@ mod tests {
             commands,
             processed_commands: RwLock::new(HashMap::new()),
             pending_requests: RwLock::new(RequestResolver::default()),
+            restart_requests: Mutex::new(Vec::new()),
             capabilities: RwLock::new(local_capabilities()),
             session_status: RwLock::new(HashMap::new()),
             turn_queues: RwLock::new(HashMap::new()),
@@ -5077,6 +5460,7 @@ mod tests {
             journal.push_in_memory(
                 Arc::new(JournalEntry::new(seq, Arc::new(vec![seq as u8]))),
                 false,
+                CriticalJournalAction::None,
             );
         }
         assert_eq!(journal.get(7).unwrap().seq, 7);
@@ -5344,7 +5728,12 @@ mod tests {
         };
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry::new(1, frame(1))), false)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(1, frame(1))),
+                false,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
@@ -5352,7 +5741,12 @@ mod tests {
         assert_eq!(journal.latest_seq(), 1);
         assert_eq!(journal.replay(None).len(), 1);
         journal
-            .push(Arc::new(JournalEntry::new(2, frame(2))), true)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(2, frame(2))),
+                true,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
@@ -5433,8 +5827,14 @@ mod tests {
             ),
             (5, EngineEvent::SessionRemoved(SessionId::from_u128(78))),
         ] {
+            let critical_action = critical_journal_action(&event);
             journal
-                .push(Arc::new(JournalEntry::new(seq, frame(seq, event))), false)
+                .push_with_flush(
+                    Arc::new(JournalEntry::new(seq, frame(seq, event))),
+                    false,
+                    false,
+                    critical_action,
+                )
                 .unwrap();
         }
         drop(journal);
@@ -5449,6 +5849,470 @@ mod tests {
             &answers,
         ));
         assert_eq!(resolver.pending_len(), 0);
+    }
+
+    fn journal_test_frame(seq: u64, event: EngineEvent) -> Arc<JournalEntry> {
+        Arc::new(JournalEntry::new(
+            seq,
+            Arc::new(encode_frame(&EngineServerFrame::Event { seq, event }).unwrap()),
+        ))
+    }
+
+    fn journal_test_question(session: SessionId, request: &str) -> EngineEvent {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: RequestId::new(request),
+                title: "Pick".into(),
+                questions: vec![hl_core::AgentQuestion {
+                    header: "Strategy".into(),
+                    question: "Which strategy?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn arbitration_requests_survive_journal_window_eviction() {
+        let session = SessionId::from_u128(91);
+        let request_event = journal_test_question(session, "evicted-question");
+        let mut journal = Journal::default();
+        journal
+            .push_with_flush(
+                journal_test_frame(1, request_event.clone()),
+                false,
+                false,
+                critical_journal_action(&request_event),
+            )
+            .unwrap();
+        for seq in 2..=JOURNAL_EVENT_LIMIT as u64 + 1 {
+            let event = EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(format!("output {seq}")),
+            };
+            journal.push(journal_test_frame(seq, event), false).unwrap();
+        }
+        assert!(
+            journal.entries.iter().all(|entry| entry.seq != 1),
+            "the test setup must evict the original request"
+        );
+        assert!(
+            journal
+                .retained_entries()
+                .iter()
+                .any(|entry| entry.seq == 1)
+        );
+        let mut resolver = replay_request_resolver(&journal);
+        let answers = vec![("Strategy".to_owned(), "Linear".to_owned())];
+        assert!(resolver.accept_question_response(
+            session,
+            &RequestId::new("evicted-question"),
+            &answers,
+        ));
+
+        let ended = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        };
+        journal
+            .push_with_flush(
+                journal_test_frame(JOURNAL_EVENT_LIMIT as u64 + 2, ended.clone()),
+                false,
+                false,
+                critical_journal_action(&ended),
+            )
+            .unwrap();
+        assert!(journal.critical_entries.is_empty());
+        assert!(
+            journal
+                .retained_entries()
+                .iter()
+                .all(|entry| entry.seq != 1)
+        );
+    }
+
+    #[test]
+    fn journal_retains_snapshot_base_without_duplicate_replay() {
+        let mut journal = Journal::default();
+        let snapshot_event = EngineEvent::Snapshot(Snapshot::default());
+        journal.push_in_memory(
+            journal_test_frame(1, snapshot_event.clone()),
+            true,
+            critical_journal_action(&snapshot_event),
+        );
+        let session = SessionId::from_u128(97);
+        let request_event = journal_test_question(session, "base-order-question");
+        journal.push_in_memory(
+            journal_test_frame(2, request_event.clone()),
+            false,
+            critical_journal_action(&request_event),
+        );
+        assert_eq!(
+            journal
+                .retained_entries()
+                .iter()
+                .filter(|entry| entry.seq == 1)
+                .count(),
+            1
+        );
+        for seq in 3..=(JOURNAL_EVENT_LIMIT as u64 + 3) {
+            journal.push_in_memory(
+                journal_test_frame(
+                    seq,
+                    EngineEvent::Agent {
+                        session,
+                        event: AgentEvent::TextDelta(format!("transcript output {seq}")),
+                    },
+                ),
+                false,
+                CriticalJournalAction::None,
+            );
+        }
+        assert!(journal.entries.iter().all(|entry| entry.seq != 1));
+        let replay = journal.replay(None);
+        assert_eq!(replay.first().map(|entry| entry.seq), Some(1));
+        assert_eq!(replay.iter().filter(|entry| entry.seq == 1).count(), 1);
+        assert_eq!(replay.iter().filter(|entry| entry.seq == 2).count(), 1);
+    }
+
+    #[test]
+    fn hub_replay_preserves_base_order_for_evicted_arbitration_requests() {
+        let hub = test_hub();
+        hub.snapshot_ready.store(true, Ordering::Relaxed);
+        let session = SessionId::from_u128(98);
+        {
+            let mut journal = hub.journal.write().unwrap();
+            let snapshot_event = EngineEvent::Snapshot(Snapshot::default());
+            journal.push_in_memory(
+                journal_test_frame(1, snapshot_event.clone()),
+                true,
+                critical_journal_action(&snapshot_event),
+            );
+            let request_event = journal_test_question(session, "hub-base-order-question");
+            journal.push_in_memory(
+                journal_test_frame(2, request_event.clone()),
+                false,
+                critical_journal_action(&request_event),
+            );
+            for seq in 3..=(JOURNAL_EVENT_LIMIT as u64 + 3) {
+                journal.push_in_memory(
+                    journal_test_frame(
+                        seq,
+                        EngineEvent::Agent {
+                            session,
+                            event: AgentEvent::TextDelta(format!("hub output {seq}")),
+                        },
+                    ),
+                    false,
+                    CriticalJournalAction::None,
+                );
+            }
+        }
+        hub.session_meta.write().unwrap().insert(
+            session,
+            SessionMeta {
+                id: session,
+                account: AccountId::from_u128(1),
+                project: ProjectId::from_u128(2),
+                title: "current session".into(),
+                cwd: PathBuf::from("/tmp/current-session"),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: false,
+                worktree: false,
+                parent: None,
+            },
+        );
+        let (_, replay) = hub.replay(None).unwrap();
+        assert_eq!(replay.first().map(|entry| entry.seq), Some(1));
+        assert_eq!(replay.iter().filter(|entry| entry.seq == 1).count(), 1);
+        assert_eq!(replay.iter().filter(|entry| entry.seq == 2).count(), 1);
+        assert!(
+            replay
+                .windows(2)
+                .all(|entries| entries[0].seq < entries[1].seq),
+            "client replay sequence numbers must stay ordered and unique"
+        );
+        assert!(Journal::is_snapshot_entry(&replay[0]));
+        let Ok(EngineServerFrame::Event {
+            event: EngineEvent::Snapshot(snapshot),
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&replay[0].frame)
+        else {
+            panic!("expected a current replacement snapshot");
+        };
+        assert!(snapshot.sessions.iter().any(|meta| meta.id == session));
+    }
+
+    #[test]
+    fn overflowed_critical_recovery_still_applies_session_clears() {
+        let mut journal = Journal::default();
+        let session = SessionId::from_u128(101);
+        let request = journal_test_question(session, "overflow-cleared-question");
+        journal.push_in_memory(
+            journal_test_frame(1, request.clone()),
+            false,
+            critical_journal_action(&request),
+        );
+        journal.critical_overflowed = true;
+        let ended = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        };
+        journal.push_in_memory(
+            journal_test_frame(2, ended.clone()),
+            false,
+            critical_journal_action(&ended),
+        );
+        assert!(journal.critical_entries.is_empty());
+        assert_eq!(replay_request_resolver(&journal).pending_len(), 0);
+        assert!(replay_open_request_frames(&journal).is_empty());
+    }
+
+    #[test]
+    fn first_snapshot_replays_recovered_open_requests_once() {
+        let hub = test_hub();
+        let session = SessionId::from_u128(100);
+        let request_event = journal_test_question(session, "restart-open-question");
+        hub.restart_requests
+            .lock()
+            .unwrap()
+            .push(journal_test_frame(1, request_event));
+        let meta = SessionMeta {
+            id: session,
+            account: AccountId::from_u128(1),
+            project: ProjectId::from_u128(2),
+            title: "recovered session".into(),
+            cwd: PathBuf::from("/tmp/recovered-session"),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let snapshot = EngineEvent::Snapshot(Snapshot {
+            sessions: vec![meta],
+            ..Snapshot::default()
+        });
+        append_coalesced_event(&hub, &snapshot);
+        let replay = hub.journal.read().unwrap().replay(None);
+        assert_eq!(
+            replay.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(matches!(
+            decode_encoded_frame::<EngineServerFrame>(&replay[1].frame),
+            Ok(EngineServerFrame::Event {
+                event: EngineEvent::Agent {
+                    event: AgentEvent::QuestionRequest { .. },
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(hub.pending_requests.read().unwrap().pending_len(), 1);
+        assert!(hub.restart_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_snapshot_base_disables_out_of_order_critical_replay() {
+        let session = SessionId::from_u128(99);
+        let mut journal = Journal::default();
+        journal.push_in_memory(
+            Arc::new(JournalEntry::new(
+                1,
+                Arc::new(vec![0; JOURNAL_CRITICAL_BYTE_LIMIT + 1]),
+            )),
+            true,
+            CriticalJournalAction::TrackBase,
+        );
+        let request_event = journal_test_question(session, "oversized-base-question");
+        journal.push_in_memory(
+            journal_test_frame(2, request_event.clone()),
+            false,
+            critical_journal_action(&request_event),
+        );
+        for seq in 3..=(JOURNAL_EVENT_LIMIT as u64 + 3) {
+            journal.push_in_memory(
+                journal_test_frame(
+                    seq,
+                    EngineEvent::Agent {
+                        session,
+                        event: AgentEvent::TextDelta(format!("oversized base output {seq}")),
+                    },
+                ),
+                false,
+                CriticalJournalAction::None,
+            );
+        }
+        assert!(journal.entries.iter().all(|entry| entry.seq != 2));
+        assert!(
+            journal
+                .retained_entries()
+                .iter()
+                .any(|entry| entry.seq == 2)
+        );
+        assert!(journal.replay(None).iter().all(|entry| entry.seq != 2));
+    }
+
+    #[test]
+    fn compacted_journal_retains_evicted_arbitration_requests_after_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(92);
+        let request_event = journal_test_question(session, "compaction-question");
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push_with_flush(
+                journal_test_frame(1, request_event.clone()),
+                false,
+                false,
+                critical_journal_action(&request_event),
+            )
+            .unwrap();
+        for seq in 2..=JOURNAL_EVENT_LIMIT as u64 + 1 {
+            let event = EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(format!("output {seq}")),
+            };
+            journal.push(journal_test_frame(seq, event), false).unwrap();
+        }
+        assert!(
+            journal.entries.iter().all(|entry| entry.seq != 1),
+            "the test setup must evict the original request"
+        );
+        let retained = journal.retained_records();
+        journal
+            .storage
+            .as_mut()
+            .unwrap()
+            .compact(&retained)
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert!(journal.entries.iter().all(|entry| entry.seq != 1));
+        assert!(
+            journal
+                .retained_entries()
+                .iter()
+                .any(|entry| entry.seq == 1)
+        );
+        let mut resolver = replay_request_resolver(&journal);
+        let answers = vec![("Strategy".to_owned(), "Linear".to_owned())];
+        assert!(resolver.accept_question_response(
+            session,
+            &RequestId::new("compaction-question"),
+            &answers,
+        ));
+    }
+
+    #[test]
+    fn version_two_journals_still_load_and_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(94);
+        let request_event = journal_test_question(session, "v2-question");
+        let first = journal_test_frame(1, request_event.clone());
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(JOURNAL_MAGIC_V2).unwrap();
+            file.write_all(&first.seq.to_le_bytes()).unwrap();
+            file.write_all(&(first.frame.len() as u32).to_le_bytes())
+                .unwrap();
+            file.write_all(&first.frame).unwrap();
+        }
+
+        let mut journal = Journal::load(&path).unwrap();
+        assert_eq!(
+            journal.storage.as_ref().unwrap().format,
+            JournalStorageFormat::V2
+        );
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
+        let second_event = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("after migration".into()),
+        };
+        journal
+            .push_with_flush(
+                journal_test_frame(2, second_event),
+                false,
+                true,
+                CriticalJournalAction::None,
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert!(journal.get(1).is_some());
+        assert!(journal.get(2).is_some());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
+    }
+
+    #[test]
+    fn compacted_journal_reload_preserves_the_ordinary_window_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(93);
+        let request_event = journal_test_question(session, "boundary-question");
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push_with_flush(
+                journal_test_frame(1, request_event.clone()),
+                false,
+                false,
+                critical_journal_action(&request_event),
+            )
+            .unwrap();
+        let mut seq = 2_u64;
+        while journal.entries.front().is_some_and(|entry| entry.seq == 1) && seq < 6_000 {
+            let mut frame = vec![0_u8; 5_000];
+            frame[..8].copy_from_slice(&seq.to_le_bytes());
+            journal
+                .push(Arc::new(JournalEntry::new(seq, Arc::new(frame))), false)
+                .unwrap();
+            seq += 1;
+        }
+        assert!(
+            journal.entries.iter().all(|entry| entry.seq != 1),
+            "the test setup must evict the original request"
+        );
+        assert!(
+            journal.entries.len() < JOURNAL_EVENT_LIMIT,
+            "the byte-limited window must leave spare event slots for this regression"
+        );
+        let ordinary_before: Vec<u64> = journal.entries.iter().map(|entry| entry.seq).collect();
+        let retained = journal.retained_records();
+        journal
+            .storage
+            .as_mut()
+            .unwrap()
+            .compact(&retained)
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        let ordinary_after: Vec<u64> = journal.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(ordinary_after, ordinary_before);
+        assert!(journal.get(1).is_none());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
     }
 
     #[tokio::test]
@@ -5470,10 +6334,16 @@ mod tests {
                 }],
             },
         };
+        let critical_action = critical_journal_action(&event);
         let frame = Arc::new(encode_frame(&EngineServerFrame::Event { seq: 1, event }).unwrap());
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry::new(1, frame)), false)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(1, frame)),
+                false,
+                false,
+                critical_action,
+            )
             .unwrap();
         drop(journal);
 
@@ -6561,7 +7431,12 @@ mod tests {
         );
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry::new(41, frame)), false)
+            .push_with_flush(
+                Arc::new(JournalEntry::new(41, frame)),
+                false,
+                false,
+                CriticalJournalAction::TrackBase,
+            )
             .unwrap();
         drop(journal);
 
@@ -8781,6 +9656,55 @@ mod tests {
         }
         let persistent_append_elapsed = persistent_start.elapsed();
         drop(persistent);
+        let persistent_load_start = Instant::now();
+        let reloaded = Journal::load(&temp.path().join("events.journal")).unwrap();
+        let persistent_load_elapsed = persistent_load_start.elapsed();
+        let reloaded_entries = reloaded.entries.len();
+        drop(reloaded);
+
+        let mut arbitration = Journal::default();
+        let snapshot = EngineEvent::Snapshot(Snapshot::default());
+        arbitration
+            .push_with_flush(
+                journal_test_frame(1, snapshot.clone()),
+                true,
+                false,
+                critical_journal_action(&snapshot),
+            )
+            .unwrap();
+        let question = journal_test_question(hl_core::SessionId::from_u128(7), "bench-question");
+        arbitration
+            .push_with_flush(
+                journal_test_frame(2, question.clone()),
+                false,
+                false,
+                critical_journal_action(&question),
+            )
+            .unwrap();
+        let compressed_frame = Arc::new(compressed.clone());
+        for seq in 3..=4098 {
+            arbitration
+                .push(
+                    Arc::new(JournalEntry::new(seq, Arc::clone(&compressed_frame))),
+                    false,
+                )
+                .unwrap();
+        }
+        let arbitration_full_start = Instant::now();
+        let arbitration_full: Vec<_> = arbitration.retained_entries();
+        let arbitration_full_elapsed = arbitration_full_start.elapsed();
+        let arbitration_critical_bytes = arbitration.critical_bytes;
+        let arbitration_base_bytes = arbitration
+            .base_entry
+            .as_ref()
+            .map_or(0, |entry| entry.frame.len());
+        let arbitration_retained_request = arbitration_full.iter().any(|entry| entry.seq == 2);
+        let resolver_scan_start = Instant::now();
+        let recovered_resolver = replay_request_resolver(&arbitration);
+        let resolver_scan_elapsed = resolver_scan_start.elapsed();
+        let recovery_scan_start = Instant::now();
+        let recovery_frames = replay_open_request_frames(&arbitration);
+        let recovery_scan_elapsed = recovery_scan_start.elapsed();
 
         let mut critical = Journal::load(&temp.path().join("critical-events.journal")).unwrap();
         let critical_start = Instant::now();
@@ -8790,6 +9714,7 @@ mod tests {
                     Arc::new(JournalEntry::new(seq, Arc::clone(&persistent_frame))),
                     false,
                     true,
+                    CriticalJournalAction::None,
                 )
                 .unwrap();
         }
@@ -8812,6 +9737,17 @@ mod tests {
             "delta_byte_reduction": full_bytes as f64 / delta_bytes.max(1) as f64,
             "persistent_append_4096_ms": persistent_append_elapsed.as_secs_f64() * 1000.0,
             "persistent_appends_per_second": 4096.0 / persistent_append_elapsed.as_secs_f64().max(0.000001),
+            "persistent_load_ms": persistent_load_elapsed.as_secs_f64() * 1000.0,
+            "persistent_load_entries": reloaded_entries,
+            "arbitration_retained_events": arbitration_full.len(),
+            "arbitration_retained_scan_us": arbitration_full_elapsed.as_micros(),
+            "arbitration_retained_request_after_eviction": arbitration_retained_request,
+            "arbitration_recovery_frames": recovery_frames.len(),
+            "arbitration_recovery_scan_us": recovery_scan_elapsed.as_micros(),
+            "arbitration_resolver_scan_us": resolver_scan_elapsed.as_micros(),
+            "arbitration_resolver_pending": recovered_resolver.pending_len(),
+            "arbitration_critical_bytes": arbitration_critical_bytes,
+            "arbitration_base_bytes": arbitration_base_bytes,
             "critical_flush_append_4096_ms": critical_append_elapsed.as_secs_f64() * 1000.0,
             "critical_flush_appends_per_second": 4096.0 / critical_append_elapsed.as_secs_f64().max(0.000001),
             "critical_flush_cost_ratio": critical_append_elapsed.as_secs_f64() / persistent_append_elapsed.as_secs_f64().max(0.000001),
