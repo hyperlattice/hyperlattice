@@ -3,6 +3,7 @@ use crate::transcript::Transcript;
 use crate::ui;
 use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
+use hl_core::apply_turn_queue_changes;
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, NodeId, Project,
     ProjectId, PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus,
@@ -626,6 +627,16 @@ impl Model {
                     self.turn_queues.remove(&session);
                 } else {
                     self.turn_queues.insert(session, entries);
+                }
+            }
+            EngineEvent::TurnQueueChanges { session, changes } => {
+                let empty = {
+                    let entries = self.turn_queues.entry(session).or_default();
+                    apply_turn_queue_changes(entries, &changes);
+                    entries.is_empty()
+                };
+                if empty {
+                    self.turn_queues.remove(&session);
                 }
             }
             EngineEvent::TurnQueueCancelled { session, .. } => {

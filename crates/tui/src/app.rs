@@ -1917,6 +1917,12 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 entries: entries.clone(),
             }));
         }
+        EngineEvent::TurnQueueChanges { session, changes } => {
+            follow_ups.push(Action::Composer(composer::Msg::TurnQueueChanges {
+                session: *session,
+                changes: changes.clone(),
+            }));
+        }
         EngineEvent::TurnQueueCancelled { session, entries } => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueueCancelled {
                 session: *session,
@@ -5992,7 +5998,7 @@ mod tests {
         let session = state.model.active.unwrap();
         let attachment = Attachment::Image {
             mime: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: vec![1, 2, 3].into(),
         };
         update(
             &mut state,

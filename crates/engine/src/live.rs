@@ -13,7 +13,8 @@ use hl_core::{
     HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
     Notice, NoticeLevel, Project, ProjectId, PromptCommand, ProviderId, RevertScope, ReviewTarget,
     SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus,
-    SlashCommand, Snapshot, TokenSpend, TurnQueueEntry, TurnQueueId, TurnQueueKind, UsageState,
+    SlashCommand, Snapshot, TokenSpend, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    TurnQueueKind, UsageState,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -774,7 +775,7 @@ impl Live {
         TurnQueueEntry {
             id: work.id,
             kind,
-            text,
+            text: text.into(),
             attachment_count,
         }
     }
@@ -792,12 +793,24 @@ impl Live {
         self.emit(EngineEvent::TurnQueue { session, entries });
     }
 
+    fn emit_turn_queue_change(&self, session: SessionId, change: TurnQueueChange) {
+        self.emit(EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![change],
+        });
+    }
+
     fn enqueue_work(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
-        let queue = self.turn_queues.entry(session).or_default();
-        if !queue.iter().any(|work| work.id == id) {
-            queue.push_back(QueuedWork { id, control });
-        }
-        self.emit_turn_queue(session);
+        let entry = {
+            let queue = self.turn_queues.entry(session).or_default();
+            if let Some(work) = queue.iter().find(|work| work.id == id) {
+                Self::queue_entry(work)
+            } else {
+                queue.push_back(QueuedWork { id, control });
+                Self::queue_entry(queue.back().expect("a queued work item was just pushed"))
+            }
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
     }
 
     fn clear_turn_queue(&mut self, session: SessionId) {
@@ -818,32 +831,35 @@ impl Live {
     }
 
     fn remove_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
-        let Some(queue) = self.turn_queues.get_mut(&session) else {
-            return;
-        };
-        let Some(index) = queue.iter().position(|work| work.id == id) else {
-            return;
-        };
-        queue.remove(index);
-        if queue.is_empty() {
-            self.turn_queues.remove(&session);
+        if let Some(queue) = self.turn_queues.get_mut(&session)
+            && let Some(index) = queue.iter().position(|work| work.id == id)
+        {
+            queue.remove(index);
+            if queue.is_empty() {
+                self.turn_queues.remove(&session);
+            }
         }
-        self.emit_turn_queue(session);
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
     }
 
     fn move_queued_work(&mut self, session: SessionId, id: TurnQueueId, position: usize) {
-        let Some(queue) = self.turn_queues.get_mut(&session) else {
-            return;
+        let change = {
+            let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                return;
+            };
+            let Some(index) = queue.iter().position(|work| work.id == id) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                return;
+            };
+            let Some(work) = queue.remove(index) else {
+                return;
+            };
+            let position = position.min(queue.len());
+            queue.insert(position, work);
+            TurnQueueChange::Moved { id, position }
         };
-        let Some(index) = queue.iter().position(|work| work.id == id) else {
-            return;
-        };
-        let Some(work) = queue.remove(index) else {
-            return;
-        };
-        let position = position.min(queue.len());
-        queue.insert(position, work);
-        self.emit_turn_queue(session);
+        self.emit_turn_queue_change(session, change);
     }
 
     fn steer_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
@@ -864,15 +880,24 @@ impl Live {
             }
             work
         };
-        let SessionControl::Prompt { text, attachments } = work.control.clone() else {
+        let id = work.id;
+        let SessionControl::Prompt { text, attachments } = work.control else {
             return;
         };
-        self.emit_turn_queue(session);
-        if !self.dispatch(session, SessionControl::Steer { text, attachments }) {
-            self.turn_queues
-                .entry(session)
-                .or_default()
-                .push_front(work);
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+        if let Err(control) =
+            self.try_dispatch(session, SessionControl::Steer { text, attachments })
+        {
+            let control = match control {
+                SessionControl::Steer { text, attachments } => {
+                    SessionControl::Prompt { text, attachments }
+                }
+                control => control,
+            };
+            {
+                let queue = self.turn_queues.entry(session).or_default();
+                queue.push_front(QueuedWork { id, control });
+            }
             self.emit_turn_queue(session);
         }
     }
@@ -892,12 +917,15 @@ impl Live {
         {
             self.turn_queues.remove(&session);
         }
-        self.emit_turn_queue(session);
-        if !self.dispatch(session, work.control.clone()) {
-            self.turn_queues
-                .entry(session)
-                .or_default()
-                .push_front(work);
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id: work.id });
+        if let Err(control) = self.try_dispatch(session, work.control) {
+            {
+                let queue = self.turn_queues.entry(session).or_default();
+                queue.push_front(QueuedWork {
+                    id: work.id,
+                    control,
+                });
+            }
             self.emit_turn_queue(session);
         }
     }
@@ -1639,7 +1667,7 @@ impl Live {
                 if self.active_turns.contains(&session) {
                     self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
                 } else {
-                    self.emit_turn_queue(session);
+                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
                     self.dispatch(session, SessionControl::Prompt { text, attachments });
                 }
             }
@@ -2419,7 +2447,11 @@ impl Live {
         }
     }
 
-    fn dispatch(&mut self, session: SessionId, control: SessionControl) -> bool {
+    fn try_dispatch(
+        &mut self,
+        session: SessionId,
+        control: SessionControl,
+    ) -> Result<(), SessionControl> {
         let starts_turn = matches!(
             control,
             SessionControl::Prompt { .. }
@@ -2437,7 +2469,7 @@ impl Live {
             SessionControl::Prompt { text, attachments }
             | SessionControl::Steer { text, attachments } => {
                 if text.trim().is_empty() && attachments.is_empty() {
-                    return false;
+                    return Err(control);
                 }
                 Some(text.as_str())
             }
@@ -2447,7 +2479,7 @@ impl Live {
             self.steered.insert(session);
         }
         let Some(entry) = self.sessions.get_mut(&session) else {
-            return false;
+            return Err(control);
         };
         if entry.meta.title == DRAFT_TITLE
             && let Some(title) = prompt.and_then(first_line_title)
@@ -2490,14 +2522,21 @@ impl Live {
                             event: AgentEvent::UserMessage(text),
                         });
                     }
-                    return true;
+                    return Ok(());
                 }
                 Err(error) => error.0,
             },
             None => control,
         };
         if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, fork, false) {
-            let sent = handle.send(control).is_ok();
+            let sent = match handle.send(control) {
+                Ok(()) => true,
+                Err(error) => {
+                    let control = error.0;
+                    self.agents.insert(session, handle);
+                    return Err(control);
+                }
+            };
             self.agents.insert(session, handle);
             if sent && starts_turn {
                 self.active_turns.insert(session);
@@ -2508,9 +2547,13 @@ impl Live {
                     event: AgentEvent::UserMessage(text),
                 });
             }
-            return sent;
+            return Ok(());
         }
-        false
+        Err(control)
+    }
+
+    fn dispatch(&mut self, session: SessionId, control: SessionControl) -> bool {
+        self.try_dispatch(session, control).is_ok()
     }
 
     fn dispatch_or_queue(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
@@ -2764,6 +2807,7 @@ impl Live {
 
     fn notice_startup_cancelled(&mut self, session: SessionId) {
         self.active_turns.remove(&session);
+        self.cancel_turn_queue(session);
         if self
             .agents
             .get(&session)
@@ -2776,6 +2820,7 @@ impl Live {
 
     fn notice_disconnected(&mut self, session: SessionId) {
         self.active_turns.remove(&session);
+        self.cancel_turn_queue(session);
         if self
             .agents
             .get(&session)
@@ -3925,6 +3970,7 @@ fn finish_swap(swap: &Swap) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::agent::testing::mock_connector;
+    use hl_core::apply_turn_queue_changes;
 
     #[test]
     fn handoff_context_is_compact_and_preserves_conversation_text() {
@@ -4046,11 +4092,22 @@ mod tests {
         (session, account)
     }
 
-    fn queue_events(events: &mut mpsc::UnboundedReceiver<EngineEvent>) -> Vec<Vec<TurnQueueEntry>> {
+    fn queue_events(
+        events: &mut mpsc::UnboundedReceiver<EngineEvent>,
+        current: &mut Vec<TurnQueueEntry>,
+    ) -> Vec<Vec<TurnQueueEntry>> {
         let mut queues = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let EngineEvent::TurnQueue { entries, .. } = event {
-                queues.push(entries);
+            match event {
+                EngineEvent::TurnQueue { entries, .. } => {
+                    *current = entries;
+                    queues.push(current.clone());
+                }
+                EngineEvent::TurnQueueChanges { changes, .. } => {
+                    apply_turn_queue_changes(current, &changes);
+                    queues.push(current.clone());
+                }
+                _ => {}
             }
         }
         queues
@@ -4061,6 +4118,7 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 80);
+        let mut queue_state = Vec::new();
         live.active_turns.insert(session);
         for text in ["first", "second"] {
             live.handle(EngineCommand::Prompt {
@@ -4069,12 +4127,12 @@ mod tests {
                 attachments: Vec::new(),
             });
         }
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 2);
         assert_eq!(queues[0].len(), 1);
         assert_eq!(queues[1].len(), 2);
-        assert_eq!(queues[1][0].text, "first");
-        assert_eq!(queues[1][1].text, "second");
+        assert_eq!(&*queues[1][0].text, "first");
+        assert_eq!(&*queues[1][1].text, "second");
         let first = queues[1][0].id;
         let second = queues[1][1].id;
 
@@ -4083,16 +4141,16 @@ mod tests {
             id: first,
             position: 1,
         });
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 1);
-        assert_eq!(queues[0][0].text, "second");
-        assert_eq!(queues[0][1].text, "first");
+        assert_eq!(&*queues[0][0].text, "second");
+        assert_eq!(&*queues[0][1].text, "first");
 
         live.handle(EngineCommand::RemoveQueuedPrompt {
             session,
             id: second,
         });
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 1);
         assert_eq!(queues[0].len(), 1);
         assert_eq!(queues[0][0].id, first);
@@ -4103,13 +4161,14 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, account) = insert_test_session(&mut live, 81);
+        let mut queue_state = Vec::new();
         live.active_turns.insert(session);
         live.handle(EngineCommand::Prompt {
             session,
             text: "queued follow-up".into(),
             attachments: Vec::new(),
         });
-        let _ = queue_events(&mut events);
+        let _ = queue_events(&mut events, &mut queue_state);
 
         live.handle_notice(SessionNotice::TurnFinished { session, account });
 
@@ -4122,6 +4181,13 @@ mod tests {
                     ..
                 } if text == "queued follow-up" => saw_echo = true,
                 EngineEvent::TurnQueue { entries, .. } if entries.is_empty() => {
+                    saw_empty_queue = true;
+                }
+                EngineEvent::TurnQueueChanges { changes, .. }
+                    if changes
+                        .iter()
+                        .any(|change| matches!(change, TurnQueueChange::Removed { .. })) =>
+                {
                     saw_empty_queue = true;
                 }
                 _ => {}
@@ -4137,13 +4203,14 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 84);
+        let mut queue_state = Vec::new();
         live.handle(EngineCommand::QueuePrompt {
             session,
             id: TurnQueueId::from_u128(8401),
             text: "too late to queue".into(),
             attachments: Vec::new(),
         });
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 1);
         assert!(queues[0].is_empty());
     }
@@ -4153,6 +4220,7 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 85);
+        let mut queue_state = Vec::new();
         live.active_turns.insert(session);
         let id = TurnQueueId::from_u128(8501);
         for _ in 0..2 {
@@ -4163,9 +4231,86 @@ mod tests {
                 attachments: Vec::new(),
             });
         }
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 2);
         assert!(queues.iter().all(|entries| entries.len() == 1));
+    }
+
+    #[test]
+    fn a_failed_atomic_steer_requeues_the_original_prompt_control() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 87);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8701);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "preserve me".into(),
+            attachments: vec![hl_core::Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        });
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: TurnQueueId::from_u128(8702),
+            text: "remain behind me".into(),
+            attachments: Vec::new(),
+        });
+        live.sessions.remove(&session);
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::SteerQueuedPrompt { session, id });
+
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("failed steer emits queue state");
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![id, TurnQueueId::from_u128(8702)],
+            "failed dispatches must restore the original front position"
+        );
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("failed steer is requeued");
+        assert_eq!(work.id, id);
+        assert!(
+            matches!(work.control, SessionControl::Prompt { .. }),
+            "failed steer must not remain a steer control"
+        );
+    }
+
+    #[test]
+    fn disconnecting_reports_shared_queue_entries_for_restoration() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 86);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: TurnQueueId::from_u128(8601),
+            text: "restore after disconnect".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle_notice(SessionNotice::Disconnected { session });
+
+        let mut cancelled = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::TurnQueueCancelled { entries, .. } = event {
+                cancelled = Some(entries);
+            }
+        }
+        assert_eq!(
+            &*cancelled.expect("disconnect reports queued entries")[0].text,
+            "restore after disconnect"
+        );
+        assert!(!live.turn_queues.contains_key(&session));
     }
 
     #[test]
@@ -4173,6 +4318,7 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 82);
+        let mut queue_state = Vec::new();
         live.active_turns.insert(session);
         let ids = [TurnQueueId::from_u128(8201), TurnQueueId::from_u128(8202)];
         for (id, text) in ids.iter().zip(["first", "second"]) {
@@ -4183,7 +4329,7 @@ mod tests {
                 attachments: Vec::new(),
             });
         }
-        let _ = queue_events(&mut events);
+        let _ = queue_events(&mut events, &mut queue_state);
 
         live.handle(EngineCommand::CancelTurn { session });
 
@@ -4205,6 +4351,7 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 83);
+        let mut queue_state = Vec::new();
         live.active_turns.insert(session);
         let (control_tx, mut control_rx) = mpsc::unbounded_channel();
         live.agents.insert(session, control_tx);
@@ -4215,10 +4362,10 @@ mod tests {
             text: "steer me".into(),
             attachments: vec![hl_core::Attachment::Image {
                 mime: "image/png".into(),
-                data: vec![1, 2, 3],
+                data: vec![1, 2, 3].into(),
             }],
         });
-        let _ = queue_events(&mut events);
+        let _ = queue_events(&mut events, &mut queue_state);
 
         live.handle(EngineCommand::SteerQueuedPrompt { session, id });
 
@@ -4227,7 +4374,7 @@ mod tests {
         };
         assert_eq!(text, "steer me");
         assert_eq!(attachments.len(), 1);
-        let queues = queue_events(&mut events);
+        let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 1);
         assert!(queues[0].is_empty());
         assert!(!live.turn_queues.contains_key(&session));

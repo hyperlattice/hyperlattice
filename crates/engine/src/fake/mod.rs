@@ -8,10 +8,10 @@ use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
-    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
+    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId, ReviewTarget,
     SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
-    SubagentInfo, TokenUsage, ToolStatus, TurnQueueEntry, TurnQueueId, TurnQueueKind, UsageState,
-    event_matches_search,
+    SubagentInfo, TokenUsage, ToolStatus, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    TurnQueueKind, UsageState, event_matches_search,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -53,9 +53,27 @@ enum Control {
     Steer(String),
 }
 
-struct FakeQueuedPrompt {
-    id: TurnQueueId,
-    text: String,
+enum FakeQueuedWork {
+    Prompt {
+        id: TurnQueueId,
+        text: String,
+    },
+    Compact {
+        id: TurnQueueId,
+        instructions: Option<String>,
+    },
+    Review {
+        id: TurnQueueId,
+        target: ReviewTarget,
+    },
+}
+
+impl FakeQueuedWork {
+    fn id(&self) -> TurnQueueId {
+        match self {
+            Self::Prompt { id, .. } | Self::Compact { id, .. } | Self::Review { id, .. } => *id,
+        }
+    }
 }
 
 struct World {
@@ -73,7 +91,7 @@ struct World {
     capabilities: Vec<(AccountId, Capabilities)>,
     usage: Vec<(AccountId, UsageState)>,
     turns: HashMap<SessionId, mpsc::UnboundedSender<Control>>,
-    turn_queues: HashMap<SessionId, VecDeque<FakeQueuedPrompt>>,
+    turn_queues: HashMap<SessionId, VecDeque<FakeQueuedWork>>,
     turn_finished: mpsc::UnboundedSender<SessionId>,
     counter: u32,
 }
@@ -327,28 +345,95 @@ impl World {
             .is_some_and(|control| !control.is_closed())
     }
 
-    fn emit_turn_queue(&self, session: SessionId) {
-        let entries = self
-            .turn_queues
-            .get(&session)
-            .into_iter()
-            .flatten()
-            .map(|work| TurnQueueEntry {
-                id: work.id,
-                kind: TurnQueueKind::Prompt,
-                text: work.text.clone(),
-                attachment_count: 0,
-            })
-            .collect();
-        self.emit(EngineEvent::TurnQueue { session, entries });
+    fn queue_entry(work: &FakeQueuedWork) -> TurnQueueEntry {
+        let (id, kind, text) = match work {
+            FakeQueuedWork::Prompt { id, text } => (*id, TurnQueueKind::Prompt, text.clone()),
+            FakeQueuedWork::Compact { id, instructions } => (
+                *id,
+                TurnQueueKind::Compact,
+                instructions
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Compact the conversation".into()),
+            ),
+            FakeQueuedWork::Review { id, target } => {
+                let text = match target {
+                    ReviewTarget::Uncommitted => "Review uncommitted changes".into(),
+                    ReviewTarget::BaseBranch(branch) => format!("Review changes against {branch}"),
+                    ReviewTarget::Commit(commit) => format!("Review commit {commit}"),
+                    ReviewTarget::Custom(instructions) => instructions.clone(),
+                };
+                (*id, TurnQueueKind::Review, text)
+            }
+        };
+        TurnQueueEntry {
+            id,
+            kind,
+            text: text.into(),
+            attachment_count: 0,
+        }
+    }
+
+    fn emit_turn_queue_change(&self, session: SessionId, change: TurnQueueChange) {
+        self.emit(EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![change],
+        });
+    }
+
+    fn enqueue_work(&mut self, session: SessionId, work: FakeQueuedWork) {
+        let entry = {
+            let queue = self.turn_queues.entry(session).or_default();
+            if let Some(existing) = queue.iter().find(|queued| queued.id() == work.id()) {
+                Self::queue_entry(existing)
+            } else {
+                queue.push_back(work);
+                Self::queue_entry(queue.back().expect("a queued work item was just pushed"))
+            }
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
     }
 
     fn enqueue_prompt(&mut self, session: SessionId, id: TurnQueueId, text: String) {
-        let queue = self.turn_queues.entry(session).or_default();
-        if !queue.iter().any(|work| work.id == id) {
-            queue.push_back(FakeQueuedPrompt { id, text });
-        }
-        self.emit_turn_queue(session);
+        self.enqueue_work(session, FakeQueuedWork::Prompt { id, text });
+    }
+
+    fn compact_session(&mut self, session: SessionId, instructions: Option<String>) {
+        let before = self.tokens.get(&session).map(TokenUsage::context_used);
+        let after = before.map(|used| (used / 4).max(1_200)).unwrap_or(1_200);
+        let summary = match instructions.filter(|text| !text.trim().is_empty()) {
+            Some(focus) => format!("Compacted conversation focusing on: {focus}"),
+            None => "Summarized earlier turns to free context window space.".into(),
+        };
+        let usage = TokenUsage {
+            input_tokens: after,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            context_window: 200_000,
+            cost_usd: self.tokens.get(&session).and_then(|u| u.cost_usd),
+        };
+        self.tokens.insert(session, usage.clone());
+        self.emit(EngineEvent::TokenUsage { session, usage });
+        self.start_events(
+            session,
+            vec![
+                AgentEvent::Compacted {
+                    summary,
+                    before_tokens: before,
+                    after_tokens: Some(after),
+                },
+                AgentEvent::TurnEnded(StopReason::EndTurn),
+            ],
+            false,
+        );
+    }
+
+    fn start_review(&mut self, session: SessionId, target: ReviewTarget) {
+        let events = review_events(&target);
+        self.bump_tokens(session, 3_200, 850);
+        self.start_events(session, events, false);
     }
 
     fn submit_prompt(&mut self, session: SessionId, text: String) {
@@ -378,16 +463,26 @@ impl World {
         {
             self.turn_queues.remove(&session);
         }
-        self.emit_turn_queue(session);
-        let updated_at = self.tick();
-        self.update_session(session, |meta| {
-            meta.updated_at = updated_at;
-            if meta.title == NEW_SESSION_TITLE {
-                meta.title = title_from_prompt(&work.text);
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id: work.id() });
+        match work {
+            FakeQueuedWork::Prompt { text, .. } => {
+                let updated_at = self.tick();
+                self.update_session(session, |meta| {
+                    meta.updated_at = updated_at;
+                    if meta.title == NEW_SESSION_TITLE {
+                        meta.title = title_from_prompt(&text);
+                    }
+                });
+                self.bump_tokens(session, 1_800, 620);
+                self.start_turn(session, Some(&text));
             }
-        });
-        self.bump_tokens(session, 1_800, 620);
-        self.start_turn(session, Some(&work.text));
+            FakeQueuedWork::Compact { instructions, .. } => {
+                self.compact_session(session, instructions);
+            }
+            FakeQueuedWork::Review { target, .. } => {
+                self.start_review(session, target);
+            }
+        }
     }
 
     fn start_events(&mut self, session: SessionId, lead: Vec<AgentEvent>, parked: bool) {
@@ -848,30 +943,17 @@ impl World {
                 session,
                 instructions,
             } => {
-                let before = self.tokens.get(&session).map(TokenUsage::context_used);
-                let after = before.map(|used| (used / 4).max(1_200)).unwrap_or(1_200);
-                let summary = match instructions.filter(|text| !text.trim().is_empty()) {
-                    Some(focus) => format!("Compacted conversation focusing on: {focus}"),
-                    None => "Summarized earlier turns to free context window space.".into(),
-                };
-                self.emit(EngineEvent::Agent {
-                    session,
-                    event: AgentEvent::Compacted {
-                        summary,
-                        before_tokens: before,
-                        after_tokens: Some(after),
-                    },
-                });
-                let usage = TokenUsage {
-                    input_tokens: after,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    context_window: 200_000,
-                    cost_usd: self.tokens.get(&session).and_then(|u| u.cost_usd),
-                };
-                self.tokens.insert(session, usage.clone());
-                self.emit(EngineEvent::TokenUsage { session, usage });
+                if self.turn_is_live(session) {
+                    self.enqueue_work(
+                        session,
+                        FakeQueuedWork::Compact {
+                            id: TurnQueueId::random(),
+                            instructions,
+                        },
+                    );
+                } else {
+                    self.compact_session(session, instructions);
+                }
             }
             EngineCommand::RenameSession { session, title } => {
                 self.update_session(session, |meta| meta.title = title);
@@ -903,18 +985,19 @@ impl World {
                 if self.turn_is_live(session) {
                     self.enqueue_prompt(session, id, text);
                 } else {
+                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
                     self.submit_prompt(session, text);
                 }
             }
             EngineCommand::RemoveQueuedPrompt { session, id } => {
                 if let Some(queue) = self.turn_queues.get_mut(&session)
-                    && let Some(index) = queue.iter().position(|work| work.id == id)
+                    && let Some(index) = queue.iter().position(|work| work.id() == id)
                 {
                     queue.remove(index);
                     if queue.is_empty() {
                         self.turn_queues.remove(&session);
                     }
-                    self.emit_turn_queue(session);
+                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
                 }
             }
             EngineCommand::MoveQueuedPrompt {
@@ -923,12 +1006,12 @@ impl World {
                 position,
             } => {
                 if let Some(queue) = self.turn_queues.get_mut(&session)
-                    && let Some(index) = queue.iter().position(|work| work.id == id)
+                    && let Some(index) = queue.iter().position(|work| work.id() == id)
                     && let Some(work) = queue.remove(index)
                 {
                     let position = position.min(queue.len());
                     queue.insert(position, work);
-                    self.emit_turn_queue(session);
+                    self.emit_turn_queue_change(session, TurnQueueChange::Moved { id, position });
                 }
             }
             EngineCommand::SteerQueuedPrompt { session, id } => {
@@ -936,10 +1019,15 @@ impl World {
                     let Some(queue) = self.turn_queues.get_mut(&session) else {
                         return;
                     };
-                    if queue.front().is_none_or(|work| work.id != id) {
+                    if queue.front().is_none_or(|work| {
+                        work.id() != id || !matches!(work, FakeQueuedWork::Prompt { .. })
+                    }) {
                         return;
                     }
-                    let text = queue.pop_front().map(|work| work.text);
+                    let text = queue.pop_front().and_then(|work| match work {
+                        FakeQueuedWork::Prompt { text, .. } => Some(text),
+                        _ => None,
+                    });
                     if queue.is_empty() {
                         self.turn_queues.remove(&session);
                     }
@@ -948,7 +1036,7 @@ impl World {
                 let Some(text) = text else {
                     return;
                 };
-                self.emit_turn_queue(session);
+                self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
                 if let Some(control) = self.turns.get(&session)
                     && !control.is_closed()
                 {
@@ -969,24 +1057,20 @@ impl World {
             }
             EngineCommand::StartReview { session, target } => {
                 if self.turn_is_live(session) {
-                    return self
-                        .warn("Wait for the current turn to finish before starting a review.");
+                    self.enqueue_work(
+                        session,
+                        FakeQueuedWork::Review {
+                            id: TurnQueueId::random(),
+                            target,
+                        },
+                    );
+                } else {
+                    self.start_review(session, target);
                 }
-                let events = review_events(&target);
-                self.bump_tokens(session, 3_200, 850);
-                self.start_events(session, events, false);
             }
             EngineCommand::CancelTurn { session } => {
                 if let Some(queue) = self.turn_queues.remove(&session) {
-                    let entries = queue
-                        .iter()
-                        .map(|work| TurnQueueEntry {
-                            id: work.id,
-                            kind: TurnQueueKind::Prompt,
-                            text: work.text.clone(),
-                            attachment_count: 0,
-                        })
-                        .collect();
+                    let entries = queue.iter().map(Self::queue_entry).collect();
                     self.emit(EngineEvent::TurnQueueCancelled { session, entries });
                 }
                 if let Some(control) = self.turns.get(&session) {
@@ -1686,6 +1770,86 @@ mod tests {
         .await;
         next_matching(&mut engine, |event| {
             matches!(event, EngineEvent::SessionStatus { session: id, status: SessionStatus::Idle } if *id == session.id)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn queued_compact_work_continues_into_the_next_shared_prompt() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: snapshot.accounts[0].id,
+                project: snapshot.projects[0].id,
+            })
+            .unwrap();
+        let EngineEvent::SessionUpserted(session) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::SessionUpserted(meta) if meta.title == NEW_SESSION_TITLE)
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: session.id,
+                text: "add retry".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let request = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Agent { session: id, event: AgentEvent::PermissionRequest { .. } } if *id == session.id)
+        })
+        .await;
+        let EngineEvent::Agent {
+            event: AgentEvent::PermissionRequest { id, options, .. },
+            ..
+        } = request
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::CompactSession {
+                session: session.id,
+                instructions: Some("queue ordering".into()),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::QueuePrompt {
+                session: session.id,
+                id: TurnQueueId::from_u128(1201),
+                text: "after compact".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::RespondPermission {
+                session: session.id,
+                request: id,
+                option: options[0].id.clone(),
+            })
+            .unwrap();
+
+        next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session: id,
+                    event: AgentEvent::UserMessage(text)
+                } if *id == session.id && text == "after compact"
+            )
         })
         .await;
     }

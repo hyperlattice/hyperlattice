@@ -77,7 +77,8 @@ pub use placement::{
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistoryCursor, HistorySearchHit, NativeLaunch, Notice,
-    NoticeLevel, PromptCommand, SessionSetting, Snapshot, TurnQueueEntry, TurnQueueKind,
+    NoticeLevel, PromptCommand, SessionSetting, Snapshot, TurnQueueChange, TurnQueueEntry,
+    TurnQueueKind, apply_turn_queue_changes,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow};

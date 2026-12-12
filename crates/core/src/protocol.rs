@@ -10,6 +10,7 @@ use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineCommand {
@@ -274,7 +275,7 @@ pub enum SessionSetting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Attachment {
-    Image { mime: String, data: Vec<u8> },
+    Image { mime: String, data: Arc<Vec<u8>> },
     File(PathBuf),
 }
 
@@ -340,6 +341,10 @@ pub enum EngineEvent {
     TurnQueue {
         session: SessionId,
         entries: Vec<TurnQueueEntry>,
+    },
+    TurnQueueChanges {
+        session: SessionId,
+        changes: Vec<TurnQueueChange>,
     },
     TurnQueueCancelled {
         session: SessionId,
@@ -433,7 +438,7 @@ pub enum EngineEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnQueueKind {
     Prompt,
     Compact,
@@ -444,8 +449,43 @@ pub enum TurnQueueKind {
 pub struct TurnQueueEntry {
     pub id: TurnQueueId,
     pub kind: TurnQueueKind,
-    pub text: String,
+    pub text: Arc<str>,
     pub attachment_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnQueueChange {
+    Enqueued { entry: TurnQueueEntry },
+    Removed { id: TurnQueueId },
+    Moved { id: TurnQueueId, position: usize },
+}
+
+pub fn apply_turn_queue_changes(entries: &mut Vec<TurnQueueEntry>, changes: &[TurnQueueChange]) {
+    for change in changes {
+        match change {
+            TurnQueueChange::Enqueued { entry } => {
+                if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id)
+                {
+                    *existing = entry.clone();
+                } else {
+                    entries.push(entry.clone());
+                }
+            }
+            TurnQueueChange::Removed { id } => {
+                if let Some(index) = entries.iter().position(|entry| entry.id == *id) {
+                    entries.remove(index);
+                }
+            }
+            TurnQueueChange::Moved { id, position } => {
+                if let Some(index) = entries.iter().position(|entry| entry.id == *id)
+                    && let Some(entry) = entries.get(index).cloned()
+                {
+                    entries.remove(index);
+                    entries.insert((*position).min(entries.len()), entry);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

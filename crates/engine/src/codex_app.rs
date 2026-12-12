@@ -697,7 +697,7 @@ impl Client {
             input.push(match attachment {
                 Attachment::Image { mime, data } => json!({
                     "type": "image",
-                    "url": format!("data:{mime};base64,{}", STANDARD.encode(data))
+                    "url": format!("data:{mime};base64,{}", STANDARD.encode(data.as_slice()))
                 }),
                 Attachment::File(path) => json!({
                     "type": "mention",

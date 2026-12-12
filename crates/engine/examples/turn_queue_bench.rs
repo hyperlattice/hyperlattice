@@ -1,5 +1,6 @@
 use hl_core::{
-    Attachment, EngineEvent, SessionId, Snapshot, TurnQueueEntry, TurnQueueId, TurnQueueKind,
+    Attachment, EngineEvent, SessionId, Snapshot, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    TurnQueueKind, apply_turn_queue_changes,
 };
 use hl_engine::EngineHandle;
 use hl_engine::remote::{RemoteClientOptions, connect_remote, serve_remote_engine};
@@ -26,8 +27,28 @@ fn entries(count: usize, attachment_bytes: usize) -> Vec<TurnQueueEntry> {
         .map(|index| TurnQueueEntry {
             id: TurnQueueId::from_u128(index as u128 + 1),
             kind: TurnQueueKind::Prompt,
-            text: format!("follow-up {index}: inspect the distributed queue behavior"),
+            text: format!("follow-up {index}: inspect the distributed queue behavior").into(),
             attachment_count: usize::from(attachment_bytes > 0),
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+struct OwnedTurnQueueEntry {
+    id: TurnQueueId,
+    kind: TurnQueueKind,
+    text: String,
+    attachment_count: usize,
+}
+
+fn owned_entries(count: usize) -> Vec<OwnedTurnQueueEntry> {
+    (0..count)
+        .map(|index| OwnedTurnQueueEntry {
+            id: TurnQueueId::from_u128(index as u128 + 1),
+            kind: TurnQueueKind::Prompt,
+            text: format!("follow-up {index}: inspect the distributed queue behavior"),
+            attachment_count: 0,
         })
         .collect()
 }
@@ -43,7 +64,7 @@ fn naive_entries(count: usize, attachment_bytes: usize) -> Vec<NaiveTurnQueueEnt
             } else {
                 vec![Attachment::Image {
                     mime: "image/png".into(),
-                    data: vec![7; attachment_bytes],
+                    data: vec![7; attachment_bytes].into(),
                 }]
             },
         })
@@ -80,30 +101,81 @@ fn payload_memory() {
     }
 }
 
+fn clone_memory() {
+    for count in [32, 256] {
+        const COPIES: usize = 8;
+        let shared_live = measure_live(|| {
+            let base = entries(count, 0);
+            (0..COPIES).map(|_| base.clone()).collect::<Vec<_>>()
+        });
+        let owned_live = measure_live(|| {
+            let base = owned_entries(count);
+            (0..COPIES).map(|_| base.clone()).collect::<Vec<_>>()
+        });
+        println!(
+            "clone_memory entries={count} copies={COPIES} shared_text_live_bytes={shared_live} owned_text_live_bytes={owned_live} clone_memory_reduction={:.1}x",
+            owned_live as f64 / shared_live.max(1) as f64,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MutationWorkload {
+    Reorder,
+    Churn,
+}
+
+impl MutationWorkload {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reorder => "reorder",
+            Self::Churn => "churn",
+        }
+    }
+}
+
 async fn collect_round(
     events: &mut mpsc::UnboundedReceiver<EngineEvent>,
     session: SessionId,
     final_marker: &str,
-) -> usize {
+) -> (usize, usize) {
     let mut count = 0;
+    let mut bytes = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = events.recv().await {
-            let EngineEvent::TurnQueue {
-                session: queued_session,
-                entries,
-            } = event
-            else {
-                continue;
-            };
-            if queued_session != session {
-                continue;
-            }
-            count += 1;
-            if entries
-                .first()
-                .is_some_and(|entry| entry.text == final_marker)
-            {
-                return count;
+            bytes += bincode::serialized_size(&event).unwrap() as usize;
+            match event {
+                EngineEvent::TurnQueue {
+                    session: queued_session,
+                    entries,
+                } => {
+                    if queued_session != session {
+                        continue;
+                    }
+                    count += 1;
+                    if entries.iter().any(|entry| &*entry.text == final_marker) {
+                        return (count, bytes);
+                    }
+                }
+                EngineEvent::TurnQueueChanges {
+                    session: queued_session,
+                    changes,
+                } => {
+                    if queued_session != session {
+                        continue;
+                    }
+                    count += 1;
+                    if changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            TurnQueueChange::Enqueued { entry }
+                                if &*entry.text == final_marker
+                        )
+                    }) {
+                        return (count, bytes);
+                    }
+                }
+                _ => {}
             }
         }
         panic!("remote engine event stream closed");
@@ -118,6 +190,7 @@ async fn remote_propagation(
     mutations: usize,
     rounds: usize,
     paced: bool,
+    workload: MutationWorkload,
 ) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -152,57 +225,149 @@ async fn remote_propagation(
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let session = SessionId::from_u128(92);
+    let mut queue_state = entries(queue_len, 0);
+    let initial_full = EngineEvent::TurnQueue {
+        session,
+        entries: queue_state.clone(),
+    };
+    let setup_bytes = bincode::serialize(&initial_full).unwrap().len();
+    engine_outbox.send(initial_full).unwrap();
+    let mut next_entry = queue_len as u128 + 1;
     let mut latencies = Vec::new();
     let mut live_counts = Vec::new();
+    let mut live_byte_ratios = Vec::new();
+    let mut live_bytes = Vec::new();
+    let mut naive_replay_bytes = setup_bytes;
+    let mut naive_replay_events = 1usize;
     for round in 0..rounds {
         let final_marker = format!("round-{round}-mutation-{mutations}");
+        let mut final_sent = None;
+        let mut naive_round_bytes = 0;
         for mutation in 0..mutations {
-            let mut round_entries = entries(queue_len, 0);
-            round_entries[0].text = if mutation + 1 == mutations {
-                final_marker.clone()
-            } else {
-                format!("round-{round}-mutation-{mutation}")
+            let final_mutation = mutation + 1 == mutations;
+            let entry = TurnQueueEntry {
+                id: TurnQueueId::from_u128(next_entry),
+                kind: TurnQueueKind::Prompt,
+                text: if final_mutation {
+                    final_marker.clone().into()
+                } else {
+                    format!("round-{round}-mutation-{mutation}").into()
+                },
+                attachment_count: 0,
             };
+            next_entry += 1;
+            let enqueue = final_mutation
+                || match workload {
+                    MutationWorkload::Reorder => mutation % 8 == 0,
+                    MutationWorkload::Churn => true,
+                };
+            let mut changes = Vec::new();
+            if enqueue {
+                changes.push(TurnQueueChange::Enqueued { entry });
+                apply_turn_queue_changes(&mut queue_state, &changes);
+            }
+            let trim_at = match workload {
+                MutationWorkload::Reorder => queue_len + 8,
+                MutationWorkload::Churn => queue_len,
+            };
+            if queue_state.len() > trim_at {
+                let id = queue_state[0].id;
+                let removal = TurnQueueChange::Removed { id };
+                apply_turn_queue_changes(&mut queue_state, std::slice::from_ref(&removal));
+                changes.push(removal);
+            }
+            let move_every = match workload {
+                MutationWorkload::Reorder => 2,
+                MutationWorkload::Churn => 4,
+            };
+            if mutation % move_every == 1 && queue_state.len() > 1 {
+                let id = queue_state[0].id;
+                let movement = TurnQueueChange::Moved {
+                    id,
+                    position: queue_state.len() - 1,
+                };
+                apply_turn_queue_changes(&mut queue_state, std::slice::from_ref(&movement));
+                changes.push(movement);
+            }
+            if changes.is_empty() {
+                let id = queue_state[0].id;
+                let movement = TurnQueueChange::Moved {
+                    id,
+                    position: queue_state.len() - 1,
+                };
+                apply_turn_queue_changes(&mut queue_state, std::slice::from_ref(&movement));
+                changes.push(movement);
+            }
+
+            let naive_full = EngineEvent::TurnQueue {
+                session,
+                entries: queue_state.clone(),
+            };
+            let naive_len = bincode::serialize(&naive_full).unwrap().len();
+            naive_round_bytes += naive_len;
+            naive_replay_bytes += naive_len;
+            naive_replay_events += 1;
+
+            if final_mutation {
+                final_sent = Some(Instant::now());
+            }
             engine_outbox
-                .send(EngineEvent::TurnQueue {
-                    session,
-                    entries: round_entries,
-                })
+                .send(EngineEvent::TurnQueueChanges { session, changes })
                 .unwrap();
             if paced {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        let start = Instant::now();
+        let start = final_sent.expect("every round sends a final mutation");
         let mut counts = Vec::new();
+        let mut bytes_seen = Vec::new();
         for client in &mut clients {
-            counts.push(collect_round(&mut client.events, session, &final_marker).await);
+            let (count, bytes) = collect_round(&mut client.events, session, &final_marker).await;
+            let (count, bytes) = if round == 0 {
+                (count.saturating_sub(1), bytes.saturating_sub(setup_bytes))
+            } else {
+                (count, bytes)
+            };
+            counts.push(count);
+            bytes_seen.push(bytes);
         }
         latencies.push(start.elapsed().as_secs_f64() * 1000.0);
         live_counts.push(counts.iter().sum::<usize>() as f64 / counts.len() as f64);
+        let median_round_bytes = bytes_seen.iter().sum::<usize>() as f64 / bytes_seen.len() as f64;
+        live_bytes.push(median_round_bytes);
+        live_byte_ratios.push(naive_round_bytes as f64 / median_round_bytes.max(1.0));
     }
     latencies.sort_by(f64::total_cmp);
     live_counts.sort_by(f64::total_cmp);
+    live_byte_ratios.sort_by(f64::total_cmp);
+    live_bytes.sort_by(f64::total_cmp);
     let median_latency = latencies[latencies.len() / 2];
     let median_live = live_counts[live_counts.len() / 2];
+    let median_live_bytes = live_bytes[live_bytes.len() / 2];
+    let median_byte_reduction = live_byte_ratios[live_byte_ratios.len() / 2];
 
     let mut late = connect_remote(RemoteClientOptions {
         endpoint,
         token: "bench-token".into(),
         client: "late-client".into(),
     });
-    let late_events = collect_round(
+    let (late_events, late_bytes) = collect_round(
         &mut late.events,
         session,
         &format!("round-{}-mutation-{mutations}", rounds - 1),
     )
     .await;
+    let naive_live_events = mutations;
     println!(
-        "remote workload={} clients={client_count} queue_entries={queue_len} mutations_per_round={mutations} median_final_propagation_ms={median_latency:.3} median_live_events_per_client={median_live:.1} naive_live_events={mutations} live_event_reduction={:.1}x late_replay_queue_events={late_events} naive_replay_events={} replay_reduction={:.1}x",
-        if paced { "paced" } else { "burst" },
-        mutations as f64 / median_live,
-        mutations * rounds,
-        (mutations * rounds) as f64 / late_events as f64,
+        "remote workload={} clients={client_count} queue_entries={queue_len} mutations_per_round={mutations} median_final_propagation_ms={median_latency:.3} median_live_events_per_client={median_live:.1} median_live_event_bytes_per_round={median_live_bytes:.0} naive_live_events={naive_live_events} live_event_reduction={:.1}x event_byte_reduction={median_byte_reduction:.1}x late_replay_queue_events={late_events} late_replay_bytes={late_bytes} naive_replay_events={naive_replay_events} naive_replay_bytes={naive_replay_bytes} replay_event_reduction={:.1}x replay_byte_reduction={:.1}x",
+        format_args!(
+            "{}-{}",
+            if paced { "paced" } else { "burst" },
+            workload.label()
+        ),
+        naive_live_events as f64 / median_live,
+        naive_replay_events as f64 / late_events as f64,
+        naive_replay_bytes as f64 / late_bytes.max(1) as f64,
     );
     server.abort();
 }
@@ -210,6 +375,7 @@ async fn remote_propagation(
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     payload_memory();
+    clone_memory();
     let clients = std::env::args()
         .nth(1)
         .and_then(|value| value.parse().ok())
@@ -226,6 +392,8 @@ async fn main() {
         .nth(4)
         .and_then(|value| value.parse().ok())
         .unwrap_or(5);
-    remote_propagation(clients, queue_len, mutations, rounds, false).await;
-    remote_propagation(clients, queue_len, mutations, rounds, true).await;
+    for workload in [MutationWorkload::Reorder, MutationWorkload::Churn] {
+        remote_propagation(clients, queue_len, mutations, rounds, false, workload).await;
+        remote_propagation(clients, queue_len, mutations, rounds, true, workload).await;
+    }
 }

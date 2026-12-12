@@ -70,7 +70,7 @@ pub fn load_attachments(images: &[PathBuf], files: &[PathBuf]) -> Result<Vec<Att
             .ok_or_else(|| eyre::eyre!("{} is not a supported image", path.display()))?;
         attachments.push(Attachment::Image {
             mime: mime.into(),
-            data,
+            data: data.into(),
         });
     }
     for path in files {
