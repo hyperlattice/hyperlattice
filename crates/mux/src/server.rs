@@ -3126,8 +3126,52 @@ impl Inner {
     }
 }
 
-type TailscaleIdentityCache =
-    Mutex<HashMap<std::net::IpAddr, (std::time::Instant, std::result::Result<String, String>)>>;
+type TailscaleIdentityEntry =
+    Arc<tokio::sync::Mutex<Option<(std::time::Instant, std::result::Result<String, String>)>>>;
+
+#[derive(Default)]
+struct TailscaleIdentityCache {
+    entries: Mutex<HashMap<std::net::IpAddr, TailscaleIdentityEntry>>,
+}
+
+impl TailscaleIdentityCache {
+    fn entry(&self, ip: std::net::IpAddr) -> TailscaleIdentityEntry {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&ip) {
+            return Arc::clone(entry);
+        }
+        if entries.len() >= 256 {
+            entries.clear();
+        }
+        let entry = TailscaleIdentityEntry::default();
+        entries.insert(ip, Arc::clone(&entry));
+        entry
+    }
+
+    async fn get_or_resolve(
+        &self,
+        ip: std::net::IpAddr,
+        resolve: impl Future<Output = Result<String>>,
+    ) -> Result<String> {
+        const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let entry = self.entry(ip);
+        let mut cached_entry = entry.lock().await;
+        if let Some((at, cached)) = cached_entry.as_ref() {
+            let ttl = if cached.is_ok() {
+                POSITIVE_TTL
+            } else {
+                NEGATIVE_TTL
+            };
+            if at.elapsed() < ttl {
+                return cached.clone().map_err(|error| eyre!(error));
+            }
+        }
+        let result = resolve.await.map_err(|error| error.to_string());
+        *cached_entry = Some((std::time::Instant::now(), result.clone()));
+        result.map_err(|error| eyre!(error))
+    }
+}
 
 struct AttachmentSize {
     session: SessionId,
@@ -3993,7 +4037,7 @@ impl ServerState {
             output_queue: spawn_pane_output_workers(),
             memory_cache: Arc::new(Mutex::new(None)),
             memory_refreshing: Arc::new(AtomicBool::new(false)),
-            tailscale_identities: Mutex::new(HashMap::new()),
+            tailscale_identities: TailscaleIdentityCache::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -4934,25 +4978,10 @@ async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
 }
 
 async fn tailscale_identity(state: &ServerState, ip: std::net::IpAddr) -> Result<String> {
-    const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-    if let Some((at, cached)) = state.tailscale_identities.lock().unwrap().get(&ip).cloned() {
-        let ttl = if cached.is_ok() {
-            POSITIVE_TTL
-        } else {
-            NEGATIVE_TTL
-        };
-        if at.elapsed() < ttl {
-            return cached.map_err(|error| eyre!(error));
-        }
-    }
-    let result = tailscale_whois(ip).await.map_err(|error| error.to_string());
-    let mut cache = state.tailscale_identities.lock().unwrap();
-    if cache.len() >= 256 {
-        cache.clear();
-    }
-    cache.insert(ip, (std::time::Instant::now(), result.clone()));
-    result.map_err(|error| eyre!(error))
+    state
+        .tailscale_identities
+        .get_or_resolve(ip, tailscale_whois(ip))
+        .await
 }
 
 async fn handle_connection<T>(
@@ -10904,5 +10933,62 @@ mod tests {
         assert!(!tailscale_admits(&owner, "guest@example.com"));
         assert!(!tailscale_admits(&owner, "tagged-devices"));
         assert!(parse_tailscale_owner(br#"{"Self":{"UserID":9},"User":{}}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn tailscale_identity_cache_deduplicates_in_flight_lookups() {
+        async fn resolve(calls: Arc<AtomicUsize>) -> Result<String> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            Ok("builder@example.com".into())
+        }
+
+        let cache = Arc::new(TailscaleIdentityCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ip = "100.64.0.2".parse().unwrap();
+        let first = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            async move { cache.get_or_resolve(ip, resolve(calls)).await }
+        });
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut rest = Vec::new();
+        for _ in 0..7 {
+            rest.push(tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                async move { cache.get_or_resolve(ip, resolve(calls)).await }
+            }));
+        }
+        assert_eq!(
+            first.await.unwrap().unwrap().as_str(),
+            "builder@example.com"
+        );
+        for task in rest {
+            assert_eq!(
+                task.await.unwrap().unwrap().as_str(),
+                "builder@example.com"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tailscale_identity_cache_reuses_negative_results_briefly() {
+        let cache = TailscaleIdentityCache::default();
+        let calls = AtomicUsize::new(0);
+        let ip = "100.64.0.2".parse().unwrap();
+        for _ in 0..2 {
+            let result = cache
+                .get_or_resolve(ip, async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    bail!("no identity")
+                })
+                .await;
+            assert!(result.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
