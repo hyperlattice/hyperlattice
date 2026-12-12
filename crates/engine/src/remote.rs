@@ -1678,6 +1678,7 @@ fn same_observed_load(first: &NodeLoad, second: &NodeLoad) -> bool {
         && cpu_close
         && memory_close
         && first.provider_headroom == second.provider_headroom
+        && first.accounts == second.accounts
 }
 
 fn same_optional_load(first: &Option<NodeLoad>, second: &Option<NodeLoad>) -> bool {
@@ -3489,6 +3490,24 @@ mod tests {
         payload.push(0);
         assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, payload, 1024).is_err());
         assert!(decompress_frame_payload_with_limit(FRAME_COMPRESSED_LZ4, vec![1], 1024).is_err());
+    }
+
+    #[test]
+    fn observed_load_includes_account_quota_freshness() {
+        let first = NodeLoad {
+            accounts: vec![hl_core::NodeAccountStatus {
+                slug: "codex-main".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: Some(80.0),
+            }],
+            ..NodeLoad::default()
+        };
+        let mut second = first.clone();
+        assert!(same_observed_load(&first, &second));
+        second.accounts[0].quota_headroom_pct = Some(70.0);
+        assert!(!same_observed_load(&first, &second));
+        second.accounts[0].quota_headroom_pct = None;
+        assert!(!same_observed_load(&first, &second));
     }
 
     #[test]
