@@ -1039,10 +1039,7 @@ async fn connect_remote(
                     ShellHost::Local => local_pane_label(cwd.map(|path| path.as_path())),
                     ShellHost::Remote(_) => host_label.clone(),
                 }),
-                scrollback: match host {
-                    ShellHost::Local => Some(scrollback),
-                    ShellHost::Remote(_) => Some(0),
-                },
+                scrollback: Some(scrollback),
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
@@ -2348,6 +2345,114 @@ mod tests {
             data: temp.path().to_path_buf(),
         };
         (client, paths)
+    }
+
+    #[tokio::test]
+    async fn remote_shell_spawn_retains_configured_scrollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server_with_node(
+            root.clone(),
+            4096,
+            Default::default(),
+            NodeOptions::default(),
+        ));
+        let server_file = root.join("server.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test mux did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let server: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&vec![crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: server["endpoint"].as_str().unwrap().into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some(server["token"].as_str().unwrap().into()),
+                tailscale: false,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let client = MuxClient::connect_root(&root, false).await.unwrap();
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Remote("builder".into()),
+            Vec::new(),
+            None,
+            None,
+            24,
+            80,
+            100,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let (session, mux_pane) = wait_for_mux_identity(&mut received, pane).await;
+        client
+            .request(Request::Input {
+                pane: mux_pane.clone(),
+                session: Some(session.clone()),
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"i=0; while [ $i -lt 80 ]; do echo REMOTE_SCROLLBACK_$i; i=$((i+1)); done\n",
+                ),
+            })
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some(mux_pane.clone()),
+                    session: Some(session.clone()),
+                    window: None,
+                    format: hl_mux::model::CaptureFormat::Text,
+                    trim: false,
+                    unwrap: false,
+                    since_revision: None,
+                    lines: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected capture response");
+            };
+            let bytes = capture.decode_bytes().unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("REMOTE_SCROLLBACK_79") {
+                assert!(
+                    text.contains("REMOTE_SCROLLBACK_0"),
+                    "remote shell spawn did not retain configured scrollback"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "remote shell output did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        remote.close();
     }
 
     #[tokio::test]
