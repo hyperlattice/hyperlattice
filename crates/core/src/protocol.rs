@@ -460,9 +460,20 @@ pub struct TurnQueueEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnQueueChange {
-    Enqueued { entry: TurnQueueEntry },
-    Removed { id: TurnQueueId },
-    Moved { id: TurnQueueId, position: usize },
+    Enqueued {
+        entry: TurnQueueEntry,
+    },
+    Removed {
+        id: TurnQueueId,
+    },
+    Moved {
+        id: TurnQueueId,
+        position: usize,
+    },
+    /// Acknowledges a client-generated queue id that never became visible queue state.
+    Settled {
+        id: TurnQueueId,
+    },
 }
 
 pub fn apply_turn_queue_changes(entries: &mut Vec<TurnQueueEntry>, changes: &[TurnQueueChange]) {
@@ -476,7 +487,7 @@ pub fn apply_turn_queue_changes(entries: &mut Vec<TurnQueueEntry>, changes: &[Tu
                     entries.push(entry.clone());
                 }
             }
-            TurnQueueChange::Removed { id } => {
+            TurnQueueChange::Removed { id } | TurnQueueChange::Settled { id } => {
                 if let Some(index) = entries.iter().position(|entry| entry.id == *id) {
                     entries.remove(index);
                 }

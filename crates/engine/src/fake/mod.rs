@@ -985,20 +985,28 @@ impl World {
                 if self.turn_is_live(session) {
                     self.enqueue_prompt(session, id, text);
                 } else {
-                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                    self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
                     self.submit_prompt(session, text);
                 }
             }
             EngineCommand::RemoveQueuedPrompt { session, id } => {
-                if let Some(queue) = self.turn_queues.get_mut(&session)
+                let removed = if let Some(queue) = self.turn_queues.get_mut(&session)
                     && let Some(index) = queue.iter().position(|work| work.id() == id)
                 {
                     queue.remove(index);
                     if queue.is_empty() {
                         self.turn_queues.remove(&session);
                     }
-                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
-                }
+                    true
+                } else {
+                    false
+                };
+                let change = if removed {
+                    TurnQueueChange::Removed { id }
+                } else {
+                    TurnQueueChange::Settled { id }
+                };
+                self.emit_turn_queue_change(session, change);
             }
             EngineCommand::MoveQueuedPrompt {
                 session,

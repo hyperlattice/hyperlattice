@@ -831,25 +831,33 @@ impl Live {
     }
 
     fn remove_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
-        if let Some(queue) = self.turn_queues.get_mut(&session)
+        let removed = if let Some(queue) = self.turn_queues.get_mut(&session)
             && let Some(index) = queue.iter().position(|work| work.id == id)
         {
             queue.remove(index);
             if queue.is_empty() {
                 self.turn_queues.remove(&session);
             }
-        }
-        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+            true
+        } else {
+            false
+        };
+        let change = if removed {
+            TurnQueueChange::Removed { id }
+        } else {
+            TurnQueueChange::Settled { id }
+        };
+        self.emit_turn_queue_change(session, change);
     }
 
     fn move_queued_work(&mut self, session: SessionId, id: TurnQueueId, position: usize) {
         let change = {
             let Some(queue) = self.turn_queues.get_mut(&session) else {
-                self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
                 return;
             };
             let Some(index) = queue.iter().position(|work| work.id == id) else {
-                self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
                 return;
             };
             let Some(work) = queue.remove(index) else {
@@ -1667,7 +1675,7 @@ impl Live {
                 if self.active_turns.contains(&session) {
                     self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
                 } else {
-                    self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+                    self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
                     self.dispatch(session, SessionControl::Prompt { text, attachments });
                 }
             }
@@ -4203,16 +4211,30 @@ mod tests {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 84);
-        let mut queue_state = Vec::new();
         live.handle(EngineCommand::QueuePrompt {
             session,
             id: TurnQueueId::from_u128(8401),
             text: "too late to queue".into(),
             attachments: Vec::new(),
         });
-        let queues = queue_events(&mut events, &mut queue_state);
-        assert_eq!(queues.len(), 1);
-        assert!(queues[0].is_empty());
+        let mut saw_settled = false;
+        let mut saw_full_queue = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::TurnQueueChanges { changes, .. } => {
+                    saw_settled |= changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            TurnQueueChange::Settled { id } if *id == TurnQueueId::from_u128(8401)
+                        )
+                    });
+                }
+                EngineEvent::TurnQueue { .. } => saw_full_queue = true,
+                _ => {}
+            }
+        }
+        assert!(saw_settled);
+        assert!(!saw_full_queue);
     }
 
     #[test]

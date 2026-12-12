@@ -645,7 +645,9 @@ fn compact_incremental_queue_replay(
     }
 
     let mut final_positions: HashMap<SessionId, usize> = HashMap::new();
-    let mut known_ids: HashMap<SessionId, HashSet<TurnQueueId>> = HashMap::new();
+    let mut visible_sessions: HashSet<SessionId> = HashSet::new();
+    let mut settlements: HashMap<SessionId, (usize, Vec<TurnQueueChange>)> = HashMap::new();
+    let mut settled_ids: HashMap<SessionId, HashSet<TurnQueueId>> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let session = match entry.replay_class() {
             ReplayClass::TurnQueueChanges(session) => Some(session),
@@ -656,47 +658,43 @@ fn compact_incremental_queue_replay(
             continue;
         };
         final_positions.insert(session, index);
-        let known = known_ids.entry(session).or_default();
         match event(entry) {
             Some(EngineEvent::TurnQueue { entries, .. }) => {
-                known.extend(entries.iter().map(|entry| entry.id));
+                if !entries.is_empty() {
+                    visible_sessions.insert(session);
+                }
             }
             Some(EngineEvent::TurnQueueChanges { changes, .. }) => {
-                known.extend(changes.iter().filter_map(|change| match change {
-                    TurnQueueChange::Enqueued { entry } => Some(entry.id),
-                    _ => None,
-                }));
+                for change in changes {
+                    match change {
+                        TurnQueueChange::Enqueued { .. }
+                        | TurnQueueChange::Removed { .. }
+                        | TurnQueueChange::Moved { .. } => {
+                            visible_sessions.insert(session);
+                        }
+                        TurnQueueChange::Settled { id } => {
+                            if settled_ids.entry(session).or_default().insert(id) {
+                                settlements
+                                    .entry(session)
+                                    .or_insert_with(|| (index, Vec::new()))
+                                    .1
+                                    .push(TurnQueueChange::Settled { id });
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
     }
     for (session, queue) in current_queues {
-        known_ids
-            .entry(*session)
-            .or_default()
-            .extend(queue.iter().map(|entry| entry.id));
+        if !queue.is_empty() {
+            visible_sessions.insert(*session);
+        }
     }
     if final_positions.is_empty() {
         return Ok(entries);
     }
-
-    // Direct-dispatch and correction removals carry the client-generated id even though they do
-    // not change queue state. Replay compaction must not erase those acknowledgements.
-    let unknown_removals = |entry: &JournalEntry| -> Vec<TurnQueueChange> {
-        let ReplayClass::TurnQueueChanges(session) = entry.replay_class() else {
-            return Vec::new();
-        };
-        let Some(EngineEvent::TurnQueueChanges { changes, .. }) = event(entry) else {
-            return Vec::new();
-        };
-        changes
-            .into_iter()
-            .filter(|change| {
-                matches!(change, TurnQueueChange::Removed { id }
-                    if !known_ids.get(&session).is_some_and(|known| known.contains(id)))
-            })
-            .collect()
-    };
 
     let mut compacted = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
@@ -709,14 +707,12 @@ fn compact_incremental_queue_replay(
             compacted.push(entry);
             continue;
         };
-        if final_positions.get(&session) != Some(&index) {
-            let acknowledgements = unknown_removals(&entry);
-            if acknowledgements.is_empty() {
-                continue;
-            }
+        if let Some((first, acknowledgements)) = settlements.get(&session)
+            && *first == index
+        {
             let event = EngineEvent::TurnQueueChanges {
                 session,
-                changes: acknowledgements,
+                changes: acknowledgements.clone(),
             };
             let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event {
                 seq: entry.seq,
@@ -727,11 +723,12 @@ fn compact_incremental_queue_replay(
                 frame,
                 ReplayClass::TurnQueueChanges(session),
             )));
+        }
+        if final_positions.get(&session) != Some(&index) {
             continue;
         }
         if matches!(entry.replay_class(), ReplayClass::TurnQueueChanges(_)) {
-            if !unknown_removals(&entry).is_empty() {
-                compacted.push(entry);
+            if !visible_sessions.contains(&session) {
                 continue;
             }
             let entries = current_queues.get(&session).cloned().unwrap_or_default();
@@ -1137,9 +1134,10 @@ fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool 
     true
 }
 
-// Removal corrections for entries missing from the synchronized state double as client
-// acknowledgements. When a compacted batch becomes a full state, emit those ids separately so
-// originators can release optimistic payload state.
+// Settlements acknowledge client-generated ids that never became visible queue state. When a
+// compacted batch becomes a full state, emit those ids separately so originators can release
+// optimistic payload state. Transient enqueue/remove pairs inside the batch need the same
+// treatment because their enqueue operations disappear from the compacted representation.
 fn compact_turn_queue_batch_with_state(
     event: &EngineEvent,
     initial_entries: &[TurnQueueEntry],
@@ -1159,12 +1157,17 @@ fn compact_turn_queue_batch_with_state(
     let acknowledgements: Vec<_> = changes
         .iter()
         .filter_map(|change| match change {
+            TurnQueueChange::Settled { id }
+                if !final_ids.contains(id) && acknowledged.insert(*id) =>
+            {
+                Some(TurnQueueChange::Settled { id: *id })
+            }
             TurnQueueChange::Removed { id }
                 if !initial_ids.contains(id)
                     && !final_ids.contains(id)
                     && acknowledged.insert(*id) =>
             {
-                Some(TurnQueueChange::Removed { id: *id })
+                Some(TurnQueueChange::Settled { id: *id })
             }
             _ => None,
         })
@@ -3947,7 +3950,7 @@ mod tests {
         let session = SessionId::from_u128(9906);
         let changes = EngineEvent::TurnQueueChanges {
             session,
-            changes: vec![TurnQueueChange::Removed {
+            changes: vec![TurnQueueChange::Settled {
                 id: hl_core::TurnQueueId::from_u128(9907),
             }],
         };
@@ -4741,12 +4744,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_removals_stay_incremental_so_clients_receive_their_acknowledgement() {
+    fn settled_ids_stay_incremental_so_clients_receive_their_acknowledgement() {
         let session = SessionId::from_u128(96);
         let id = hl_core::TurnQueueId::from_u128(9601);
         let event = EngineEvent::TurnQueueChanges {
             session,
-            changes: vec![TurnQueueChange::Removed { id }],
+            changes: vec![TurnQueueChange::Settled { id }],
         };
 
         let compacted = compact_turn_queue_batch_with_state(&event, &[]);
@@ -4815,7 +4818,7 @@ mod tests {
         assert_eq!(changes.len(), 48);
         assert!(changes.iter().any(|change| matches!(
             change,
-            TurnQueueChange::Removed { id } if *id == transient.id
+            TurnQueueChange::Settled { id } if *id == transient.id
         )));
     }
 
@@ -4945,6 +4948,39 @@ mod tests {
     }
 
     #[test]
+    fn replay_compaction_replays_empty_state_for_entries_enqueued_before_the_window() {
+        let session = SessionId::from_u128(9909);
+        let removed = hl_core::TurnQueueId::from_u128(9910);
+        let frame = Arc::new(JournalEntry::with_replay_class(
+            7,
+            Arc::new(
+                encode_frame(&EngineServerFrameRef::Event {
+                    seq: 7,
+                    event: &EngineEvent::TurnQueueChanges {
+                        session,
+                        changes: vec![TurnQueueChange::Removed { id: removed }],
+                    },
+                })
+                .unwrap(),
+            ),
+            ReplayClass::TurnQueueChanges(session),
+        ));
+
+        let compacted = compact_incremental_queue_replay(vec![frame], &HashMap::new()).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].seq, 7);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueue { entries, .. } if entries.is_empty()
+        ));
+    }
+
+    #[test]
     fn replay_compaction_preserves_direct_dispatch_acknowledgements() {
         let session = SessionId::from_u128(9901);
         let direct = hl_core::TurnQueueId::from_u128(9902);
@@ -4968,7 +5004,7 @@ mod tests {
                 1,
                 EngineEvent::TurnQueueChanges {
                     session,
-                    changes: vec![TurnQueueChange::Removed { id: direct }],
+                    changes: vec![TurnQueueChange::Settled { id: direct }],
                 },
             ),
             frame(
@@ -4993,7 +5029,7 @@ mod tests {
         assert!(matches!(
             event,
             EngineEvent::TurnQueueChanges { changes, .. }
-                if changes == vec![TurnQueueChange::Removed { id: direct }]
+                if changes == vec![TurnQueueChange::Settled { id: direct }]
         ));
         let EngineServerFrame::Event { event, .. } =
             decode_encoded_frame(&compacted[1].frame).unwrap()
@@ -5003,6 +5039,48 @@ mod tests {
         assert!(matches!(
             event,
             EngineEvent::TurnQueue { entries, .. } if entries == vec![queued]
+        ));
+    }
+
+    #[test]
+    fn replay_compaction_aggregates_duplicate_direct_dispatch_acknowledgements() {
+        let session = SessionId::from_u128(9906);
+        let first = hl_core::TurnQueueId::from_u128(9907);
+        let second = hl_core::TurnQueueId::from_u128(9908);
+        let frame = |seq: u64, id| {
+            Arc::new(JournalEntry::with_replay_class(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event {
+                        seq,
+                        event: &EngineEvent::TurnQueueChanges {
+                            session,
+                            changes: vec![TurnQueueChange::Settled { id }],
+                        },
+                    })
+                    .unwrap(),
+                ),
+                ReplayClass::TurnQueueChanges(session),
+            ))
+        };
+        let entries = vec![frame(1, first), frame(2, second), frame(3, first)];
+
+        let compacted = compact_incremental_queue_replay(entries, &HashMap::new()).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].seq, 1);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueueChanges { changes, .. }
+                if changes
+                    == vec![
+                        TurnQueueChange::Settled { id: first },
+                        TurnQueueChange::Settled { id: second },
+                    ]
         ));
     }
 
@@ -5017,7 +5095,7 @@ mod tests {
                     seq: 1,
                     event: &EngineEvent::TurnQueueChanges {
                         session,
-                        changes: vec![TurnQueueChange::Removed { id: direct }],
+                        changes: vec![TurnQueueChange::Settled { id: direct }],
                     },
                 })
                 .unwrap(),
@@ -5035,7 +5113,7 @@ mod tests {
         assert!(matches!(
             event,
             EngineEvent::TurnQueueChanges { changes, .. }
-                if changes == vec![TurnQueueChange::Removed { id: direct }]
+                if changes == vec![TurnQueueChange::Settled { id: direct }]
         ));
     }
 

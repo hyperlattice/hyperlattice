@@ -2474,7 +2474,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             state.shared_payloads.insert(entry.id, prompt);
                         }
                     }
-                    TurnQueueChange::Removed { id } => {
+                    TurnQueueChange::Removed { id } | TurnQueueChange::Settled { id } => {
                         state.pending_shared_payloads.remove(id);
                     }
                     TurnQueueChange::Moved { .. } => {}
@@ -5504,7 +5504,7 @@ mod tests {
                         id: first.id,
                         position: 1,
                     },
-                    hl_core::TurnQueueChange::Removed { id: direct.id },
+                    hl_core::TurnQueueChange::Settled { id: direct.id },
                 ],
             }),
         );
