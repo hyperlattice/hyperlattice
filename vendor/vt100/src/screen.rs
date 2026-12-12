@@ -106,6 +106,18 @@ impl<'a> ScrollbackRow<'a> {
         self.row.plain_contents_len(width)
     }
 
+    /// Writes a compact styled ASCII row without expanding cells. Returns
+    /// false when the row needs general cell rendering.
+    pub fn write_styled_plain_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
+        self.row.write_styled_plain_contents_bytes(contents, width)
+    }
+
+    /// Writes a general cell-backed row without collecting cell references.
+    /// Returns false for compact row representations.
+    pub fn write_cells_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
+        self.row.write_cells_contents_bytes(contents, width)
+    }
+
     /// Returns whether the row soft-wraps into the next row.
     #[must_use]
     pub fn wrapped(&self) -> bool {
@@ -772,6 +784,32 @@ impl Screen {
         self.grid()
             .visible_row(row)
             .map_or(Some(0), |row| row.plain_contents_len(width))
+    }
+
+    /// Writes a compact styled ASCII visible row without expanding cells.
+    /// Missing rows are empty. Returns false when the row needs general cell rendering.
+    pub fn write_styled_plain_row_contents_bytes(
+        &self,
+        row: u16,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        self.grid().visible_row(row).is_none_or(|row| {
+            row.write_styled_plain_contents_bytes(contents, width)
+        })
+    }
+
+    /// Writes a general cell-backed visible row without collecting cell references.
+    /// Missing rows are empty. Returns false for compact row representations.
+    pub fn write_cells_row_contents_bytes(
+        &self,
+        row: u16,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        self.grid()
+            .visible_row(row)
+            .is_none_or(|row| row.write_cells_contents_bytes(contents, width))
     }
 
     /// Returns the cells in a visible row.

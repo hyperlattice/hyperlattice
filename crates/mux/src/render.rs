@@ -798,7 +798,10 @@ pub fn capture_vt_limited(
         let visible_skip = if let Some(lines) = lines {
             let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
             for row in scrollback_tail_views(screen, scrollback_take) {
-                if row.write_plain_contents_bytes(&mut out, cols) {
+                let rendered = row.write_plain_contents_bytes(&mut out, cols)
+                    || row.write_styled_plain_contents_bytes(&mut out, cols)
+                    || row.write_cells_contents_bytes(&mut out, cols);
+                if rendered {
                     append_capture_vt_line_ending(&mut out, row.wrapped(), unwrap);
                 } else {
                     append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
@@ -807,7 +810,10 @@ pub fn capture_vt_limited(
             visible_skip
         } else {
             for row in screen.scrollback_row_views() {
-                if row.write_plain_contents_bytes(&mut out, cols) {
+                let rendered = row.write_plain_contents_bytes(&mut out, cols)
+                    || row.write_styled_plain_contents_bytes(&mut out, cols)
+                    || row.write_cells_contents_bytes(&mut out, cols);
+                if rendered {
                     append_capture_vt_line_ending(&mut out, row.wrapped(), unwrap);
                 } else {
                     append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
@@ -817,7 +823,10 @@ pub fn capture_vt_limited(
         };
         for row in (visible_skip as u16)..rows {
             let wrapped = screen.row_wrapped(row);
-            if screen.write_plain_row_contents_bytes(row, &mut out, cols) {
+            let rendered = screen.write_plain_row_contents_bytes(row, &mut out, cols)
+                || screen.write_styled_plain_row_contents_bytes(row, &mut out, cols)
+                || screen.write_cells_row_contents_bytes(row, &mut out, cols);
+            if rendered {
                 append_capture_vt_line_ending(&mut out, wrapped, unwrap);
             } else if let Some(cells) = screen.row_cells(row) {
                 append_capture_vt_row(&mut out, cells, cols, wrapped, unwrap);
@@ -1263,7 +1272,10 @@ mod tests {
         assert!(html.contains("plain <span"));
         let vt = capture_vt(parser.screen(), false, false);
         assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
-        assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
+        assert!(
+            vt.windows(4).any(|bytes| bytes == b"1;32")
+                || vt.windows(4).any(|bytes| bytes == b"32;1")
+        );
         assert!(vt.ends_with(b"\r\n"));
     }
 
@@ -1295,6 +1307,32 @@ mod tests {
         out
     }
 
+    fn assert_vt_replays_equivalent(left: &[u8], right: &[u8], rows: u16, cols: u16) {
+        let mut left_parser = vt100::Parser::new(rows, cols, 10);
+        let mut right_parser = vt100::Parser::new(rows, cols, 10);
+        left_parser.process(left);
+        right_parser.process(right);
+        let left = left_parser.screen();
+        let right = right_parser.screen();
+        assert_eq!(left.contents(), right.contents());
+        assert_eq!(left.scrollback_rows(), right.scrollback_rows());
+        for (left_row, right_row) in left
+            .scrollback_row_views()
+            .zip(right.scrollback_row_views())
+        {
+            assert!(left_row.cells().eq(right_row.cells()));
+            assert_eq!(left_row.wrapped(), right_row.wrapped());
+        }
+        for row in 0..rows {
+            assert_eq!(left.row_wrapped(row), right.row_wrapped(row));
+            match (left.row_cells(row), right.row_cells(row)) {
+                (Some(left_cells), Some(right_cells)) => assert!(left_cells.eq(right_cells)),
+                (None, None) => {}
+                _ => panic!("one replay is missing row {row}"),
+            }
+        }
+    }
+
     #[test]
     fn capture_vt_fast_paths_match_row_rendering() {
         let cases: &[(u16, u16, &[u8])] = &[
@@ -1304,16 +1342,20 @@ mod tests {
             (3, 12, "unicode 🙂 e\u{301}".as_bytes()),
             (2, 8, b"wrap around text"),
             (3, 12, b"\x1b[41m   "),
+            (3, 20, b"\x1b[1mbold \x1b[31mred\x1b[0m plain"),
+            (
+                3,
+                20,
+                b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain",
+            ),
         ];
         for (rows, cols, input) in cases {
             let mut parser = vt100::Parser::new(*rows, *cols, 10);
             parser.process(input);
             for unwrap in [false, true] {
-                assert_eq!(
-                    capture_vt_limited(parser.screen(), false, unwrap, None),
-                    reference_capture_vt(parser.screen(), unwrap),
-                    "rows={rows} cols={cols} unwrap={unwrap} input={input:?}"
-                );
+                let capture = capture_vt_limited(parser.screen(), false, unwrap, None);
+                let reference = reference_capture_vt(parser.screen(), unwrap);
+                assert_vt_replays_equivalent(&capture, &reference, *rows, *cols);
             }
         }
     }
