@@ -8,7 +8,7 @@ pub use hl_core::{
     AccountId, OrchestrationRunId, WorkerDriver, WorkerId, WorkerLabel, WorkerProvider,
     WorkerStatus,
 };
-use hl_core::{SessionId, SharedText};
+use hl_core::{SessionId, SharedText, WorkerPlacement};
 use io::{atomic_write, read_json};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub use launch::spawn_detached;
 pub use process::{pid_alive, read_tail, scan_headless_output, scan_stderr, terminate_pid};
+pub use store::NewWorker;
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
@@ -146,6 +147,8 @@ pub struct WorkerRecord {
     pub cwd: PathBuf,
     pub worktree: bool,
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<WorkerPlacement>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub turn: u64,

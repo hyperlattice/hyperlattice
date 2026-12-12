@@ -6,7 +6,9 @@ use hl_mux::model::{NodeInfo, SessionInfo};
 #[cfg(test)]
 use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{Request, Response};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -410,60 +412,171 @@ fn registry_name(raw: &str) -> String {
     }
 }
 
-pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let mut peers = Vec::new();
-    if let Some(entries) = value.get("Peer").and_then(|peer| peer.as_object()) {
-        for peer in entries.values() {
-            let dns_name = peer
-                .get("DNSName")
-                .and_then(|name| name.as_str())
-                .map(|name| name.trim_end_matches('.').to_owned())
-                .filter(|name| !name.is_empty());
-            let host_name = peer
-                .get("HostName")
-                .and_then(|name| name.as_str())
-                .filter(|name| !name.is_empty());
-            let name = host_name
-                .or(dns_name.as_deref())
-                .unwrap_or("tailscale-peer")
-                .to_owned();
-            let ips: Vec<String> = peer
-                .get("TailscaleIPs")
-                .and_then(|ips| ips.as_array())
-                .map(|ips| {
-                    ips.iter()
-                        .filter_map(|ip| ip.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let suggested_endpoint = ips
-                .iter()
-                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
-                .or(ips.first())
-                .map(|ip| format!("tcp://{ip}:7411"));
-            peers.push(TailscalePeer {
-                registry_name: registry_name(&name),
-                name,
-                dns_name,
-                os: peer.get("OS").and_then(|os| os.as_str()).map(str::to_owned),
-                online: peer
-                    .get("Online")
-                    .and_then(|online| online.as_bool())
-                    .unwrap_or(false),
-                ips,
-                tags: peer
-                    .get("Tags")
-                    .and_then(|tags| tags.as_array())
-                    .map(|tags| {
-                        tags.iter()
-                            .filter_map(|tag| tag.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                suggested_endpoint,
-            });
+#[derive(Debug, Default)]
+struct TailscaleStatusDocument<'a> {
+    peers: Vec<TailscalePeerDocument<'a>>,
+}
+
+impl<'de> Deserialize<'de> for TailscaleStatusDocument<'de> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StatusVisitor;
+
+        impl<'de> Visitor<'de> for StatusVisitor {
+            type Value = TailscaleStatusDocument<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Tailscale status object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut peers = Vec::new();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "Peer" {
+                        peers = map.next_value::<PeerEntries<'de>>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(TailscaleStatusDocument { peers })
+            }
         }
+
+        deserializer.deserialize_map(StatusVisitor)
+    }
+}
+
+struct PeerEntries<'a>(Vec<TailscalePeerDocument<'a>>);
+
+impl<'de> Deserialize<'de> for PeerEntries<'de> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PeerEntriesVisitor;
+
+        impl<'de> Visitor<'de> for PeerEntriesVisitor {
+            type Value = PeerEntries<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Tailscale peer map")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    entries.push(map.next_value::<TailscalePeerDocument<'de>>()?);
+                }
+                Ok(PeerEntries(entries))
+            }
+        }
+
+        deserializer.deserialize_map(PeerEntriesVisitor)
+    }
+}
+
+#[derive(Debug)]
+struct StringList(Vec<String>);
+
+impl<'de> Deserialize<'de> for StringList {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StringListVisitor;
+
+        impl<'de> Visitor<'de> for StringListVisitor {
+            type Value = StringList;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<Cow<'de, str>>()? {
+                    values.push(value.into_owned());
+                }
+                Ok(StringList(values))
+            }
+        }
+
+        deserializer.deserialize_seq(StringListVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TailscalePeerDocument<'a> {
+    #[serde(rename = "HostName", borrow)]
+    host_name: Option<Cow<'a, str>>,
+    #[serde(rename = "DNSName", borrow)]
+    dns_name: Option<Cow<'a, str>>,
+    #[serde(rename = "OS", borrow)]
+    os: Option<Cow<'a, str>>,
+    #[serde(rename = "Online")]
+    online: Option<bool>,
+    #[serde(rename = "TailscaleIPs")]
+    ips: Option<StringList>,
+    #[serde(rename = "Tags")]
+    tags: Option<StringList>,
+}
+
+fn owned_nonempty(value: Option<Cow<'_, str>>) -> Option<String> {
+    value.and_then(|value| {
+        if value.as_ref().is_empty() {
+            None
+        } else {
+            Some(value.into_owned())
+        }
+    })
+}
+
+fn owned_dns_name(value: Option<Cow<'_, str>>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.as_ref().trim_end_matches('.');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
+    let status: TailscaleStatusDocument<'_> = sonic_rs::from_slice(bytes)?;
+    let mut peers = Vec::with_capacity(status.peers.len());
+    for peer in status.peers {
+        let dns_name = owned_dns_name(peer.dns_name);
+        let host_name = owned_nonempty(peer.host_name);
+        let name = host_name
+            .as_deref()
+            .or(dns_name.as_deref())
+            .unwrap_or("tailscale-peer")
+            .to_owned();
+        let ips: Vec<String> = peer.ips.map(|ips| ips.0).unwrap_or_default();
+        let suggested_endpoint = ips
+            .iter()
+            .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+            .or(ips.first())
+            .map(|ip| format!("tcp://{ip}:7411"));
+        peers.push(TailscalePeer {
+            registry_name: registry_name(&name),
+            name,
+            dns_name,
+            os: owned_nonempty(peer.os),
+            online: peer.online.unwrap_or(false),
+            ips,
+            tags: peer.tags.map(|tags| tags.0).unwrap_or_default(),
+            suggested_endpoint,
+        });
     }
     peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
     Ok(peers)

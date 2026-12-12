@@ -7,6 +7,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
+pub struct NewWorker {
+    pub label: WorkerLabel,
+    pub driver: WorkerDriver,
+    pub owns: Vec<String>,
+    pub cwd: PathBuf,
+    pub worktree: bool,
+    pub branch: Option<String>,
+    pub placement: Option<WorkerPlacement>,
+}
+
 impl OrchestratorStore {
     pub fn init(
         root: impl AsRef<Path>,
@@ -167,22 +177,39 @@ impl OrchestratorStore {
         worktree: bool,
         branch: Option<String>,
     ) -> Result<WorkerRecord> {
-        validate_label(&label.0)?;
-        let _lock = self.lock()?;
-        if self.find_worker_unlocked(&label.0)?.is_some() {
-            return Err(invalid(format!("worker label {label:?} already exists")));
-        }
-        let now = Utc::now();
-        let worker = WorkerRecord {
-            id: worker_id_for(self.run.id, &label.0),
-            run: self.run.id,
-            label: label.clone(),
+        self.add_worker_with_placement(NewWorker {
+            label,
             driver,
-            status: WorkerStatus::Idle,
             owns,
             cwd,
             worktree,
             branch,
+            placement: None,
+        })
+    }
+
+    pub fn add_worker_with_placement(&mut self, new_worker: NewWorker) -> Result<WorkerRecord> {
+        validate_label(&new_worker.label.0)?;
+        let _lock = self.lock()?;
+        if self.find_worker_unlocked(&new_worker.label.0)?.is_some() {
+            return Err(invalid(format!(
+                "worker label {:?} already exists",
+                new_worker.label
+            )));
+        }
+        let now = Utc::now();
+        let label = new_worker.label.clone();
+        let worker = WorkerRecord {
+            id: worker_id_for(self.run.id, &new_worker.label.0),
+            run: self.run.id,
+            label: label.clone(),
+            driver: new_worker.driver,
+            status: WorkerStatus::Idle,
+            owns: new_worker.owns,
+            cwd: new_worker.cwd,
+            worktree: new_worker.worktree,
+            branch: new_worker.branch,
+            placement: new_worker.placement,
             created_at: now,
             updated_at: now,
             turn: 0,

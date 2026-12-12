@@ -39,6 +39,7 @@ rayon.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sonic-rs.workspace = true
 sha2.workspace = true
 shell-words.workspace = true
 similar.workspace = true
@@ -52,6 +53,7 @@ xxhash-rust.workspace = true
 vt100.workspace = true
 
 [dev-dependencies]
+stats_alloc = "0.1"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

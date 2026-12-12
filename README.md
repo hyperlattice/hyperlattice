@@ -110,6 +110,16 @@ hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
 hyperlattice mux --host builder ls
 ```
 
+For a Tailscale mesh, discover peers, register them for tokenless whois-authenticated access, and inspect their live mux status.
+
+```sh
+hyperlattice hosts discover
+hyperlattice hosts discover --add
+hyperlattice nodes
+```
+
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`.
+
 ## Settings
 
 Use `--home <absolute-folder>` to run with separate config and data. Edit `keybindings.toml` in the config directory to change shortcuts.
