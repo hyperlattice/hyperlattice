@@ -27,7 +27,8 @@ use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -463,6 +464,10 @@ fn echo_driven(action: &Action) -> bool {
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
+        // Pure motion only matters as input to a shell that requested it. Any
+        // visible response arrives as shell output, so motion itself must not
+        // invalidate every frame while the pointer moves.
+        Action::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
         _ => true,
     }
 }
@@ -4022,6 +4027,25 @@ mod tests {
         let reprocessed = prepare_large_paste(&state, action, &paths, &actions);
         assert!(matches!(reprocessed, Action::PasteInline(pasted) if pasted == text));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pure_mouse_motion_does_not_invalidate_frames() {
+        let state = testing::booted(80, 24);
+        let mouse = |kind| ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(!needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::Moved))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::ScrollUp))
+        ));
     }
 
     #[test]

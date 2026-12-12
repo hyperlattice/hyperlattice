@@ -4369,18 +4369,12 @@ mod tests {
         let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
             panic!("mouse scroll was not forwarded to the shell: {effects:?}");
         };
-        assert!(
-            bytes.starts_with(b"\x1b[<64;") && bytes.ends_with(b"M"),
-            "unexpected mouse report: {bytes:?}"
-        );
+        assert_eq!(bytes, b"\x1b[<64;25;13M");
         let effects = update(&mut state, mouse(MouseEventKind::Moved));
         let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
             panic!("mouse motion was not forwarded to the shell: {effects:?}");
         };
-        assert!(
-            bytes.starts_with(b"\x1b[<35;") && bytes.ends_with(b"M"),
-            "unexpected mouse motion report: {bytes:?}"
-        );
+        assert_eq!(bytes, b"\x1b[<35;25;13M");
     }
 
     #[test]
