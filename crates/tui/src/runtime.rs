@@ -530,7 +530,7 @@ async fn event_loop(
         });
     }
     let mut pending_restore = read_shell_layout(paths);
-    let mut last_layout = pending_restore.as_ref().map(|(_, bytes)| bytes.clone());
+    let mut last_layout = pending_restore.as_ref().map(|saved| saved.bytes.clone());
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -628,12 +628,30 @@ async fn event_loop(
         if pending_restore.is_none() {
             write_shell_layout(paths, state, &mut last_layout);
         } else if app::chat_session_settled(state)
-            && let Some((restored_shells, _)) = pending_restore.take()
+            && let Some(saved_layout) = pending_restore.take()
         {
+            let restored_shells = saved_layout.shells;
+            let restored_splits = saved_layout.splits;
             let restore_tab_base = shell::tab_count(&state.terminal);
+            let split_tabs = restored_splits
+                .iter()
+                .map(|(tab, _)| *tab)
+                .collect::<std::collections::HashSet<_>>();
+            let has_split_layout = !split_tabs.is_empty();
+            let mut restored_shells = restored_shells;
+            for shell in &mut restored_shells {
+                shell.defer_layout = shell.tab.is_some_and(|tab| split_tabs.contains(&tab));
+            }
             let (ordered, active_tab) = order_restored_shells(restored_shells);
-            for restored in mark_restore_tab_boundaries(ordered) {
+            let restored = mark_restore_tab_boundaries(ordered);
+            let restored_splits = restore_tab_splits(&restored, restored_splits, restore_tab_base);
+            for restored in restored {
                 let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
+            }
+            if has_split_layout {
+                let _ = actions.send(Action::Terminal(shell::Msg::RestoreTabSplits(
+                    restored_splits,
+                )));
             }
             if let Some(active_tab) = active_tab {
                 let _ = actions.send(Action::Command(crate::commands::Command::with_arg(
@@ -1159,11 +1177,37 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             active_in_tab: task.active_in_tab,
             active_tab: task.active_tab,
             tab_zoomed: task.tab_zoomed,
+            defer_layout: false,
         })
         .collect()
 }
 
-fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
+fn encode_restored_split(split: &shell::RestoredSplit) -> serde_json::Value {
+    match split {
+        shell::RestoredSplit::Leaf(index) => serde_json::json!({ "leaf": index }),
+        shell::RestoredSplit::Pair {
+            axis,
+            first,
+            second,
+            first_weight,
+            second_weight,
+        } => serde_json::json!({
+            "axis": match axis {
+                shell::RestoredSplitAxis::Columns => "columns",
+                shell::RestoredSplitAxis::Rows => "rows",
+            },
+            "first": encode_restored_split(first),
+            "second": encode_restored_split(second),
+            "first_weight": first_weight,
+            "second_weight": second_weight,
+        }),
+    }
+}
+
+fn encode_shell_layout(
+    shells: &[shell::RestoredShell],
+    splits: &[(usize, shell::RestoredSplit)],
+) -> Option<Vec<u8>> {
     let shells = shells
         .iter()
         .map(|shell| {
@@ -1181,7 +1225,16 @@ fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
             })
         })
         .collect::<Vec<_>>();
-    let serialized = serde_json::json!({ "version": 2, "shells": shells });
+    let splits = splits
+        .iter()
+        .map(|(tab, split)| {
+            serde_json::json!({
+                "tab": tab,
+                "split": encode_restored_split(split),
+            })
+        })
+        .collect::<Vec<_>>();
+    let serialized = serde_json::json!({ "version": 2, "shells": shells, "splits": splits });
     serde_json::to_vec(&serialized).ok()
 }
 
@@ -1216,6 +1269,36 @@ fn order_restored_shells(
     )
 }
 
+fn restore_tab_splits(
+    restored: &[shell::RestoredShell],
+    splits: Vec<(usize, shell::RestoredSplit)>,
+    restore_tab_base: usize,
+) -> Vec<shell::RestoredTabSplit> {
+    let mut positions = HashMap::new();
+    let mut group = 0;
+    let mut seen_group = false;
+    for shell in restored {
+        if shell.new_tab {
+            if seen_group {
+                group += 1;
+            }
+            seen_group = true;
+        }
+        if let Some(tab) = shell.tab {
+            positions.entry(tab).or_insert(group);
+        }
+    }
+    splits
+        .into_iter()
+        .filter_map(|(tab, split)| {
+            positions.get(&tab).map(|position| shell::RestoredTabSplit {
+                tab: restore_tab_base + *position,
+                split,
+            })
+        })
+        .collect()
+}
+
 fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::RestoredShell> {
     let mut previous_tab = None;
     let mut first = true;
@@ -1234,8 +1317,12 @@ fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::
 }
 
 fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
+    if shell::layout_restore_pending(&state.terminal) {
+        return;
+    }
     let shells = restorable_shells(shell::shell_tasks(&state.terminal));
-    let Some(bytes) = encode_shell_layout(&shells) else {
+    let splits = shell::shell_split_layouts(&state.terminal);
+    let Some(bytes) = encode_shell_layout(&shells, &splits) else {
         return;
     };
     if last.as_deref() == Some(bytes.as_slice()) {
@@ -1275,11 +1362,43 @@ fn layout_mux_id(value: &serde_json::Value, key: &str, prefix: &str) -> Option<S
     })
 }
 
-fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
-    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Vec::new();
+fn decode_restored_split(value: &serde_json::Value, depth: usize) -> Option<shell::RestoredSplit> {
+    if depth > 32 {
+        return None;
+    }
+    if let Some(index) = value["leaf"].as_u64() {
+        return usize::try_from(index).ok().map(shell::RestoredSplit::Leaf);
+    }
+    let axis = match value["axis"].as_str() {
+        Some("columns") => shell::RestoredSplitAxis::Columns,
+        Some("rows") => shell::RestoredSplitAxis::Rows,
+        _ => return None,
     };
-    saved["shells"]
+    let weight = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|weight| u16::try_from(weight).ok())
+            .filter(|weight| *weight > 0)
+    };
+    Some(shell::RestoredSplit::Pair {
+        axis,
+        first: Box::new(decode_restored_split(&value["first"], depth + 1)?),
+        second: Box::new(decode_restored_split(&value["second"], depth + 1)?),
+        first_weight: weight("first_weight")?,
+        second_weight: weight("second_weight")?,
+    })
+}
+
+fn decode_shell_layout(
+    bytes: &[u8],
+) -> (
+    Vec<shell::RestoredShell>,
+    Vec<(usize, shell::RestoredSplit)>,
+) {
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    let shells = saved["shells"]
         .as_array()
         .map(|shells| {
             shells
@@ -1298,6 +1417,7 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                             active_in_tab: false,
                             active_tab: false,
                             tab_zoomed: false,
+                            defer_layout: false,
                         };
                     }
                     let label = layout_string(entry, "label", 256);
@@ -1317,18 +1437,48 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                         active_in_tab: entry["active_in_tab"].as_bool().unwrap_or(false),
                         active_tab: entry["active_tab"].as_bool().unwrap_or(false),
                         tab_zoomed: entry["tab_zoomed"].as_bool().unwrap_or(false),
+                        defer_layout: false,
                     }
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut used_tabs = std::collections::HashSet::new();
+    let splits = saved["splits"]
+        .as_array()
+        .map(|splits| {
+            splits
+                .iter()
+                .filter_map(|entry| {
+                    let tab = entry["tab"]
+                        .as_u64()
+                        .and_then(|tab| usize::try_from(tab).ok())?;
+                    if !used_tabs.insert(tab) {
+                        return None;
+                    }
+                    decode_restored_split(&entry["split"], 0).map(|split| (tab, split))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (shells, splits)
 }
 
-fn read_shell_layout(paths: &Paths) -> Option<(Vec<shell::RestoredShell>, Vec<u8>)> {
+struct SavedShellLayout {
+    shells: Vec<shell::RestoredShell>,
+    splits: Vec<(usize, shell::RestoredSplit)>,
+    bytes: Vec<u8>,
+}
+
+fn read_shell_layout(paths: &Paths) -> Option<SavedShellLayout> {
     let path = shell_layout_path(paths)?;
     let bytes = std::fs::read(&path).ok()?;
-    let shells = decode_shell_layout(&bytes);
-    Some((shells, bytes))
+    let (shells, splits) = decode_shell_layout(&bytes);
+    Some(SavedShellLayout {
+        shells,
+        splits,
+        bytes,
+    })
 }
 
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
@@ -3302,6 +3452,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            defer_layout: false,
         };
         let marked = mark_restore_tab_boundaries(vec![
             shell(Some(0)),
@@ -3329,6 +3480,7 @@ mod tests {
             active_in_tab,
             active_tab,
             tab_zoomed: false,
+            defer_layout: false,
         };
         let (ordered, active_tab) = order_restored_shells(vec![
             shell("first-tab-background", 0, false, false),
@@ -3349,6 +3501,34 @@ mod tests {
             ]
         );
         assert_eq!(active_tab, Some(0));
+    }
+
+    #[test]
+    fn restore_tab_splits_follow_compressed_restored_tabs() {
+        let shell = |tab, new_tab| shell::RestoredShell {
+            cwd: None,
+            host: None,
+            label: None,
+            manual_label: false,
+            mux_session: None,
+            mux_pane: None,
+            tab: Some(tab),
+            new_tab,
+            active_in_tab: false,
+            active_tab: false,
+            tab_zoomed: false,
+            defer_layout: false,
+        };
+        let restored = vec![shell(3, true), shell(3, false), shell(7, true)];
+        let split = shell::RestoredSplit::Leaf(0);
+        let mapped = restore_tab_splits(&restored, vec![(7, split.clone()), (3, split)], 4);
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|restored| restored.tab)
+                .collect::<Vec<_>>(),
+            vec![5, 4]
+        );
     }
 
     #[test]
@@ -3396,13 +3576,25 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            defer_layout: false,
         };
-        let bytes = encode_shell_layout(std::slice::from_ref(&restored)).unwrap();
-        assert_eq!(decode_shell_layout(&bytes), vec![restored]);
+        let split = shell::RestoredSplit::Pair {
+            axis: shell::RestoredSplitAxis::Columns,
+            first: Box::new(shell::RestoredSplit::Leaf(0)),
+            second: Box::new(shell::RestoredSplit::Leaf(1)),
+            first_weight: 2,
+            second_weight: 1,
+        };
+        let bytes =
+            encode_shell_layout(std::slice::from_ref(&restored), &[(0, split.clone())]).unwrap();
+        let (decoded_shells, decoded_splits) = decode_shell_layout(&bytes);
+        assert_eq!(decoded_shells, vec![restored]);
+        assert_eq!(decoded_splits, vec![(0, split)]);
 
         let legacy = br#"{"shells":["/tmp/one",null]}"#;
-        let decoded = decode_shell_layout(legacy);
+        let (decoded, decoded_splits) = decode_shell_layout(legacy);
         assert_eq!(decoded.len(), 2);
+        assert!(decoded_splits.is_empty());
         assert_eq!(
             decoded[0].cwd.as_deref(),
             Some(std::path::Path::new("/tmp/one"))
@@ -3412,7 +3604,7 @@ mod tests {
 
         let malformed =
             br#"{"shells":[{"mux_session":"session:not-an-id","mux_pane":"pane:not-an-id"}]}"#;
-        let decoded = decode_shell_layout(malformed);
+        let (decoded, _) = decode_shell_layout(malformed);
         assert_eq!(decoded[0].mux_session, None);
         assert_eq!(decoded[0].mux_pane, None);
     }
