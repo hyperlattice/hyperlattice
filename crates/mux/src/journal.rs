@@ -855,8 +855,10 @@ mod tests {
     #[test]
     fn durable_write_errors_are_counted() {
         let mut journal = EventJournal::in_memory();
+        let (read, write) = nix::unistd::pipe().unwrap();
+        drop(read);
         journal.storage = Some(JournalStorage {
-            writer: OpenOptions::new().write(true).open("/dev/full").unwrap(),
+            writer: File::from(write),
             entries: 0,
             bytes: 0,
         });
