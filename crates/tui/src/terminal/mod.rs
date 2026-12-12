@@ -167,6 +167,7 @@ pub struct State {
     dragging: bool,
     split_drag: Option<usize>,
     broadcast: bool,
+    window_focused: bool,
     remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
@@ -254,6 +255,7 @@ impl State {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            window_focused: true,
             remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
@@ -319,6 +321,7 @@ pub enum Msg {
     Command(Command),
     Key(KeyEvent),
     Mouse(MouseEvent),
+    Focus(bool),
     Paste(String),
     Layout(Option<Rect>),
     Run {
@@ -2251,6 +2254,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
 fn fanout_input(
     state: &mut State,
     encode: impl Fn(&mut vt100::Parser<Replies>) -> Option<Vec<u8>>,
+    reset_scrollback: bool,
 ) -> Option<Vec<Action>> {
     let active = state
         .tabs
@@ -2281,7 +2285,9 @@ fn fanout_input(
                 continue;
             };
             if let Some(bytes) = encode(parser) {
-                parser.screen_mut().set_scrollback(0);
+                if reset_scrollback {
+                    parser.screen_mut().set_scrollback(0);
+                }
                 actions.push(effect(Operation::Write {
                     pane: pane.id,
                     bytes,
@@ -2302,7 +2308,55 @@ fn fanout_input(
     Some(actions)
 }
 
+fn focus_capable_active_pane(state: &State) -> Option<PaneId> {
+    if !state.open {
+        return None;
+    }
+    let tab = state.tabs.get(state.tab)?;
+    tab.panes.get(tab.active).map(|pane| pane.id)
+}
+
+fn focus_transition_actions(
+    state: &mut State,
+    before: Option<PaneId>,
+    after: Option<PaneId>,
+) -> Vec<Action> {
+    if before == after || !state.window_focused {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    for (pane_id, focused) in [(before, false), (after, true)] {
+        let Some(pane_id) = pane_id else {
+            continue;
+        };
+        if let Some(pane) = state.by_id(pane_id)
+            && pane
+                .parser
+                .as_ref()
+                .is_some_and(|parser| parser.screen().focus_reporting())
+        {
+            actions.push(effect(Operation::Write {
+                pane: pane.id,
+                bytes: if focused {
+                    b"\x1b[I".to_vec()
+                } else {
+                    b"\x1b[O".to_vec()
+                },
+            }));
+        }
+    }
+    actions
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    let before = focus_capable_active_pane(state);
+    let mut actions = update_inner(state, msg, cx);
+    let after = focus_capable_active_pane(state);
+    actions.extend(focus_transition_actions(state, before, after));
+    actions
+}
+
+fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(cmd) => return command(state, &cmd, cx),
         Msg::Layout(area) => {
@@ -2445,15 +2499,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return actions;
         }
         Msg::Output { pane, bytes, len } => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .is_some_and(|active| active.id == pane);
+            let window_focused = state.window_focused;
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                let was_focus_reporting = parser.screen().focus_reporting();
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
+                let focus_reporting = parser.screen().focus_reporting();
                 let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
                         bytes: replies,
+                    }));
+                }
+                if !was_focus_reporting && focus_reporting {
+                    actions.push(effect(Operation::Write {
+                        pane,
+                        bytes: if active && window_focused {
+                            b"\x1b[I".to_vec()
+                        } else {
+                            b"\x1b[O".to_vec()
+                        },
                     }));
                 }
                 return actions;
@@ -2519,9 +2591,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Connection { pane, connection } => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .is_some_and(|active| active.id == pane);
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
                 if matches!(connection, PaneConnection::Live) {
+                    let mut focus_reporting = false;
                     if let Some(restore) = pane.restore_scrollback_offset.take()
                         && let Some(parser) = pane.parser.as_mut()
                     {
@@ -2532,6 +2610,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         let offset = anchored_scrollback_offset(parser.screen(), &restore.anchor)
                             .unwrap_or(restore.offset + disconnected_rows);
                         parser.screen_mut().set_scrollback(offset);
+                        focus_reporting = parser.screen().focus_reporting();
+                    } else if let Some(parser) = pane.parser.as_ref() {
+                        focus_reporting = parser.screen().focus_reporting();
+                    }
+                    if active && focus_reporting {
+                        return vec![effect(Operation::Write {
+                            pane: pane.id,
+                            bytes: if state.window_focused {
+                                b"\x1b[I".to_vec()
+                            } else {
+                                b"\x1b[O".to_vec()
+                            },
+                        })];
                     }
                 } else {
                     if matches!(
@@ -2644,9 +2735,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
-            if let Some(actions) = fanout_input(state, |parser| {
-                key_bytes(key, parser.screen().application_cursor())
-            }) {
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| key_bytes(key, parser.screen().application_cursor()),
+                true,
+            ) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -2661,15 +2754,44 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 })];
             }
         }
+        Msg::Focus(focused) => {
+            state.window_focused = focused;
+            let bytes = if focused {
+                b"\x1b[I".as_slice()
+            } else {
+                b"\x1b[O".as_slice()
+            };
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| parser.screen().focus_reporting().then(|| bytes.to_vec()),
+                false,
+            ) {
+                return actions;
+            }
+            if let Some(pane) = state.active()
+                && !pane.ended
+                && let Some(parser) = &mut pane.parser
+                && parser.screen().focus_reporting()
+            {
+                return vec![effect(Operation::Write {
+                    pane: pane.id,
+                    bytes: bytes.to_vec(),
+                })];
+            }
+        }
         Msg::Paste(text) => {
             let text = text.as_str();
-            if let Some(actions) = fanout_input(state, |parser| {
-                Some(if parser.screen().bracketed_paste() {
-                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
-                } else {
-                    text.as_bytes().to_vec()
-                })
-            }) {
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| {
+                    Some(if parser.screen().bracketed_paste() {
+                        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                    } else {
+                        text.as_bytes().to_vec()
+                    })
+                },
+                true,
+            ) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -2777,7 +2899,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if let Some(area) = cx.layout.terminal
                 && let Some(tab) = state.tabs.get_mut(state.tab)
-                && let Some((id, _)) = terminal_regions(
+                && let Some((id, rect)) = terminal_regions(
                     area,
                     &tab.splits,
                     tab.panes[tab.active].id,
@@ -2789,12 +2911,34 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
                 && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
             {
+                let mut actions = Vec::new();
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    return vec![Action::Command(Command::with_arg(
+                    actions.push(Action::Command(Command::with_arg(
                         "terminal.selectPane",
                         id.0.to_string(),
-                    ))];
-                } else if let Some(parser) = tab.panes[index].parser.as_mut() {
+                    )));
+                }
+                let content =
+                    pane_content(tab.panes[index].kind, tab.panes.len(), tab.zoomed, rect);
+                if !ui::contains(content, mouse.column, mouse.row) {
+                    return actions;
+                }
+                if let Some(parser) = tab.panes[index].parser.as_mut() {
+                    let mode = parser.screen().mouse_protocol_mode();
+                    if mode != vt100::MouseProtocolMode::None {
+                        let column = mouse.column - content.x + 1;
+                        let row = mouse.row - content.y + 1;
+                        if let Some(bytes) = encode_mouse_event(
+                            mouse,
+                            column,
+                            row,
+                            mode,
+                            parser.screen().mouse_protocol_encoding(),
+                        ) {
+                            actions.push(effect(Operation::Write { pane: id, bytes }));
+                        }
+                        return actions;
+                    }
                     let screen = parser.screen_mut();
                     let offset = screen.scrollback();
                     match mouse.kind {
@@ -2805,10 +2949,114 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         _ => {}
                     }
                 }
+                return actions;
             }
         }
     }
     Vec::new()
+}
+
+fn mouse_button_bits(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn push_mouse_encoding_value(
+    bytes: &mut Vec<u8>,
+    value: u16,
+    encoding: vt100::MouseProtocolEncoding,
+) {
+    let value = u32::from(value) + 32;
+    if encoding == vt100::MouseProtocolEncoding::Default {
+        bytes.push(value as u8);
+    } else if let Some(ch) = char::from_u32(value) {
+        let mut encoded = [0; 4];
+        bytes.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+    }
+}
+
+fn encode_mouse_event(
+    mouse: MouseEvent,
+    column: u16,
+    row: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    let (base, press, release, drag, moved, scroll) = match mouse.kind {
+        MouseEventKind::Down(button) => {
+            (mouse_button_bits(button), true, false, false, false, false)
+        }
+        MouseEventKind::Up(button) => (mouse_button_bits(button), false, true, false, false, false),
+        MouseEventKind::Drag(button) => (
+            32 + mouse_button_bits(button),
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        MouseEventKind::Moved => (35, false, false, false, true, false),
+        MouseEventKind::ScrollUp => (64, false, false, false, false, true),
+        MouseEventKind::ScrollDown => (65, false, false, false, false, true),
+        MouseEventKind::ScrollLeft => (66, false, false, false, false, true),
+        MouseEventKind::ScrollRight => (67, false, false, false, false, true),
+    };
+    let report = match mode {
+        vt100::MouseProtocolMode::None => false,
+        vt100::MouseProtocolMode::Press => press || scroll,
+        vt100::MouseProtocolMode::PressRelease => press || release || scroll,
+        vt100::MouseProtocolMode::ButtonMotion => press || release || drag || scroll,
+        vt100::MouseProtocolMode::AnyMotion => press || release || drag || moved || scroll,
+    };
+    if !report {
+        return None;
+    }
+
+    let mut code = base;
+    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+        code += 4;
+    }
+    if mouse.modifiers.contains(KeyModifiers::ALT) {
+        code += 8;
+    }
+    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+        code += 16;
+    }
+    if encoding == vt100::MouseProtocolEncoding::Sgr {
+        return Some(
+            format!(
+                "\x1b[<{code};{column};{row}{}",
+                if release { 'm' } else { 'M' }
+            )
+            .into_bytes(),
+        );
+    }
+
+    if release {
+        code = 3;
+        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            code += 4;
+        }
+        if mouse.modifiers.contains(KeyModifiers::ALT) {
+            code += 8;
+        }
+        if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+            code += 16;
+        }
+    }
+    if encoding == vt100::MouseProtocolEncoding::Default
+        && (column > 223 || row > 223 || code > 223)
+    {
+        return None;
+    }
+    let mut bytes = b"\x1b[M".to_vec();
+    push_mouse_encoding_value(&mut bytes, u16::from(code), encoding);
+    push_mouse_encoding_value(&mut bytes, column, encoding);
+    push_mouse_encoding_value(&mut bytes, row, encoding);
+    Some(bytes)
 }
 
 fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
@@ -3179,11 +3427,12 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{
         Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell, RestoredSplit,
-        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, parse_attach_target,
-        parse_spawn_target, search_scrollback, shell_split_layouts,
+        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, encode_mouse_event,
+        parse_attach_target, parse_spawn_target, search_scrollback, shell_split_layouts,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use hl_core::EngineCommand;
     use std::path::PathBuf;
 
@@ -4094,6 +4343,291 @@ mod tests {
         );
         update(&mut state, Action::Terminal(Msg::Exited(pane, Some(17))));
         assert!(render(&state).contains("exited with status 17"));
+    }
+
+    #[test]
+    fn mouse_events_encode_sgr_presses_releases_and_scrolls() {
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<16;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Up(MouseButton::Left)),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<16;3;4m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::ScrollUp),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<80;3;4M".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_events_follow_the_negotiated_reporting_mode() {
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Drag(MouseButton::Left)),
+                4,
+                5,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Drag(MouseButton::Left)),
+                4,
+                5,
+                vt100::MouseProtocolMode::ButtonMotion,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M@$%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Up(MouseButton::Right)),
+                4,
+                5,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M#$%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Moved),
+                4,
+                5,
+                vt100::MouseProtocolMode::AnyMotion,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[MC$%".to_vec())
+        );
+    }
+
+    #[test]
+    fn default_mouse_encoding_uses_single_bytes_above_the_ascii_boundary() {
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse,
+                100,
+                5,
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M \x84%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse,
+                100,
+                5,
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Utf8,
+            ),
+            Some(b"\x1b[M \xc2\x84%".to_vec())
+        );
+    }
+
+    #[test]
+    fn restored_mouse_modes_forward_mouse_scrolls_to_the_shell() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let modes = b"\x1b[?1003h\x1b[?1006h".to_vec();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: modes,
+                scrollback_complete: true,
+            }),
+        );
+        let mouse = |kind| {
+            Action::Mouse(MouseEvent {
+                kind,
+                column: 75,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let effects = update(&mut state, mouse(MouseEventKind::ScrollUp));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("mouse scroll was not forwarded to the shell: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[<64;25;13M");
+        let effects = update(&mut state, mouse(MouseEventKind::Moved));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("mouse motion was not forwarded to the shell: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[<35;25;13M");
+    }
+
+    #[test]
+    fn restored_focus_reporting_forwards_window_focus_to_the_shell() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b[?1004h".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("reconnect did not synchronize shell focus: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[I");
+        for (focused, expected) in [(true, b"\x1b[I".as_slice()), (false, b"\x1b[O".as_slice())] {
+            let effects = update(&mut state, Action::Terminal(Msg::Focus(focused)));
+            let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+                panic!("focus event was not forwarded to the shell: {effects:?}");
+            };
+            assert_eq!(bytes, expected);
+        }
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("reconnect did not restore unfocused shell state: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[O");
+    }
+
+    #[test]
+    fn enabling_focus_reporting_synchronizes_current_pane_focus() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first split shell did not spawn");
+        let second = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("second split shell did not spawn");
+        let enable = |pane| {
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 8,
+                bytes: b"\x1b[?1004h".as_slice().into(),
+            })
+        };
+        let effects = update(&mut state, enable(first));
+        assert_eq!(writes(&effects), vec![(first, b"\x1b[O".to_vec())]);
+        let effects = update(&mut state, enable(second));
+        assert_eq!(writes(&effects), vec![(second, b"\x1b[I".to_vec())]);
+    }
+
+    #[test]
+    fn shell_focus_reporting_follows_pane_focus_transitions() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first split shell did not spawn");
+        let second = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("second split shell did not spawn");
+        for pane in [first, second] {
+            update(
+                &mut state,
+                Action::Terminal(Msg::Resync {
+                    pane,
+                    bytes: b"\x1b[?1004h".to_vec(),
+                    scrollback_complete: true,
+                }),
+            );
+        }
+
+        let effects = update(&mut state, Action::Terminal(Msg::Activate(first)));
+        assert_eq!(
+            writes(&effects),
+            vec![(second, b"\x1b[O".to_vec()), (first, b"\x1b[I".to_vec())]
+        );
+    }
+
+    #[test]
+    fn focus_events_are_not_forwarded_without_shell_focus_reporting() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: Vec::new(),
+                scrollback_complete: true,
+            }),
+        );
+        assert!(update(&mut state, Action::Terminal(Msg::Focus(true))).is_empty());
     }
 
     #[test]
@@ -5575,6 +6109,7 @@ old-two
             dragging: false,
             split_drag: None,
             broadcast: false,
+            window_focused: true,
             remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,
