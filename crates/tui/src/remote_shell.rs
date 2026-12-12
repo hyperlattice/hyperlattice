@@ -1862,11 +1862,19 @@ mod tests {
     }
 
     async fn create_sleep_session(client: &MuxClient, label: &str) -> CreatedSession {
+        create_test_session(client, label, sleep_spawn()).await
+    }
+
+    async fn create_test_session(
+        client: &MuxClient,
+        label: &str,
+        spawn: SpawnRequest,
+    ) -> CreatedSession {
         let Response::CreatedSession(created) = client
             .request(Request::NewSession {
                 label: Some(label.into()),
                 window_label: None,
-                spawn: sleep_spawn(),
+                spawn,
             })
             .await
             .unwrap()
@@ -2106,6 +2114,66 @@ mod tests {
             panic!("unexpected session list response");
         };
         assert_eq!(sessions.len(), 1, "exact restore created a replacement");
+        remote.close();
+    }
+
+    #[tokio::test]
+    async fn exact_restore_streams_output_after_reattach() {
+        let temp = tempfile::tempdir().unwrap();
+        let (client, paths) = local_test_mux(&temp).await;
+        let mut spawn = sleep_spawn();
+        spawn.argv = vec!["/bin/sh".into()];
+        let created = create_test_session(&client, LOCAL_SESSION_LABEL, spawn).await;
+        let original_session = created.session_id.to_string();
+        let original_pane = created.pane_ids[0].to_string();
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Local,
+            Vec::new(),
+            None,
+            Some((original_session.clone(), original_pane.clone())),
+            24,
+            80,
+            0,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        assert_eq!(
+            wait_for_mux_identity(&mut received, pane).await,
+            (original_session.clone(), original_pane.clone())
+        );
+        client
+            .request(Request::Input {
+                pane: original_pane,
+                session: Some(original_session),
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"echo EXACT_STREAM_$((20+22))\n",
+                ),
+            })
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while !seen {
+            let action = tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("remote shell actions closed before streamed output");
+            if let Action::Terminal(shell::Msg::Output { bytes, .. }) = action {
+                seen |= String::from_utf8_lossy(&bytes).contains("EXACT_STREAM_42");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exact restore did not stream live pane output"
+            );
+        }
         remote.close();
     }
 
