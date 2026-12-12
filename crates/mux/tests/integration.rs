@@ -3932,6 +3932,79 @@ async fn server_status_reports_memory_usage() {
 }
 
 #[tokio::test]
+async fn node_status_counts_only_running_panes_as_active() {
+    let (_temp, client) = server_client().await;
+    let Response::NodeStatus(initial) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(initial.active_panes, Some(0));
+
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::NodeStatus(running) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(running.panes, 1);
+    assert_eq!(running.active_panes, Some(1));
+
+    client
+        .request(Request::ClosePanes {
+            targets: vec![created.pane_ids[0].to_string()],
+            session: Some(created.session_id.to_string()),
+        })
+        .await
+        .unwrap();
+    let Response::NodeStatus(closed) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(closed.panes, 0);
+    assert_eq!(closed.active_panes, Some(0));
+}
+
+#[tokio::test]
+async fn node_status_active_count_drops_after_natural_pane_exit() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = quiet_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "exit 7".into()];
+    let Response::CreatedSession(_) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::NodeStatus(status) = client.request(Request::NodeStatus).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if status.active_panes == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane exit did not update active count"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn server_status_counts_only_running_panes_as_active() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(_) = client
