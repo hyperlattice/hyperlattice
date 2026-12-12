@@ -2425,6 +2425,28 @@ mod tests {
         }
     }
 
+    async fn blackhole_endpoint() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _socket = socket;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        endpoint
+    }
+
+    fn median_ms(values: &mut [f64]) -> f64 {
+        values.sort_by(|left, right| left.total_cmp(right));
+        values[values.len() / 2]
+    }
+
     async fn start_named_mux(
         temp: &tempfile::TempDir,
         directory: &str,
@@ -2740,6 +2762,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_selection_falls_back_for_stale_or_incomplete_placement_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (endpoint, token) =
+            start_named_mux(&temp, "mux", "cache-fallback-builder", Vec::new()).await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&vec![crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: endpoint.clone(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some(token),
+                tailscale: false,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut report = cached_node_report("builder", &endpoint, true);
+        crate::hosts::write_node_cache(&paths, std::slice::from_ref(&report)).unwrap();
+        assert!(select_auto_host(&paths, &[]).await.unwrap().cached);
+
+        report.probed_at = Some(
+            chrono::Utc::now()
+                - chrono::Duration::seconds(AUTO_PLACEMENT_CACHE_MAX_AGE_SECONDS + 1),
+        );
+        crate::hosts::write_node_cache(&paths, std::slice::from_ref(&report)).unwrap();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert_eq!(selection.name, "builder");
+        assert!(!selection.cached);
+
+        crate::hosts::write_node_cache(&paths, &[]).unwrap();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert_eq!(selection.name, "builder");
+        assert!(!selection.cached);
+    }
+
+    #[tokio::test]
     #[ignore = "benchmark; run explicitly"]
     async fn auto_selection_cached_placement_benchmark() {
         let temp = tempfile::tempdir().unwrap();
@@ -2749,7 +2815,7 @@ mod tests {
             data: temp.path().join("data"),
         };
         std::fs::create_dir_all(&paths.config).unwrap();
-        let stalled_endpoint = "tcp://192.0.2.1:7411";
+        let stalled_endpoint = blackhole_endpoint().await;
         let hosts = vec![
             crate::hosts::RemoteHost {
                 name: "builder".into(),
@@ -2762,7 +2828,7 @@ mod tests {
             },
             crate::hosts::RemoteHost {
                 name: "stalled".into(),
-                endpoint: stalled_endpoint.into(),
+                endpoint: stalled_endpoint.clone(),
                 tags: Vec::new(),
                 repos: Vec::new(),
                 engine_endpoint: None,
@@ -2779,7 +2845,7 @@ mod tests {
             &paths,
             &[
                 cached_node_report("builder", &endpoint, true),
-                cached_node_report("stalled", stalled_endpoint, false),
+                cached_node_report("stalled", &stalled_endpoint, false),
             ],
         )
         .unwrap();
@@ -2792,15 +2858,18 @@ mod tests {
             cached_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         }
         std::fs::remove_file(paths.data.join("node-cache.bin")).unwrap();
-        let started = std::time::Instant::now();
-        let selection = select_auto_host(&paths, &[]).await.unwrap();
-        assert!(!selection.cached);
-        let live_ms = started.elapsed().as_secs_f64() * 1000.0;
-        cached_ms.sort_by(|left, right| left.total_cmp(right));
-        let cached_median_ms = cached_ms[cached_ms.len() / 2];
+        let mut live_ms = Vec::new();
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let selection = select_auto_host(&paths, &[]).await.unwrap();
+            assert!(!selection.cached);
+            live_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let cached_median_ms = median_ms(&mut cached_ms);
+        let live_median_ms = median_ms(&mut live_ms);
         eprintln!(
-            "placement-cache-bench degraded cached-median-ms={cached_median_ms:.3} live-ms={live_ms:.3} speedup={:.2}x",
-            live_ms / cached_median_ms
+            "placement-cache-bench degraded cached-median-ms={cached_median_ms:.3} live-median-ms={live_median_ms:.3} speedup={:.2}x",
+            live_median_ms / cached_median_ms
         );
 
         std::fs::write(
@@ -2818,15 +2887,18 @@ mod tests {
             healthy_cached_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         }
         std::fs::remove_file(paths.data.join("node-cache.bin")).unwrap();
-        let started = std::time::Instant::now();
-        let selection = select_auto_host(&paths, &[]).await.unwrap();
-        assert!(!selection.cached);
-        let healthy_live_ms = started.elapsed().as_secs_f64() * 1000.0;
-        healthy_cached_ms.sort_by(|left, right| left.total_cmp(right));
-        let healthy_cached_median_ms = healthy_cached_ms[healthy_cached_ms.len() / 2];
+        let mut healthy_live_ms = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let selection = select_auto_host(&paths, &[]).await.unwrap();
+            assert!(!selection.cached);
+            healthy_live_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let healthy_cached_median_ms = median_ms(&mut healthy_cached_ms);
+        let healthy_live_median_ms = median_ms(&mut healthy_live_ms);
         eprintln!(
-            "placement-cache-bench healthy cached-median-ms={healthy_cached_median_ms:.3} live-ms={healthy_live_ms:.3} speedup={:.2}x",
-            healthy_live_ms / healthy_cached_median_ms
+            "placement-cache-bench healthy cached-median-ms={healthy_cached_median_ms:.3} live-median-ms={healthy_live_median_ms:.3} speedup={:.2}x",
+            healthy_live_median_ms / healthy_cached_median_ms
         );
     }
 
