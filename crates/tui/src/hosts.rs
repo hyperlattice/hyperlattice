@@ -1918,7 +1918,7 @@ async fn node_target_plan(
                 &mut endpoint_index,
                 NodeTarget {
                     index: 0,
-                    name: name.clone(),
+                    name,
                     aliases: Vec::new(),
                     host: Some(host),
                     autostart: false,

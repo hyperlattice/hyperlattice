@@ -4476,24 +4476,6 @@ impl ServerState {
         }
     }
 
-    fn encode_node_status_frame(&self, request_id: u64) -> Option<Frame> {
-        let memory_bytes = self.memory_bytes();
-        let inner = self.inner.read().unwrap();
-        wire::encode_node_status_response_parts(
-            request_id,
-            wire::NodeStatusParts {
-                node: Some(&self.node),
-                endpoint: &self.endpoint,
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-                sessions: inner.sessions.len(),
-                panes: inner.panes.len(),
-                active_panes: None,
-                memory_bytes,
-            },
-        )
-    }
-
     fn status(&self) -> ServerStatus {
         let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
@@ -5208,10 +5190,6 @@ where
         match frame.kind {
             wire::FRAME_NODE_STATUS_REQUEST => {
                 if let Some(request_id) = wire::decode_node_status_request(&frame.payload) {
-                    if let Some(frame) = state.encode_node_status_frame(request_id) {
-                        let _ = control_outgoing.send(frame).await;
-                        continue;
-                    }
                     let result = handle_request(
                         Arc::clone(&state),
                         Request::NodeStatus,
