@@ -48,6 +48,7 @@ async fn catchup_stream_output(
             compressed: true,
             since_output_offset: Some(since),
             after: None,
+            require_unwatched: false,
             rows: None,
             cols: None,
         })
@@ -213,6 +214,7 @@ async fn stream_attach_empty_target_uses_the_sole_sessions_active_pane() {
             compressed: false,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -220,6 +222,100 @@ async fn stream_attach_empty_target_uses_the_sole_sessions_active_pane() {
         panic!("unexpected stream response")
     };
     assert_eq!(capture.pane, created.pane_ids[0]);
+}
+
+#[tokio::test]
+async fn exclusive_stream_rejects_a_watched_pane_until_the_watcher_detaches() {
+    let (temp, first) = server_client().await;
+    assert!(first.supports_capability(hl_mux::wire::CAPABILITY_STREAM_EXCLUSIVE));
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("exclusive-stream".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    async fn stream(
+        client: &MuxClient,
+        pane: &str,
+        session: &str,
+        require_unwatched: bool,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    ) -> eyre::Result<Response> {
+        client
+            .request(Request::StreamPane {
+                pane: pane.into(),
+                session: Some(session.into()),
+                rows,
+                cols,
+                compressed: false,
+                since_output_offset: None,
+                after: None,
+                require_unwatched,
+            })
+            .await
+    }
+    assert!(matches!(
+        stream(&first, &pane, &session, false, Some(31), Some(101))
+            .await
+            .unwrap(),
+        Response::Capture(_)
+    ));
+
+    let second = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let error = stream(&second, &pane, &session, true, Some(10), Some(40))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pane already has output subscribers"),
+        "unexpected exclusive-stream error: {error}"
+    );
+    let Response::Pane(info) = second
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected inspect response")
+    };
+    assert_eq!((info.rows, info.cols), (31, 101));
+
+    first.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if matches!(
+            stream(&second, &pane, &session, true, Some(10), Some(40)).await,
+            Ok(Response::Capture(_))
+        ) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "watcher did not detach");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let Response::Pane(info) = second
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected inspect response")
+    };
+    assert_eq!((info.rows, info.cols), (10, 40));
 }
 
 #[tokio::test]
@@ -254,6 +350,7 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
             compressed: false,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -317,6 +414,7 @@ async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions()
             compressed: false,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -334,6 +432,7 @@ async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions()
             compressed: false,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -553,6 +652,7 @@ async fn fixed_resize_policy_keeps_the_server_viewport() {
             compressed: false,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -729,6 +829,7 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -3773,12 +3874,9 @@ async fn server_status_reports_memory_usage() {
             panic!("unexpected response");
         };
         assert!(status.pid > 0);
-        #[cfg(target_os = "linux")]
-        if status.memory_bytes.is_some_and(|bytes| bytes > 0) {
+        if cfg!(not(target_os = "linux")) || status.memory_bytes.is_some_and(|bytes| bytes > 0) {
             break;
         }
-        #[cfg(not(target_os = "linux"))]
-        break;
         assert!(Instant::now() < deadline, "memory usage did not populate");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -5466,6 +5564,7 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -5495,6 +5594,7 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
             compressed: true,
             since_output_offset: None,
             after: Some(position),
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -5521,6 +5621,7 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
             compressed: true,
             since_output_offset: None,
             after: Some(end),
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -5558,6 +5659,7 @@ async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -5586,6 +5688,7 @@ async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
             compressed: true,
             since_output_offset: None,
             after: Some(position),
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -6140,6 +6243,7 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
             compressed: true,
             since_output_offset: Some(expected_offset),
             after: None,
+            require_unwatched: false,
             rows: None,
             cols: None,
         })
@@ -6200,6 +6304,7 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
             compressed: true,
             since_output_offset: Some(pre_resize_offset - 1),
             after: None,
+            require_unwatched: false,
             rows: None,
             cols: None,
         })
@@ -6270,6 +6375,7 @@ async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_s
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
             rows: None,
             cols: None,
         })
@@ -6286,6 +6392,7 @@ async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_s
             compressed: true,
             since_output_offset: Some(output_offset - 65_536),
             after: None,
+            require_unwatched: false,
             rows: None,
             cols: None,
         })
@@ -6360,6 +6467,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()
@@ -6405,6 +6513,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             compressed: true,
             since_output_offset: None,
             after: None,
+            require_unwatched: false,
         })
         .await
         .unwrap()

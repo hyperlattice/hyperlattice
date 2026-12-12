@@ -52,6 +52,7 @@ pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
+pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
@@ -337,6 +338,8 @@ pub enum Request {
         since_output_offset: Option<u64>,
         #[serde(default)]
         after: Option<u64>,
+        #[serde(default)]
+        require_unwatched: bool,
     },
     SetClipboard {
         selection: String,

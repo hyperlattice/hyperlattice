@@ -108,6 +108,7 @@ fn write_prompt_stash_blobs(
             .parent()
             .ok_or_else(|| "Stashed image path has no parent".to_owned())?;
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+
         #[cfg(unix)]
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
@@ -628,14 +629,10 @@ async fn event_loop(
         if pending_restore.is_none() {
             write_shell_layout(paths, state, &mut last_layout);
         } else if app::chat_session_settled(state)
-            && let Some((cwds, _)) = pending_restore.take()
+            && let Some((restored_shells, _)) = pending_restore.take()
         {
-            for cwd in cwds {
-                let command = match cwd {
-                    Some(cwd) => crate::commands::Command::with_arg("terminal.newShell", cwd),
-                    None => crate::commands::Command::new("terminal.newShell"),
-                };
-                let _ = actions.send(Action::Command(command));
+            for restored in mark_restore_tab_boundaries(restored_shells) {
+                let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
             }
         }
         for effect in effects {
@@ -1139,21 +1136,58 @@ fn shell_layout_path(paths: &Paths) -> Option<PathBuf> {
     )
 }
 
-fn restorable_shell_cwds(tasks: Vec<shell::ShellTask>) -> Vec<Option<String>> {
+fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> {
     tasks
         .into_iter()
-        .filter(|task| !task.ended && task.host.is_none())
-        .map(|task| task.cwd.map(|cwd| cwd.display().to_string()))
+        .filter(|task| !task.ended)
+        .map(|task| shell::RestoredShell {
+            cwd: task.cwd,
+            host: task.host,
+            mux_session: task.mux_session,
+            mux_pane: task.mux_pane,
+            tab: Some(task.tab),
+            new_tab: false,
+        })
+        .collect()
+}
+
+fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
+    let shells = shells
+        .iter()
+        .map(|shell| {
+            serde_json::json!({
+                "cwd": shell.cwd.as_ref().map(|cwd| cwd.display().to_string()),
+                "host": shell.host,
+                "mux_session": shell.mux_session,
+                "mux_pane": shell.mux_pane,
+                "tab": shell.tab,
+            })
+        })
+        .collect::<Vec<_>>();
+    let serialized = serde_json::json!({ "version": 2, "shells": shells });
+    serde_json::to_vec(&serialized).ok()
+}
+
+fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::RestoredShell> {
+    let mut previous_tab = None;
+    let mut first = true;
+    shells
+        .into_iter()
+        .map(|mut restored| {
+            restored.new_tab = match restored.tab {
+                Some(tab) => first || previous_tab != Some(tab),
+                None => true,
+            };
+            first = false;
+            previous_tab = restored.tab;
+            restored
+        })
         .collect()
 }
 
 fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
-    // Restore currently recreates panes through the local-shell path. Until
-    // remote ownership and mux identity are persisted, leave remote shells out
-    // rather than reopening them as different local shells.
-    let cwds = restorable_shell_cwds(shell::shell_tasks(&state.terminal));
-    let serialized = serde_json::json!({ "shells": cwds });
-    let Ok(bytes) = serde_json::to_vec(&serialized) else {
+    let shells = restorable_shells(shell::shell_tasks(&state.terminal));
+    let Some(bytes) = encode_shell_layout(&shells) else {
         return;
     };
     if last.as_deref() == Some(bytes.as_slice()) {
@@ -1170,20 +1204,56 @@ fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>
     }
 }
 
-fn read_shell_layout(paths: &Paths) -> Option<(Vec<Option<String>>, Vec<u8>)> {
-    let path = shell_layout_path(paths)?;
-    let bytes = std::fs::read(&path).ok()?;
-    let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    let cwds = saved["shells"]
+fn layout_string(value: &serde_json::Value, key: &str, max_len: usize) -> Option<String> {
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= max_len)
+        .filter(|text| !text.chars().any(char::is_control))
+        .map(str::to_owned)
+}
+
+fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    saved["shells"]
         .as_array()
         .map(|shells| {
             shells
                 .iter()
-                .map(|cwd| cwd.as_str().map(str::to_owned))
+                .map(|entry| {
+                    if entry.is_string() || entry.is_null() {
+                        return shell::RestoredShell {
+                            cwd: entry.as_str().map(PathBuf::from),
+                            host: None,
+                            mux_session: None,
+                            mux_pane: None,
+                            tab: None,
+                            new_tab: false,
+                        };
+                    }
+                    shell::RestoredShell {
+                        cwd: layout_string(entry, "cwd", 4096).map(PathBuf::from),
+                        host: layout_string(entry, "host", 255),
+                        mux_session: layout_string(entry, "mux_session", 256),
+                        mux_pane: layout_string(entry, "mux_pane", 256),
+                        tab: entry["tab"]
+                            .as_u64()
+                            .and_then(|tab| usize::try_from(tab).ok())
+                            .filter(|tab| *tab < 1024),
+                        new_tab: false,
+                    }
+                })
                 .collect()
         })
-        .unwrap_or_default();
-    Some((cwds, bytes))
+        .unwrap_or_default()
+}
+
+fn read_shell_layout(paths: &Paths) -> Option<(Vec<shell::RestoredShell>, Vec<u8>)> {
+    let path = shell_layout_path(paths)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let shells = decode_shell_layout(&bytes);
+    Some((shells, bytes))
 }
 
 fn interactive_shell_args(shell: &Path) -> &'static [&'static str] {
@@ -1305,6 +1375,8 @@ fn shell_operation(
             cols,
             host,
             requirements,
+            mux_session,
+            mux_pane,
             scrollback,
         } => {
             let mux_host = match host {
@@ -1319,6 +1391,7 @@ fn shell_operation(
                     host,
                     requirements,
                     cwd,
+                    mux_session.zip(mux_pane),
                     rows,
                     cols,
                     scrollback,
@@ -3141,21 +3214,76 @@ mod tests {
     use chrono::Duration;
 
     #[test]
-    fn shell_layout_restore_excludes_remote_shells() {
+    fn restore_tab_boundaries_group_same_tab_shells_and_legacy_entries() {
+        let shell = |tab| shell::RestoredShell {
+            cwd: None,
+            host: None,
+            mux_session: None,
+            mux_pane: None,
+            tab,
+            new_tab: false,
+        };
+        let marked = mark_restore_tab_boundaries(vec![
+            shell(Some(0)),
+            shell(Some(0)),
+            shell(Some(2)),
+            shell(None),
+        ]);
+        assert_eq!(
+            marked.iter().map(|shell| shell.new_tab).collect::<Vec<_>>(),
+            vec![true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn shell_layout_restore_includes_live_remote_shells() {
         let task = |id, host: Option<&str>, ended| shell::ShellTask {
             id,
             label: format!("Shell {id}"),
             ended,
             cwd: Some(PathBuf::from(format!("/tmp/{id}"))),
             host: host.map(str::to_owned),
+            mux_session: None,
+            mux_pane: None,
+            tab: 0,
         };
-        let restored = restorable_shell_cwds(vec![
+        let restored = restorable_shells(vec![
             task(1, None, false),
             task(2, Some("builder"), false),
             task(3, Some("builder@7f3a"), false),
             task(4, None, true),
         ]);
-        assert_eq!(restored, vec![Some("/tmp/1".to_owned())]);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(
+            restored[0].cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/1"))
+        );
+        assert_eq!(restored[1].host.as_deref(), Some("builder"));
+        assert_eq!(restored[2].host.as_deref(), Some("builder@7f3a"));
+    }
+
+    #[test]
+    fn shell_layout_round_trips_exact_mux_identity_and_legacy_entries() {
+        let restored = shell::RestoredShell {
+            cwd: Some(PathBuf::from("/tmp/project")),
+            host: Some("builder".into()),
+            mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
+            mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
+            tab: Some(0),
+            new_tab: false,
+        };
+        let bytes = encode_shell_layout(std::slice::from_ref(&restored)).unwrap();
+        assert_eq!(decode_shell_layout(&bytes), vec![restored]);
+
+        let legacy = br#"{"shells":["/tmp/one",null]}"#;
+        let decoded = decode_shell_layout(legacy);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded[0].cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/one"))
+        );
+        assert_eq!(decoded[0].host, None);
+        assert_eq!(decoded[1].cwd, None);
     }
 
     #[cfg(unix)]

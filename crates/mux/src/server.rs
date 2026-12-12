@@ -2646,16 +2646,44 @@ impl PaneHandle {
         rows: u16,
         cols: u16,
     ) -> Result<()> {
+        let target = self.client_resize_target(policy, client, rows, cols);
+        self.resize(target.0, target.1)
+    }
+
+    fn resize_for_client_locked(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<()> {
+        let target = self.client_resize_target(policy, client, rows, cols);
+        self.resize_locked(target.0, target.1)
+    }
+
+    fn client_resize_target(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> (u16, u16) {
         let smallest = self.note_client_size(client, rows, cols);
-        let target = match policy {
+        match policy {
             ResizePolicy::ActiveClient => (rows, cols),
             ResizePolicy::Smallest => smallest,
             ResizePolicy::Fixed => {
                 let core = self.core.lock().unwrap();
                 (core.rows, core.cols)
             }
-        };
-        self.resize(target.0, target.1)
+        }
+    }
+
+    fn unsubscribe_output(&self, client: &str) {
+        let mut subscribers = self.output_subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| subscriber.id != client);
+        self.output_subscriber_count
+            .store(subscribers.len(), Ordering::Relaxed);
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
@@ -2817,10 +2845,16 @@ impl PaneHandle {
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        let output_guard = self.output_lock.lock().unwrap();
+        let result = self.resize_locked(rows, cols);
+        drop(output_guard);
+        result
+    }
+
+    fn resize_locked(&self, rows: u16, cols: u16) -> Result<()> {
         if rows == 0 || cols == 0 {
             return Ok(());
         }
-        let output_guard = self.output_lock.lock().unwrap();
         {
             let mut core = self.core.lock().unwrap();
             if core.rows == rows && core.cols == cols {
@@ -2843,7 +2877,6 @@ impl PaneHandle {
                 .map_err(|err| eyre!(err.to_string()))?;
         }
         self.mark_dirty();
-        drop(output_guard);
         Ok(())
     }
 
@@ -4381,6 +4414,7 @@ impl ServerState {
             "event_sync".into(),
             wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
             wire::CAPABILITY_STREAM_ATTACH.into(),
+            wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
             "conditional_session_inspection".into(),
             "conditional_clipboard".into(),
             "conditional_automation_lists".into(),
@@ -5027,6 +5061,7 @@ where
         wire::CAPABILITY_STREAM_BINARY.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
         wire::CAPABILITY_STREAM_ATTACH.into(),
+        wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
     ];
     if tailscale_auth {
         server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
@@ -5624,6 +5659,7 @@ async fn handle_request_inner(
             compressed,
             since_output_offset,
             after,
+            require_unwatched,
         } => stream_pane(
             &state,
             &pane,
@@ -5633,6 +5669,7 @@ async fn handle_request_inner(
             capabilities.capture_zstd,
             since_output_offset,
             after,
+            require_unwatched,
         )
         .map(Response::Capture),
         Request::AutomationAdd {
@@ -7882,18 +7919,26 @@ fn stream_pane(
     zstd: bool,
     since_output_offset: Option<u64>,
     after: Option<u64>,
+    require_unwatched: bool,
 ) -> Result<wire::CaptureResult> {
     let resize = outgoing.rows.zip(outgoing.cols);
     let client_id = outgoing.id.clone();
     let pane_target = (!pane_target.is_empty()).then_some(pane_target);
     let session_target = session_target.filter(|target| !target.is_empty());
     let pane = resolve_pane(state, pane_target, session_target)?;
-    if let Some((rows, cols)) = resize {
-        pane.resize_for_client(state.resize_policy, &client_id, rows, cols)?;
-    }
     let mut output = pane.output_lock.lock().unwrap();
     pane.flush_output_batch_locked(&mut output);
+    if require_unwatched && pane.subscriber_count() > 0 {
+        bail!("pane already has output subscribers");
+    }
     pane.subscribe_output(outgoing);
+    if let Some((rows, cols)) = resize
+        && let Err(error) =
+            pane.resize_for_client_locked(state.resize_policy, &client_id, rows, cols)
+    {
+        pane.unsubscribe_output(&client_id);
+        return Err(error);
+    }
     let core = pane.core.lock().unwrap();
     let current_output_offset = core.output_bytes;
     let (available_from, resumed, resumed_bytes) = {
