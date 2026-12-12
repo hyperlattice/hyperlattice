@@ -833,6 +833,7 @@ mod tests {
             driver: WorkerDriver::Structured {
                 provider: WorkerProvider::Hyperlattice,
                 account: None,
+                provider_wide_account: false,
                 model: Some(Arc::from("devin")),
                 effort: Some(Arc::from("high")),
                 session_id: Some(SessionId::from_u128(3)),

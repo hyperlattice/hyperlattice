@@ -81,4 +81,4 @@ pub use protocol::{
     NoticeLevel, PromptCommand, SessionSetting, Snapshot,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
-pub use usage::{TokenSpend, UsageState, UsageWindow};
+pub use usage::{TokenSpend, UsageState, UsageWindow, compare_quota_headroom};

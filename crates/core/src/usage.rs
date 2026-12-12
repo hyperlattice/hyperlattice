@@ -32,4 +32,43 @@ impl UsageState {
             UsageState::Unavailable(_) | UsageState::SignedOut => &[],
         }
     }
+
+    /// Remaining quota in the most constrained usage window.
+    ///
+    /// Missing or unavailable data is `None`; signed-out accounts report zero.
+    pub fn quota_headroom_pct(&self) -> Option<f32> {
+        let windows = self.windows();
+        if windows.is_empty() {
+            return match self {
+                UsageState::SignedOut => Some(0.0),
+                UsageState::Unavailable(_) | UsageState::Fresh(_) | UsageState::Stale { .. } => {
+                    None
+                }
+            };
+        }
+        Some(
+            windows
+                .iter()
+                .map(|window| (100.0 - window.used_pct).clamp(0.0, 100.0))
+                .min_by(f32::total_cmp)
+                .unwrap_or(0.0),
+        )
+    }
+}
+
+/// Compares quota headroom for scheduling and account selection.
+///
+/// Positive observed headroom is preferable to unknown headroom, and unknown
+/// headroom is preferable to observed exhaustion.
+pub fn compare_quota_headroom(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
+    fn class(headroom: Option<f32>) -> u8 {
+        match headroom {
+            Some(headroom) if headroom > 0.0 => 2,
+            None => 1,
+            Some(_) => 0,
+        }
+    }
+    class(left)
+        .cmp(&class(right))
+        .then_with(|| left.unwrap_or(0.0).total_cmp(&right.unwrap_or(0.0)))
 }
