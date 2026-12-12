@@ -2251,6 +2251,8 @@ struct DoctorReport {
 }
 
 fn private_file_check(path: &Path, fix: bool) -> DoctorCheck {
+    #[cfg(not(unix))]
+    let _ = fix;
     let file = path
         .file_name()
         .map(|name| name.to_string_lossy())

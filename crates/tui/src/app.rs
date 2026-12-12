@@ -1211,6 +1211,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
         Action::Palette(msg) => palette::update(&mut state.palette, msg, &cx!(state)),
         Action::Picker(msg) => picker::update(&mut state.picker, msg, &cx!(state)),
+        Action::Terminal(msg @ terminal::Msg::Output { .. }) => {
+            // Parser output cannot change inspector task identities, labels or exit state.
+            terminal::update(&mut state.terminal, msg, &cx!(state))
+        }
         Action::Terminal(msg) => {
             let before = terminal::shell_tasks(&state.terminal);
             let mut actions = terminal::update(&mut state.terminal, msg, &cx!(state));

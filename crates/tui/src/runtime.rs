@@ -186,15 +186,16 @@ fn enter_modes() -> io::Result<()> {
         EnableBracketedPaste,
         EnableFocusChange
     )?;
-    // Push the enhancement flags unconditionally: terminals without
-    // support ignore the sequence, and querying first blocks startup for
-    // the full detection timeout (up to two seconds) on every terminal
-    // that does not answer.
-    execute!(
+    // Querying first can stall startup for two seconds. ANSI terminals can
+    // ignore the sequence, while the Windows backend reports Unsupported.
+    match execute!(
         stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )?;
-    KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+    ) {
+        Ok(()) => KEYBOARD_ENHANCED.store(true, Ordering::SeqCst),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(error) => return Err(error),
+    }
     Ok(())
 }
 

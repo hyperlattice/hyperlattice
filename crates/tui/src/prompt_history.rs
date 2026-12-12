@@ -47,16 +47,13 @@ pub fn load(path: &Path) -> Vec<String> {
             None => &[],
         };
     }
-    let parsed: Vec<String> = String::from_utf8_lossy(body)
+    let mut seen = HashSet::new();
+    let mut newest_first: Vec<String> = String::from_utf8_lossy(body)
         .lines()
+        .rev()
         .filter_map(|line| serde_json::from_str::<Line>(line).ok())
         .map(|line| line.text)
         .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENTRY_BYTES)
-        .collect();
-    let mut seen = HashSet::new();
-    let mut newest_first: Vec<String> = parsed
-        .into_iter()
-        .rev()
         .filter(|text| seen.insert(text.clone()))
         .take(MAX_ENTRIES)
         .collect();
@@ -89,6 +86,7 @@ pub fn append(path: &Path, text: &str) -> io::Result<()> {
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
     if file.metadata()?.len() > MAX_FILE_BYTES {
+        drop(file);
         compact(path)?;
     }
     Ok(())

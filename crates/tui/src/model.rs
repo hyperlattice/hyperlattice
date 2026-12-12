@@ -1791,9 +1791,17 @@ impl Model {
     }
 
     pub fn sessions_by_project_newest_first(&self) -> Vec<(&Project, Vec<&SessionMeta>)> {
+        self.session_groups_matching(|_| true)
+    }
+
+    pub fn session_groups_matching(
+        &self,
+        include: impl Fn(ProjectId) -> bool,
+    ) -> Vec<(&Project, Vec<&SessionMeta>)> {
         self.session_order()
             .groups
             .iter()
+            .filter(|(project, _)| include(self.projects[*project].id))
             .map(|&(project, ref sessions)| {
                 (
                     &self.projects[project],
