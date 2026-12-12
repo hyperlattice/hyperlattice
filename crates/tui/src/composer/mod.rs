@@ -2975,6 +2975,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::TurnQueueChanges { session, changes } => {
+            let editing_conflict = changes.iter().any(|change| {
+                let TurnQueueChange::Enqueued { entry } = change else {
+                    return false;
+                };
+                state.editing_shared == Some((session, entry.id))
+                    && state
+                        .shared_queues
+                        .get(&session)
+                        .and_then(|entries| entries.iter().find(|current| current.id == entry.id))
+                        .is_some_and(|current| current != entry)
+            });
             for change in &changes {
                 match change {
                     TurnQueueChange::Enqueued { entry } => {
@@ -3015,12 +3026,21 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             {
                 state.editing_shared = None;
             }
+            let mut actions = Vec::new();
             if empty {
                 state.shared_queues.remove(&session);
                 if state.host_drain_pending.remove(&session) {
-                    return drain_local_queue(state, cx, session);
+                    actions.extend(drain_local_queue(state, cx, session));
                 }
             }
+            if editing_conflict && state.editing_shared.is_some_and(|key| key.0 == session) {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: "This queued prompt was edited elsewhere; submitting now will overwrite that newer version."
+                        .into(),
+                }));
+            }
+            return actions;
         }
         Msg::TurnQueueCancelled { session, entries } => {
             let mut prompts = Vec::new();
@@ -6314,6 +6334,35 @@ mod tests {
         assert_eq!(state.composer.input.lines().join("\n"), "shared follow-up");
         let entry = state.composer.shared_queues.get(&session).unwrap()[0].id;
         assert_eq!(state.composer.editing_shared, Some((session, entry)));
+    }
+
+    #[test]
+    fn editing_a_shared_follow_up_warns_when_it_changes_elsewhere() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue shared follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        let mut edited = state.composer.shared_queues.get(&session).unwrap()[0].clone();
+        edited.text = "edited elsewhere".into();
+
+        update(
+            &mut state,
+            Action::Composer(Msg::TurnQueueChanges {
+                session,
+                changes: vec![hl_core::TurnQueueChange::Enqueued { entry: edited }],
+            }),
+        );
+
+        assert!(
+            render(&state).contains("edited elsewhere; submitting now will overwrite"),
+            "{}",
+            render(&state)
+        );
     }
 
     #[test]
