@@ -275,6 +275,50 @@ fn nested_shell_splits_reattach_after_restarting_the_tui() {
 }
 
 #[test]
+fn alternate_screen_contents_reattach_after_restarting_the_tui() {
+    let _serial = test_serialization_lock();
+    let home = std::env::temp_dir().join(format!("hl-pty-alt-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+
+    let mut first = boot(&home);
+    first.screen.wait_for("Hyperlattice").unwrap();
+    first.screen.send(b"\x14");
+    std::thread::sleep(Duration::from_millis(500));
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo PRIMARY_$((70+2))\r");
+    first.screen.wait_for("PRIMARY_72").unwrap();
+    first.screen.send(b"printf '\\033[?1049hALT_94\\n'\r");
+    first.screen.wait_for("ALT_94").unwrap();
+    assert!(
+        !first
+            .screen
+            .parser
+            .screen()
+            .contents()
+            .contains("PRIMARY_72"),
+        "the alternate screen did not replace the primary screen"
+    );
+    quit(first);
+
+    let mut second = boot(&home);
+    second.screen.wait_for("Hyperlattice").unwrap();
+    second
+        .screen
+        .wait_for("ALT_94")
+        .expect("the alternate screen did not restore after restart");
+    second.screen.send(b"/pane 1\r");
+    std::thread::sleep(Duration::from_millis(300));
+    second.screen.send(b"printf '\\033[?1049l\\n'\r");
+    second
+        .screen
+        .wait_for("PRIMARY_72")
+        .expect("leaving the alternate screen did not restore the primary shell contents");
+    quit(second);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
     let _serial = test_serialization_lock();
     let home = std::env::temp_dir().join(format!("hl-pty-steal-{}", uuid::Uuid::new_v4()));

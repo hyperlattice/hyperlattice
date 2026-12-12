@@ -1690,6 +1690,39 @@ async fn exact_pane_id_outside_session_does_not_shadow_labels() {
 }
 
 #[tokio::test]
+async fn repeated_node_status_reuses_cached_identity() {
+    let (_temp, client) = server_client().await;
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_STATUS_COMPACT));
+
+    let Response::NodeStatus(first) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected first node-status response");
+    };
+    assert_eq!(first.sessions, 0);
+    assert_eq!(first.panes, 0);
+
+    let Response::CreatedSession(_) = client
+        .request(Request::NewSession {
+            label: Some("status-growth".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected new-session response");
+    };
+    let Response::NodeStatus(second) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected second node-status response");
+    };
+    assert_eq!(first.node, second.node);
+    assert_eq!(first.endpoint, second.endpoint);
+    assert_eq!(first.os, second.os);
+    assert_eq!(first.arch, second.arch);
+    assert_eq!(second.sessions, 1);
+    assert_eq!(second.panes, 1);
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
