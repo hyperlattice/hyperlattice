@@ -8,7 +8,7 @@ use crate::server::{
 };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
-use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
+use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SessionViewportMode, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -306,6 +306,21 @@ pub enum MuxCommand {
         cols: Option<u16>,
         #[arg(long, help = "Target pane size as a percentage of its split")]
         ratio: Option<u8>,
+    },
+    #[command(about = "Show or pin the shared terminal size for a mux session")]
+    Viewport {
+        session: String,
+        #[arg(long, requires = "cols", conflicts_with = "follow_client")]
+        rows: Option<u16>,
+        #[arg(long, requires = "rows", conflicts_with = "follow_client")]
+        cols: Option<u16>,
+        #[arg(
+            long,
+            help = "Let future attach and resize events set the shared size again"
+        )]
+        follow_client: bool,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Manage multiplexor windows")]
     Window {
@@ -1308,6 +1323,52 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                         cols,
                     })
                     .await?;
+            }
+        }
+        MuxCommand::Viewport {
+            session,
+            rows,
+            cols,
+            follow_client,
+            json,
+        } => {
+            let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if !status
+                .capabilities
+                .iter()
+                .any(|capability| capability == "session_viewport")
+            {
+                bail!("this mux server does not support session viewports; upgrade the server");
+            }
+            let request = match (rows, cols, follow_client) {
+                (Some(rows), Some(cols), false) => Request::SetSessionViewport {
+                    session,
+                    mode: SessionViewportMode::Fixed { rows, cols },
+                },
+                (None, None, true) => Request::SetSessionViewport {
+                    session,
+                    mode: SessionViewportMode::FollowClient,
+                },
+                _ => Request::GetSessionViewport { session },
+            };
+            let Response::SessionViewport(viewport) = client.request(request).await? else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&viewport)?);
+            } else {
+                let mode = if viewport.fixed {
+                    "fixed"
+                } else {
+                    "follow client"
+                };
+                println!(
+                    "{} columns × {} rows ({mode})",
+                    viewport.cols, viewport.rows
+                );
             }
         }
         MuxCommand::Window { command } => window_command(&client, command).await?,

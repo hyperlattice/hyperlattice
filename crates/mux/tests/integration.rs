@@ -4804,3 +4804,129 @@ async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives(
         chunks.len()
     );
 }
+
+#[tokio::test]
+async fn pinned_session_viewport_ignores_other_clients_until_released() {
+    use hl_mux::wire::SessionViewportMode;
+
+    let (temp, first) = server_client().await;
+    let second = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let mut spawn = shell_spawn();
+    spawn.resume = true;
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("pin-test".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected new session");
+    };
+    let session = created.session_id.to_string();
+    assert!(
+        first
+            .request(Request::SetSessionViewport {
+                session: session.clone(),
+                mode: SessionViewportMode::Fixed { rows: 0, cols: 100 },
+            })
+            .await
+            .is_err()
+    );
+    let Response::SessionViewport(pinned) = first
+        .request(Request::SetSessionViewport {
+            session: session.clone(),
+            mode: SessionViewportMode::Fixed { rows: 28, cols: 92 },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected viewport");
+    };
+    assert_eq!((pinned.rows, pinned.cols, pinned.fixed), (28, 92, true));
+
+    second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 13,
+            cols: 50,
+        })
+        .await
+        .unwrap();
+    second
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 15,
+            cols: 56,
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = first
+        .request(Request::ListPanes {
+            since_revision: None,
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected pane list");
+    };
+    assert_eq!((panes[0].rows, panes[0].cols), (28, 92));
+
+    first.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while temp.path().join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::spawn(run_server(temp.path().to_path_buf(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(temp.path(), false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::SessionViewport(restored) = restarted
+        .request(Request::GetSessionViewport {
+            session: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected viewport");
+    };
+    assert_eq!(
+        (restored.rows, restored.cols, restored.fixed),
+        (28, 92, true)
+    );
+    restarted
+        .request(Request::SetSessionViewport {
+            session: session.clone(),
+            mode: SessionViewportMode::FollowClient,
+        })
+        .await
+        .unwrap();
+    restarted
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 15,
+            cols: 56,
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = restarted
+        .request(Request::ListPanes {
+            since_revision: None,
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected pane list");
+    };
+    assert_eq!((panes[0].rows, panes[0].cols), (15, 56));
+    restarted.request(Request::ServerStop).await.unwrap();
+}

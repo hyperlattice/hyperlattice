@@ -171,7 +171,18 @@ impl StoredPane {
 
 struct StoredSessionFile {
     record: StoredSession,
+    fixed_viewport: bool,
     modified: std::time::SystemTime,
+}
+
+fn decode_session_store(bytes: &[u8]) -> Option<(StoredSession, bool)> {
+    let mut remaining = bytes;
+    let record = bincode::deserialize_from(&mut remaining).ok()?;
+    match remaining {
+        [] => Some((record, false)),
+        [1] => Some((record, true)),
+        _ => None,
+    }
 }
 
 fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
@@ -188,9 +199,9 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
     for path in paths {
         let loaded = std::fs::read(&path)
             .ok()
-            .and_then(|bytes| bincode::deserialize::<StoredSession>(&bytes).ok());
+            .and_then(|bytes| decode_session_store(&bytes));
         match loaded {
-            Some(session)
+            Some((session, fixed_viewport))
                 if session.magic == SESSION_STORE_MAGIC
                     && session.version == SESSION_STORE_VERSION =>
             {
@@ -200,6 +211,7 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 sessions.push(StoredSessionFile {
                     record: session,
+                    fixed_viewport,
                     modified,
                 });
             }
@@ -407,6 +419,8 @@ struct Session {
     revision: u64,
     rows: u16,
     cols: u16,
+    fixed_viewport: bool,
+    viewport_update: Arc<Mutex<()>>,
 }
 
 impl Session {
@@ -2739,6 +2753,7 @@ impl ServerState {
                 "session_restore".into(),
                 "conditional_session_lists".into(),
                 "conditional_session_inspection".into(),
+                "session_viewport".into(),
                 "conditional_clipboard".into(),
                 "conditional_automation_lists".into(),
                 "conditional_pane_inspection".into(),
@@ -2813,7 +2828,11 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
         windows,
         panes,
     };
-    bincode::serialize(&record).ok()
+    let mut bytes = bincode::serialize(&record).ok()?;
+    if session.fixed_viewport {
+        bytes.push(1);
+    }
+    Some(bytes)
 }
 
 fn write_session_store_file(root: &Path, id: &SessionId, bytes: &[u8]) -> std::io::Result<()> {
@@ -2891,7 +2910,7 @@ fn restore_sessions(state: &Arc<ServerState>) {
     retain_newest_duplicate_pane_owners(&mut files);
     for file in files {
         let id = file.record.id.clone();
-        if let Err(error) = restore_session_record(state, file.record) {
+        if let Err(error) = restore_session_record(state, file.record, file.fixed_viewport) {
             tracingless_eprintln(format_args!(
                 "could not restore mux session {id}: {error}\n"
             ));
@@ -2899,7 +2918,11 @@ fn restore_sessions(state: &Arc<ServerState>) {
     }
 }
 
-fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Result<()> {
+fn restore_session_record(
+    state: &Arc<ServerState>,
+    record: StoredSession,
+    fixed_viewport: bool,
+) -> Result<()> {
     if record.windows.is_empty() {
         bail!("stored session has no windows");
     }
@@ -3025,6 +3048,8 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
         revision: record.revision,
         rows: record.rows.max(1),
         cols: record.cols.max(1),
+        fixed_viewport,
+        viewport_update: Arc::default(),
     };
     session.rebuild_window_target_index();
     {
@@ -3275,8 +3300,7 @@ fn request_updates_session_store(op: &Request) -> bool {
             | Request::Focus { .. }
             | Request::Zoom { .. }
             | Request::ApplyLayout { .. }
-            | Request::Attach { .. }
-            | Request::AttachResize { .. }
+            | Request::SetSessionViewport { .. }
             | Request::Rename { .. }
     )
 }
@@ -3343,6 +3367,20 @@ async fn handle_request_inner(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::GetSessionViewport { session } => {
+            if session.trim().is_empty() {
+                bail!("name a mux session");
+            }
+            let id = resolve_session(&state, Some(&session))?;
+            session_viewport(&state, &id).map(Response::SessionViewport)
+        }
+        Request::SetSessionViewport { session, mode } => {
+            if session.trim().is_empty() {
+                bail!("name a mux session");
+            }
+            let id = resolve_session(&state, Some(&session))?;
+            set_session_viewport(&state, &id, mode).map(Response::SessionViewport)
+        }
         Request::ServerStop => {
             state.persist_sessions()?;
             let shutdown = &state.shutdown;
@@ -4311,8 +4349,10 @@ fn new_session(
         pane_window_index: hashbrown::HashMap::default(),
         active_window: 0,
         revision: 1,
-        rows: DEFAULT_ROWS,
-        cols: DEFAULT_COLS,
+        rows: spawn.rows.unwrap_or(DEFAULT_ROWS),
+        cols: spawn.cols.unwrap_or(DEFAULT_COLS),
+        fixed_viewport: false,
+        viewport_update: Arc::default(),
     };
     session.rebuild_window_target_index();
     {
@@ -6435,7 +6475,85 @@ fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Resul
     })
 }
 
+fn session_viewport(state: &ServerState, id: &SessionId) -> Result<wire::SessionViewport> {
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    Ok(wire::SessionViewport {
+        rows: session.rows,
+        cols: session.cols,
+        fixed: session.fixed_viewport,
+    })
+}
+
+fn viewport_update_lock(state: &ServerState, id: &SessionId) -> Result<Arc<Mutex<()>>> {
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    Ok(Arc::clone(&session.viewport_update))
+}
+
+fn set_session_viewport(
+    state: &Arc<ServerState>,
+    id: &SessionId,
+    mode: wire::SessionViewportMode,
+) -> Result<wire::SessionViewport> {
+    let update = viewport_update_lock(state, id)?;
+    let _guard = update.lock().unwrap();
+    let fixed = match mode {
+        wire::SessionViewportMode::Fixed { rows, cols } => {
+            // An explicit pin is sticky and may resize every pane. Keep its
+            // allocation bounded even when requested via the wire protocol.
+            const MAX_PIN_DIMENSION: u16 = 512;
+            if !(1..=MAX_PIN_DIMENSION).contains(&rows) || !(1..=MAX_PIN_DIMENSION).contains(&cols)
+            {
+                bail!("fixed viewport rows and columns must each be 1–512");
+            }
+            let viewport = session_viewport(state, id)?;
+            if !viewport.fixed || (viewport.rows, viewport.cols) != (rows, cols) {
+                resize_session_panes(state, id, rows, cols)?;
+            }
+            true
+        }
+        wire::SessionViewportMode::FollowClient => false,
+    };
+    let mut inner = state.inner.write().unwrap();
+    let session = inner
+        .sessions
+        .get_mut(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    if session.fixed_viewport != fixed {
+        session.fixed_viewport = fixed;
+        session.revision += 1;
+    }
+    Ok(wire::SessionViewport {
+        rows: session.rows,
+        cols: session.cols,
+        fixed,
+    })
+}
+
 fn apply_window_size(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    rows: u16,
+    cols: u16,
+) -> Result<()> {
+    let update = viewport_update_lock(state, session_id)?;
+    let _guard = update.lock().unwrap();
+    if rows == 0 || cols == 0 || session_viewport(state, session_id)?.fixed {
+        return Ok(());
+    }
+    resize_session_panes(state, session_id, rows, cols)?;
+    state.note_persistent_mutation();
+    Ok(())
+}
+
+fn resize_session_panes(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     rows: u16,
@@ -8059,6 +8177,7 @@ mod tests {
                 windows: Vec::new(),
                 panes,
             },
+            fixed_viewport: false,
             modified,
         };
         let start = std::time::SystemTime::UNIX_EPOCH;
@@ -8133,6 +8252,8 @@ mod tests {
                 revision: 0,
                 rows: 24,
                 cols: 80,
+                fixed_viewport: false,
+                viewport_update: Arc::default(),
             };
             session_state.rebuild_window_target_index();
             state

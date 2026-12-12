@@ -42,6 +42,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
+    let mut viewer_size = (cols, rows);
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
@@ -59,7 +60,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-        draw(&snapshot, latest.as_ref())?;
+        draw(&snapshot, latest.as_ref(), viewer_size)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -72,7 +73,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     break;
                 }
                 if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-                    draw(&snapshot, latest.as_ref())?;
+                    draw(&snapshot, latest.as_ref(), viewer_size)?;
                     latest = Some(snapshot);
                 }
             }
@@ -81,6 +82,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
+                            if key.code != KeyCode::Char('d')
+                                && latest.as_ref().is_some_and(|snapshot| !viewer_fits(snapshot, viewer_size))
+                            {
+                                continue;
+                            }
                             if handle_prefix(&client, session, key, &latest).await? {
                                 break;
                             }
@@ -89,12 +95,17 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
                         } else if let Some(bytes) = encode_key(key)
-                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && let Some(pane) = latest.as_ref().filter(|snapshot| viewer_fits(snapshot, viewer_size)).and_then(focused_pane)
                         {
                             client.input(&pane, &bytes).await?;
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
+                        viewer_size = (cols, rows);
+                        if let Some(snapshot) = latest.as_ref() {
+                            // A pinned session may not emit a new snapshot for a local resize.
+                            draw(snapshot, None, viewer_size)?;
+                        }
                         let client = Arc::clone(&client);
                         let session = session.to_owned();
                         tokio::spawn(async move {
@@ -108,7 +119,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         });
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if let Some(pane) = latest.as_ref().and_then(focused_pane) {
+                        if let Some(pane) = latest.as_ref().filter(|snapshot| viewer_fits(snapshot, viewer_size)).and_then(focused_pane) {
                             client.input(&pane, text.as_bytes()).await?;
                         }
                     }
@@ -230,8 +241,33 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
-    let frame = render_frame(snapshot, previous)?;
+fn viewer_fits(snapshot: &Snapshot, viewer_size: (u16, u16)) -> bool {
+    let (cols, rows) = viewer_size;
+    snapshot.cols <= cols && snapshot.rows < rows
+}
+
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, viewer_size: (u16, u16)) -> Result<()> {
+    let frame = if viewer_fits(snapshot, viewer_size) {
+        render_frame(
+            snapshot,
+            previous.filter(|previous| viewer_fits(previous, viewer_size)),
+        )?
+    } else {
+        if previous.is_some_and(|previous| {
+            !viewer_fits(previous, viewer_size)
+                && (previous.cols, previous.rows) == (snapshot.cols, snapshot.rows)
+        }) {
+            return Ok(());
+        }
+        let required_rows = u32::from(snapshot.rows) + 1;
+        let message = format!(
+            "Enlarge terminal to {}x{} or detach (Ctrl+B, d)",
+            snapshot.cols, required_rows
+        );
+        let mut frame = b"\x1b[?25l\x1b[2J\x1b[H".to_vec();
+        frame.extend_from_slice(clip_display_width(&message, viewer_size.0).as_bytes());
+        frame
+    };
     let mut out = std::io::stdout().lock();
     out.write_all(&frame)?;
     out.flush()?;
@@ -459,6 +495,14 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn shared_viewport_reserves_one_row_for_status() {
+        let frame = snapshot("example");
+        assert!(viewer_fits(&frame, (80, 25)));
+        assert!(!viewer_fits(&frame, (79, 25)));
+        assert!(!viewer_fits(&frame, (80, 24)));
     }
 
     #[test]

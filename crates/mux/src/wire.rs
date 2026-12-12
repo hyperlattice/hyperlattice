@@ -333,6 +333,27 @@ pub enum Request {
     AutomationRemove {
         targets: Vec<String>,
     },
+    GetSessionViewport {
+        session: String,
+    },
+    SetSessionViewport {
+        session: String,
+        mode: SessionViewportMode,
+    },
+}
+
+/// Configuration for automatic viewport changes from attached clients.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum SessionViewportMode {
+    FollowClient,
+    Fixed { rows: u16, cols: u16 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionViewport {
+    pub rows: u16,
+    pub cols: u16,
+    pub fixed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -691,6 +712,7 @@ pub enum Response {
     Automations(Vec<AutomationInfo>),
     AutomationList(AutomationListResult),
     Done,
+    SessionViewport(SessionViewport),
 }
 
 #[derive(Clone, Debug)]

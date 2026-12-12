@@ -91,6 +91,17 @@ hyperlattice mux attach build
 
 In the attach view, press `Ctrl+B` followed by `d` to detach, `c` to open a window, or `z` to zoom a pane. Use `hyperlattice mux --help` to see commands for windows, panes, and the server.
 
+If two terminals share a session, pin its layout size to stop attaches and window
+resizes from resizing the shared panes. If a viewer is too small, it shows the
+required size instead of clipping the display or sending unseen keystrokes. The setting survives mux server restarts.
+It does not prevent an explicit per-pane resize.
+
+```sh
+hyperlattice mux viewport build --cols 100 --rows 30
+hyperlattice mux viewport build --json
+hyperlattice mux viewport build --follow-client
+```
+
 Register an SSH host once and use its name in mux commands or with `/spawn --node builder`.
 
 ```sh
