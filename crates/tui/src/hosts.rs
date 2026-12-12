@@ -14,7 +14,7 @@ use hl_mux::model::{NodeInfo, SessionInfo};
 use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{NodeStatus, Request, Response, ServerStatus};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -1130,28 +1130,251 @@ fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Res
     Ok(())
 }
 
-fn node_cache_file(paths: &Paths) -> std::path::PathBuf {
-    paths.data.join("node-cache.json")
+// Cache mirrors serialize every field positionally so bincode can decode them
+// directly as the public report types; `skip_serializing_if` would corrupt that layout.
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct CachedDeclaredNodeCapabilities<'a> {
+    tags: &'a [String],
+    os: &'a Option<String>,
+    arch: &'a Option<String>,
+    repositories: &'a [String],
+    providers: &'a [String],
+    max_concurrency: Option<usize>,
 }
 
-fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
-    std::fs::create_dir_all(&paths.data)?;
-    let bytes = serde_json::to_vec(reports)?;
-    let tmp = paths.data.join("node-cache.json.tmp");
+impl<'a> From<&'a DeclaredNodeCapabilities> for CachedDeclaredNodeCapabilities<'a> {
+    fn from(value: &'a DeclaredNodeCapabilities) -> Self {
+        Self {
+            tags: &value.tags,
+            os: &value.os,
+            arch: &value.arch,
+            repositories: &value.repositories,
+            providers: &value.providers,
+            max_concurrency: value.max_concurrency,
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct CachedNodeReport<'a> {
+    name: &'a str,
+    aliases: &'a [String],
+    endpoint: &'a Arc<str>,
+    source: NodeSource,
+    auth_method: NodeAuthMethod,
+    declared: Option<CachedDeclaredNodeCapabilities<'a>>,
+    speculative: bool,
+    online: bool,
+    node: &'a Option<Arc<NodeInfo>>,
+    sessions: Option<usize>,
+    panes: Option<usize>,
+    memory_bytes: Option<u64>,
+    rtt_ms: Option<f64>,
+    error: &'a Option<String>,
+    cached: bool,
+    probed_at: &'a Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl<'a> From<&'a NodeReport> for CachedNodeReport<'a> {
+    fn from(value: &'a NodeReport) -> Self {
+        Self {
+            name: &value.name,
+            aliases: &value.aliases,
+            endpoint: &value.endpoint,
+            source: value.source,
+            auth_method: value.auth_method,
+            declared: value.declared.as_ref().map(Into::into),
+            speculative: value.speculative,
+            online: value.online,
+            node: &value.node,
+            sessions: value.sessions,
+            panes: value.panes,
+            memory_bytes: value.memory_bytes,
+            rtt_ms: value.rtt_ms,
+            error: &value.error,
+            cached: value.cached,
+            probed_at: &value.probed_at,
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct CachedSessionInfo<'a> {
+    id: &'a hl_mux::model::SessionId,
+    label: &'a Option<String>,
+    windows: usize,
+    panes: usize,
+    pane_ids: &'a [hl_mux::model::PaneId],
+}
+
+impl<'a> From<&'a SessionInfo> for CachedSessionInfo<'a> {
+    fn from(value: &'a SessionInfo) -> Self {
+        Self {
+            id: &value.id,
+            label: &value.label,
+            windows: value.windows,
+            panes: value.panes,
+            pane_ids: &value.pane_ids,
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct CachedHostSessionsReport<'a> {
+    name: &'a str,
+    aliases: &'a [String],
+    endpoint: &'a str,
+    source: NodeSource,
+    auth_method: NodeAuthMethod,
+    declared: Option<CachedDeclaredNodeCapabilities<'a>>,
+    speculative: bool,
+    online: bool,
+    node: &'a Option<NodeInfo>,
+    memory_bytes: Option<u64>,
+    sessions: Vec<CachedSessionInfo<'a>>,
+    session_revision: u64,
+    rtt_ms: Option<f64>,
+    error: &'a Option<String>,
+    cached: bool,
+    probed_at: &'a Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl<'a> From<&'a HostSessionsReport> for CachedHostSessionsReport<'a> {
+    fn from(value: &'a HostSessionsReport) -> Self {
+        Self {
+            name: &value.name,
+            aliases: &value.aliases,
+            endpoint: &value.endpoint,
+            source: value.source,
+            auth_method: value.auth_method,
+            declared: value.declared.as_ref().map(Into::into),
+            speculative: value.speculative,
+            online: value.online,
+            node: &value.node,
+            memory_bytes: value.memory_bytes,
+            sessions: value.sessions.iter().map(Into::into).collect(),
+            session_revision: value.session_revision,
+            rtt_ms: value.rtt_ms,
+            error: &value.error,
+            cached: value.cached,
+            probed_at: &value.probed_at,
+        }
+    }
+}
+
+enum HostSessionCacheEntry<'a> {
+    Current(&'a HostSessionsReport),
+    Preserved(Box<HostSessionsReport>),
+}
+
+impl Serialize for HostSessionCacheEntry<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Current(report) => CachedHostSessionsReport::from(*report).serialize(serializer),
+            Self::Preserved(report) => {
+                CachedHostSessionsReport::from(report.as_ref()).serialize(serializer)
+            }
+        }
+    }
+}
+
+const NODE_CACHE_MAGIC: &[u8; 5] = b"HLNC1";
+const HOST_SESSION_CACHE_MAGIC: &[u8; 5] = b"HLSC1";
+
+fn encode_compressed_cache<T: Serialize + ?Sized>(value: &T, magic: &[u8; 5]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(magic.len());
+    bytes.extend_from_slice(magic);
+    {
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(&mut bytes);
+        bincode::options()
+            .with_varint_encoding()
+            .serialize_into(&mut encoder, value)?;
+        encoder.finish()?;
+    }
+    Ok(bytes)
+}
+
+fn decode_compressed_cache<T: DeserializeOwned>(bytes: &[u8], magic: &[u8; 5]) -> Result<T> {
+    let Some(compressed) = bytes.strip_prefix(magic) else {
+        return Ok(serde_json::from_slice(bytes)?);
+    };
+    Ok(bincode::options()
+        .with_varint_encoding()
+        .deserialize_from(lz4_flex::frame::FrameDecoder::new(compressed))?)
+}
+
+fn write_owner_only_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| eyre!("cache path has no file name"))?
+        .to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(tmp, node_cache_file(paths))?;
+    std::fs::rename(tmp, path)?;
     Ok(())
 }
 
+fn remove_legacy_cache(path: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "warning: could not remove legacy cache {}: {}",
+            path.display(),
+            diagnostic_text(error)
+        );
+    }
+}
+
+fn node_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("node-cache.bin")
+}
+
+fn legacy_node_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("node-cache.json")
+}
+
+fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+    let cached = reports
+        .iter()
+        .map(CachedNodeReport::from)
+        .collect::<Vec<_>>();
+    let bytes = encode_compressed_cache(&cached, NODE_CACHE_MAGIC)?;
+    write_owner_only_atomic(&node_cache_file(paths), &bytes)?;
+    remove_legacy_cache(&legacy_node_cache_file(paths));
+    Ok(())
+}
+
+fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+    match std::fs::read(node_cache_file(paths)) {
+        Ok(bytes) => decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let bytes = std::fs::read(legacy_node_cache_file(paths))
+                .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn cached_nodes(paths: &Paths, json: bool, show_all: bool) -> Result<Vec<NodeReport>> {
-    let bytes = std::fs::read(node_cache_file(paths))
-        .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
-    let mut reports: Vec<NodeReport> = serde_json::from_slice(&bytes)?;
+    let mut reports = read_node_cache(paths)?;
     for report in &mut reports {
         report.cached = true;
     }
@@ -1837,10 +2060,7 @@ fn local_auto_node(fresh: bool) -> AutoNodeSelection {
 }
 
 pub fn select_auto_node(paths: &Paths, required_tag: Option<&str>) -> AutoNodeSelection {
-    let Ok(bytes) = std::fs::read(node_cache_file(paths)) else {
-        return local_auto_node(false);
-    };
-    let Ok(reports) = serde_json::from_slice::<Vec<NodeReport>>(&bytes) else {
+    let Ok(reports) = read_node_cache(paths) else {
         return local_auto_node(false);
     };
     let now = chrono::Utc::now();
@@ -2364,55 +2584,64 @@ fn print_host_sessions(reports: &[HostSessionsReport], json: bool, show_all: boo
 }
 
 fn host_session_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("host-session-cache.bin")
+}
+
+fn legacy_host_session_cache_file(paths: &Paths) -> std::path::PathBuf {
     paths.data.join("host-session-cache.json")
 }
 
 fn write_host_session_cache(paths: &Paths, reports: &[HostSessionsReport]) -> Result<()> {
-    let previous: Vec<HostSessionsReport> = std::fs::read(host_session_cache_file(paths))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let previous = read_host_session_cache(paths).unwrap_or_default();
+    let mut previous_by_name = std::collections::HashMap::<&str, &HostSessionsReport>::new();
+    for candidate in &previous {
+        previous_by_name
+            .entry(candidate.name.as_str())
+            .or_insert(candidate);
+        for alias in &candidate.aliases {
+            previous_by_name.entry(alias.as_str()).or_insert(candidate);
+        }
+    }
     let mut merged = Vec::with_capacity(reports.len());
+    let mut merged_names = std::collections::HashSet::new();
     for report in reports {
         if report.online {
-            merged.push(report.clone());
+            merged_names.insert(report.name.as_str());
+            merged.push(HostSessionCacheEntry::Current(report));
             continue;
         }
-        if let Some(preserved) = previous.iter().find(|candidate| {
-            candidate.name == report.name || candidate.aliases.contains(&report.name)
-        }) {
-            if !merged
-                .iter()
-                .any(|existing| existing.name == preserved.name)
-            {
+        if let Some(preserved) = previous_by_name.get(report.name.as_str()).copied() {
+            if merged_names.insert(preserved.name.as_str()) {
                 let mut preserved = preserved.clone();
                 preserved.online = false;
                 preserved.error = report.error.clone();
                 preserved.probed_at = report.probed_at;
-                merged.push(preserved);
+                merged.push(HostSessionCacheEntry::Preserved(Box::new(preserved)));
             }
         } else {
-            merged.push(report.clone());
+            merged_names.insert(report.name.as_str());
+            merged.push(HostSessionCacheEntry::Current(report));
         }
     }
-    std::fs::create_dir_all(&paths.data)?;
-    let bytes = serde_json::to_vec(&merged)?;
-    let tmp = paths.data.join("host-session-cache.json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(tmp, host_session_cache_file(paths))?;
+    let bytes = encode_compressed_cache(&merged, HOST_SESSION_CACHE_MAGIC)?;
+    write_owner_only_atomic(&host_session_cache_file(paths), &bytes)?;
+    remove_legacy_cache(&legacy_host_session_cache_file(paths));
     Ok(())
 }
 
 pub(crate) fn read_host_session_cache(paths: &Paths) -> Result<Vec<HostSessionsReport>> {
-    let bytes = std::fs::read(host_session_cache_file(paths)).map_err(|_| {
-        eyre!("no cached federated sessions; run `hyperlattice hosts sessions` first")
-    })?;
-    Ok(serde_json::from_slice(&bytes)?)
+    match std::fs::read(host_session_cache_file(paths)) {
+        Ok(bytes) => {
+            decode_compressed_cache::<Vec<HostSessionsReport>>(&bytes, HOST_SESSION_CACHE_MAGIC)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let bytes = std::fs::read(legacy_host_session_cache_file(paths)).map_err(|_| {
+                eyre!("no cached federated sessions; run `hyperlattice hosts sessions` first")
+            })?;
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn cached_host_sessions(
@@ -2440,12 +2669,15 @@ async fn probe_host_session_reports(
         eprintln!("warning: {warning}");
     }
     let targets = plan.targets;
-    let mut prior_reports = std::collections::HashMap::new();
+    let mut prior_reports = Vec::new();
+    let mut prior_indices = std::collections::HashMap::new();
     for report in read_host_session_cache(paths).unwrap_or_default() {
+        let index = prior_reports.len();
         for alias in &report.aliases {
-            prior_reports.insert(alias.clone(), report.clone());
+            prior_indices.insert(alias.clone(), index);
         }
-        prior_reports.insert(report.name.clone(), report);
+        prior_indices.insert(report.name.clone(), index);
+        prior_reports.push(Some(report));
     }
     let root = paths.data.join("mux");
     let semaphore = Arc::new(tokio::sync::Semaphore::new(jobs));
@@ -2457,7 +2689,9 @@ async fn probe_host_session_reports(
             .await
             .map_err(|_| eyre!("node session probe scheduler closed"))?;
         let root = root.clone();
-        let prior = prior_reports.remove(&target.name);
+        let prior = prior_indices
+            .get(&target.name)
+            .and_then(|index| prior_reports.get_mut(*index)?.take());
         tasks.spawn(async move {
             let _permit = permit;
             let index = target.index;
@@ -2475,18 +2709,18 @@ async fn probe_host_session_reports(
     let mut reports: Vec<HostSessionsReport> =
         reports.into_iter().map(|(_, report)| report).collect();
     let mut unique = Vec::<HostSessionsReport>::new();
+    let mut node_indices = std::collections::HashMap::<String, usize>::new();
     for report in reports.drain(..) {
-        let duplicate = report.node.as_ref().and_then(|node| {
-            unique.iter_mut().find(|existing| {
-                existing
-                    .node
-                    .as_ref()
-                    .is_some_and(|existing| existing.id == node.id)
-            })
-        });
-        if let Some(existing) = duplicate {
-            existing.aliases.push(report.name);
+        let node_key = report.node.as_ref().map(|node| node.id.as_str().to_owned());
+        let duplicate = node_key
+            .as_deref()
+            .and_then(|key| node_indices.get(key).copied());
+        if let Some(existing_index) = duplicate {
+            unique[existing_index].aliases.push(report.name);
         } else {
+            if let Some(key) = node_key {
+                node_indices.insert(key, unique.len());
+            }
             unique.push(report);
         }
     }
@@ -3618,13 +3852,119 @@ cache_seconds = 30
         write_host_session_cache(&paths, &[report(true)]).unwrap();
         write_host_session_cache(&paths, &[report(false)]).unwrap();
         let bytes = std::fs::read(host_session_cache_file(&paths)).unwrap();
-        let cached: Vec<HostSessionsReport> = serde_json::from_slice(&bytes).unwrap();
+        assert!(bytes.starts_with(HOST_SESSION_CACHE_MAGIC));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(host_session_cache_file(&paths))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let cached = read_host_session_cache(&paths).unwrap();
         assert_eq!(cached.len(), 1);
         assert!(!cached[0].online);
         assert_eq!(cached[0].error.as_deref(), Some("offline"));
         assert!(cached[0].node.is_some());
         assert_eq!(cached[0].active_panes, Some(1));
         assert_eq!(node_report_from_sessions(&cached[0]).active_panes, Some(1));
+    }
+
+    #[test]
+    fn node_cache_round_trips_compressed_owner_only_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let report = cached_report("builder", 3, 20_000_000, 5);
+        write_node_cache(&paths, &[report]).unwrap();
+
+        let bytes = std::fs::read(node_cache_file(&paths)).unwrap();
+        assert!(bytes.starts_with(NODE_CACHE_MAGIC));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(node_cache_file(&paths))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let cached = read_node_cache(&paths).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "builder");
+        assert_eq!(cached[0].panes, Some(3));
+        assert_eq!(cached[0].endpoint.as_ref(), "tcp://builder:7411");
+    }
+
+    #[test]
+    fn node_cache_reads_legacy_json_and_replaces_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let report = cached_report("legacy-builder", 2, 10_000_000, 5);
+        std::fs::write(
+            legacy_node_cache_file(&paths),
+            serde_json::to_vec(&[report]).unwrap(),
+        )
+        .unwrap();
+
+        let cached = read_node_cache(&paths).unwrap();
+        assert_eq!(cached[0].name, "legacy-builder");
+        write_node_cache(&paths, &cached).unwrap();
+        assert!(!legacy_node_cache_file(&paths).exists());
+        assert!(node_cache_file(&paths).exists());
+    }
+
+    #[test]
+    fn host_session_cache_reads_legacy_json_and_replaces_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let report = HostSessionsReport {
+            name: "legacy-builder".into(),
+            aliases: Vec::new(),
+            endpoint: "ssh://legacy-builder".into(),
+            source: NodeSource::Registry,
+            auth_method: NodeAuthMethod::Ssh,
+            declared: None,
+            speculative: false,
+            online: true,
+            node: Some(NodeInfo::new("legacy-builder")),
+            memory_bytes: None,
+            sessions: Vec::new(),
+            session_revision: 7,
+            rtt_ms: Some(1.0),
+            error: None,
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        };
+        std::fs::write(
+            legacy_host_session_cache_file(&paths),
+            serde_json::to_vec(&[report]).unwrap(),
+        )
+        .unwrap();
+
+        let cached = read_host_session_cache(&paths).unwrap();
+        assert_eq!(cached[0].name, "legacy-builder");
+        assert_eq!(cached[0].session_revision, 7);
+        write_host_session_cache(&paths, &cached).unwrap();
+        assert!(!legacy_host_session_cache_file(&paths).exists());
+        assert!(host_session_cache_file(&paths).exists());
     }
 
     #[tokio::test]
