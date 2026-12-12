@@ -1,7 +1,7 @@
+use core::net::IpAddr;
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use core::net::IpAddr;
 
 pub const NODES_FILE_NAME: &str = "nodes.toml";
 pub const DEFAULT_TAILSCALE_PORT: u16 = 7411;
