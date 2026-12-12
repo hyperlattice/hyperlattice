@@ -1071,38 +1071,88 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
     Ok(probe_matched_auto_hosts(inputs, requirements).await)
 }
 
+async fn validate_cached_auto_host(
+    target: crate::hosts::NodePlacementTarget,
+    requirements: &[String],
+) -> Option<AutoHostSelection> {
+    let client =
+        tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await;
+    let Ok(Ok(client)) = client else {
+        return None;
+    };
+    let started = std::time::Instant::now();
+    let status = request_auto_host_status(&client).await?;
+    if !auto_host_status_compatible(&target, &status, requirements) {
+        return None;
+    }
+    let latency = started.elapsed();
+    Some(AutoHostSelection {
+        name: target.host.name.clone(),
+        score: AutoHostScore {
+            active_panes: status.active_panes.unwrap_or(status.panes),
+            speculative: usize::from(target.speculative),
+            latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
+        },
+        client,
+        cached: true,
+    })
+}
+
+fn cached_auto_validation_grace(score: &AutoHostScore) -> Duration {
+    let observed = Duration::from_micros(score.latency_micros.min(1_000_000));
+    // Fresh connections usually need several round trips before the status response arrives.
+    (observed * 4 + Duration::from_millis(150))
+        .clamp(Duration::from_millis(250), Duration::from_secs(1))
+}
+
 async fn select_auto_host(
     paths: &Paths,
     requirements: &[String],
 ) -> eyre::Result<AutoHostSelection> {
     let inputs = automatic_placement_inputs(paths, requirements).await?;
-    if let Some((target_index, _)) =
-        cached_auto_host_candidate(paths, &inputs.matched, requirements)
-    {
-        let target = &inputs.matched[target_index];
-        if let Ok(Ok(client)) =
-            tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await
-        {
-            let started = std::time::Instant::now();
-            if let Some(status) = request_auto_host_status(&client).await
-                && auto_host_status_compatible(target, &status, requirements)
-            {
-                let latency = started.elapsed();
-                return Ok(AutoHostSelection {
-                    name: target.host.name.clone(),
-                    score: AutoHostScore {
-                        active_panes: status.active_panes.unwrap_or(status.panes),
-                        speculative: usize::from(target.speculative),
-                        latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
-                    },
-                    client,
-                    cached: true,
-                });
+    let cached = cached_auto_host_candidate(paths, &inputs.matched, requirements)
+        .map(|(target_index, score)| (inputs.matched[target_index].clone(), score));
+    let batch = if let Some((target, score)) = cached {
+        let validation = validate_cached_auto_host(target, requirements);
+        tokio::pin!(validation);
+        let grace = tokio::time::sleep(cached_auto_validation_grace(&score));
+        tokio::pin!(grace);
+        let mut validation_finished = false;
+        tokio::select! {
+            selection = &mut validation => {
+                if let Some(selection) = selection {
+                    return Ok(selection);
+                }
+                validation_finished = true;
+            }
+            _ = &mut grace => {}
+        }
+
+        let live = probe_matched_auto_hosts(inputs, requirements);
+        tokio::pin!(live);
+        if validation_finished {
+            live.await
+        } else {
+            tokio::select! {
+                selection = &mut validation => {
+                    if let Some(selection) = selection {
+                        return Ok(selection);
+                    }
+                    live.await
+                }
+                batch = &mut live => batch,
             }
         }
-    }
+    } else {
+        probe_matched_auto_hosts(inputs, requirements).await
+    };
+    finish_auto_host_selection(batch, requirements)
+}
 
-    let batch = probe_matched_auto_hosts(inputs, requirements).await;
+fn finish_auto_host_selection(
+    batch: AutoProbeBatch,
+    requirements: &[String],
+) -> eyre::Result<AutoHostSelection> {
     if batch.probed_hosts.is_empty() {
         eyre::bail!(
             "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
@@ -2822,6 +2872,64 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cached selection took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_selection_overlaps_slow_cache_validation_with_live_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let (endpoint, token) =
+            start_named_mux(&temp, "mux", "cache-overlap-builder", Vec::new()).await;
+        let stalled_endpoint = blackhole_endpoint().await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&vec![
+                crate::hosts::RemoteHost {
+                    name: "builder".into(),
+                    endpoint: endpoint.clone(),
+                    tags: Vec::new(),
+                    repos: Vec::new(),
+                    engine_endpoint: None,
+                    token: Some(token),
+                    tailscale: false,
+                },
+                crate::hosts::RemoteHost {
+                    name: "stalled".into(),
+                    endpoint: stalled_endpoint.clone(),
+                    tags: Vec::new(),
+                    repos: Vec::new(),
+                    engine_endpoint: None,
+                    token: Some("token".into()),
+                    tailscale: false,
+                },
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let mut builder_report = cached_node_report("builder", &endpoint, true);
+        builder_report.active_panes = Some(1);
+        crate::hosts::write_node_cache(
+            &paths,
+            &[
+                builder_report,
+                cached_node_report("stalled", &stalled_endpoint, true),
+            ],
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert_eq!(selection.name, "builder");
+        assert!(!selection.cached);
+        assert!(
+            started.elapsed() < Duration::from_millis(4500),
+            "cache validation and live fallback did not overlap: {:?}",
             started.elapsed()
         );
     }

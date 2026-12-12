@@ -10,10 +10,10 @@ The harness runs a loopback mux daemon as an eligible builder. The degraded case
 
 | Scenario | Cached selection | Live probe selection | Speedup |
 | --- | ---: | ---: | ---: |
-| One healthy loopback host | 0.248 ms | 0.226 ms | 0.91x |
-| One healthy host plus one blackholed host | 0.126 ms | 3003.115 ms | 23921.39x |
+| One healthy loopback host | 0.199 ms | 0.171 ms | 0.86x |
+| One healthy host plus one blackholed host | 0.286 ms | 3002.755 ms | 10491.00x |
 
-The degraded case is a tail-latency scenario, not a universal speedup claim. Its 3.0 second live time is the existing selection deadline while waiting for the blackholed target. In an all-healthy warm loopback cluster, live probing is already fast and the measured cache path is merely comparable (0.91x here, within run-to-run noise); there is no universal latency win. The large benefit is tail latency and reduced probe fan-out. The cache path also reduces simultaneous probe connections from every eligible target to the single selected target, while keeping the live fan-out path as the fallback for missing, stale, or incomplete cache entries.
+The degraded case is a tail-latency scenario, not a universal speedup claim. Its 3.0 second live time is the existing selection deadline while waiting for the blackholed target. In an all-healthy warm loopback cluster, live probing is already fast and the measured cache path is merely comparable (0.86x here, within run-to-run noise); there is no universal latency win. The large benefit is tail latency and reduced probe fan-out. The cache path also reduces simultaneous probe connections from every eligible target to the single selected target, while keeping the live fan-out path as the fallback for missing, stale, or incomplete cache entries. If the cached selection itself stalls during validation, live fan-out starts after a short RTT-derived grace period and races validation instead of waiting for validation to time out first.
 
 ## Cache scan memory
 
