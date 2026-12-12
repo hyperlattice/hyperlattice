@@ -4401,7 +4401,7 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     for chip in chips {
         let role = match chip.command {
             "composer.account" | "composer.model" => Role::FooterText,
-            STATUS => Role::Accent,
+            STATUS | "composer.queueInspect" => Role::Accent,
             HINT | "inspector.context" => Role::TextFaint,
             _ => Role::TextMuted,
         };
@@ -4435,40 +4435,42 @@ fn bar_status(state: &State, model: &Model, active: Option<SessionId>, focus: Fo
     } else {
         ""
     };
-    let status = footer_status(state, model, active);
-    [mode, status.as_str()]
+    let status = footer_turn_status(state, model, active);
+    [mode, status]
+        .into_iter()
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
-fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> String {
+fn footer_turn_status(state: &State, model: &Model, active: Option<SessionId>) -> &'static str {
     let Some(session) = active else {
-        return String::new();
+        return "";
     };
     let running = if state.vim_enabled && state.vim_mode == VimMode::Insert {
         "Running"
     } else {
         "Running · Esc stop"
     };
-    let status = match model.status_of(session) {
+    match model.status_of(session) {
         SessionStatus::Running => running,
         SessionStatus::WaitingPermission => "Permission needed",
         _ => "",
+    }
+}
+
+fn footer_queue_status(state: &State, active: Option<SessionId>) -> String {
+    let Some(session) = active else {
+        return String::new();
     };
     let count = queued(state, session);
     let shared = state.shared_queues.get(&session).map_or(0, Vec::len);
-    let queued = match (count, shared) {
+    match (count, shared) {
         (0, _) => String::new(),
         (count, shared) if shared == count => format!("{count} queued · shared"),
         (count, 0) => format!("{count} queued · this client"),
         (count, shared) => format!("{count} queued · {shared} shared"),
-    };
-    match (status, queued) {
-        (_, queued) if queued.is_empty() => status.to_owned(),
-        ("", queued) => queued,
-        (status, queued) => format!("{queued} · {status}"),
     }
 }
 
@@ -4486,7 +4488,7 @@ impl Chip {
     }
 }
 
-const CHIP_DROP_ORDER: [&str; 13] = [
+const CHIP_DROP_ORDER: [&str; 14] = [
     "usage.open",
     "session.goal",
     "session.pwd",
@@ -4498,6 +4500,7 @@ const CHIP_DROP_ORDER: [&str; 13] = [
     HINT,
     "composer.fast",
     "composer.effort",
+    "composer.queueInspect",
     STATUS,
     "composer.model",
 ];
@@ -4524,6 +4527,10 @@ fn bar(
         .into_iter()
         .map(|(label, command)| entry(label, command, true))
         .collect();
+    let queued = footer_queue_status(state, active);
+    if !queued.is_empty() {
+        present.push(entry(queued, "composer.queueInspect", false));
+    }
     let status = bar_status(state, model, active, focus);
     if !status.is_empty() {
         present.push(entry(status, STATUS, false));
@@ -5390,6 +5397,34 @@ mod tests {
                 setting: SessionSetting::Model("codex-small".into()),
             })]
         );
+    }
+
+    #[test]
+    fn clicking_the_queue_indicator_opens_queue_actions() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "follow-up");
+        assert_queued_host_prompt(press(&mut state, "tab"));
+        let screen = render(&state);
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("1 queued"))
+            .unwrap();
+        let column = line[..line.find("1 queued").unwrap()].chars().count() as u16;
+        update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(render(&state).contains("Queued follow-ups"));
     }
 
     #[test]
