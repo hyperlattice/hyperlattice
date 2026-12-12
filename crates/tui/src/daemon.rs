@@ -3,8 +3,8 @@ use crate::paths::Paths;
 use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
-    NodeId, NodeName, NodeStatus, PlacementConstraints, PlacementScore, SessionId,
-    placement_outcome,
+    NodeCapabilities, NodeId, NodeLoad, NodeName, NodeStatus, PlacementConstraints, PlacementScore,
+    SessionId, placement_outcome,
 };
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
@@ -347,6 +347,46 @@ pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
     format!("ssh://{node}")
 }
 
+fn local_placement_ready(
+    constraints: &PlacementConstraints,
+    capabilities: &NodeCapabilities,
+    load: &NodeLoad,
+) -> bool {
+    constraints
+        .provider
+        .as_ref()
+        .is_none_or(|provider| capabilities.providers.contains(provider))
+        && constraints
+            .repository
+            .as_ref()
+            .is_none_or(|repository| capabilities.repositories.contains(repository))
+        && constraints.account.as_ref().is_none_or(|account| {
+            load.accounts
+                .iter()
+                .any(|entry| entry.slug.eq_ignore_ascii_case(account))
+        })
+        && constraints.min_quota_headroom_pct.is_none_or(|required| {
+            load.accounts.iter().any(|entry| {
+                constraints
+                    .account
+                    .as_ref()
+                    .is_none_or(|account| entry.slug.eq_ignore_ascii_case(account))
+                    && constraints
+                        .provider
+                        .as_ref()
+                        .is_none_or(|provider| entry.provider.eq_ignore_ascii_case(provider))
+                    && entry
+                        .quota_headroom_pct
+                        .is_some_and(|headroom| headroom >= required)
+            }) || constraints.account.is_none()
+                && constraints.provider.as_ref().is_some_and(|provider| {
+                    load.provider_headroom
+                        .get(provider)
+                        .is_some_and(|headroom| *headroom >= required)
+                })
+        })
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -363,28 +403,7 @@ pub async fn choose_node_endpoint(
                 capabilities,
                 load,
                 ..
-            } if constraints.provider.as_ref().is_none_or(|provider| {
-                capabilities.providers.contains(provider)
-                    && load.provider_headroom.contains_key(provider)
-            }) && constraints.repository.as_ref().is_none_or(|repository| {
-                capabilities.repositories.contains(repository)
-            }) && constraints.account.as_ref().is_none_or(|account| {
-                load.accounts
-                    .iter()
-                    .any(|entry| entry.slug.eq_ignore_ascii_case(account))
-            }) && constraints.min_quota_headroom_pct.is_none_or(|required| {
-                load.accounts.iter().any(|entry| {
-                    constraints.account.as_ref().is_none_or(|account| {
-                        entry.slug.eq_ignore_ascii_case(account)
-                    }) && constraints.provider.as_ref().is_none_or(|provider| {
-                        entry.provider.eq_ignore_ascii_case(provider)
-                    }) && entry.quota_headroom_pct >= required
-                }) || constraints.account.is_none() && constraints.provider.as_ref().is_some_and(|provider| {
-                    load.provider_headroom
-                        .get(provider)
-                        .is_some_and(|headroom| *headroom >= required)
-                })
-            })
+            } if local_placement_ready(&constraints, capabilities, load)
         );
         if ready {
             break;
@@ -2291,6 +2310,38 @@ pub async fn run_mux(paths: &Paths, command: MuxDaemonCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_only_readiness_does_not_require_known_quota_headroom() {
+        let capabilities = NodeCapabilities {
+            providers: vec!["codex".into()],
+            ..NodeCapabilities::default()
+        };
+        let load = NodeLoad {
+            accounts: vec![hl_core::NodeAccountStatus {
+                slug: "main".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: None,
+            }],
+            ..NodeLoad::default()
+        };
+        let constraints = PlacementConstraints {
+            provider: Some("codex".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(local_placement_ready(&constraints, &capabilities, &load));
+
+        let quota_constraints = PlacementConstraints {
+            provider: Some("codex".into()),
+            min_quota_headroom_pct: Some(1.0),
+            ..PlacementConstraints::default()
+        };
+        assert!(!local_placement_ready(
+            &quota_constraints,
+            &capabilities,
+            &load
+        ));
+    }
 
     #[test]
     fn discovered_ssh_endpoints_preserve_advertised_ports() {
