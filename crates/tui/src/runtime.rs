@@ -2309,7 +2309,10 @@ fn create_and_transfer_handoff(
     let outgoing = paths.data.join("handoffs/outgoing");
     std::fs::create_dir_all(&outgoing).map_err(|error| error.to_string())?;
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let package = outgoing.join(format!("handoff-{}.hlhandoff", &id[..8]));
+    let temporary = tempfile::tempdir_in(&outgoing).map_err(|error| error.to_string())?;
+    let package = temporary
+        .path()
+        .join(format!("handoff-{}.hlhandoff", &id[..8]));
     let mut transcript = std::fs::File::open(transcript_path).map_err(|error| error.to_string())?;
     let summary = hl_engine::handoff::create(
         cwd,
@@ -2356,7 +2359,6 @@ fn create_and_transfer_handoff(
                     events,
                 )
             });
-        let _ = std::fs::remove_file(&package);
         return Ok(HandoffRunResult {
             message: format!(
                 "Handoff restored locally at {} ({} bytes transferred in {} ms).",
@@ -2401,7 +2403,6 @@ fn create_and_transfer_handoff(
             compact_handoff_output(&String::from_utf8_lossy(&output.stderr))
         ));
     }
-    let _ = std::fs::remove_file(&package);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let detail = serde_json::from_str::<serde_json::Value>(stdout.trim())
         .ok()

@@ -771,6 +771,21 @@ fn normalize_remote_url(root: &Path, url: &str) -> String {
             .unwrap_or(url.len());
         if let Some(at) = url[authority_start..authority_end].find('@') {
             let userinfo_end = authority_start + at + 1;
+            let userinfo = &url[authority_start..authority_start + at];
+            if url[..scheme_end].eq_ignore_ascii_case("ssh") && !userinfo.contains(':') {
+                return url.to_owned();
+            }
+            if url[..scheme_end].eq_ignore_ascii_case("ssh")
+                && let Some((user, _password)) = userinfo.split_once(':')
+                && !user.is_empty()
+            {
+                return format!(
+                    "{}{}{}",
+                    &url[..authority_start],
+                    user,
+                    &url[at + authority_start..]
+                );
+            }
             return format!("{}{}", &url[..authority_start], &url[userinfo_end..]);
         }
         return url.to_owned();
@@ -898,6 +913,7 @@ fn write_git_patch(root: &Path, writer: &mut dyn Write) -> Result<(), String> {
             "--binary",
             "--full-index",
             "--no-ext-diff",
+            "--no-textconv",
             "HEAD",
             "--",
         ])
@@ -956,10 +972,8 @@ fn write_container(
     root: &Path,
     include_ignored: bool,
     full_history: bool,
-    base: Option<&str>,
     head: &str,
     mut transcript: Option<TranscriptInput<'_>>,
-    mut manifest: HandoffManifest,
 ) -> Result<CreateSummary, String> {
     let mut file = File::create(output).map_err(err)?;
     file.write_all(CONTAINER_MAGIC).map_err(err)?;
@@ -969,63 +983,142 @@ fn write_container(
     let excluded_output = std::fs::canonicalize(output)
         .ok()
         .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf));
-    let (bundle_len, transcript_bytes, archive_stats) = std::thread::scope(|scope| {
-        let bundle_thread_path = bundle_path.clone();
-        let bundle = scope
-            .spawn(move || create_git_bundle(root, &bundle_thread_path, full_history, base, head));
-        sections.push(write_section(
-            &mut file,
-            SECTION_PATCH,
-            true,
-            &mut |writer| write_git_patch(root, writer),
-        )?);
-        let mut archive_stats = ArchiveStats::default();
-        sections.push(write_section(
-            &mut file,
-            SECTION_UNTRACKED,
-            true,
-            &mut |writer| {
-                archive_stats = write_untracked_archive(
+    let transcript_title = transcript.as_ref().map(|input| input.title.clone());
+    let transcript_provider = transcript.as_ref().and_then(|input| input.provider.clone());
+    let (bundle_len, transcript_bytes, archive_stats, branch, config, base) =
+        std::thread::scope(|scope| {
+            let branch_root = root.to_path_buf();
+            let branch = scope.spawn(move || {
+                git_stdout(
+                    &branch_root,
+                    &["symbolic-ref", "--quiet", "--short", "HEAD"],
+                )
+            });
+            let config_root = root.to_path_buf();
+            let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
+            let base_root = root.to_path_buf();
+            let bundle_thread_path = bundle_path.clone();
+            let base_bundle = scope.spawn(move || {
+                let base = if full_history {
+                    None
+                } else {
+                    git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
+                };
+                let bundle_len = create_git_bundle(
                     root,
-                    include_ignored,
-                    excluded_output.as_deref(),
-                    writer,
+                    &bundle_thread_path,
+                    full_history,
+                    base.as_deref(),
+                    head,
                 )?;
-                Ok(())
-            },
-        )?);
-        let transcript_bytes = if let Some(input) = transcript.as_mut() {
-            let before = sections.len();
+                Ok::<_, String>((base, bundle_len))
+            });
             sections.push(write_section(
                 &mut file,
-                SECTION_TRANSCRIPT,
+                SECTION_PATCH,
+                true,
+                &mut |writer| write_git_patch(root, writer),
+            )?);
+            let mut archive_stats = ArchiveStats::default();
+            sections.push(write_section(
+                &mut file,
+                SECTION_UNTRACKED,
                 true,
                 &mut |writer| {
-                    copy_transcript_bounded(input.reader, writer).map_err(err)?;
+                    archive_stats = write_untracked_archive(
+                        root,
+                        include_ignored,
+                        excluded_output.as_deref(),
+                        writer,
+                    )?;
                     Ok(())
                 },
             )?);
-            sections[before].uncompressed_len
-        } else {
-            0
-        };
-        let bundle_len = bundle
-            .join()
-            .map_err(|_| "git bundle worker panicked".to_owned())??;
-        if bundle_len.is_some() {
-            sections.push(write_section(
-                &mut file,
-                SECTION_BUNDLE,
-                false,
-                &mut |writer| {
-                    let mut input = File::open(&bundle_path).map_err(err)?;
-                    io::copy(&mut input, writer).map_err(err)?;
-                    Ok(())
-                },
-            )?);
-        }
-        Ok::<_, String>((bundle_len, transcript_bytes, archive_stats))
-    })?;
+            let transcript_bytes = if let Some(input) = transcript.as_mut() {
+                let before = sections.len();
+                sections.push(write_section(
+                    &mut file,
+                    SECTION_TRANSCRIPT,
+                    true,
+                    &mut |writer| {
+                        copy_transcript_bounded(input.reader, writer).map_err(err)?;
+                        Ok(())
+                    },
+                )?);
+                sections[before].uncompressed_len
+            } else {
+                0
+            };
+            let (base, bundle_len) = base_bundle
+                .join()
+                .map_err(|_| "git bundle worker panicked".to_owned())??;
+            if bundle_len.is_some() {
+                sections.push(write_section(
+                    &mut file,
+                    SECTION_BUNDLE,
+                    false,
+                    &mut |writer| {
+                        let mut input = File::open(&bundle_path).map_err(err)?;
+                        io::copy(&mut input, writer).map_err(err)?;
+                        Ok(())
+                    },
+                )?);
+            }
+            Ok::<_, String>((
+                bundle_len,
+                transcript_bytes,
+                archive_stats,
+                branch.join().unwrap_or(None),
+                config.join().unwrap_or(None),
+                base,
+            ))
+        })?;
+    let config_value = |key: &str| {
+        config.as_deref().and_then(|config| {
+            config
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(candidate, _)| *candidate == key)
+                .map(|(_, value)| value.to_owned())
+                .next_back()
+        })
+    };
+    let upstream = branch.as_deref().and_then(|branch| {
+        let remote = config_value(&format!("branch.{branch}.remote"))?;
+        let merge = config_value(&format!("branch.{branch}.merge"))?;
+        let branch_name = merge.strip_prefix("refs/heads/")?;
+        (remote != ".").then(|| format!("{remote}/{branch_name}"))
+    });
+    let remote_name = branch
+        .as_deref()
+        .and_then(|branch| config_value(&format!("branch.{branch}.remote")))
+        .filter(|remote| remote != ".")
+        .or_else(|| Some("origin".into()));
+    let remote_url = remote_name
+        .as_deref()
+        .and_then(|remote| config_value(&format!("remote.{remote}.url")))
+        .map(|url| normalize_remote_url(root, &url));
+    let mut manifest = HandoffManifest {
+        version: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        created_at: Utc::now(),
+        workspace: WorkspaceManifest {
+            source_root: root.to_path_buf(),
+            head: head.to_owned(),
+            branch,
+            upstream,
+            remote_url,
+            base: base.clone(),
+            bundle: BundleMode::None,
+            include_ignored,
+        },
+        session: transcript_title.map(|title| SessionManifest {
+            title,
+            transcript_bytes: 0,
+            provider: transcript_provider,
+        }),
+        warnings: Vec::new(),
+    };
     manifest.workspace.bundle = if bundle_len.is_none() {
         BundleMode::None
     } else if full_history || base.is_none() {
@@ -1078,66 +1171,6 @@ pub fn create(
         .filter(|head| head.len() >= 40)
         .map(str::to_owned)
         .ok_or_else(|| "cannot hand off a repository without a HEAD commit".to_owned())?;
-    let (branch, upstream, config, base) = std::thread::scope(|scope| {
-        let branch_root = root.clone();
-        let branch = scope.spawn(move || {
-            git_stdout(
-                &branch_root,
-                &["symbolic-ref", "--quiet", "--short", "HEAD"],
-            )
-        });
-        let upstream_root = root.clone();
-        let upstream = scope.spawn(move || {
-            git_stdout(
-                &upstream_root,
-                &[
-                    "rev-parse",
-                    "--abbrev-ref",
-                    "--symbolic-full-name",
-                    "@{upstream}",
-                ],
-            )
-        });
-        let config_root = root.clone();
-        let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
-        let base_root = root.clone();
-        let base = scope.spawn(move || {
-            if options.full_history {
-                None
-            } else {
-                git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
-            }
-        });
-        (
-            branch.join().unwrap_or(None),
-            upstream.join().unwrap_or(None),
-            config.join().unwrap_or(None),
-            base.join().unwrap_or(None),
-        )
-    });
-    let config_value = |key: &str| {
-        config.as_deref().and_then(|config| {
-            config
-                .lines()
-                .filter_map(|line| line.split_once('='))
-                .filter(|(candidate, _)| *candidate == key)
-                .map(|(_, value)| value.to_owned())
-                .next_back()
-        })
-    };
-    let remote_name = branch
-        .as_deref()
-        .and_then(|branch| config_value(&format!("branch.{branch}.remote")))
-        .or_else(|| {
-            upstream
-                .as_deref()
-                .and_then(|upstream| upstream.split('/').next().map(str::to_owned))
-        })
-        .or_else(|| Some("origin".into()));
-    let remote_url = remote_name
-        .as_deref()
-        .and_then(|remote| config_value(&format!("remote.{remote}.url")))
-        .map(|url| normalize_remote_url(&root, &url));
     let parent = output
         .parent()
         .ok_or_else(|| "handoff output path has no parent directory".to_owned())?;
@@ -1150,45 +1183,13 @@ pub fn create(
         ));
     }
     let temporary_output = temp.path().join("package.hlhandoff");
-    let id = uuid::Uuid::new_v4().to_string();
-    let transcript_title = options
-        .transcript
-        .as_ref()
-        .map(|transcript| transcript.title.clone());
-    let transcript_provider = options
-        .transcript
-        .as_ref()
-        .and_then(|transcript| transcript.provider.clone());
-    let manifest = HandoffManifest {
-        version: 1,
-        id,
-        created_at: Utc::now(),
-        workspace: WorkspaceManifest {
-            source_root: root.clone(),
-            head: head.clone(),
-            branch,
-            upstream,
-            remote_url,
-            base: base.clone(),
-            bundle: BundleMode::None,
-            include_ignored: options.include_ignored,
-        },
-        session: transcript_title.map(|title| SessionManifest {
-            title,
-            transcript_bytes: 0,
-            provider: transcript_provider,
-        }),
-        warnings: Vec::new(),
-    };
     let mut summary = write_container(
         &temporary_output,
         &root,
         options.include_ignored,
         options.full_history,
-        base.as_deref(),
         &head,
         options.transcript,
-        manifest,
     )?;
     std::fs::rename(&temporary_output, output).map_err(err)?;
     summary.output = output.to_path_buf();
@@ -2046,6 +2047,14 @@ mod tests {
         let remote = summary.manifest.workspace.remote_url.unwrap();
         assert_eq!(remote, "https://example.com/org/repo.git");
         assert!(!remote.contains("secret"));
+        assert_eq!(
+            normalize_remote_url(&root, "ssh://git@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            normalize_remote_url(&root, "ssh://git:secret@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
     }
 
     #[test]
@@ -2104,6 +2113,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.manifest.workspace.bundle, BundleMode::Incremental);
+        assert_eq!(
+            summary.manifest.workspace.upstream.as_deref(),
+            Some(upstream.as_str())
+        );
         let section = section_info(&summary.sections, SECTION_BUNDLE).unwrap();
         assert!(section.compressed_len < 4096, "{}", section.compressed_len);
     }
