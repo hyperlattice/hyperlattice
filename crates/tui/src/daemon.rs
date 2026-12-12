@@ -32,7 +32,9 @@ pub struct PlacementOptions {
     pub provider: Option<String>,
     #[arg(
         long = "require",
-        help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable"
+        visible_alias = "constraint",
+        value_delimiter = ',',
+        help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable or comma-separated"
     )]
     pub requirements: Vec<String>,
 }
@@ -463,10 +465,12 @@ pub async fn choose_node_endpoint(
             .collect::<Vec<_>>()
             .join("; ");
         if reasons.is_empty() {
-            bail!("no online daemon node satisfies the placement constraints");
+            bail!(
+                "no online daemon node satisfies the placement constraints; register a matching peer with `hyperlattice daemon discover --add` or relax the constraints"
+            );
         }
         bail!(
-            "no online daemon node satisfies the placement constraints ({reasons}{})",
+            "no online daemon node satisfies the placement constraints ({reasons}{}); register a matching peer with `hyperlattice daemon discover --add` or relax the constraints",
             if outcome.rejections.len() > 3 {
                 "; …"
             } else {
@@ -1249,8 +1253,12 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 } else {
                     bail!("placement constraints require --node auto");
                 }
-            } else {
+            } else if placement.is_default() {
                 connect_or_start(paths, adopt).await?
+            } else {
+                choose_node_endpoint(paths, adopt, &placement)
+                    .await?
+                    .endpoint
             };
             println!("{endpoint}");
             Ok(())

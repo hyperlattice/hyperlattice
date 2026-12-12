@@ -39,14 +39,11 @@ fn account(slug: &str, provider: &str, used_pct: f32) -> NodeAccountCapability {
     }
 }
 
-fn nodes(count: usize, seed: u64) -> Vec<NodeAdvertisement> {
+fn generate_nodes(count: usize, seed: u64) -> Vec<NodeAdvertisement> {
     let mut rng = Rng(seed);
     (0..count)
         .map(|index| {
             let mut node = NodeAdvertisement::local(format!("node-{index:05}"));
-            node.endpoint = rng
-                .chance(2, 3)
-                .then(|| format!("ssh://builder{:03}.example.com", rng.below(128)));
             node.online = rng.chance(98, 100);
             node.os = match rng.below(100) {
                 0..=84 => "linux".into(),
@@ -231,7 +228,6 @@ fn logical_advertisement_bytes(nodes: &[NodeAdvertisement]) -> usize {
             .map(|node| {
                 std::mem::size_of::<NodeAdvertisement>()
                     + node.name.len()
-                    + node.endpoint.as_ref().map_or(0, |value| value.len())
                     + node.os.len()
                     + node.arch.len()
                     + node
@@ -379,7 +375,7 @@ fn bench_rotating(nodes: &[NodeAdvertisement], index: &NodeIndex, scenarios: &[&
 }
 
 fn main() {
-    let nodes = nodes(20_000, 0x5eed_d15e_5eed_d15e);
+    let nodes = generate_nodes(20_000, 0x5eed_d15e_5eed_d15e);
     let build_start = Instant::now();
     let index = NodeIndex::build(&nodes).unwrap();
     let build_time = build_start.elapsed();
@@ -399,11 +395,37 @@ fn main() {
     let medium = &["tag:batch", "repo:hyperlattice", "provider:codex"];
     let broad = &["tag:linux"];
     let saturated = &["tag:linux", "provider:codex", "quota:99"];
+    let exact_account = &[
+        "tag:batch",
+        "repo:hyperlattice",
+        "account:codex-main",
+        "provider:codex",
+    ];
     let absent = &["tag:no-such-capability", "provider:codex"];
+    for validation_seed in [1_u64, 2, 3] {
+        let validation_nodes = generate_nodes(2_000, validation_seed);
+        let validation_index = NodeIndex::build(&validation_nodes).unwrap();
+        let validation_scenarios: &[&[&str]] =
+            &[selective, medium, broad, saturated, exact_account, absent];
+        for requirements in validation_scenarios {
+            let validation_request = request(requirements);
+            assert_eq!(
+                validation_index.select(&validation_request),
+                naive_select(&validation_nodes, &validation_request),
+                "seed {validation_seed} requirements {requirements:?}"
+            );
+        }
+    }
     bench_scenario("selective mixed constraints", &nodes, &index, selective);
     bench_scenario("medium batch constraints", &nodes, &index, medium);
     bench_scenario("broad tag-only constraint", &nodes, &index, broad);
     bench_scenario("adversarial high-quota scan", &nodes, &index, saturated);
+    bench_scenario(
+        "exact account-provider constraints",
+        &nodes,
+        &index,
+        exact_account,
+    );
     bench_scenario("absent capability constraint", &nodes, &index, absent);
     bench_rotating(
         &nodes,
