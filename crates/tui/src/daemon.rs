@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     NodeId, NodeName, NodeStatus, PlacementConstraints, PlacementScore, SessionId,
-    placement_outcome,
+    placement_decision, placement_outcome,
 };
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
@@ -347,6 +347,32 @@ pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
     format!("ssh://{node}")
 }
 
+pub async fn connect_endpoint(
+    paths: &Paths,
+    adopt: bool,
+    node: Option<&str>,
+    placement: &PlacementOptions,
+) -> Result<String> {
+    if let Some(node) = node {
+        if node == "auto" {
+            return Ok(choose_node_endpoint(paths, adopt, placement)
+                .await?
+                .endpoint);
+        }
+        if placement.is_default() {
+            return Ok(remote_node_endpoint(paths, node));
+        }
+        bail!("placement constraints require --node auto");
+    }
+    if placement.is_default() {
+        connect_or_start(paths, adopt).await
+    } else {
+        Ok(choose_node_endpoint(paths, adopt, placement)
+            .await?
+            .endpoint)
+    }
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -378,7 +404,7 @@ pub async fn choose_node_endpoint(
                         entry.slug.eq_ignore_ascii_case(account)
                     }) && constraints.provider.as_ref().is_none_or(|provider| {
                         entry.provider.eq_ignore_ascii_case(provider)
-                    }) && entry.quota_headroom_pct >= required
+                    }) && entry.quota_headroom_pct.is_some_and(|headroom| headroom >= required)
                 }) || constraints.account.is_none() && constraints.provider.as_ref().is_some_and(|provider| {
                     load.provider_headroom
                         .get(provider)
@@ -454,9 +480,11 @@ pub async fn choose_node_endpoint(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
-    let outcome = placement_outcome(&nodes, &constraints)
+    let decision = placement_decision(&nodes, &constraints)
         .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
-    let Some(decision) = outcome.decision else {
+    let Some(decision) = decision else {
+        let outcome = placement_outcome(&nodes, &constraints)
+            .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
         let reasons = outcome
             .rejections
             .iter()
@@ -1243,23 +1271,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             placement,
             session: _,
         } => {
-            let endpoint = if let Some(node) = node {
-                if node == "auto" {
-                    choose_node_endpoint(paths, adopt, &placement)
-                        .await?
-                        .endpoint
-                } else if placement.is_default() {
-                    remote_node_endpoint(paths, &node)
-                } else {
-                    bail!("placement constraints require --node auto");
-                }
-            } else if placement.is_default() {
-                connect_or_start(paths, adopt).await?
-            } else {
-                choose_node_endpoint(paths, adopt, &placement)
-                    .await?
-                    .endpoint
-            };
+            let endpoint = connect_endpoint(paths, adopt, node.as_deref(), &placement).await?;
             println!("{endpoint}");
             Ok(())
         }

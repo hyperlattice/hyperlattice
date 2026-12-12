@@ -374,6 +374,27 @@ fn bench_rotating(nodes: &[NodeAdvertisement], index: &NodeIndex, scenarios: &[&
     );
 }
 
+fn bench_cold_selection(nodes: &[NodeAdvertisement], requirements: &[&str]) {
+    let request = request(requirements);
+    let rounds = 30;
+    let (indexed_time, indexed_checksum) = time_selection(rounds, || {
+        let index = NodeIndex::build(black_box(nodes)).unwrap();
+        black_box(index.select(black_box(&request)))
+    });
+    let (naive_time, naive_checksum) = time_selection(rounds, || {
+        black_box(naive_select(black_box(nodes), black_box(&request)))
+    });
+    assert_eq!(indexed_checksum, naive_checksum);
+    let index = NodeIndex::build(nodes).unwrap();
+    print_result(
+        "cold one-shot build+select",
+        indexed_time,
+        naive_time,
+        index.memory_estimate() + index.scan_memory_estimate(&request),
+        naive_scan_bytes(nodes, &request),
+    );
+}
+
 fn main() {
     let nodes = generate_nodes(20_000, 0x5eed_d15e_5eed_d15e);
     let build_start = Instant::now();
@@ -382,7 +403,7 @@ fn main() {
     let logical = logical_advertisement_bytes(&nodes);
     let compact = index.memory_estimate();
     println!(
-        "nodes=20000 logical_advertisement_bytes={logical} compact_index_bytes={compact} retained_reduction={:.1}x build_time={build_time:?} build_ns_per_node={:.1}",
+        "nodes=20000 logical_advertisement_bytes={logical} cold_compact_index_bytes={compact} cold_retained_reduction={:.1}x build_time={build_time:?} build_ns_per_node={:.1}",
         logical as f64 / compact as f64,
         build_time.as_nanos() as f64 / nodes.len() as f64,
     );
@@ -427,9 +448,15 @@ fn main() {
         exact_account,
     );
     bench_scenario("absent capability constraint", &nodes, &index, absent);
+    bench_cold_selection(&nodes, medium);
     bench_rotating(
         &nodes,
         &index,
         &[selective, medium, broad, saturated, absent],
+    );
+    let warmed = index.memory_estimate();
+    println!(
+        "warmed_compact_index_bytes={warmed} warmed_retained_reduction={:.1}x",
+        logical as f64 / warmed as f64,
     );
 }

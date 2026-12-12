@@ -824,19 +824,9 @@ async fn run_cli(mut args: Args) -> Result<()> {
             args.data_dir.clone(),
             args.home.clone(),
         )?;
-        args.engine_server = Some(if let Some(node) = node {
-            if node == "auto" {
-                daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
-                    .await?
-                    .endpoint
-            } else if placement.is_default() {
-                daemon::remote_node_endpoint(&paths, &node)
-            } else {
-                return Err(eyre!("placement constraints require --node auto"));
-            }
-        } else {
-            daemon::connect_or_start(&paths, adopt_defaults).await?
-        });
+        args.engine_server = Some(
+            daemon::connect_endpoint(&paths, adopt_defaults, node.as_deref(), &placement).await?,
+        );
         args.command = session.map(|session| CliCommand::Open { session });
     }
     let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();

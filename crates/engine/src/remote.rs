@@ -848,18 +848,20 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
     }
 }
 
-fn usage_headroom(state: &UsageState) -> f32 {
+fn usage_headroom(state: &UsageState) -> Option<f32> {
     let windows = state.windows();
     if windows.is_empty() {
         return match state {
-            UsageState::SignedOut => 0.0,
-            _ => 50.0,
+            UsageState::SignedOut => Some(0.0),
+            _ => None,
         };
     }
-    windows
-        .iter()
-        .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
-        .fold(100.0, f32::min)
+    Some(
+        windows
+            .iter()
+            .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
+            .fold(100.0, f32::min),
+    )
 }
 
 fn delta_event(event: &EngineEvent) -> Option<(SessionId, bool, &str)> {
@@ -1306,16 +1308,18 @@ impl Hub {
         let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
-            let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
+            let headroom = usage.get(&account.id).and_then(usage_headroom);
             account_statuses.push(hl_core::NodeAccountStatus {
                 slug: account.slug(),
                 provider: provider.clone(),
                 quota_headroom_pct: headroom,
             });
-            provider_headroom
-                .entry(provider)
-                .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
-                .or_insert(headroom);
+            if let Some(headroom) = headroom {
+                provider_headroom
+                    .entry(provider)
+                    .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
+                    .or_insert(headroom);
+            }
         }
         account_statuses.sort_by(|left, right| left.slug.cmp(&right.slug));
         NodeLoad {
@@ -3488,8 +3492,8 @@ mod tests {
                 resets_at: None,
             },
         ]);
-        assert_eq!(usage_headroom(&usage), 30.0);
-        assert_eq!(usage_headroom(&UsageState::SignedOut), 0.0);
+        assert_eq!(usage_headroom(&usage), Some(30.0));
+        assert_eq!(usage_headroom(&UsageState::SignedOut), Some(0.0));
     }
 
     #[test]
