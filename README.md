@@ -79,15 +79,13 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
-Workers can also be placed on the best federated daemon node. Constraints are repeatable and can match tags, repositories, OS/architecture, providers, accounts, and minimum quota headroom:
+Workers can also be placed on the best federated daemon node. Constraints are repeatable or comma-separated (`--constraint` is an alias) and can match tags, repositories, OS/architecture, providers, exact accounts, and minimum quota headroom. Automatic placement includes an explicit structured worker `--provider` as a provider constraint:
 
 ```sh
 hyperlattice orchestrate spawn build \
+  --provider codex \
   --node auto \
-  --require tag:linux \
-  --require repo:hyperlattice \
-  --require provider:codex \
-  --require quota:20 \
+  --constraint tag:linux,repo:hyperlattice,quota:20 \
   --prompt "Build the workspace"
 ```
 
@@ -99,7 +97,7 @@ Run the engine as a daemon to keep chats going across clients and machines. Clie
 hyperlattice daemon start
 hyperlattice daemon connect --node builder
 hyperlattice daemon place --provider codex
-hyperlattice daemon place --require tag:linux --require repo:hyperlattice --require quota:20
+hyperlattice daemon place --constraint tag:linux,repo:hyperlattice,quota:20
 ```
 
 Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.

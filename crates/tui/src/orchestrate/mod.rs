@@ -70,7 +70,9 @@ pub enum OrchestrateCommand {
         node: Option<String>,
         #[arg(
             long = "require",
-            help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable"
+            visible_alias = "constraint",
+            value_delimiter = ',',
+            help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable or comma-separated"
         )]
         requirements: Vec<String>,
         #[command(flatten)]

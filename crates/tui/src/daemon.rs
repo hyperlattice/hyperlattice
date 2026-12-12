@@ -347,6 +347,32 @@ pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
     format!("ssh://{node}")
 }
 
+pub async fn connect_endpoint(
+    paths: &Paths,
+    adopt: bool,
+    node: Option<&str>,
+    placement: &PlacementOptions,
+) -> Result<String> {
+    if let Some(node) = node {
+        if node == "auto" {
+            return Ok(choose_node_endpoint(paths, adopt, placement)
+                .await?
+                .endpoint);
+        }
+        if placement.is_default() {
+            return Ok(remote_node_endpoint(paths, node));
+        }
+        bail!("placement constraints require --node auto");
+    }
+    if placement.is_default() {
+        connect_or_start(paths, adopt).await
+    } else {
+        Ok(choose_node_endpoint(paths, adopt, placement)
+            .await?
+            .endpoint)
+    }
+}
+
 fn local_placement_ready(
     constraints: &PlacementConstraints,
     capabilities: &NodeCapabilities,
@@ -1262,23 +1288,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             placement,
             session: _,
         } => {
-            let endpoint = if let Some(node) = node {
-                if node == "auto" {
-                    choose_node_endpoint(paths, adopt, &placement)
-                        .await?
-                        .endpoint
-                } else if placement.is_default() {
-                    remote_node_endpoint(paths, &node)
-                } else {
-                    bail!("placement constraints require --node auto");
-                }
-            } else if placement.is_default() {
-                connect_or_start(paths, adopt).await?
-            } else {
-                choose_node_endpoint(paths, adopt, &placement)
-                    .await?
-                    .endpoint
-            };
+            let endpoint = connect_endpoint(paths, adopt, node.as_deref(), &placement).await?;
             println!("{endpoint}");
             Ok(())
         }

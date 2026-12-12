@@ -3,7 +3,7 @@ use super::{DriverKind, OrchestrateContext, RunSelector, open_store};
 use crate::daemon;
 use crate::paths::Paths;
 use eyre::{Result, bail, eyre};
-use hl_core::WorkerPlacement;
+use hl_core::{PlacementConstraints, WorkerPlacement};
 use hl_engine::accounts::Profiles;
 use hl_engine::orchestrator::{
     self, AccountId, NewWorker, OrchestratorStore, WorkerDriver, WorkerLabel, WorkerProvider,
@@ -201,6 +201,48 @@ fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
+fn infer_worker_provider_requirement(
+    node: Option<&str>,
+    requirements: &[String],
+    provider: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut requirements = requirements.to_vec();
+    let Some(provider) = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    else {
+        return Ok(requirements);
+    };
+    let provider = provider.to_ascii_lowercase();
+    if provider == "hyperlattice" {
+        return Ok(requirements);
+    }
+    let automatic_placement = node
+        .map(str::trim)
+        .filter(|node| !node.is_empty())
+        .is_some_and(|node| node == "auto")
+        || !requirements.is_empty();
+    if !automatic_placement {
+        return Ok(requirements);
+    }
+    let mut parsed = PlacementConstraints::default();
+    for requirement in &requirements {
+        parsed
+            .parse_requirement(requirement)
+            .map_err(|error| eyre!("invalid placement constraint {requirement:?}: {error}"))?;
+    }
+    if let Some(existing) = parsed.provider {
+        if !existing.eq_ignore_ascii_case(&provider) {
+            bail!(
+                "worker provider {provider:?} conflicts with placement constraint provider:{existing}"
+            );
+        }
+    } else {
+        requirements.push(format!("provider:{provider}"));
+    }
+    Ok(requirements)
+}
+
 async fn resolve_worker_placement(
     context: &OrchestrateContext,
     node: Option<&str>,
@@ -287,6 +329,8 @@ pub(super) async fn spawn_worker(
         DriverKind::Cloud => bail!("cloud orchestrator workers are not implemented yet"),
     };
     let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+    let requirements =
+        infer_worker_provider_requirement(node.as_deref(), &requirements, provider.as_deref())?;
     let placement = resolve_worker_placement(context, node.as_deref(), &requirements).await?;
     let worker = store.add_worker_with_placement(NewWorker {
         label: WorkerLabel::new(&label),
@@ -320,4 +364,71 @@ pub(super) fn send_worker(
     let worker = spawn_structured(context, &mut store, &label, Some(&prompt))?;
     println!("{}\t{}\t{}", worker.label, worker.id, worker.status);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_placement_infers_the_explicit_worker_provider() {
+        let requirements = infer_worker_provider_requirement(
+            Some("auto"),
+            &["tag:linux".to_owned()],
+            Some("codex"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["tag:linux", "provider:codex"]);
+    }
+
+    #[test]
+    fn placement_requirements_also_trigger_worker_provider_inference() {
+        let requirements = infer_worker_provider_requirement(
+            None,
+            &["repo:hyperlattice".to_owned()],
+            Some("claude"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["repo:hyperlattice", "provider:claude"]);
+    }
+
+    #[test]
+    fn local_and_hyperlattice_workers_do_not_infer_provider_requirements() {
+        assert!(
+            infer_worker_provider_requirement(None, &[], Some("codex"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            infer_worker_provider_requirement(Some("auto"), &[], Some("hyperlattice"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_provider_constraints_are_rejected() {
+        let error = infer_worker_provider_requirement(
+            Some("auto"),
+            &["provider:claude".to_owned()],
+            Some("codex"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with placement constraint")
+        );
+    }
+
+    #[test]
+    fn matching_provider_constraints_are_not_duplicated() {
+        let requirements = infer_worker_provider_requirement(
+            Some("auto"),
+            &["provider:codex".to_owned()],
+            Some("Codex"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["provider:codex"]);
+    }
 }
