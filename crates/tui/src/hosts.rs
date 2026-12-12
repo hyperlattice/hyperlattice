@@ -985,7 +985,7 @@ fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
                     .rtt_ms
                     .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
                 age_text(report.probed_at),
-                report.endpoint.clone(),
+                report.endpoint.to_string(),
             ]
         })
         .collect::<Vec<_>>();
