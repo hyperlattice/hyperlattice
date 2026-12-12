@@ -40,6 +40,7 @@ fn main() {
         command: vec![long.clone(), long.clone()],
         title: Some(long),
         input_locked: false,
+        output_subscribers: 0,
         activity: hl_mux::model::PaneActivity::Unknown,
         program_records: Vec::new(),
     };

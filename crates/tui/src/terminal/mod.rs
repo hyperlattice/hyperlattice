@@ -41,6 +41,8 @@ pub struct ShellTask {
     pub id: u64,
     pub label: String,
     pub ended: bool,
+    pub cwd: Option<std::path::PathBuf>,
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +74,10 @@ pub enum Operation {
         pane: PaneId,
         cwd: Option<PathBuf>,
         host: Option<String>,
+        requirements: Vec<String>,
         rows: u16,
         cols: u16,
+        scrollback: usize,
     },
     Resize {
         pane: PaneId,
@@ -91,12 +95,24 @@ pub enum Operation {
     Close(PaneId),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionChoice {
+    pub host: String,
+    pub session: String,
+    pub pane: Option<String>,
+    pub label: Option<String>,
+    pub panes: usize,
+    pub age_seconds: Option<u64>,
+    pub online: bool,
+}
+
 pub struct State {
     open: bool,
     side_chat_width: Option<u16>,
     dragging: bool,
     split_drag: Option<usize>,
     broadcast: bool,
+    remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
     next_id: u64,
@@ -115,9 +131,12 @@ struct Pane {
     kind: PaneKind,
     session: Option<SessionId>,
     label: Option<String>,
+    manual_label: bool,
     cwd: Option<PathBuf>,
     host: Option<String>,
+    requirements: Vec<String>,
     connection: PaneConnection,
+    latency_ms: Option<u32>,
     scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
@@ -127,9 +146,16 @@ struct Pane {
 }
 
 #[derive(Default)]
-struct Replies(Vec<u8>);
+struct Replies {
+    bytes: Vec<u8>,
+    title: Option<Vec<u8>>,
+}
 
 impl vt100::Callbacks for Replies {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = Some(title.to_vec());
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -140,10 +166,10 @@ impl vt100::Callbacks for Replies {
     ) {
         if first.is_none() && second.is_none() && final_char == 'n' {
             match params {
-                [[5]] => self.0.extend_from_slice(b"\x1b[0n"),
+                [[5]] => self.bytes.extend_from_slice(b"\x1b[0n"),
                 [[6]] => {
                     let (row, column) = screen.cursor_position();
-                    self.0
+                    self.bytes
                         .extend_from_slice(format!("\x1b[{};{}R", row + 1, column + 1).as_bytes());
                 }
                 _ => {}
@@ -160,6 +186,7 @@ impl State {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
             next_id: 1,
@@ -174,9 +201,12 @@ impl State {
             kind,
             session: None,
             label: None,
+            manual_label: false,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             host: None,
+            requirements: Vec::new(),
             connection: PaneConnection::Local,
+            latency_ms: None,
             scrollback: SCROLLBACK,
             parser: None,
             ended: false,
@@ -231,10 +261,28 @@ pub enum Msg {
         pane: PaneId,
         bytes: Vec<u8>,
     },
+    ResyncStart(PaneId),
     Connection {
         pane: PaneId,
         connection: PaneConnection,
     },
+    Latency {
+        pane: PaneId,
+        latency_ms: u32,
+    },
+    Label {
+        pane: PaneId,
+        label: String,
+    },
+    Host {
+        pane: PaneId,
+        host: String,
+    },
+    HostResolved {
+        pane: PaneId,
+        host: Option<String>,
+    },
+    RemoteSessions(Vec<RemoteSessionChoice>),
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -265,6 +313,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "terminal.spawn",
             "Terminal: spawn a pane running any shell or agent command",
+        ),
+        (
+            "terminal.attach",
+            "Terminal: attach a pane to an existing remote mux session",
         ),
         (
             "terminal.orchestrate",
@@ -361,6 +413,8 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
                 .clone()
                 .unwrap_or_else(|| format!("Shell {}", pane.id.number())),
             ended: pane.ended,
+            cwd: pane.cwd.clone(),
+            host: pane.host.clone(),
         })
         .collect()
 }
@@ -637,8 +691,10 @@ fn sync_layout(
                 pane: pane.id,
                 cwd: pane.cwd.clone(),
                 host: pane.host.clone(),
+                requirements: pane.requirements.clone(),
                 rows,
                 cols,
+                scrollback: pane.scrollback,
             }));
             for cmd in std::mem::take(&mut pane.pending_input) {
                 actions.push(effect(Operation::Write {
@@ -803,14 +859,113 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
 
 fn terminal_hint() -> Action {
     Action::StatusNote(
-        "/spawn [--node host] opens a shell or agent pane; /orchestrate controls worker panes"
+        "/spawn [--node host|auto] opens a shell or agent pane; /orchestrate controls worker panes"
             .into(),
     )
 }
 
-fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
+fn parse_attach_target(text: Option<&str>) -> Result<(String, String), String> {
+    let text = text.unwrap_or("").trim();
+    let mut parts = text.split_whitespace();
+    let Some(host) = parts.next() else {
+        return Err(
+            "Use /remote-attach <host> [session[/pane]], for example /remote-attach builder 7f3a."
+                .into(),
+        );
+    };
+    let session = parts.next().unwrap_or("");
+    if parts.next().is_some() || host.contains('@') || session.contains('@') {
+        return Err("Use at most two arguments: /remote-attach <host> [session[/pane]].".into());
+    }
+    Ok((host.to_owned(), session.to_owned()))
+}
+
+fn display_host(host: &str) -> &str {
+    host.split_once('@').map_or(host, |(host, _)| host)
+}
+
+fn short_id(id: &str) -> &str {
+    let start = id.len().saturating_sub(6);
+    id.get(start..).unwrap_or(id)
+}
+
+fn open_shell_pane(
+    state: &mut State,
+    cx: &UpdateCx,
+    host: Option<String>,
+    requirements: Vec<String>,
+    label: Option<String>,
+    pending_input: Vec<String>,
+) {
+    state.open = true;
+    if state.tabs.is_empty() {
+        let mut pane = state.pane(cx, PaneKind::Shell);
+        pane.label = label;
+        pane.host = host.clone();
+        pane.requirements = requirements.clone();
+        pane.connection = if host.is_some() {
+            PaneConnection::Connecting
+        } else {
+            PaneConnection::Local
+        };
+        pane.pending_input = pending_input;
+        state.tab = 0;
+        state.tabs.push(Tab {
+            splits: Splits::Pane(pane.id),
+            panes: vec![pane],
+            active: 0,
+            zoomed: false,
+            orchestrator: None,
+        });
+    } else {
+        let area = estimated_terminal_area(state, cx);
+        let mut pane = state.pane(cx, PaneKind::Shell);
+        pane.label = label;
+        pane.host = host.clone();
+        pane.requirements = requirements.clone();
+        pane.connection = if host.is_some() {
+            PaneConnection::Connecting
+        } else {
+            PaneConnection::Local
+        };
+        pane.pending_input = pending_input;
+        let tab = &mut state.tabs[state.tab];
+        tab.panes.push(pane);
+        tab.active = tab.panes.len() - 1;
+        let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
+        let splits = if ids.len() <= pane_capacity(area) {
+            Splits::grid(&ids)
+        } else {
+            Splits::grid_with_columns(&ids, fitted_grid_columns(ids.len(), area))
+        };
+        if let Some(splits) = splits {
+            tab.splits = splits;
+        }
+        tab.zoomed = false;
+    }
+}
+
+fn parse_requirement(value: &str) -> Result<String, String> {
+    let valid = ["tag:", "repo:", "os:", "arch:"].iter().any(|prefix| {
+        value.strip_prefix(prefix).is_some_and(|item| {
+            !item.is_empty()
+                && item
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+    });
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err("--require needs tag:<name>, repo:<name>, os:<name>, or arch:<name>".into())
+    }
+}
+
+type ParsedSpawnTarget = (Option<String>, Vec<String>, Option<String>);
+
+fn parse_spawn_target(arg: Option<&str>) -> Result<ParsedSpawnTarget, String> {
     let Some(mut rest) = arg.map(str::trim).filter(|arg| !arg.is_empty()) else {
-        return Ok((None, None));
+        return Ok((None, Vec::new(), None));
     };
     let mut host = None;
     if let Some(after) = rest.strip_prefix("--node=") {
@@ -821,7 +976,7 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         }
         host = Some(name.to_owned());
         rest = after[end..].trim_start();
-    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node\t") {
+    } else if rest == "--node" || rest.starts_with("--node ") || rest.starts_with("--node	") {
         rest = rest[6..].trim_start();
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let name = &rest[..end];
@@ -831,8 +986,36 @@ fn parse_spawn_target(arg: Option<&str>) -> Result<(Option<String>, Option<Strin
         host = Some(name.to_owned());
         rest = rest[end..].trim_start();
     }
+
+    let mut requirements = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix("--require=") {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            requirements.push(parse_requirement(&after[..end])?);
+            rest = after[end..].trim_start();
+        } else if rest == "--require"
+            || rest.starts_with("--require ")
+            || rest.starts_with("--require	")
+        {
+            rest = rest[9..].trim_start();
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let value = &rest[..end];
+            if value.is_empty() {
+                return Err(
+                    "--require needs tag:<name>, repo:<name>, os:<name>, or arch:<name>".into(),
+                );
+            }
+            requirements.push(parse_requirement(value)?);
+            rest = rest[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if !requirements.is_empty() && host.as_deref() != Some("auto") {
+        return Err("--require can only be used with --node auto".into());
+    }
     let command = (!rest.is_empty()).then(|| rest.to_owned());
-    Ok((host, command))
+    Ok((host, requirements, command))
 }
 
 fn close_pane_at(
@@ -889,6 +1072,29 @@ fn search_result_action(found: bool, repeated: bool) -> Action {
             "No terminal scrollback match.".into()
         },
     })
+}
+
+fn replacement_parser_preserving_scrollback(
+    existing: Option<&mut vt100::Parser<Replies>>,
+    rows: u16,
+    cols: u16,
+    scrollback: usize,
+) -> vt100::Parser<Replies> {
+    let preserved = existing
+        .filter(|_| scrollback > 0)
+        .map(|parser| copyable_text(parser, cols, true))
+        .unwrap_or_default();
+    let mut parser = vt100::Parser::new_with_callbacks(rows, cols, scrollback, Replies::default());
+    if !preserved.trim().is_empty() {
+        let mut bytes = preserved.replace('\n', "\r\n").into_bytes();
+        if !bytes.ends_with(b"\n") {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.resize(bytes.len() + usize::from(rows) + 2, b'\n');
+        parser.process(&bytes);
+        parser.process(b"\x1b[H");
+    }
+    parser
 }
 
 fn copyable_text(
@@ -1127,8 +1333,113 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 },
             })];
         }
+        "terminal.attach" => {
+            if command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                if state.remote_sessions.is_empty() {
+                    return vec![Action::OpenPicker(Spec {
+                        title:
+                            "Attach to which remote mux session? Type `<host> [session[/pane]]`."
+                                .into(),
+                        kind: Kind::Input {
+                            initial: String::new(),
+                        },
+                        purpose: Purpose::Module {
+                            owner: "terminal",
+                            tag: "remote-attach".into(),
+                        },
+                    })];
+                }
+                let items = state
+                    .remote_sessions
+                    .iter()
+                    .map(|choice| {
+                        let target_session = choice.pane.as_ref().map_or_else(
+                            || choice.session.clone(),
+                            |pane| format!("{}/{pane}", choice.session),
+                        );
+                        let display_session = choice.pane.as_ref().map_or_else(
+                            || short_id(&choice.session).to_owned(),
+                            |pane| format!("{}/{}", short_id(&choice.session), short_id(pane)),
+                        );
+                        let mut detail = format!(
+                            "{}{} · {} pane{}",
+                            if choice.online { "" } else { "offline · " },
+                            choice.label.as_deref().unwrap_or("unlabeled"),
+                            choice.panes,
+                            if choice.panes == 1 { "" } else { "s" }
+                        );
+                        if let Some(pane) = &choice.pane {
+                            detail.push_str(&format!(" · pane {}", short_id(pane)));
+                        }
+                        if let Some(seconds) = choice.age_seconds {
+                            let age = if seconds < 60 {
+                                "just now".to_owned()
+                            } else if seconds < 3600 {
+                                format!("{}m ago", seconds / 60)
+                            } else {
+                                format!("{}h ago", seconds / 3600)
+                            };
+                            detail.push_str(&format!(" · updated {age}"));
+                        }
+                        crate::picker::Item::new(
+                            format!("{} {}", choice.host, target_session),
+                            format!("{}:{}", choice.host, display_session),
+                        )
+                        .detail(detail)
+                        .search(&format!(
+                            "{} {} {} {} {} {}",
+                            choice.host,
+                            target_session,
+                            display_session,
+                            choice.label.as_deref().unwrap_or(""),
+                            choice.pane.as_deref().unwrap_or(""),
+                            if choice.online { "online" } else { "offline" }
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                return vec![Action::OpenPicker(Spec {
+                    title: "Attach to which remote mux session?".into(),
+                    kind: Kind::Search {
+                        items: items.into(),
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::Module {
+                        owner: "terminal",
+                        tag: "remote-attach".into(),
+                    },
+                })];
+            }
+            let (host, session) = match parse_attach_target(command.arg.as_deref()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Warning,
+                        text: error,
+                    })];
+                }
+            };
+            let label = if session.is_empty() {
+                host.clone()
+            } else {
+                format!("{host}:{session}")
+            };
+            open_shell_pane(
+                state,
+                cx,
+                Some(format!("{host}@{session}")),
+                Vec::new(),
+                Some(label),
+                Vec::new(),
+            );
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
         "terminal.spawn" => {
-            let (host, cmd) = match parse_spawn_target(command.arg.as_deref()) {
+            let (host, requirements, cmd) = match parse_spawn_target(command.arg.as_deref()) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     return vec![Action::Notify(Notice {
@@ -1142,50 +1453,14 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .and_then(|c| c.split_whitespace().next())
                 .map(str::to_owned)
                 .or_else(|| host.clone());
-            state.open = true;
-            if state.tabs.is_empty() {
-                let mut pane = state.pane(cx, PaneKind::Shell);
-                pane.label = label;
-                pane.host = host.clone();
-                pane.connection = if host.is_some() {
-                    PaneConnection::Connecting
-                } else {
-                    PaneConnection::Local
-                };
-                pane.pending_input = cmd.into_iter().collect();
-                state.tab = 0;
-                state.tabs.push(Tab {
-                    splits: Splits::Pane(pane.id),
-                    panes: vec![pane],
-                    active: 0,
-                    zoomed: false,
-                    orchestrator: None,
-                });
-            } else {
-                let area = estimated_terminal_area(state, cx);
-                let mut pane = state.pane(cx, PaneKind::Shell);
-                pane.label = label;
-                pane.host = host.clone();
-                pane.connection = if host.is_some() {
-                    PaneConnection::Connecting
-                } else {
-                    PaneConnection::Local
-                };
-                pane.pending_input = cmd.into_iter().collect();
-                let tab = &mut state.tabs[state.tab];
-                tab.panes.push(pane);
-                tab.active = tab.panes.len() - 1;
-                let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
-                let splits = if ids.len() <= pane_capacity(area) {
-                    Splits::grid(&ids)
-                } else {
-                    Splits::grid_with_columns(&ids, fitted_grid_columns(ids.len(), area))
-                };
-                if let Some(splits) = splits {
-                    tab.splits = splits;
-                }
-                tab.zoomed = false;
-            }
+            open_shell_pane(
+                state,
+                cx,
+                host,
+                requirements,
+                label,
+                cmd.into_iter().collect(),
+            );
             actions.push(Action::Effect(Effect::SavePrefs));
         }
         "terminal.focusPane" => {
@@ -1214,6 +1489,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .filter(|s| !s.is_empty())
             {
                 if let Some(pane) = state.active() {
+                    pane.manual_label = true;
                     pane.label = Some(name.to_owned());
                 }
                 return Vec::new();
@@ -1239,6 +1515,11 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             };
             state.open = true;
             state.add_tab(cx, kind);
+            if let Some(cwd) = command.arg.as_deref().filter(|arg| !arg.is_empty())
+                && let Some(pane) = state.active()
+            {
+                pane.cwd = Some(PathBuf::from(cwd));
+            }
             actions.push(terminal_hint());
         }
         "terminal.stopAll" => {
@@ -1311,9 +1592,15 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let host = (kind == PaneKind::Shell)
                     .then(|| tab.panes[tab.active].host.clone())
                     .flatten();
+                let requirements = if kind == PaneKind::Shell {
+                    tab.panes[tab.active].requirements.clone()
+                } else {
+                    Vec::new()
+                };
                 let mut pane = state.pane(cx, kind);
                 pane.cwd = cwd;
                 pane.host = host;
+                pane.requirements = requirements;
                 pane.connection = if pane.host.is_some() {
                     PaneConnection::Connecting
                 } else {
@@ -1689,6 +1976,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "rename" => {
             if let Some(pane) = state.active() {
                 let trimmed = value.trim();
+                pane.manual_label = !trimmed.is_empty();
                 pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
         }
@@ -1707,6 +1995,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Picked { tag, value } if tag == "grid" => {
             return command(state, &Command::with_arg("terminal.grid", value), cx);
+        }
+        Msg::Picked { tag, value } if tag == "remote-attach" => {
+            return command(state, &Command::with_arg("terminal.attach", value), cx);
         }
         Msg::Picked { .. } => {}
         Msg::Run { cwd, command } => {
@@ -1738,7 +2029,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
-                let replies = std::mem::take(&mut parser.callbacks_mut().0);
+                let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
@@ -1756,20 +2047,69 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .as_ref()
                     .map(|parser| parser.screen().size())
                     .unwrap_or((24, 80));
-                let mut parser = vt100::Parser::new_with_callbacks(
+                let mut parser = replacement_parser_preserving_scrollback(
+                    pane.parser.as_mut(),
                     rows,
                     cols,
                     pane.scrollback,
-                    Replies::default(),
                 );
                 parser.process(&bytes);
                 pane.parser = Some(parser);
             }
         }
+        Msg::ResyncStart(pane) => {
+            if let Some(pane) = state.by_id(pane) {
+                let (rows, cols) = pane
+                    .parser
+                    .as_ref()
+                    .map(|parser| parser.screen().size())
+                    .unwrap_or((24, 80));
+                pane.parser = Some(replacement_parser_preserving_scrollback(
+                    pane.parser.as_mut(),
+                    rows,
+                    cols,
+                    pane.scrollback,
+                ));
+            }
+        }
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
+                if !matches!(connection, PaneConnection::Live) {
+                    pane.latency_ms = None;
+                }
             }
+        }
+        Msg::Latency { pane, latency_ms } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.latency_ms = Some(latency_ms);
+            }
+        }
+        Msg::Label { pane, label } => {
+            if let Some(pane) = state.by_id(pane)
+                && !pane.manual_label
+                && !label.trim().is_empty()
+            {
+                pane.label = Some(label);
+            }
+        }
+        Msg::Host { pane, host } => {
+            if let Some(pane) = state.by_id(pane)
+                && !host.trim().is_empty()
+            {
+                pane.host = Some(host);
+            }
+        }
+        Msg::HostResolved { pane, host } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.host = host;
+                if pane.host.is_none() {
+                    pane.connection = PaneConnection::Local;
+                }
+            }
+        }
+        Msg::RemoteSessions(sessions) => {
+            state.remote_sessions = sessions;
         }
         Msg::Exited(pane, status) => {
             let visible = state.open
@@ -2030,10 +2370,16 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
 
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
-        PaneKind::Shell => pane
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("Shell {}", pane.id.0)),
+        PaneKind::Shell => pane.label.clone().unwrap_or_else(|| {
+            pane.parser
+                .as_ref()
+                .and_then(|parser| parser.callbacks().title.as_deref())
+                .and_then(|title| {
+                    let title = String::from_utf8_lossy(title).trim().to_owned();
+                    (!title.is_empty()).then_some(title)
+                })
+                .unwrap_or_else(|| format!("Shell {}", pane.id.0))
+        }),
         PaneKind::Chat => {
             let session = pane.session.and_then(|id| cx.model.session(id));
             let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
@@ -2138,6 +2484,25 @@ fn render_screen(
     }
 }
 
+fn host_badge(host: Option<&String>, show_local_host: bool) -> String {
+    if let Some(host) = host {
+        format!(" [{}]", display_host(host))
+    } else if show_local_host {
+        " [local]".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn latency_note(pane: &Pane) -> String {
+    if !matches!(pane.connection, PaneConnection::Live) {
+        return String::new();
+    }
+    pane.latency_ms
+        .map(|latency| format!(" · {latency}ms"))
+        .unwrap_or_default()
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused = cx.focus == Focus::Terminal;
     let Some(tab) = state.tabs.get(state.tab) else {
@@ -2155,18 +2520,21 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         ""
     };
     let active_label = pane_name(shell, cx);
-    let host = shell
-        .host
-        .as_ref()
-        .map_or_else(String::new, |host| format!(" [{host}]"));
+    let show_local_host = tab.panes.iter().any(|pane| pane.host.is_some());
+    let host = host_badge(shell.host.as_ref(), show_local_host);
     let connection = match shell.connection {
         PaneConnection::Connecting => " · connecting…",
         PaneConnection::Reconnecting => " · reconnecting…",
         PaneConnection::Syncing => " · resyncing…",
         PaneConnection::Live | PaneConnection::Local => "",
     };
+    let active_latency = if tab.panes.len() > 1 && !tab.zoomed {
+        String::new()
+    } else {
+        latency_note(shell)
+    };
     let title = format!(
-        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection} · {} pane(s) ",
+        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection}{active_latency} · {} pane(s) ",
         state.tab + 1,
         state.tabs.len(),
         tab.panes.len()
@@ -2265,16 +2633,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 "○"
             };
             let name = pane_name(pane, cx);
-            let host_note = pane
-                .host
-                .as_ref()
-                .map_or_else(String::new, |host| format!(" [{host}]"));
+            let host_note = host_badge(pane.host.as_ref(), show_local_host);
             let connection_note = match pane.connection {
                 PaneConnection::Connecting => " · connecting…",
                 PaneConnection::Reconnecting => " · reconnecting…",
                 PaneConnection::Syncing => " · resyncing…",
                 PaneConnection::Live | PaneConnection::Local => "",
             };
+            let latency_note = latency_note(pane);
             let ended_note = if pane.ended { " · exited" } else { "" };
             let sync_note = if tab.orchestrator == Some(pane.id) {
                 " · orchestrator"
@@ -2301,7 +2667,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 rect.x,
                 rect.y,
                 format!(
-                    " {mark} [{}] {name}{host_note}{connection_note}{ended_note}{sync_note}",
+                    " {mark} [{}] {name}{host_note}{connection_note}{latency_note}{ended_note}{sync_note}",
                     pane_index + 1
                 ),
                 usize::from(rect.width),
@@ -2327,8 +2693,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, parse_spawn_target,
-        search_scrollback,
+        Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, parse_attach_target,
+        parse_spawn_target, search_scrollback,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
@@ -2407,10 +2773,15 @@ mod tests {
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
-        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        let [
+            Effect::Terminal(Operation::Spawn {
+                pane, scrollback, ..
+            }),
+        ] = press(&mut state, "ctrl+alt+d")[..]
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        assert_eq!(scrollback, super::SCROLLBACK);
         assert!(render(&state).contains("Terminal 1/1"));
         let output = |bytes: &[u8]| {
             Action::Terminal(Msg::Output {
@@ -2855,6 +3226,69 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn newline_overflow_moves_rows_into_scrollback() {
+        let mut parser = vt100::Parser::new(5, 20, 100);
+        parser.process(
+            b"old-one
+old-two
+",
+        );
+        parser.process(&[b'\n'; 8]);
+        let screen = parser.screen();
+        let rows: Vec<String> = (0..screen.scrollback_rows())
+            .filter_map(|row| {
+                let mut text = String::new();
+                screen.write_scrollback_row_contents(&mut text, row, 0, 20);
+                (!text.trim().is_empty()).then_some(text)
+            })
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("old-one")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("old-two")), "{rows:?}");
+    }
+
+    #[test]
+    fn full_resync_preserves_previous_terminal_text_as_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("oldest-resync-row\r\n");
+        for index in 0..60 {
+            output.push_str(&format!("resync-filler{index}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes().into(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"new-baseline\r\n".to_vec(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyAll")),
+        );
+        let all = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(
+            all.is_some_and(
+                |text| text.contains("oldest-resync-row") && text.contains("new-baseline")
+            ),
             "{effects:?}"
         );
     }
@@ -3309,14 +3743,123 @@ mod tests {
     fn spawn_target_parses_remote_node_and_command() {
         assert_eq!(
             parse_spawn_target(Some("--node builder htop -s cpu")).unwrap(),
-            (Some("builder".into()), Some("htop -s cpu".into()))
+            (
+                Some("builder".into()),
+                Vec::new(),
+                Some("htop -s cpu".into())
+            )
         );
         assert_eq!(
             parse_spawn_target(Some("--node=builder")).unwrap(),
-            (Some("builder".into()), None)
+            (Some("builder".into()), Vec::new(), None)
         );
-        assert_eq!(parse_spawn_target(None).unwrap(), (None, None));
+        assert_eq!(parse_spawn_target(None).unwrap(), (None, Vec::new(), None));
+        assert_eq!(
+            parse_spawn_target(Some(
+                "--node auto --require tag:linux --require=repo:hyperlattice cargo test"
+            ))
+            .unwrap(),
+            (
+                Some("auto".into()),
+                vec!["tag:linux".into(), "repo:hyperlattice".into()],
+                Some("cargo test".into())
+            )
+        );
         assert!(parse_spawn_target(Some("--node")).is_err());
+        assert!(parse_spawn_target(Some("--node auto --require gpu")).is_err());
+        assert!(parse_spawn_target(Some("--node builder --require tag:linux")).is_err());
+    }
+
+    #[test]
+    fn attach_target_requires_a_host_and_accepts_optional_targets() {
+        assert_eq!(
+            parse_attach_target(Some("builder 7f3a")).unwrap(),
+            ("builder".to_owned(), "7f3a".to_owned())
+        );
+        assert_eq!(
+            parse_attach_target(Some("builder 7f3a/a1b2")).unwrap(),
+            ("builder".to_owned(), "7f3a/a1b2".to_owned())
+        );
+        assert!(parse_attach_target(None).is_err());
+        assert_eq!(
+            parse_attach_target(Some("builder")).unwrap(),
+            ("builder".to_owned(), String::new())
+        );
+        assert!(parse_attach_target(Some("builder 7f3a extra")).is_err());
+    }
+
+    #[test]
+    fn remote_attach_without_arguments_opens_an_input_picker() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.attach")),
+        );
+        assert!(
+            crate::picker::captures_input(&state.picker),
+            "remote attach did not open a picker: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn cached_remote_sessions_fill_the_attach_picker() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RemoteSessions(vec![
+                super::RemoteSessionChoice {
+                    host: "builder".into(),
+                    session: "7f3a".into(),
+                    pane: None,
+                    label: Some("build".into()),
+                    panes: 2,
+                    age_seconds: Some(0),
+                    online: true,
+                },
+                super::RemoteSessionChoice {
+                    host: "builder".into(),
+                    session: "7f3a".into(),
+                    pane: Some("a1b2".into()),
+                    label: Some("build".into()),
+                    panes: 2,
+                    age_seconds: Some(0),
+                    online: false,
+                },
+            ])),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.attach")),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("builder:7f3a"), "{rendered}");
+        assert!(rendered.contains("builder:7f3a/a1b2"), "{rendered}");
+        assert!(rendered.contains("2 panes"), "{rendered}");
+        assert!(rendered.contains("offline"), "{rendered}");
+    }
+
+    #[test]
+    fn remote_attach_carries_encoded_target_and_shows_the_host_badge() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.attach",
+                "builder 7f3a",
+            )),
+        );
+        let host = effects.iter().find_map(|effect| match effect {
+            Effect::Terminal(Operation::Spawn { host, .. }) => Some(host.clone()),
+            _ => None,
+        });
+        assert_eq!(host, Some(Some("builder@7f3a".to_owned())), "{effects:?}");
+        let rendered = render(&state);
+        assert!(rendered.contains("[builder]"), "{rendered}");
+        assert!(!rendered.contains("[builder@7f3a]"), "{rendered}");
+        assert!(matches!(
+            state.terminal.tabs[0].panes[0].connection,
+            PaneConnection::Connecting
+        ));
     }
 
     #[test]
@@ -3350,6 +3893,112 @@ mod tests {
     }
 
     #[test]
+    fn auto_selected_remote_host_updates_the_host_badge() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node auto echo hi",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell spawn");
+        assert!(render(&state).contains("[auto]"));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Host {
+                pane,
+                host: "local".into(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[local]"), "{rendered}");
+        assert!(!rendered.contains("[auto]"), "{rendered}");
+    }
+
+    #[test]
+    fn automatic_remote_titles_do_not_replace_manual_labels() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "remote editor".into(),
+            }),
+        );
+        assert!(render(&state).contains("remote editor"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.renamePane",
+                "chosen name",
+            )),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "new remote title".into(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("chosen name"), "{rendered}");
+        assert!(!rendered.contains("new remote title"), "{rendered}");
+    }
+
+    #[test]
+    fn live_remote_shell_latency_is_visible() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let pane = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("remote shell spawn");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Latency {
+                pane,
+                latency_ms: 42,
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("42ms"), "{rendered}");
+    }
+
+    #[test]
     fn resyncing_remote_shell_state_is_visible() {
         let mut state = booted(160, 34);
         let effects = update(
@@ -3375,6 +4024,39 @@ mod tests {
         );
         let rendered = render(&state);
         assert!(rendered.contains("resyncing"), "{rendered}");
+    }
+
+    #[test]
+    fn mixed_grids_distinguish_local_and_remote_host_badges() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node builder",
+            )),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("[local]"), "{rendered}");
+        assert!(rendered.contains("[builder]"), "{rendered}");
+    }
+
+    #[test]
+    fn local_only_grids_do_not_waste_header_space_on_host_badges() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        assert!(!render(&state).contains("[local]"));
     }
 
     #[test]
@@ -3638,10 +4320,13 @@ mod tests {
                 kind: PaneKind::Shell,
                 session: None,
                 label: None,
+                manual_label: false,
                 cwd: None,
                 parser: None,
                 host: None,
+                requirements: Vec::new(),
                 connection: PaneConnection::Local,
+                latency_ms: None,
                 scrollback: 0,
                 ended: false,
                 pending_input: Vec::new(),
@@ -3656,6 +4341,7 @@ mod tests {
             dragging: false,
             split_drag: None,
             broadcast: false,
+            remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,
                 active: 0,
@@ -3697,5 +4383,30 @@ mod tests {
             "dense-render: {:.2} fps ({frames} frames with {spawns} logical panes in {dense_elapsed:?})",
             frames as f64 / dense_elapsed.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn auto_host_resolution_restores_local_badge_state() {
+        let mut state = booted(160, 34);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.spawn",
+                "--node auto",
+            )),
+        );
+        let pane = effects.iter().find_map(|effect| match effect {
+            Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+            _ => None,
+        });
+        let pane = pane.expect("spawn effect missing");
+        assert!(render(&state).contains("[auto]"));
+        update(
+            &mut state,
+            Action::Terminal(Msg::HostResolved { pane, host: None }),
+        );
+        let rendered = render(&state);
+        assert!(!rendered.contains("[auto]"), "{rendered}");
+        assert!(!rendered.contains("connecting"), "{rendered}");
     }
 }

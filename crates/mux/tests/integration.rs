@@ -1,6 +1,9 @@
 use base64::Engine as _;
 use hl_mux::client::MuxClient;
-use hl_mux::server::{ListenOptions, run_server, run_server_with_idle_timeout};
+use hl_mux::server::{
+    ListenOptions, ResizePolicy, run_server, run_server_with_idle_timeout,
+    run_server_with_idle_timeout_and_event_journal,
+};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,6 +25,64 @@ fn shell_spawn() -> SpawnRequest {
         cols: None,
         stream_output: false,
     }
+}
+
+fn quiet_spawn() -> SpawnRequest {
+    SpawnRequest {
+        argv: vec!["/bin/sleep".into(), "60".into()],
+        ..shell_spawn()
+    }
+}
+
+async fn catchup_stream_output(
+    client: &MuxClient,
+    session: &str,
+    pane: &str,
+    since: u64,
+    streamed: &mut Vec<u8>,
+) -> u64 {
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane: pane.into(),
+            session: Some(session.into()),
+            compressed: true,
+            since_output_offset: Some(since),
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected catchup response");
+    };
+    assert!(catchup.output_delta, "catchup was not incremental");
+    let bytes = catchup.decode_bytes().unwrap();
+    let end = catchup.output_offset.unwrap();
+    assert_eq!(bytes.len() as u64, end - since);
+    streamed.extend_from_slice(&bytes);
+    end
+}
+
+fn append_stream_overlap(
+    streamed: &mut Vec<u8>,
+    next_offset: &mut u64,
+    offset: u64,
+    bytes: &[u8],
+) -> bool {
+    let end = offset + bytes.len() as u64;
+    if end <= *next_offset {
+        return false;
+    }
+    assert!(
+        offset <= *next_offset,
+        "stream output offset gap after catchup: chunk={offset} next={}",
+        *next_offset
+    );
+    let overlap = usize::try_from(*next_offset - offset).unwrap();
+    streamed.extend_from_slice(&bytes[overlap..]);
+    *next_offset = end;
+    true
 }
 
 async fn server_client() -> (TempDir, MuxClient) {
@@ -55,6 +116,450 @@ async fn server_client_with_idle_timeout(idle_timeout: Duration) -> (TempDir, Mu
         assert!(Instant::now() < deadline, "server did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+async fn server_client_with_listen(listen: ListenOptions) -> (TempDir, PathBuf, MuxClient) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server_with_idle_timeout(
+        root.clone(),
+        100,
+        listen,
+        Duration::from_millis(30_000),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            return (temp, root, client);
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn sized_stream_spawn(rows: u16, cols: u16) -> SpawnRequest {
+    SpawnRequest {
+        rows: Some(rows),
+        cols: Some(cols),
+        stream_output: true,
+        ..quiet_spawn()
+    }
+}
+
+async fn pane_size(client: &MuxClient, session: &str, pane: &str) -> (u16, u16) {
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.into(),
+            session: Some(session.into()),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected pane response");
+    };
+    (info.rows, info.cols)
+}
+
+#[tokio::test]
+async fn interactive_attach_empty_target_uses_the_sole_session() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let Response::Attach(accepted) = client
+        .request(Request::Attach {
+            session: String::new(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response")
+    };
+    assert_eq!(accepted.session, created.session_id);
+}
+
+#[tokio::test]
+async fn stream_attach_empty_target_uses_the_sole_sessions_active_pane() {
+    let (_temp, client) = server_client().await;
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_STREAM_ATTACH));
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let Response::Capture(capture) = client
+        .request(Request::StreamPane {
+            pane: String::new(),
+            session: None,
+            rows: Some(24),
+            cols: Some(80),
+            compressed: false,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response")
+    };
+    assert_eq!(capture.pane, created.pane_ids[0]);
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_uses_the_smallest_attached_client() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-resize".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+            compressed: false,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    first
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    second.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pane_size(&first, &session, &pane).await == (30, 100) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "smallest viewport did not grow after the small client disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_keeps_stream_sizes_across_resync_subscriptions() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-resync".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+            compressed: false,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: None,
+            cols: None,
+            compressed: false,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected resync response");
+    };
+    first
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+}
+
+#[tokio::test]
+async fn active_client_resize_policy_uses_the_latest_attached_client() {
+    let (_temp, root, first) = server_client_with_listen(ListenOptions::default()).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("active-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+    second
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (30, 100));
+}
+
+#[tokio::test]
+async fn smallest_resize_policy_applies_to_interactive_attach_clients() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Smallest,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("smallest-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    first
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
+
+    second.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if pane_size(&first, &session, &pane).await == (30, 100) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attached viewport did not grow after the small client disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn fixed_resize_policy_keeps_the_first_attached_viewport() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Fixed,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("fixed-attach".into()),
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 40,
+            cols: 120,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected attach response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
+}
+
+#[tokio::test]
+async fn fixed_resize_policy_keeps_the_server_viewport() {
+    let listen = ListenOptions {
+        resize_policy: ResizePolicy::Fixed,
+        ..ListenOptions::default()
+    };
+    let (_temp, root, first) = server_client_with_listen(listen).await;
+    let second = MuxClient::connect_root(&root, false).await.unwrap();
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("fixed-resize".into()),
+            window_label: None,
+            spawn: sized_stream_spawn(40, 120),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    let Response::Capture(_) = second
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(20),
+            cols: Some(80),
+            compressed: false,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected stream response");
+    };
+    assert_eq!(pane_size(&first, &session, &pane).await, (40, 120));
 }
 
 #[tokio::test]
@@ -97,6 +602,70 @@ async fn direct_input_frames_reach_panes() {
         let bytes = capture.decode_bytes().unwrap();
         let text = String::from_utf8_lossy(&bytes);
         if text.contains("direct-input-ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "capture missing output: {text}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn input_to_unknown_pane_is_rejected() {
+    let (_temp, client) = server_client().await;
+    let error = client
+        .input_reliable(&hl_mux::model::PaneId::new(), b"x", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<hl_mux::client::InputDeliveryError>(),
+        Some(&hl_mux::client::InputDeliveryError::Rejected)
+    );
+}
+
+#[tokio::test]
+async fn compressed_input_frames_reach_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("compressed-input".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    let mut input = b"echo compressed-input-ok # ".to_vec();
+    input.extend_from_slice(&[b'x'; 128]);
+    input.push(b'\n');
+    client
+        .input_reliable(&pane, &input, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = capture.decode_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("compressed-input-ok") {
             break;
         }
         assert!(Instant::now() < deadline, "capture missing output: {text}");
@@ -155,7 +724,11 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
+            rows: None,
+            cols: None,
             compressed: true,
+            since_output_offset: None,
+            after: None,
         })
         .await
         .unwrap()
@@ -183,11 +756,13 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
 #[tokio::test]
 async fn conditional_session_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "sleep 30".into()];
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-inspection".into()),
             window_label: None,
-            spawn: shell_spawn(),
+            spawn,
         })
         .await
         .unwrap()
@@ -262,6 +837,7 @@ async fn conditional_session_inspection_skips_unchanged_payloads() {
 #[tokio::test]
 async fn conditional_session_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_CONDITIONAL_SESSION_LISTS));
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-session-list".into()),
@@ -316,6 +892,41 @@ async fn conditional_session_lists_skip_unchanged_payloads() {
     assert!(unchanged.unchanged);
     assert!(unchanged.sessions.is_empty());
     assert_eq!(unchanged.revision, first.revision);
+    assert_eq!(first.sessions[0].pane_ids.len(), 1);
+
+    let Response::CreatedPane(created_pane) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::SessionList(pane_changed) = client
+        .request(Request::ListSessionsConditional {
+            since_revision: first.revision,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!pane_changed.unchanged);
+    assert_eq!(pane_changed.sessions[0].pane_ids.len(), 2);
+    assert!(
+        pane_changed.sessions[0]
+            .pane_ids
+            .iter()
+            .any(|pane| Some(pane) == created_pane.pane_ids.first())
+    );
 
     client
         .request(Request::Rename {
@@ -1022,6 +1633,81 @@ async fn wait_reports_command_exit_status() {
 }
 
 #[tokio::test]
+async fn many_panes_share_output_lanes_while_one_floods() {
+    let (_temp, client) = server_client().await;
+    let mut panes = Vec::new();
+    for index in 0..24_u32 {
+        let script = if index == 0 {
+            format!("yes flood | head -c 3000000; echo pool-marker-{index}; exit {index}")
+        } else {
+            format!("echo pool-marker-{index}; exit {index}")
+        };
+        let spawn = SpawnRequest {
+            argv: vec!["/bin/bash".into(), "-c".into(), script],
+            keep_open: true,
+            label: Some(format!("pool-{index}")),
+            ..shell_spawn()
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(format!("pool-session-{index}")),
+                window_label: None,
+                spawn,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        panes.push((index, created));
+    }
+    for (index, created) in panes {
+        let Response::Wait(result) = client
+            .request(Request::Wait {
+                target: format!("pool-{index}"),
+                session: Some(created.session_id.to_string()),
+                timeout_ms: Some(30_000),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(!result.timed_out, "pane {index} never reported its exit");
+        assert_eq!(result.exit_status, Some(index as i32));
+        let marker = format!("pool-marker-{index}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some(created.pane_ids[0].to_string()),
+                    session: Some(created.session_id.to_string()),
+                    window: None,
+                    format: hl_mux::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                    since_revision: None,
+                    lines: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            let text = String::from_utf8_lossy(&capture.decode_bytes().unwrap()).into_owned();
+            if text.contains(&marker) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pane {index} lost its marker: {text}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
@@ -1246,6 +1932,8 @@ async fn configured_listener_accepts_remote_style_clients() {
         hl_mux::server::ListenOptions {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
+            tailscale_auth: true,
+            resize_policy: ResizePolicy::ActiveClient,
         },
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1264,6 +1952,74 @@ async fn configured_listener_accepts_remote_style_clients() {
         client.request(Request::Ping).await.unwrap(),
         Response::Pong
     ));
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "tailscale_auth")
+    );
+}
+
+#[tokio::test]
+async fn server_status_reports_stable_node_identity_and_tags() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(hl_mux::server::run_server_with_node(
+        root.clone(),
+        100,
+        hl_mux::server::ListenOptions::default(),
+        hl_mux::server::NodeOptions {
+            name: Some("test-mac".into()),
+            tags: vec!["macos".into(), "heavy".into()],
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let node = status.node.expect("node identity missing");
+    assert_eq!(node.name, "test-mac");
+    assert_eq!(node.os, std::env::consts::OS);
+    assert_eq!(node.arch, std::env::consts::ARCH);
+    let mut expected_tags = vec![
+        std::env::consts::ARCH.to_owned(),
+        std::env::consts::OS.to_owned(),
+        "heavy".into(),
+        "macos".into(),
+    ];
+    expected_tags.sort();
+    expected_tags.dedup();
+    assert_eq!(node.tags, expected_tags);
+    assert!(
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "node_identity")
+    );
+
+    let reloaded = hl_mux::server::load_or_create_node(
+        &root,
+        hl_mux::server::NodeOptions {
+            name: None,
+            tags: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(reloaded.id, node.id);
+    assert_eq!(reloaded.name, "test-mac");
+    assert_eq!(reloaded.tags, expected_tags);
 }
 
 #[tokio::test]
@@ -3010,13 +3766,44 @@ async fn windows_reorder_without_losing_active_window() {
 #[tokio::test]
 async fn server_status_reports_memory_usage() {
     let (_temp, client) = server_client().await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(status.pid > 0);
+        #[cfg(target_os = "linux")]
+        if status.memory_bytes.is_some_and(|bytes| bytes > 0) {
+            break;
+        }
+        #[cfg(not(target_os = "linux"))]
+        break;
+        assert!(Instant::now() < deadline, "memory usage did not populate");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn server_status_counts_only_running_panes_as_active() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(_) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
     let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
     else {
         panic!("unexpected response");
     };
-    assert!(status.pid > 0);
-    #[cfg(target_os = "linux")]
-    assert!(status.memory_bytes.unwrap() > 0);
+    assert_eq!(status.panes, 1);
+    assert_eq!(status.active_panes, Some(1));
 }
 
 #[tokio::test]
@@ -3109,6 +3896,7 @@ async fn event_subscriptions_filter_event_kinds() {
             window: None,
             all: false,
             kinds: vec!["pane_exit*".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3274,6 +4062,7 @@ async fn event_subscription_rejects_unknown_sessions() {
                 window: None,
                 all: false,
                 kinds: Vec::new(),
+                since_seq: None,
             })
             .await
             .is_err()
@@ -3303,6 +4092,7 @@ async fn pane_exit_events_include_window_and_status() {
             window: None,
             all: false,
             kinds: Vec::new(),
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3355,6 +4145,7 @@ async fn window_event_filters_resolve_positions_and_include_pane_events() {
             window: Some("1".into()),
             all: false,
             kinds: vec!["pane_input_locked".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3424,6 +4215,7 @@ async fn event_subscriptions_filter_panes_on_the_server() {
             window: None,
             all: false,
             kinds: vec!["pane_exited".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3524,6 +4316,7 @@ async fn closing_last_pane_emits_window_closed() {
             window: None,
             all: false,
             kinds: Vec::new(),
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -3966,6 +4759,7 @@ async fn pane_activity_events_report_structured_transitions() {
             window: None,
             all: false,
             kinds: vec!["pane_activity_changed".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -4121,6 +4915,7 @@ async fn pane_idle_events_resume_after_output_quiets() {
             window: None,
             all: false,
             kinds: vec!["pane_idle".into(), "pane_activity_changed".into()],
+            since_seq: None,
         })
         .await
         .unwrap();
@@ -4198,6 +4993,88 @@ async fn pane_idle_events_resume_after_output_quiets() {
 }
 
 #[tokio::test]
+async fn detaching_active_attachment_restores_previous_attach_size() {
+    let (temp, first) = server_client().await;
+    let Response::CreatedSession(created) = first
+        .request(Request::NewSession {
+            label: Some("attach-size-restore".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+
+    let Response::Attach(_) = first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 100,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let Response::Attach(_) = second
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 10,
+            cols: 40,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let pane_size = async |client: &MuxClient| {
+        let Response::Pane(inspected) = client
+            .request(Request::InspectPane {
+                since_revision: None,
+                target: pane.to_string(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        (inspected.rows, inspected.cols)
+    };
+    assert_eq!(pane_size(&first).await, (10, 40));
+
+    first
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 18,
+            cols: 90,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_size(&first).await, (10, 40));
+
+    second.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pane_size(&first).await == (18, 90) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detaching the active client did not restore the previous attach size"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    first.detach().await.unwrap();
+}
+
+#[tokio::test]
 async fn compressed_attach_snapshots_decode() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -4212,10 +5089,12 @@ async fn compressed_attach_snapshots_decode() {
         panic!("unexpected response");
     };
     let pane = created.pane_ids[0].clone();
+    tokio::time::sleep(Duration::from_millis(150)).await;
     client
         .input(&pane, b"echo compressed-snapshot-ok\n")
         .await
         .unwrap();
+    let mut snapshots = client.snapshots();
     let Response::Attach(_) = client
         .request(Request::Attach {
             session: created.session_id.to_string(),
@@ -4228,23 +5107,24 @@ async fn compressed_attach_snapshots_decode() {
         panic!("unexpected response");
     };
 
-    let mut snapshots = client.snapshots();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let snapshot = snapshots.borrow().clone().unwrap();
-        let found = snapshot.panes.iter().any(|pane| {
-            pane.rows
-                .iter()
-                .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
-        });
-        if found {
-            break;
+        if let Some(snapshot) = snapshots.borrow().clone() {
+            let found = snapshot.panes.iter().any(|pane| {
+                pane.rows
+                    .iter()
+                    .any(|row| String::from_utf8_lossy(row).contains("compressed-snapshot-ok"))
+            });
+            if found {
+                break;
+            }
         }
-        assert!(Instant::now() < deadline, "snapshot missing shell output");
+        if tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "snapshot missing shell output");
+        }
     }
     client.detach().await.unwrap();
 }
@@ -4266,8 +5146,8 @@ async fn delta_attach_snapshots_track_new_output() {
     let Response::Attach(_) = client
         .request(Request::Attach {
             session: created.session_id.to_string(),
-            rows: 24,
-            cols: 80,
+            rows: 25,
+            cols: 81,
         })
         .await
         .unwrap()
@@ -4543,6 +5423,576 @@ async fn capture_lines_returns_only_the_tail() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_mux_socket_is_owner_only_and_serves_clients() {
+    let (_temp, client) = server_client().await;
+    let socket = _temp.path().join("control.sock");
+    assert!(socket.exists(), "local control socket was not created");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        socket.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+}
+
+#[tokio::test]
+async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-exact-resume".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let first_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(initial) = first_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected initial stream response");
+    };
+    assert!(!initial.resumed);
+    let position = initial.output_offset.unwrap();
+    drop(first_stream);
+
+    client
+        .input(
+            &created.pane_ids[0],
+            b"printf exact-resume-marker; exec sleep 60\n",
+        )
+        .await
+        .unwrap();
+    capture_contains(&client, &session, &pane, "exact-resume-marker").await;
+
+    let resumed_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(replay) = resumed_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            since_output_offset: None,
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected resume response");
+    };
+    assert!(replay.resumed, "reconnect did not exact-resume");
+    assert!(replay.available_from.unwrap() <= position);
+    let end = replay.output_offset.unwrap();
+    let replay_bytes = replay.decode_bytes().unwrap();
+    assert_eq!(end - position, replay_bytes.len() as u64);
+    assert!(
+        String::from_utf8_lossy(&replay_bytes).contains("exact-resume-marker"),
+        "exact replay missed output: {}",
+        String::from_utf8_lossy(&replay_bytes)
+    );
+
+    let Response::Capture(exhausted) = resumed_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            since_output_offset: None,
+            after: Some(end),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected exhausted replay response");
+    };
+    assert!(exhausted.resumed);
+    assert_eq!(exhausted.output_offset, Some(end));
+    assert!(exhausted.decode_bytes().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("stream-resume-evicted".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let first_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(initial) = first_stream
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            since_output_offset: None,
+            after: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected initial stream response");
+    };
+    let position = initial.output_offset.unwrap();
+    drop(first_stream);
+
+    client
+        .input(
+            &created.pane_ids[0],
+            b"python3 -c \"print('x'*90000);print('resume'+'-evicted-end')\"\n",
+        )
+        .await
+        .unwrap();
+    capture_contains(&client, &session, &pane, "resume-evicted-end").await;
+
+    let resumed_stream = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let Response::Capture(fallback) = resumed_stream
+        .request(Request::StreamPane {
+            pane,
+            session: Some(session),
+            rows: Some(24),
+            cols: Some(80),
+            compressed: true,
+            since_output_offset: None,
+            after: Some(position),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected fallback response");
+    };
+    assert!(
+        !fallback.resumed,
+        "evicted replay incorrectly exact-resumed"
+    );
+    assert!(fallback.available_from.unwrap() > position);
+    let baseline = fallback.decode_bytes().unwrap();
+    assert!(
+        String::from_utf8_lossy(&baseline).contains("resume-evicted-end"),
+        "fallback baseline missing final output"
+    );
+}
+
+#[tokio::test]
+async fn event_subscription_replays_journal_after_sequence() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-replay".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["pane_created".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let mut replayed_sequence = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing journal replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "pane_created" {
+            assert_eq!(event.pane, Some(created.pane_ids[0].clone()));
+            assert!(event.sequence > 0);
+            replayed_sequence = Some(event.sequence);
+        } else if event.kind == "sync_caught_up" {
+            assert_eq!(event.data["replayed"], serde_json::json!(1));
+            assert_eq!(event.data["reset"], serde_json::json!(false));
+            break;
+        }
+    }
+
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(created.session_id.to_string()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing live event after replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "pane_created" && event.pane.as_ref() == split.pane_ids.first() {
+            assert!(event.sequence > replayed_sequence.unwrap());
+            break;
+        }
+        if event.kind == "pane_created" {
+            assert_ne!(event.sequence, replayed_sequence.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_subscription_uses_cursor_for_delta_replay() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-cursor".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let cursor = status.event_journal.unwrap().latest_sequence;
+    client
+        .request(Request::Rename {
+            target: session.clone(),
+            session: None,
+            kind: Some("session".into()),
+            label: Some("renamed-after-cursor".into()),
+        })
+        .await
+        .unwrap();
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["session_created".into(), "session_renamed".into()],
+            since_seq: Some(cursor),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut renamed_sequence = None;
+    loop {
+        assert!(Instant::now() < deadline, "missing cursor replay");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(event.kind, "session_created");
+        if event.kind == "session_renamed" {
+            assert!(event.sequence > cursor);
+            renamed_sequence = Some(event.sequence);
+        } else if event.kind == "sync_caught_up" {
+            assert_eq!(event.data["replayed"], serde_json::json!(1));
+            assert_eq!(event.data["oldest_sequence"], serde_json::json!(1));
+            assert!(renamed_sequence.is_some());
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_subscription_replay_preserves_compressed_batch_order() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-compressed-replay".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for index in 0..300 {
+        client
+            .request(Request::Rename {
+                target: session.clone(),
+                session: None,
+                kind: Some("session".into()),
+                label: Some(format!("compressed-replay-{index:02}")),
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut events = client.events();
+    let collector = tokio::spawn(async move {
+        let mut labels = Vec::new();
+        let mut previous_sequence = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "missing compressed replay");
+            let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.kind == "session_renamed" {
+                assert!(event.sequence > previous_sequence);
+                previous_sequence = event.sequence;
+                labels.push(event.data["label"].as_str().unwrap().to_owned());
+            } else if event.kind == "sync_caught_up" {
+                assert_eq!(event.data["replayed"], serde_json::json!(300));
+                return labels;
+            }
+        }
+    });
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session),
+            pane: None,
+            window: None,
+            all: false,
+            kinds: vec!["session_renamed".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let labels = collector.await.unwrap();
+    assert_eq!(labels.len(), 300);
+    assert_eq!(labels[0], "compressed-replay-00");
+    assert_eq!(labels[299], "compressed-replay-299");
+}
+
+#[tokio::test]
+async fn event_journal_survives_server_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let server = tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("journal-restart".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let latest_before_restart = status.event_journal.unwrap().latest_sequence;
+    client.request(Request::ServerStop).await.unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hl_mux::server::read_server_file(&root).is_some() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert!(journal.durable);
+    assert!(journal.latest_sequence >= latest_before_restart);
+    assert!(journal.retained_events > 0);
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            pane: None,
+            window: None,
+            all: true,
+            kinds: vec!["session_created".into()],
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing replay after restart");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "session_created" {
+            assert_eq!(event.session, Some(created.session_id.clone()));
+            assert!(event.sequence <= latest_before_restart);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_event_journal_capacity_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let options = hl_mux::journal::EventJournalOptions {
+        capacity_events: 2,
+        capacity_bytes: hl_mux::journal::EVENT_JOURNAL_MEMORY_BYTES,
+    };
+    let server = tokio::spawn(run_server_with_idle_timeout_and_event_journal(
+        root.clone(),
+        100,
+        ListenOptions::default(),
+        Duration::from_secs(30),
+        options,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    client
+        .request(Request::NewSession {
+            label: Some("journal-configured".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert_eq!(journal.capacity_events, 2);
+    assert!(journal.retained_events <= 2);
+    let latest_before_restart = journal.latest_sequence;
+    client.request(Request::ServerStop).await.unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hl_mux::server::read_server_file(&root).is_some() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+
+    tokio::spawn(run_server_with_idle_timeout_and_event_journal(
+        root.clone(),
+        100,
+        ListenOptions::default(),
+        Duration::from_secs(30),
+        options,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let journal = status.event_journal.unwrap();
+    assert_eq!(journal.capacity_events, 2);
+    assert!(journal.retained_events <= 2);
+    assert!(journal.latest_sequence >= latest_before_restart);
+
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            pane: None,
+            window: None,
+            all: true,
+            kinds: Vec::new(),
+            since_seq: Some(0),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing configured journal sync");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "sync_reset" {
+            assert_eq!(event.data["requested_after_seq"], serde_json::json!(0));
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn streamed_output_arrives_as_ordered_binary_frames() {
     let (_temp, client) = server_client().await;
@@ -4551,7 +6001,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     spawn.argv = vec![
         "/bin/bash".into(),
         "-c".into(),
-        "printf stream-one; sleep 0.05; printf stream-two".into(),
+        "printf stream-one; sleep 0.05; for i in $(seq 1 500); do printf x; done; printf stream-two".into(),
     ];
     spawn.stream_output = true;
     let Response::CreatedSession(created) = client
@@ -4565,8 +6015,10 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     else {
         panic!("unexpected response");
     };
+    let session = created.session_id.to_string();
     let pane = created.pane_ids[0].to_string();
     let mut streamed = Vec::new();
+    let mut next_offset = 0u64;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "stream did not finish");
@@ -4577,15 +6029,276 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
         if chunk.pane != pane {
             continue;
         }
+        assert!(
+            chunk.wire_bytes <= chunk.len() + 21,
+            "sequenced output used the verbose pane-id frame: wire={} len={}",
+            chunk.wire_bytes,
+            chunk.len()
+        );
+        let offset = chunk.offset.expect("sequenced output chunk");
         if chunk.is_empty() {
+            while offset > next_offset {
+                next_offset =
+                    catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed)
+                        .await;
+            }
+            assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
-        streamed.extend_from_slice(&chunk.bytes().unwrap());
+        let bytes = chunk.bytes().unwrap();
+        if offset > next_offset {
+            next_offset =
+                catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed).await;
+        }
+        append_stream_overlap(&mut streamed, &mut next_offset, offset, &bytes);
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
-    let two = text.find("stream-two").unwrap();
+    let two = text
+        .find("stream-two")
+        .unwrap_or_else(|| panic!("missing stream-two in {text:?}"));
     assert!(one < two, "stream output was out of order: {text:?}");
+}
+
+#[tokio::test]
+async fn stream_pane_since_output_offset_returns_incremental_bytes() {
+    let (_temp, client) = server_client().await;
+    let mut outputs = client.outputs();
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys,termios;fd=sys.stdin.fileno();attrs=termios.tcgetattr(fd);attrs[3]&=~termios.ECHO;termios.tcsetattr(fd,termios.TCSANOW,attrs);sys.stdin.read(2);sys.stdout.write('INCREMENTAL_FIRST\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_SECOND\\n');sys.stdout.flush();sys.stdin.read(2);sys.stdout.write('INCREMENTAL_THIRD\\n');sys.stdout.flush()".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("incremental-stream".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane_id = created.pane_ids[0].clone();
+    let pane = pane_id.to_string();
+    client.input(&pane_id, b"a\n").await.unwrap();
+    let mut expected_offset = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing first streamed output");
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if chunk.pane != pane || chunk.is_empty() {
+            continue;
+        }
+        assert_eq!(chunk.offset, Some(expected_offset));
+        expected_offset += chunk.len() as u64;
+        if chunk
+            .bytes()
+            .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("INCREMENTAL_FIRST"))
+        {
+            break;
+        }
+    }
+    client.input(&pane_id, b"b\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCREMENTAL_SECOND")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing second output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(expected_offset),
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(catchup.output_delta, "catchup was not incremental");
+    let bytes = catchup.decode_bytes().unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("INCREMENTAL_SECOND"), "{text}");
+    assert!(!text.contains("INCREMENTAL_FIRST"), "{text}");
+    assert_eq!(
+        bytes.len() as u64,
+        catchup.output_offset.unwrap() - expected_offset
+    );
+
+    let pre_resize_offset = catchup.output_offset.unwrap();
+    client
+        .request(Request::ResizePane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap();
+    client.input(&pane_id, b"c\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCREMENTAL_THIRD") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing post-resize output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Response::Capture(after_resize) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(pre_resize_offset - 1),
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        !after_resize.output_delta,
+        "catch-up crossed a terminal resize"
+    );
+}
+
+#[tokio::test]
+async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_smaller() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys,random;r=random.Random(17);chars=[chr(33+i) for i in range(94)];[(sys.stdout.write(''.join(chars[r.randrange(94)] for _ in range(79))+'\\n')) for _ in range(1024)];sys.stdout.write('INCOMPRESSIBLE_DONE\\n');sys.stdout.flush()".into(),
+    ];
+    spawn.keep_open = true;
+    spawn.stream_output = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("large-incremental-fallback".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(created.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+                since_revision: None,
+                lines: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if String::from_utf8_lossy(&capture.decode_bytes().unwrap()).contains("INCOMPRESSIBLE_DONE")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing incompressible output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let Response::Capture(baseline) = client
+        .request(Request::StreamPane {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: None,
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let output_offset = baseline.output_offset.unwrap();
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane,
+            session: Some(created.session_id.to_string()),
+            compressed: true,
+            since_output_offset: Some(output_offset - 65_536),
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        !catchup.output_delta,
+        "large incompressible catch-up should use the smaller full baseline"
+    );
+    assert!(catchup.transport_len() < 65_536);
 }
 
 #[tokio::test]
@@ -4604,7 +6317,10 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     };
     let pane = created.pane_ids[0].clone();
     client
-        .input(&pane, b"echo baseline-output\n")
+        .input(
+            &pane,
+            b"for i in $(seq 1 200); do echo baseline-output-$i; done\n",
+        )
         .await
         .unwrap();
 
@@ -4627,7 +6343,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
             panic!("unexpected response");
         };
         let bytes = capture.decode_bytes().unwrap();
-        if String::from_utf8_lossy(&bytes).contains("baseline-output") {
+        if String::from_utf8_lossy(&bytes).contains("baseline-output-200") {
             break;
         }
         assert!(Instant::now() < deadline, "missing baseline output");
@@ -4639,14 +6355,42 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
-            compressed: false,
+            rows: Some(31),
+            cols: Some(97),
+            compressed: true,
+            since_output_offset: None,
+            after: None,
         })
         .await
         .unwrap()
     else {
         panic!("unexpected response");
     };
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.to_string(),
+            session: Some(created.session_id.to_string()),
+            since_revision: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!((info.rows, info.cols), (31, 97));
+    assert!(matches!(baseline.encoding.as_deref(), Some("lz4" | "zstd")));
+    let compressed_len = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &baseline.bytes_base64,
+    )
+    .unwrap()
+    .len();
     let baseline = baseline.decode_bytes().unwrap();
+    assert!(
+        compressed_len * 3 < baseline.len(),
+        "stream baseline compressed to {compressed_len} of {} bytes",
+        baseline.len()
+    );
     assert!(
         String::from_utf8_lossy(&baseline).contains("baseline-output"),
         "stream baseline missing prior output"
@@ -4656,7 +6400,11 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
         .request(Request::StreamPane {
             pane: pane.to_string(),
             session: Some(created.session_id.to_string()),
+            rows: None,
+            cols: None,
             compressed: true,
+            since_output_offset: None,
+            after: None,
         })
         .await
         .unwrap()
@@ -4702,7 +6450,7 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
     spawn.argv = vec![
         "python3".into(),
         "-c".into(),
-        "import sys;sys.stdout.write('compressible mux stream line \\n'*1024);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
+        "import sys,time;data=(b'compressible mux stream line \\n'*1024)+b'COMPRESSED_STREAM_DONE\\n';size=2048;[(sys.stdout.buffer.write(data[i:i+size]),sys.stdout.buffer.flush(),time.sleep(.005)) for i in range(0,len(data),size)]".into(),
     ];
     spawn.keep_open = true;
     spawn.stream_output = true;
@@ -4717,6 +6465,7 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
     else {
         panic!("unexpected response");
     };
+    let session = created.session_id.to_string();
     let pane = created.pane_ids[0].to_string();
     let mut streamed = Vec::new();
     let mut wire_bytes = 0usize;
@@ -4737,14 +6486,23 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
         }
         let offset = chunk.offset.expect("sequenced output chunk");
         if chunk.is_empty() {
+            while offset > next_offset {
+                next_offset =
+                    catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed)
+                        .await;
+            }
             assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
-        assert_eq!(offset, next_offset, "stream output offset gap");
-        next_offset += chunk.len() as u64;
-        wire_bytes += chunk.wire_bytes;
-        compressed_frames += usize::from(chunk.compressed);
-        streamed.extend_from_slice(&chunk.bytes().unwrap());
+        let bytes = chunk.bytes().unwrap();
+        if offset > next_offset {
+            next_offset =
+                catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed).await;
+        }
+        if append_stream_overlap(&mut streamed, &mut next_offset, offset, &bytes) {
+            wire_bytes += chunk.wire_bytes;
+            compressed_frames += usize::from(chunk.compressed);
+        }
     }
     let text = String::from_utf8_lossy(&streamed);
     assert!(text.contains("COMPRESSED_STREAM_DONE"));
@@ -4784,11 +6542,19 @@ async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives(
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut chunks = Vec::new();
-    while let Ok(Some(chunk)) =
-        tokio::time::timeout(Duration::from_millis(100), outputs.recv()).await
-    {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing reliable EOF chunk");
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
         if chunk.pane == pane {
+            let finished = chunk.is_empty();
             chunks.push(chunk);
+            if finished {
+                break;
+            }
         }
     }
     assert!(chunks.len() >= 2, "missing congested output chunks");

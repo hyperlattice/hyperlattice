@@ -98,6 +98,7 @@ pub enum Purpose {
     FilterTag,
     DeleteSession(SessionId),
     MoveSession(SessionId),
+    HandoffSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,

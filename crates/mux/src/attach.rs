@@ -4,9 +4,39 @@ use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
+
+pub type MuxReconnectFuture = Pin<Box<dyn Future<Output = Result<MuxClient>> + Send>>;
+pub type MuxReconnect = Arc<dyn Fn(Arc<AtomicU64>) -> MuxReconnectFuture + Send + Sync>;
+
+const PENDING_INPUT_LIMIT: usize = 64 * 1024;
+
+fn buffer_pending_input(pending: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() <= PENDING_INPUT_LIMIT.saturating_sub(pending.len()) {
+        pending.extend_from_slice(bytes);
+    }
+}
+
+async fn replay_pending_input(
+    client: &Arc<MuxClient>,
+    latest: &Option<Snapshot>,
+    pending: &mut Vec<u8>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(pane) = latest.as_ref().and_then(focused_pane) else {
+        return Ok(());
+    };
+    client.input(&pane, pending).await?;
+    pending.clear();
+    Ok(())
+}
 
 struct TerminalGuard;
 
@@ -35,52 +65,209 @@ impl Drop for TerminalGuard {
 }
 
 pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+    attach_inner(client, session, None).await
+}
+
+pub async fn attach_reconnecting(
+    client: Arc<MuxClient>,
+    session: &str,
+    reconnect: MuxReconnect,
+) -> Result<()> {
+    attach_inner(client, session, Some(reconnect)).await
+}
+
+async fn attach_request(client: &MuxClient, session: &str, cols: u16, rows: u16) -> Result<String> {
+    let response = client
+        .request(Request::Attach {
+            session: session.to_owned(),
+            rows: rows.saturating_sub(1).max(1),
+            cols,
+        })
+        .await;
+    let response = match response {
+        Err(error) if session.is_empty() && error.to_string().contains("specify a session") => {
+            if let Ok(Response::Sessions(sessions)) = client.request(Request::ListSessions).await {
+                if sessions.is_empty() {
+                    bail!("mux server has no sessions");
+                }
+                let choices = sessions
+                    .iter()
+                    .map(|session| {
+                        format!(
+                            "{} ({})",
+                            session.id.short(),
+                            session.label.as_deref().unwrap_or("unlabeled")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("specify a session: {choices}");
+            }
+            return Err(error);
+        }
+        result => result?,
+    };
+    let Response::Attach(accepted) = response else {
+        bail!("unexpected mux attach response");
+    };
+    Ok(accepted.session.to_string())
+}
+
+async fn attach_inner(
+    mut client: Arc<MuxClient>,
+    session: &str,
+    reconnect: Option<MuxReconnect>,
+) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
         bail!("mux attach needs an interactive terminal");
     }
-    let (cols, rows) = terminal::size()?;
-    let workspace_rows = rows.saturating_sub(1).max(1);
-    let mut viewer_size = (cols, rows);
-    let response = client
-        .request(Request::Attach {
-            session: session.to_owned(),
-            rows: workspace_rows,
-            cols,
-        })
-        .await?;
-    let Response::Attach(_) = response else {
-        bail!("unexpected mux attach response");
-    };
+    let (mut cols, mut rows) = terminal::size()?;
+    let session = attach_request(&client, session, cols, rows).await?;
+    let session = session.as_str();
     let _guard = TerminalGuard::enter()?;
+    let mut server_events = client.events();
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-        draw(&snapshot, latest.as_ref(), viewer_size)?;
+        draw(&snapshot, latest.as_ref(), cols, rows)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
     let mut resize_settle = None;
+    let mut pending_input = Vec::new();
+    let mut reconnect_future: Option<MuxReconnectFuture> = None;
+    let mut reconnect_started: Option<std::time::Instant> = None;
+    let mut reconnect_attempts: Option<Arc<AtomicU64>> = None;
     let mut events = event::EventStream::new();
+    let mut reconnect_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
+            mux_event = server_events.recv() => {
+                match mux_event {
+                    Ok(event) if event.kind == "mux_disconnected" => {
+                        if !begin_reconnect(
+                            &reconnect,
+                            &mut reconnect_future,
+                            &mut reconnect_started,
+                            &mut reconnect_attempts,
+                            cols,
+                            rows,
+                            pending_input.len(),
+                        )? {
+                            bail!("mux server disconnected");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if !begin_reconnect(
+                            &reconnect,
+                            &mut reconnect_future,
+                            &mut reconnect_started,
+                            &mut reconnect_attempts,
+                            cols,
+                            rows,
+                            pending_input.len(),
+                        )? {
+                            bail!("mux server disconnected");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Ok(_) => {}
+                }
+            }
+            reconnected = async {
+                if let Some(future) = reconnect_future.as_mut() {
+                    future.await
+                } else {
+                    std::future::pending::<Result<MuxClient>>().await
+                }
+            } => {
+                reconnect_future = None;
+                reconnect_started = None;
+                reconnect_attempts = None;
+                let reconnected = reconnected?;
+                client = Arc::new(reconnected);
+                match attach_request(&client, session, cols, rows).await {
+                    Ok(_) => {
+                        server_events = client.events();
+                        snapshots = client.snapshots();
+                        latest = None;
+                        if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                            resize_settle = None;
+                            draw(&snapshot, None, cols, rows)?;
+                            latest = Some(snapshot);
+                        }
+                        if let Err(error) =
+                            replay_pending_input(&client, &latest, &mut pending_input).await
+                        {
+                            if disconnect_error(&error)
+                                && begin_reconnect(
+                                    &reconnect,
+                                    &mut reconnect_future,
+                                    &mut reconnect_started,
+                                    &mut reconnect_attempts,
+                                    cols,
+                                    rows,
+                                    pending_input.len(),
+                                )?
+                            {
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Err(error) if disconnect_error(&error) => {
+                        if !begin_reconnect(
+                            &reconnect,
+                            &mut reconnect_future,
+                            &mut reconnect_started,
+                            &mut reconnect_attempts,
+                            cols,
+                            rows,
+                            pending_input.len(),
+                        )? {
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                if let Some(snapshot) = snapshots.borrow_and_update().clone() {
+                if reconnect_future.is_none()
+                    && let Some(snapshot) = snapshots.borrow_and_update().clone()
+                {
                     if resize_settle.is_none() {
-                        draw(&snapshot, latest.as_ref(), viewer_size)?;
-                    } else if viewer_fits(&snapshot, viewer_size) {
+                        draw(&snapshot, latest.as_ref(), cols, rows)?;
+                    } else if viewer_fits(&snapshot, cols, rows) {
                         resize_settle = None;
-                        draw(&snapshot, None, viewer_size)?;
+                        draw(&snapshot, None, cols, rows)?;
                     }
                     latest = Some(snapshot);
+                    if let Err(error) =
+                        replay_pending_input(&client, &latest, &mut pending_input).await
+                    {
+                        if disconnect_error(&error)
+                            && begin_reconnect(
+                                &reconnect,
+                                &mut reconnect_future,
+                                &mut reconnect_started,
+                                &mut reconnect_attempts,
+                                cols,
+                                rows,
+                                pending_input.len(),
+                            )?
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
             }
             () = async {
@@ -91,60 +278,191 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 }
             } => {
                 resize_settle = None;
-                if let Some(snapshot) = latest.as_ref() {
-                    draw(snapshot, None, viewer_size)?;
+                if reconnect_future.is_none()
+                    && let Some(snapshot) = latest.as_ref()
+                {
+                    draw(snapshot, None, cols, rows)?;
                 }
             }
-            key = events.next(), if resize_settle.is_none() => {
+            _ = reconnect_tick.tick(), if reconnect_future.is_some() => {
+                draw_reconnecting(
+                    cols,
+                    rows,
+                    reconnect_started
+                        .map(|started| started.elapsed())
+                        .unwrap_or_default(),
+                    pending_input.len(),
+                    reconnect_attempt_count(&reconnect_attempts),
+                )?;
+            }
+            key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
-                        if prefix {
+                        if reconnect_future.is_some() {
+                            if prefix {
+                                prefix = false;
+                                if key.code == KeyCode::Char('d') {
+                                    break;
+                                }
+                                if key.code == KeyCode::Char('u') {
+                                    pending_input.clear();
+                                    draw_reconnecting(
+                                        cols,
+                                        rows,
+                                        reconnect_started
+                                            .map(|started| started.elapsed())
+                                            .unwrap_or_default(),
+                                        pending_input.len(),
+                                        reconnect_attempt_count(&reconnect_attempts),
+                                    )?;
+                                }
+                            } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+                                prefix = true;
+                            } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
+                                break;
+                            } else if let Some(bytes) = encode_key(key) {
+                                buffer_pending_input(&mut pending_input, &bytes);
+                                draw_reconnecting(
+                                    cols,
+                                    rows,
+                                    reconnect_started
+                                        .map(|started| started.elapsed())
+                                        .unwrap_or_default(),
+                                    pending_input.len(),
+                                    reconnect_attempt_count(&reconnect_attempts),
+                                )?;
+                            }
+                        } else if prefix {
                             prefix = false;
-                            if key.code != KeyCode::Char('d')
-                                && latest.as_ref().is_some_and(|snapshot| !viewer_fits(snapshot, viewer_size))
-                            {
+                            let fits = latest
+                                .as_ref()
+                                .is_none_or(|snapshot| viewer_fits(snapshot, cols, rows));
+                            if !fits && key.code != KeyCode::Char('d') {
                                 continue;
                             }
-                            if handle_prefix(&client, session, key, &latest).await? {
-                                break;
+                            match handle_prefix(&client, session, key, &latest).await {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) if disconnect_error(&error) => {
+                                    if !begin_reconnect(
+                                        &reconnect,
+                                        &mut reconnect_future,
+                                        &mut reconnect_started,
+                                        &mut reconnect_attempts,
+                                        cols,
+                                        rows,
+                                        pending_input.len(),
+                                    )? {
+                                        return Err(error);
+                                    }
+                                }
+                                Err(error) => return Err(error),
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
                         } else if let Some(bytes) = encode_key(key)
-                            && let Some(pane) = latest.as_ref().filter(|snapshot| viewer_fits(snapshot, viewer_size)).and_then(focused_pane)
+                            && let Some(pane) = latest
+                                .as_ref()
+                                .filter(|snapshot| viewer_fits(snapshot, cols, rows))
+                                .and_then(focused_pane)
+                            && let Err(error) = client.input(&pane, &bytes).await
                         {
-                            client.input(&pane, &bytes).await?;
+                            if disconnect_error(&error)
+                                && begin_reconnect(
+                                    &reconnect,
+                                    &mut reconnect_future,
+                                    &mut reconnect_started,
+                                    &mut reconnect_attempts,
+                                    cols,
+                                    rows,
+                                    pending_input.len(),
+                                )?
+                            {
+                                continue;
+                            }
+                            return Err(error);
                         }
                     }
-                    Some(Ok(Event::Resize(cols, rows))) => {
-                        let previous_size = std::mem::replace(&mut viewer_size, (cols, rows));
-                        if let Some(snapshot) = latest.as_ref() {
-                            if viewer_fits(snapshot, previous_size) && !viewer_fits(snapshot, viewer_size) {
-                                // Wait briefly for a follow-client frame before polling keys.
-                                // A pinned daemon may send nothing, so keep the wait bounded.
-                                resize_settle = Some(tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(150));
-                            } else {
-                                draw(snapshot, None, viewer_size)?;
+                    Some(Ok(Event::Resize(next_cols, next_rows))) => {
+                        let previous_size = (cols, rows);
+                        cols = next_cols;
+                        rows = next_rows;
+                        if reconnect_future.is_some() {
+                            resize_settle = None;
+                            draw_reconnecting(
+                                cols,
+                                rows,
+                                reconnect_started
+                                    .map(|started| started.elapsed())
+                                    .unwrap_or_default(),
+                                pending_input.len(),
+                                reconnect_attempt_count(&reconnect_attempts),
+                            )?;
+                        } else {
+                            if let Some(snapshot) = latest.as_ref() {
+                                let was_fit =
+                                    viewer_fits(snapshot, previous_size.0, previous_size.1);
+                                let fits = viewer_fits(snapshot, cols, rows);
+                                if was_fit && !fits {
+                                    // A follow-client daemon may shrink the shared viewport after
+                                    // the resize request below. Wait briefly for that frame; a
+                                    // pinned daemon will send none, so keep the pause bounded.
+                                    resize_settle = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(150),
+                                    );
+                                } else {
+                                    resize_settle = None;
+                                    draw(snapshot, None, cols, rows)?;
+                                }
                             }
+                            let client = Arc::clone(&client);
+                            let session = session.to_owned();
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .request(Request::AttachResize {
+                                        session,
+                                        rows: rows.saturating_sub(1).max(1),
+                                        cols,
+                                    })
+                                    .await;
+                            });
                         }
-                        let client = Arc::clone(&client);
-                        let session = session.to_owned();
-                        tokio::spawn(async move {
-                            let _ = client
-                                .request(Request::AttachResize {
-                                    session,
-                                    rows: rows.saturating_sub(1).max(1),
-                                    cols,
-                                })
-                                .await;
-                        });
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if let Some(pane) = latest.as_ref().filter(|snapshot| viewer_fits(snapshot, viewer_size)).and_then(focused_pane) {
-                            client.input(&pane, text.as_bytes()).await?;
+                        if reconnect_future.is_some() {
+                            buffer_pending_input(&mut pending_input, text.as_bytes());
+                            draw_reconnecting(
+                                cols,
+                                rows,
+                                reconnect_started
+                                    .map(|started| started.elapsed())
+                                    .unwrap_or_default(),
+                                pending_input.len(),
+                                reconnect_attempt_count(&reconnect_attempts),
+                            )?;
+                        } else if let Some(pane) = latest
+                            .as_ref()
+                            .filter(|snapshot| viewer_fits(snapshot, cols, rows))
+                            .and_then(focused_pane)
+                            && let Err(error) = client.input(&pane, text.as_bytes()).await
+                        {
+                            if disconnect_error(&error)
+                                && begin_reconnect(
+                                    &reconnect,
+                                    &mut reconnect_future,
+                                    &mut reconnect_started,
+                                    &mut reconnect_attempts,
+                                    cols,
+                                    rows,
+                                    pending_input.len(),
+                                )?
+                            {
+                                continue;
+                            }
+                            return Err(error);
                         }
                     }
                     Some(Err(_)) | None => break,
@@ -154,6 +472,81 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         }
     }
     let _ = client.detach().await;
+    Ok(())
+}
+
+fn begin_reconnect(
+    reconnect: &Option<MuxReconnect>,
+    reconnect_future: &mut Option<MuxReconnectFuture>,
+    reconnect_started: &mut Option<std::time::Instant>,
+    reconnect_attempts: &mut Option<Arc<AtomicU64>>,
+    cols: u16,
+    rows: u16,
+    buffered_input: usize,
+) -> Result<bool> {
+    if reconnect_future.is_some() {
+        return Ok(true);
+    }
+    let Some(reconnect) = reconnect else {
+        return Ok(false);
+    };
+    *reconnect_started = Some(std::time::Instant::now());
+    draw_reconnecting(cols, rows, std::time::Duration::ZERO, buffered_input, 0)?;
+    let attempts = Arc::new(AtomicU64::new(0));
+    *reconnect_future = Some(reconnect(Arc::clone(&attempts)));
+    *reconnect_attempts = Some(attempts);
+    Ok(true)
+}
+
+fn reconnect_attempt_count(attempts: &Option<Arc<AtomicU64>>) -> u64 {
+    attempts
+        .as_ref()
+        .map(|attempts| attempts.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+fn disconnect_error(error: &eyre::Error) -> bool {
+    let message = format!("{error:?}").to_ascii_lowercase();
+    [
+        "mux server disconnected",
+        "mux response task stopped",
+        "broken pipe",
+        "connection reset",
+        "connection refused",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn draw_reconnecting(
+    cols: u16,
+    rows: u16,
+    elapsed: std::time::Duration,
+    buffered_input: usize,
+    attempts: u64,
+) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_move(&mut out, 0, rows.saturating_sub(1))?;
+    out.write_all(b"\x1b[?25l\x1b[7m\x1b[2K")?;
+    let input_state = if buffered_input == 0 {
+        "typeahead on".to_owned()
+    } else if buffered_input >= PENDING_INPUT_LIMIT {
+        "input buffer full".to_owned()
+    } else {
+        format!("{buffered_input}B typeahead")
+    };
+    let attempt_state = if attempts == 0 {
+        "connecting".to_owned()
+    } else {
+        format!("try {attempts}")
+    };
+    let status = format!(
+        " mux reconnecting {}s | {attempt_state} | {input_state} | ^B d detach  ^B u clear ",
+        elapsed.as_secs()
+    );
+    out.write_all(clip_display_width(&status, cols).as_bytes())?;
+    out.write_all(b"\x1b[m")?;
+    out.flush()?;
     Ok(())
 }
 
@@ -265,20 +658,19 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn viewer_fits(snapshot: &Snapshot, viewer_size: (u16, u16)) -> bool {
-    let (cols, rows) = viewer_size;
+fn viewer_fits(snapshot: &Snapshot, cols: u16, rows: u16) -> bool {
     snapshot.cols <= cols && snapshot.rows < rows
 }
 
-fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, viewer_size: (u16, u16)) -> Result<()> {
-    let frame = if viewer_fits(snapshot, viewer_size) {
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, cols: u16, rows: u16) -> Result<()> {
+    let frame = if viewer_fits(snapshot, cols, rows) {
         render_frame(
             snapshot,
-            previous.filter(|previous| viewer_fits(previous, viewer_size)),
+            previous.filter(|previous| viewer_fits(previous, cols, rows)),
         )?
     } else {
         if previous.is_some_and(|previous| {
-            !viewer_fits(previous, viewer_size)
+            !viewer_fits(previous, cols, rows)
                 && (previous.cols, previous.rows) == (snapshot.cols, snapshot.rows)
         }) {
             return Ok(());
@@ -289,7 +681,7 @@ fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, viewer_size: (u16, u16
             snapshot.cols, required_rows
         );
         let mut frame = b"\x1b[?25l\x1b[2J\x1b[H".to_vec();
-        frame.extend_from_slice(clip_display_width(&message, viewer_size.0).as_bytes());
+        frame.extend_from_slice(clip_display_width(&message, cols).as_bytes());
         frame
     };
     let mut out = std::io::stdout().lock();
@@ -524,9 +916,9 @@ mod tests {
     #[test]
     fn shared_viewport_reserves_one_row_for_status() {
         let frame = snapshot("example");
-        assert!(viewer_fits(&frame, (80, 25)));
-        assert!(!viewer_fits(&frame, (79, 25)));
-        assert!(!viewer_fits(&frame, (80, 24)));
+        assert!(viewer_fits(&frame, 80, 25));
+        assert!(!viewer_fits(&frame, 79, 25));
+        assert!(!viewer_fits(&frame, 80, 24));
     }
 
     #[test]

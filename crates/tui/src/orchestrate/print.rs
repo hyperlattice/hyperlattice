@@ -22,11 +22,17 @@ pub(super) fn print_workers(workers: &[WorkerRecord], json: bool) -> Result<()> 
             .session_id()
             .map(|session| session.to_string())
             .unwrap_or_else(|| "-".into());
+        let node = worker
+            .placement
+            .as_ref()
+            .map(|placement| placement.node.as_ref())
+            .unwrap_or("local");
         println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             worker.label,
             worker.status,
             worker.driver.kind(),
+            node,
             session,
             worker.branch.as_deref().unwrap_or("-")
         );

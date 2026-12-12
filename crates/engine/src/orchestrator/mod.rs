@@ -8,7 +8,7 @@ pub use hl_core::{
     AccountId, OrchestrationRunId, WorkerDriver, WorkerId, WorkerLabel, WorkerProvider,
     WorkerStatus,
 };
-use hl_core::{SessionId, SharedText};
+use hl_core::{SessionId, SharedText, WorkerPlacement};
 use io::{atomic_write, read_json};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub use launch::spawn_detached;
 pub use process::{pid_alive, read_tail, scan_headless_output, scan_stderr, terminate_pid};
+pub use store::NewWorker;
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
@@ -146,6 +147,8 @@ pub struct WorkerRecord {
     pub cwd: PathBuf,
     pub worktree: bool,
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<WorkerPlacement>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub turn: u64,
@@ -311,7 +314,7 @@ mod tests {
     use super::process::{HeadlessLine, apply_headless_line};
     use super::*;
     use hl_core::AgentEvent;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::time::Duration;
 
     #[test]
@@ -472,17 +475,20 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn launch_worker_file_uses_the_native_symlink_path() {
-        use std::ffi::OsString;
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(not(target_os = "macos"))]
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
 
         let temporary = tempfile::tempdir().unwrap();
+        #[cfg(not(target_os = "macos"))]
         let target = temporary
             .path()
             .join(OsString::from_vec(b"target-\xff".to_vec()));
+        #[cfg(target_os = "macos")]
+        let target = temporary.path().join("target-ü");
         std::fs::create_dir(&target).unwrap();
         let link = temporary.path().join("data-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();

@@ -4,13 +4,13 @@ Hyperlattice puts your Codex, Claude Code, Devin, and Cursor chats in one termin
 
 ## Install
 
-Clone the repository and install with Rust 1.95 or newer.
+Install with Rust 1.95 or newer.
 
 ```sh
-git clone https://github.com/hyperlattice/hyperlattice.git
-cd hyperlattice
-cargo install --locked --path crates/tui
+cargo install --locked --git https://github.com/hyperlattice/hyperlattice.git hyperlattice
 ```
+
+From an existing clone, run `cargo install --locked --path crates/tui` instead.
 
 The installers fetch GitHub release archives with `gh` and verify their checksums. The shell installer can build from source if an archive is unavailable.
 
@@ -79,6 +79,18 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
+## Distributed engine daemon
+
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+
+```sh
+hyperlattice daemon start
+hyperlattice daemon connect --node builder
+hyperlattice daemon place --provider codex
+```
+
+Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+
 ## Terminal multiplexor
 
 The mux server keeps terminal programs running after you detach. Create a session, run a command in a split, and attach to it from another terminal.
@@ -108,6 +120,16 @@ Register an SSH host once and use its name in mux commands or with `/spawn --nod
 hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
 hyperlattice mux --host builder ls
 ```
+
+For a Tailscale mesh, discover peers, register them for tokenless whois-authenticated access, and inspect their live mux status.
+
+```sh
+hyperlattice hosts discover
+hyperlattice hosts discover --add
+hyperlattice nodes
+```
+
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`.
 
 ## Settings
 

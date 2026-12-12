@@ -81,6 +81,7 @@ async fn main() {
             session: Some(session.clone()),
             all: false,
             kinds: vec!["pane_activity_changed".into()],
+            since_seq: None,
         })
         .await
         .unwrap();

@@ -7,19 +7,22 @@ pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_SCROLLBACK: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(String);
+pub struct SessionId(std::sync::Arc<str>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WindowId(String);
+pub struct WindowId(std::sync::Arc<str>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PaneId(String);
+pub struct PaneId(std::sync::Arc<str>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NodeId(String);
 
 macro_rules! id_type {
     ($ty:ty, $prefix:literal) => {
         impl $ty {
             pub fn new() -> Self {
-                Self(format!("{}:{}", $prefix, Uuid::new_v4()))
+                Self(format!("{}:{}", $prefix, Uuid::new_v4()).into())
             }
 
             pub fn as_str(&self) -> &str {
@@ -52,7 +55,7 @@ macro_rules! id_type {
             type Err = std::convert::Infallible;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Ok(Self(value.to_owned()))
+                Ok(Self(value.into()))
             }
         }
 
@@ -67,6 +70,29 @@ macro_rules! id_type {
 id_type!(SessionId, "session");
 id_type!(WindowId, "window");
 id_type!(PaneId, "pane");
+id_type!(NodeId, "node");
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub id: NodeId,
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl NodeInfo {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: NodeId::new(),
+            name: name.into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            tags: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDirection {
@@ -550,6 +576,8 @@ pub struct SessionInfo {
     pub label: Option<String>,
     pub windows: usize,
     pub panes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pane_ids: Vec<PaneId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -580,6 +608,9 @@ pub struct PaneInfo {
     pub command: Vec<String>,
     pub title: Option<String>,
     pub input_locked: bool,
+    /// Number of live stream subscriptions on this pane.
+    #[serde(default)]
+    pub output_subscribers: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -611,7 +642,11 @@ pub enum CaptureFormat {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
-    #[serde(skip)]
+    #[serde(
+        default,
+        rename = "seq",
+        skip_serializing_if = "event_sequence_is_zero"
+    )]
     pub sequence: u64,
     pub at: chrono::DateTime<chrono::Utc>,
     pub kind: String,
@@ -621,12 +656,14 @@ pub struct Event {
     pub data: serde_json::Value,
 }
 
-static EVENT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn event_sequence_is_zero(sequence: &u64) -> bool {
+    *sequence == 0
+}
 
 impl Event {
     pub fn new(kind: impl Into<String>) -> Self {
         Self {
-            sequence: EVENT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sequence: 0,
             at: chrono::Utc::now(),
             kind: kind.into(),
             session: None,
@@ -761,6 +798,7 @@ mod tests {
             command: Vec::new(),
             title: None,
             input_locked: false,
+            output_subscribers: 0,
         };
         let mut value = serde_json::to_value(&pane).unwrap();
         value.as_object_mut().unwrap().remove("activity");

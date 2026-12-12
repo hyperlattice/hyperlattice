@@ -46,6 +46,7 @@ fn make_worker(index: usize, run: hl_engine::orchestrator::OrchestrationRunId) -
         cwd: PathBuf::from("/tmp"),
         worktree: false,
         branch: None,
+        placement: None,
         created_at: now,
         updated_at: now,
         turn: 0,
