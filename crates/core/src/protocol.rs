@@ -253,6 +253,19 @@ pub enum EngineCommand {
         /// `None` preserves the queued prompt's current attachments; `Some` replaces them.
         attachments: Option<Vec<Attachment>>,
     },
+    /// Atomically splices attachments, optionally applying the text edit that accompanied the splice.
+    SpliceQueuedPromptAttachments {
+        session: SessionId,
+        id: TurnQueueId,
+        /// `None` preserves the queued prompt's current text; `Some` replaces it.
+        text: Option<String>,
+        /// First attachment index replaced by this splice.
+        start: usize,
+        /// Number of existing attachments to remove at `start`.
+        remove: usize,
+        /// Attachments to insert at `start`.
+        insert: Vec<Attachment>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +616,17 @@ mod tests {
                 attachments: None,
             }),
             55
+        );
+        assert_eq!(
+            variant_index(&EngineCommand::SpliceQueuedPromptAttachments {
+                session: SessionId::from_u128(1),
+                id: TurnQueueId::from_u128(1),
+                text: None,
+                start: 0,
+                remove: 0,
+                insert: Vec::new(),
+            }),
+            56
         );
         assert_eq!(variant_index(&EngineEvent::TokenSpendComplete), 27);
         assert_eq!(
