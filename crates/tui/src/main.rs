@@ -875,19 +875,23 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
+                let _ =
+                    hosts::nodes(&paths, false, timeout, probe.jobs, false, true, probe.all).await;
                 loop {
-                    print!("\x1b[2J\x1b[H");
-                    let reports = hosts::nodes(
+                    let reports = hosts::refresh_nodes_cache(
                         &paths,
-                        false,
                         timeout,
                         probe.jobs,
                         !probe.no_autostart,
-                        false,
-                        probe.all,
                     )
                     .await?;
-                    if probe.strict && reports.iter().any(|report| !report.online) {
+                    print!("\x1b[2J\x1b[H");
+                    hosts::print_nodes(&reports, false, probe.all)?;
+                    if probe.strict
+                        && reports
+                            .iter()
+                            .any(|report| !report.online && (probe.all || !report.speculative))
+                    {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -903,7 +907,11 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 probe.all,
             )
             .await?;
-            if probe.strict && reports.iter().any(|report| !report.online) {
+            if probe.strict
+                && reports
+                    .iter()
+                    .any(|report| !report.online && (probe.all || !report.speculative))
+            {
                 bail!("one or more mux nodes are offline");
             }
             return Ok(());

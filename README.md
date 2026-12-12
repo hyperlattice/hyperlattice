@@ -147,6 +147,8 @@ Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must
 
 Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattice nodes init` writes an annotated owner-only template, `nodes validate` checks the schema without contacting any machine, and `nodes ls` lists configured entries without probing them. Token values are never stored in the file; token-authenticated entries name an environment variable with `token_env` instead.
 
+`hyperlattice nodes` probes local, static, registered, and automatically discovered Tailscale nodes together. When `[discovery].tailscale` is enabled, fresh Tailscale results are reused for `cache_seconds` and each candidate is probed with a lightweight node-status request rather than a detailed session catalog. Long-lived probe loops reuse mux connections. Speculative discovered candidates that do not answer are hidden from the human table by default; use `--all` to show them, `--json` for complete machine-readable results, `--strict` to fail on offline nodes, or `--watch` for a continuously refreshed table.
+
 ```toml
 version = 1
 

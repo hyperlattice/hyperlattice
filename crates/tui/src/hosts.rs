@@ -478,7 +478,7 @@ pub struct NodeReport {
     pub auth_method: NodeAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<DeclaredNodeCapabilities>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub speculative: bool,
     pub online: bool,
     pub node: Option<NodeInfo>,
@@ -568,21 +568,21 @@ async fn connect_node_target(
     let client = match target.host.as_ref() {
         Some(host) => connect_remote_host(host, target.autostart)
             .await
-            .map_err(|error| diagnostic_text(error))?,
+            .map_err(diagnostic_text)?,
         None => MuxClient::connect_root(root, target.autostart)
             .await
-            .map_err(|error| diagnostic_text(error))?,
+            .map_err(diagnostic_text)?,
     };
     let client = Arc::new(client);
     let mut pool = node_probe_connection_pool().lock().await;
-    if pool.len() >= NODE_PROBE_POOL_CAPACITY && !pool.contains_key(&key) {
-        if let Some(oldest) = pool
+    if pool.len() >= NODE_PROBE_POOL_CAPACITY
+        && !pool.contains_key(&key)
+        && let Some(oldest) = pool
             .iter()
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| *key)
-        {
-            pool.remove(&oldest);
-        }
+    {
+        pool.remove(&oldest);
     }
     pool.insert(
         key,
@@ -778,7 +778,11 @@ async fn probe_node_report(
     if let Some(error) = target.pre_error.clone() {
         return offline_node_report(&target, endpoint_label, error);
     }
-    let timeout_duration = target.probe_timeout.unwrap_or(timeout_duration);
+    let timeout_duration = target
+        .probe_timeout
+        .map_or(timeout_duration, |probe_timeout| {
+            probe_timeout.min(timeout_duration)
+        });
     let probe = request_node_server_status(&root, &target);
     match tokio::time::timeout(timeout_duration, probe).await {
         Ok(Ok((status, rtt_ms))) => NodeReport {
@@ -840,7 +844,40 @@ pub(crate) async fn collect_nodes_probe(
         reports.push(result?);
     }
     reports.sort_by_key(|(index, _)| *index);
-    Ok(reports.into_iter().map(|(_, report)| report).collect())
+    let mut unique = Vec::<NodeReport>::new();
+    for (_, mut report) in reports {
+        let duplicate = report.node.as_ref().and_then(|node| {
+            unique.iter_mut().find(|existing| {
+                existing
+                    .node
+                    .as_ref()
+                    .is_some_and(|existing| existing.id == node.id)
+            })
+        });
+        if let Some(existing) = duplicate {
+            if !existing
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&report.name))
+                && !existing.name.eq_ignore_ascii_case(&report.name)
+            {
+                existing.aliases.push(report.name);
+            }
+            for alias in report.aliases.drain(..) {
+                if !existing
+                    .aliases
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(&alias))
+                    && !existing.name.eq_ignore_ascii_case(&alias)
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            unique.push(report);
+        }
+    }
+    Ok(unique)
 }
 
 fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
@@ -869,7 +906,7 @@ fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Res
             } else {
                 "offline"
             },
-            format!("{}:{}", report.source.as_str(), report.auth_method.as_str()),
+            format_args!("{}:{}", report.source.as_str(), report.auth_method.as_str()),
             node_text(report),
             platform_text(report),
             node_tags_text(report),
@@ -1346,14 +1383,19 @@ fn remember_tailscale_entry(
 }
 
 fn tailscale_entry_result(entry: TailscaleDiscoveryMemoEntry) -> (Vec<TailscalePeer>, Vec<String>) {
+    let warnings = entry.error.into_iter().collect::<Vec<_>>();
     if let Some(peers) = entry.peers {
-        return (peers.as_ref().clone(), Vec::new());
+        return (peers.as_ref().clone(), warnings);
     }
-    let warning = entry.error.unwrap_or_else(|| {
-        "Tailscale discovery is unavailable; automatic node probing is limited to configured hosts"
-            .into()
-    });
-    (Vec::new(), vec![warning])
+    let warning = if warnings.is_empty() {
+        vec![
+            "Tailscale discovery is unavailable; automatic node probing is limited to configured hosts"
+                .into(),
+        ]
+    } else {
+        warnings
+    };
+    (Vec::new(), warning)
 }
 
 async fn automatic_tailscale_peers(
@@ -1410,7 +1452,11 @@ async fn automatic_tailscale_peers(
                     "Tailscale discovery succeeded but its cache could not be written: {}",
                     diagnostic_text(error)
                 );
-                remember_tailscale_entry(&path, None, Some(warning.clone()));
+                remember_tailscale_entry(
+                    &path,
+                    Some(Arc::new(peers.clone())),
+                    Some(warning.clone()),
+                );
                 return (peers, vec![warning]);
             }
             remember_tailscale_entry(&path, Some(Arc::new(peers.clone())), None);
@@ -1427,12 +1473,14 @@ async fn automatic_tailscale_peers(
             );
             remember_tailscale_entry(&path, None, Some(warning.clone()));
             if let Ok((peers, _)) = read_tailscale_cache(paths) {
-                return (
-                    peers,
-                    vec![format!(
-                        "{warning}; using stale cached Tailscale discovery results"
-                    )],
+                let stale_warning =
+                    format!("{warning}; using stale cached Tailscale discovery results");
+                remember_tailscale_entry(
+                    &path,
+                    Some(Arc::new(peers.clone())),
+                    Some(stale_warning.clone()),
                 );
+                return (peers, vec![stale_warning]);
             }
             (Vec::new(), vec![warning])
         }
@@ -1731,7 +1779,7 @@ async fn node_target_plan(
                 name: node.name.clone(),
                 aliases: Vec::new(),
                 host: Some(host),
-                autostart: false,
+                autostart,
                 source: NodeSource::Static,
                 auth_method,
                 declared: node.capabilities(),
@@ -1843,7 +1891,7 @@ pub struct HostSessionsReport {
     pub auth_method: NodeAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<DeclaredNodeCapabilities>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub speculative: bool,
     pub online: bool,
     pub node: Option<NodeInfo>,
@@ -1894,7 +1942,11 @@ async fn probe_host_sessions(
     if let Some(error) = target.pre_error.clone() {
         return offline_sessions_report(&target, endpoint_label, error);
     }
-    let timeout_duration = target.probe_timeout.unwrap_or(timeout_duration);
+    let timeout_duration = target
+        .probe_timeout
+        .map_or(timeout_duration, |probe_timeout| {
+            probe_timeout.min(timeout_duration)
+        });
     let probe = probe_host_sessions_inner(root, target.clone(), prior);
     match tokio::time::timeout(timeout_duration, probe).await {
         Ok(report) => report,
@@ -2243,6 +2295,21 @@ pub(crate) async fn refresh_topology_caches(paths: &Paths) -> Result<()> {
     write_node_cache(paths, &nodes)
 }
 
+pub fn print_nodes(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
+    print_node_reports(reports, json, show_all)
+}
+
+pub async fn refresh_nodes_cache(
+    paths: &Paths,
+    timeout: Duration,
+    jobs: usize,
+    autostart: bool,
+) -> Result<Vec<NodeReport>> {
+    let reports = collect_nodes_probe(paths, timeout, jobs, autostart).await?;
+    let _ = write_node_cache(paths, &reports);
+    Ok(reports)
+}
+
 pub async fn nodes(
     paths: &Paths,
     json: bool,
@@ -2255,8 +2322,7 @@ pub async fn nodes(
     if cached {
         return cached_nodes(paths, json, show_all);
     }
-    let reports = collect_nodes_probe(paths, timeout, jobs, autostart).await?;
-    let _ = write_node_cache(paths, &reports);
+    let reports = refresh_nodes_cache(paths, timeout, jobs, autostart).await?;
     print_node_reports(&reports, json, show_all)?;
     Ok(reports)
 }
