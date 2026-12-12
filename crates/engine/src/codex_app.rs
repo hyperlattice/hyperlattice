@@ -582,14 +582,32 @@ impl Client {
                         self.approve(&request, &option).await?;
                     }
                     Some(SessionControl::RespondQuestion { request, answers }) => {
-                        if let Some(Ask::Question { rpc, ids }) = self.asks.remove(&request) {
+                        let valid = matches!(
+                            self.asks.get(&request),
+                            Some(Ask::Question { ids, .. })
+                                if !ids.is_empty()
+                                    && answers.len() == ids.len()
+                                    && ids.iter().all(|(header, _)| {
+                                        answers.iter().any(|(answered, _)| answered == header)
+                                    })
+                                    && answers.iter().all(|(answered, _)| {
+                                        ids.iter().any(|(header, _)| header == answered)
+                                    })
+                        );
+                        if valid
+                            && let Some(Ask::Question { rpc, ids }) = self.asks.remove(&request)
+                        {
                             let mut map = Map::new();
-                            for (header, answer) in answers {
-                                if let Some((_, id)) = ids.iter().find(|(name, _)| *name == header) {
+                            for (header, answer) in answers.iter() {
+                                if let Some((_, id)) = ids.iter().find(|(name, _)| name == header) {
                                     map.insert(id.clone(), json!({ "answers": [answer] }));
                                 }
                             }
                             self.respond(rpc, json!({ "answers": map })).await?;
+                            self.emit(AgentEvent::QuestionResolved {
+                                id: request.clone(),
+                                answers,
+                            });
                             self.resume_running();
                         }
                     }
@@ -619,11 +637,18 @@ impl Client {
     }
 
     async fn approve(&mut self, request: &RequestId, option: &str) -> Result<(), String> {
-        if !matches!(self.asks.get(request), Some(Ask::Approval { .. })) {
+        if !matches!(
+            self.asks.get(request),
+            Some(Ask::Approval { options, .. }) if options.iter().any(|candidate| candidate.id == option)
+        ) {
             return Ok(());
         }
         if let Some(Ask::Approval { rpc, .. }) = self.asks.remove(request) {
             self.respond(rpc, json!({ "decision": option })).await?;
+            self.emit(AgentEvent::PermissionResolved {
+                id: request.clone(),
+                option: option.to_owned(),
+            });
             self.resume_running();
         }
         Ok(())
@@ -642,10 +667,6 @@ impl Client {
             })
             .collect();
         for (request, option) in approved {
-            self.emit(AgentEvent::PermissionResolved {
-                id: request.clone(),
-                option: option.clone(),
-            });
             self.approve(&request, &option).await?;
         }
         Ok(())
@@ -2021,10 +2042,23 @@ mod tests {
         assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
         handle
             .send(SessionControl::RespondPermission {
-                request: id,
+                request: id.clone(),
+                option: "not-an-option".into(),
+            })
+            .unwrap();
+        handle
+            .send(SessionControl::RespondPermission {
+                request: id.clone(),
                 option: "acceptForSession".into(),
             })
             .unwrap();
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::PermissionResolved {
+                id,
+                option: "acceptForSession".into()
+            }
+        );
 
         let AgentEvent::ToolUpdate(streaming) = watch.agent().await else {
             panic!("expected streamed output");
@@ -2090,6 +2124,95 @@ mod tests {
             AgentEvent::TurnEnded(StopReason::EndTurn)
         );
         watch.status(SessionStatus::Idle).await;
+        handle.send(SessionControl::Close).unwrap();
+    }
+
+    #[tokio::test]
+    async fn question_resolution_is_emitted_once_for_duplicate_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path().to_owned(), None, SessionConfig::default());
+        let (handle, mut watch) = start(
+            spec,
+            mock_connector(Vec::new(), |_, mut peer| async move {
+                peer.handshake("thr-q").await;
+                let turn = peer.expect("turn/start").await;
+                peer.reply(&turn, json!({ "turn": { "id": "turn-q" } }))
+                    .await;
+                peer.send(json!({
+                    "id": 7,
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "threadId": "thr-q",
+                        "questions": [{
+                            "header": "environment",
+                            "id": "env",
+                            "question": "Which environment?",
+                            "options": [
+                                { "label": "staging", "description": "Safe test environment" },
+                                { "label": "production", "description": "Live environment" }
+                            ]
+                        }]
+                    }
+                }))
+                .await;
+                let response = peer.read().await;
+                assert_eq!(response["id"], json!(7));
+                assert_eq!(
+                    response["result"]["answers"]["env"]["answers"],
+                    json!(["production"])
+                );
+                peer.notify(
+                    "turn/completed",
+                    json!({ "threadId": "thr-q", "turn": { "id": "turn-q", "status": "completed" } }),
+                )
+                .await;
+                let _ = peer.lines.next_line().await;
+            }),
+        );
+        handle.send(prompt("deploy")).unwrap();
+        let id = loop {
+            if let AgentEvent::QuestionRequest { id, .. } = watch.agent().await {
+                break id;
+            }
+        };
+        let answers = vec![("environment".to_owned(), "production".to_owned())];
+        handle
+            .send(SessionControl::RespondQuestion {
+                request: id.clone(),
+                answers: vec![("unknown".to_owned(), "invalid".to_owned())].into(),
+            })
+            .unwrap();
+        handle
+            .send(SessionControl::RespondQuestion {
+                request: id.clone(),
+                answers: answers.clone().into(),
+            })
+            .unwrap();
+        handle
+            .send(SessionControl::RespondQuestion {
+                request: id.clone(),
+                answers: vec![("environment".to_owned(), "staging".to_owned())].into(),
+            })
+            .unwrap();
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::QuestionResolved {
+                id,
+                answers: answers.clone().into()
+            }
+        );
+        loop {
+            match watch.agent().await {
+                AgentEvent::QuestionResolved { .. } => {
+                    panic!("duplicate question response emitted a second resolution")
+                }
+                AgentEvent::TurnEnded(reason) => {
+                    assert_eq!(reason, StopReason::EndTurn);
+                    break;
+                }
+                _ => {}
+            }
+        }
         handle.send(SessionControl::Close).unwrap();
     }
 

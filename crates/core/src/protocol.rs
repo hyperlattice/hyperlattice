@@ -1,6 +1,7 @@
 use crate::account::{Account, LoginMethod, ProviderId};
 use crate::agent::{
-    AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
+    AgentEvent, McpServerStatus, PlanDecision, QuestionAnswers, RevertScope, ReviewTarget,
+    SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
 use crate::distributed::{NodeCapabilities, NodeLoad, NodeSessionSummary};
@@ -125,7 +126,7 @@ pub enum EngineCommand {
     RespondQuestion {
         session: SessionId,
         request: RequestId,
-        answers: Vec<(String, String)>,
+        answers: QuestionAnswers,
     },
     RespondPlan {
         session: SessionId,

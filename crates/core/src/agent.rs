@@ -1,7 +1,10 @@
 use crate::ids::{RequestId, ToolCallId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
+
+pub type QuestionAnswers = Arc<[(String, String)]>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -50,6 +53,12 @@ pub enum AgentEvent {
     StatusNote(String),
     TurnEnded(StopReason),
     Error(ProviderError),
+    // Append new variants at the end: persisted journals and remote frames use
+    // bincode enum indexes.
+    QuestionResolved {
+        id: RequestId,
+        answers: QuestionAnswers,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +519,12 @@ pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
                     push_search_text(out, &option.label);
                     push_search_text(out, &option.description);
                 }
+            }
+        }
+        AgentEvent::QuestionResolved { answers, .. } => {
+            for (question, answer) in answers.iter() {
+                push_search_text(out, question);
+                push_search_text(out, answer);
             }
         }
         AgentEvent::SubagentUpdate(info) => {

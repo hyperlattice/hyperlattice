@@ -1042,6 +1042,7 @@ fn attention_agent_event(event: &AgentEvent) -> bool {
         event,
         AgentEvent::TextItemStarted
             | AgentEvent::PermissionResolved { .. }
+            | AgentEvent::QuestionResolved { .. }
             | AgentEvent::TurnEnded(_)
     )
 }
@@ -1240,6 +1241,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             request,
             answers,
         } => {
+            let answers: hl_core::QuestionAnswers = answers.into();
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_question(&request, answers.clone());
             }
@@ -1915,6 +1917,12 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         request: id.clone(),
                         title: title.clone(),
                         questions: questions.clone(),
+                    }));
+                }
+                AgentEvent::QuestionResolved { id, .. } if touches_active => {
+                    follow_ups.push(Action::Dialog(dialog::Msg::CloseQuestion {
+                        session: *session,
+                        request: id.clone(),
                     }));
                 }
                 AgentEvent::PlanProposal(proposal) if touches_active => {

@@ -54,6 +54,10 @@ pub enum Msg {
         title: String,
         questions: Vec<AgentQuestion>,
     },
+    CloseQuestion {
+        session: SessionId,
+        request: RequestId,
+    },
     OpenPlan {
         session: SessionId,
         proposal: PlanProposal,
@@ -138,6 +142,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     custom: vec![String::new(); count],
                     typing_other: false,
                 }));
+            }
+            Vec::new()
+        }
+        Msg::CloseQuestion { session, request } => {
+            if matches!(
+                &state.open,
+                Some(Dialog::Question(dialog))
+                    if dialog.session == session && dialog.request == request
+            ) {
+                state.open = None;
             }
             Vec::new()
         }
@@ -646,9 +660,48 @@ mod tests {
             vec![Effect::Engine(EngineCommand::RespondQuestion {
                 session,
                 request: RequestId::new("q1"),
-                answers: vec![("Retry".into(), "Linear".into())],
+                answers: vec![("Retry".into(), "Linear".into())].into(),
             })]
         );
+        assert!(render(&state).contains("Retry: Linear"));
+    }
+
+    #[test]
+    fn remote_question_resolution_closes_the_dialog_and_marks_the_answer() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("q1");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Linear".into(),
+                            description: "Constant wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        assert!(state.dialog.open.is_some());
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Linear".into())].into(),
+                },
+            }),
+        );
+        assert!(state.dialog.open.is_none());
         assert!(render(&state).contains("Retry: Linear"));
     }
 
