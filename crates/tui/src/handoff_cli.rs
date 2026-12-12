@@ -28,6 +28,10 @@ pub enum HandoffCommand {
         transcript: Option<PathBuf>,
         #[arg(long, help = "Transcript title stored in the manifest")]
         title: Option<String>,
+        #[arg(long, help = "Provider slug associated with the transcript")]
+        provider: Option<String>,
+        #[arg(long, help = "Provider-native thread or checkpoint to resume")]
+        native_id: Option<String>,
         #[arg(long, help = "Replace an existing output package")]
         force: bool,
         #[arg(long, help = "Print machine-readable JSON")]
@@ -198,6 +202,8 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
             include_ignored,
             transcript,
             title,
+            provider,
+            native_id,
             force,
             json,
         } => {
@@ -215,7 +221,8 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
                 .transpose()
                 .with_context(|| "could not open the transcript file")?;
             let transcript = transcript_file.as_mut().map(|reader| TranscriptInput {
-                provider: None,
+                provider: provider.clone(),
+                native_id: native_id.clone(),
                 title: title.clone().unwrap_or_else(|| {
                     transcript
                         .as_ref()
@@ -290,6 +297,7 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
                     id: manifest.id.clone(),
                     title: session.title.clone(),
                     provider: session.provider.clone(),
+                    native_id: session.native_id.clone(),
                     worktree: summary.worktree.clone(),
                     transcript: transcript.clone(),
                     received_at: chrono::Utc::now(),

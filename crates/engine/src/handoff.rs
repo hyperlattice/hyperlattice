@@ -11,8 +11,10 @@ use crate::process::git_command;
 
 const CONTAINER_MAGIC: &[u8; 8] = b"HLHOF001";
 const ARCHIVE_MAGIC: &[u8; 8] = b"HLUAF001";
+const BINARY_ARCHIVE_MAGIC: &[u8; 8] = b"HLBDF001";
 const SECTION_BUNDLE: &str = "commits.bundle";
 const SECTION_PATCH: &str = "tracked.patch";
+const SECTION_BINARY_PATCH: &str = "tracked.binary";
 const SECTION_UNTRACKED: &str = "untracked.files";
 const SECTION_TRANSCRIPT: &str = "transcript.jsonl";
 const SECTION_MANIFEST: &str = "manifest.json";
@@ -23,6 +25,8 @@ const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPT_PACKAGE_BYTES: usize = 64 * 1024;
+const MAX_BINARY_PATCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BINARY_PATCH_FILES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffManifest {
@@ -61,6 +65,8 @@ pub struct SessionManifest {
     pub transcript_bytes: u64,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub native_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +94,7 @@ impl<T: Read + Seek + Send> TranscriptReader for T {}
 pub struct TranscriptInput<'a> {
     pub title: String,
     pub provider: Option<String>,
+    pub native_id: Option<String>,
     pub reader: &'a mut dyn TranscriptReader,
 }
 
@@ -276,6 +283,72 @@ fn write_section(
     })
 }
 
+fn encode_section_payload(
+    output: &Path,
+    compress: bool,
+    write_data: &mut dyn FnMut(&mut dyn Write) -> Result<(), String>,
+) -> Result<(u64, u64), String> {
+    let mut file = File::create(output).map_err(err)?;
+    let mut compressed_counting = CountingWriter {
+        inner: &mut file,
+        written: 0,
+    };
+    let uncompressed_len = if compress {
+        let encoder =
+            zstd::stream::write::Encoder::new(&mut compressed_counting, 1).map_err(err)?;
+        let mut uncompressed_counting = CountingWriter {
+            inner: encoder,
+            written: 0,
+        };
+        write_data(&mut uncompressed_counting)?;
+        let written = uncompressed_counting.written;
+        uncompressed_counting.inner.finish().map_err(err)?;
+        written
+    } else {
+        let mut uncompressed_counting = CountingWriter {
+            inner: &mut compressed_counting,
+            written: 0,
+        };
+        write_data(&mut uncompressed_counting)?;
+        uncompressed_counting.written
+    };
+    Ok((uncompressed_len, compressed_counting.written))
+}
+
+fn append_section_payload(
+    file: &mut File,
+    name: &str,
+    compression: u8,
+    payload: &Path,
+    uncompressed_len: u64,
+    compressed_len: u64,
+) -> Result<SectionInfo, String> {
+    let name_bytes = name.as_bytes();
+    if name_bytes.len() > u16::MAX as usize {
+        return Err("handoff section name is too long".into());
+    }
+    write_u16(file, name_bytes.len() as u16).map_err(err)?;
+    file.write_all(&[compression]).map_err(err)?;
+    file.write_all(&[0]).map_err(err)?;
+    write_u64(file, uncompressed_len).map_err(err)?;
+    write_u64(file, compressed_len).map_err(err)?;
+    file.write_all(name_bytes).map_err(err)?;
+    let offset = file.stream_position().map_err(err)?;
+    let mut input = File::open(payload).map_err(err)?;
+    let copied = copy_limited(&mut input, file, compressed_len).map_err(err)?;
+    if copied != compressed_len {
+        return Err(format!("handoff section {name} changed while packaging"));
+    }
+    Ok(SectionInfo {
+        name: name.to_owned(),
+        compressed: compression != COMPRESSION_NONE,
+        compression,
+        compressed_len,
+        uncompressed_len,
+        offset,
+    })
+}
+
 fn scan_sections(file: &mut File) -> Result<Vec<SectionInfo>, String> {
     file.seek(SeekFrom::Start(0)).map_err(err)?;
     let mut magic = [0; 8];
@@ -425,7 +498,7 @@ fn valid_handoff_id(id: &str) -> bool {
 }
 
 fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
-    if manifest.version != 1 {
+    if !matches!(manifest.version, 1 | 2) {
         return Err(format!(
             "unsupported handoff format version {}",
             manifest.version
@@ -767,6 +840,148 @@ fn restore_untracked_archive(
     Ok(())
 }
 
+fn copy_compressed_binary_frame(
+    reader: &mut dyn Read,
+    len: u64,
+    path: &str,
+) -> Result<tempfile::NamedTempFile, String> {
+    let mut temporary = tempfile::NamedTempFile::new().map_err(err)?;
+    let copied = copy_limited(reader, temporary.as_file_mut(), len).map_err(err)?;
+    if copied != len {
+        return Err(format!("handoff binary archive is truncated at {path}"));
+    }
+    temporary.as_file_mut().flush().map_err(err)?;
+    Ok(temporary)
+}
+
+fn read_binary_base(path: &Path, text: &str) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(err)?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("handoff binary base is not a regular file: {text}"));
+    }
+    if metadata.len() > MAX_BINARY_PATCH_FILE_BYTES {
+        return Err(format!(
+            "handoff binary base exceeds the delta size limit: {text}"
+        ));
+    }
+    std::fs::read(path).map_err(err)
+}
+
+fn apply_binary_archive(reader: &mut dyn Read, root: &Path) -> Result<(), String> {
+    let mut magic = [0; 8];
+    reader.read_exact(&mut magic).map_err(err)?;
+    if &magic != BINARY_ARCHIVE_MAGIC {
+        return Err("handoff binary-file archive is invalid".into());
+    }
+    loop {
+        let mut operation = [0; 1];
+        reader.read_exact(&mut operation).map_err(err)?;
+        if operation[0] == 0 {
+            break;
+        }
+        let mut path_len = [0; 4];
+        reader.read_exact(&mut path_len).map_err(err)?;
+        let path_len = u32::from_be_bytes(path_len) as usize;
+        if path_len == 0 || path_len > MAX_PATH_BYTES {
+            return Err("handoff binary archive contains an invalid path".into());
+        }
+        let mut path = vec![0; path_len];
+        reader.read_exact(&mut path).map_err(err)?;
+        let mut mode = [0; 8];
+        reader.read_exact(&mut mode).map_err(err)?;
+        let mode = u64::from_be_bytes(mode);
+        let mut compressed_len = [0; 8];
+        reader.read_exact(&mut compressed_len).map_err(err)?;
+        let compressed_len = u64::from_be_bytes(compressed_len);
+        let mut uncompressed_len = [0; 8];
+        reader.read_exact(&mut uncompressed_len).map_err(err)?;
+        let uncompressed_len = u64::from_be_bytes(uncompressed_len);
+        let text = std::str::from_utf8(&path)
+            .map_err(|_| "handoff binary archive contains a non-UTF-8 path".to_owned())?;
+        let Some(relative) = portable_relative_path(text) else {
+            return Err(format!(
+                "handoff binary archive contains unsafe path {text}"
+            ));
+        };
+        let target = root.join(&relative);
+        if path_has_symlink_component(root, &relative, false) {
+            return Err(format!(
+                "handoff binary archive path crosses a symbolic link: {text}"
+            ));
+        }
+        match operation[0] {
+            3 => {
+                if compressed_len != 0 || uncompressed_len != 0 {
+                    return Err(format!(
+                        "handoff binary deletion contains unexpected data: {text}"
+                    ));
+                }
+                if target.is_dir() && !target.is_symlink() {
+                    return Err(format!(
+                        "refusing to replace a directory with a binary deletion: {text}"
+                    ));
+                }
+                std::fs::remove_file(&target).map_err(err)?;
+            }
+            1 | 2 => {
+                let base = if operation[0] == 1 {
+                    read_binary_base(&target, text)?
+                } else {
+                    Vec::new()
+                };
+                let compressed = copy_compressed_binary_frame(reader, compressed_len, text)?;
+                let compressed_input = compressed.reopen().map_err(err)?;
+                let mut decoder = zstd::stream::read::Decoder::with_ref_prefix(
+                    BufReader::new(compressed_input),
+                    base.as_slice(),
+                )
+                .map_err(err)?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(err)?;
+                }
+                let parent = target.parent().unwrap_or(root);
+                let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
+                let copied = copy_limited(&mut decoder, temporary.as_file_mut(), uncompressed_len)
+                    .map_err(err)?;
+                let mut extra = [0];
+                let too_long = decoder.read(&mut extra).map_err(err)? != 0;
+                if copied != uncompressed_len || too_long {
+                    return Err(format!("handoff binary data length mismatch at {text}"));
+                }
+                temporary.as_file_mut().flush().map_err(err)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(
+                        temporary.path(),
+                        std::fs::Permissions::from_mode((mode & 0o777) as u32),
+                    )
+                    .map_err(err)?;
+                }
+                if target.is_dir() && !target.is_symlink() {
+                    return Err(format!(
+                        "refusing to replace a directory with binary data: {text}"
+                    ));
+                }
+                temporary
+                    .persist(&target)
+                    .map_err(|error| format!("could not replace {text}: {error}"))?;
+            }
+            other => {
+                return Err(format!(
+                    "handoff binary archive contains unknown operation {other}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_binary_section(input: &Path, section: &SectionInfo, target: &Path) -> Result<(), String> {
+    let mut reader = open_section(input, section)?;
+    apply_binary_archive(&mut reader, target)
+}
+
 fn normalize_remote_url(root: &Path, url: &str) -> String {
     if let Some(scheme_end) = url.find("://") {
         let authority_start = scheme_end + 3;
@@ -941,6 +1156,413 @@ fn write_git_patch(root: &Path, writer: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryWriteOperation {
+    ReplaceWithBase,
+    WriteFull,
+    Delete,
+}
+
+impl BinaryWriteOperation {
+    fn byte(self) -> u8 {
+        match self {
+            Self::ReplaceWithBase => 1,
+            Self::WriteFull => 2,
+            Self::Delete => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BinaryChange {
+    path: String,
+    relative: PathBuf,
+    operation: BinaryWriteOperation,
+    mode: u64,
+    len: u64,
+}
+
+struct BinaryPatchEntry {
+    path: String,
+    operation: BinaryWriteOperation,
+}
+
+struct TrackedPayloads {
+    patch_uncompressed_len: u64,
+    patch_compressed_len: u64,
+    binary_len: Option<u64>,
+}
+
+fn parse_binary_patch_entry(entry: &[Vec<u8>], line: &[u8]) -> Option<BinaryPatchEntry> {
+    if entry.iter().any(|header| {
+        header.starts_with(b"rename ")
+            || header.starts_with(b"copy ")
+            || header.starts_with(b"typechange ")
+    }) {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?.trim_end_matches('\n');
+    let body = text
+        .strip_prefix("Binary files ")?
+        .strip_suffix(" differ")?;
+    let (path, operation) = if let Some(path) = body.strip_prefix("/dev/null and b/") {
+        (path, BinaryWriteOperation::WriteFull)
+    } else {
+        let rest = body.strip_prefix("a/")?;
+        if let Some(path) = rest.strip_suffix(" and /dev/null") {
+            (path, BinaryWriteOperation::Delete)
+        } else {
+            let separator = rest.rfind(" and b/")?;
+            let source = &rest[..separator];
+            let target = &rest[separator + " and b/".len()..];
+            if source != target {
+                return None;
+            }
+            (source, BinaryWriteOperation::ReplaceWithBase)
+        }
+    };
+    if path.starts_with('"') || portable_relative_path(path).is_none() {
+        return None;
+    }
+    Some(BinaryPatchEntry {
+        path: path.to_owned(),
+        operation,
+    })
+}
+
+fn prepare_binary_change(root: &Path, entry: BinaryPatchEntry) -> Result<BinaryChange, String> {
+    let Some(relative) = portable_relative_path(&entry.path) else {
+        return Err("binary patch contains an unsafe path".to_owned());
+    };
+    let mut mode = 0;
+    let mut len = 0;
+    if entry.operation != BinaryWriteOperation::Delete {
+        let source = root.join(&relative);
+        let metadata = std::fs::symlink_metadata(&source).map_err(err)?;
+        if !metadata.file_type().is_file() {
+            return Err(format!(
+                "binary patch path is not a regular file: {}",
+                entry.path
+            ));
+        }
+        len = metadata.len();
+        if len > MAX_BINARY_PATCH_FILE_BYTES {
+            return Err(format!(
+                "binary file {} exceeds the custom delta limit",
+                entry.path
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            mode = u64::from(metadata.permissions().mode() & 0o777);
+        }
+        #[cfg(not(unix))]
+        {
+            mode = 0o644;
+        }
+    }
+    Ok(BinaryChange {
+        path: entry.path,
+        relative,
+        operation: entry.operation,
+        mode,
+        len,
+    })
+}
+
+fn filter_binary_patch_entries(
+    input: impl Read,
+    writer: &mut dyn Write,
+    binary_sender: &std::sync::mpsc::Sender<Option<BinaryPatchEntry>>,
+) -> Result<(), String> {
+    let mut input = BufReader::new(input);
+    let mut in_entry = false;
+    let mut streaming = false;
+    let mut dropping = false;
+    let mut entry: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let read = input.read_until(b'\n', &mut line).map_err(err)?;
+        if read == 0 {
+            if in_entry && !streaming && !dropping {
+                for buffered in &entry {
+                    writer.write_all(buffered).map_err(err)?;
+                }
+            }
+            break;
+        }
+        if line.starts_with(b"diff --git ") {
+            if in_entry && !streaming && !dropping {
+                for buffered in &entry {
+                    writer.write_all(buffered).map_err(err)?;
+                }
+            }
+            in_entry = true;
+            streaming = false;
+            dropping = false;
+            entry.clear();
+            entry.push(line);
+            continue;
+        }
+        if !in_entry || streaming {
+            writer.write_all(&line).map_err(err)?;
+            continue;
+        }
+        if dropping {
+            continue;
+        }
+        if line.starts_with(b"Binary files ") {
+            let _ = binary_sender.send(parse_binary_patch_entry(&entry, &line));
+            dropping = true;
+            entry.clear();
+            continue;
+        }
+        entry.push(line);
+        if entry.last().is_some_and(|line| line.starts_with(b"@@ ")) {
+            for buffered in &entry {
+                writer.write_all(buffered).map_err(err)?;
+            }
+            entry.clear();
+            streaming = true;
+        }
+    }
+    writer.flush().map_err(err)?;
+    Ok(())
+}
+
+struct CatFileBatch {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl CatFileBatch {
+    fn spawn(root: &Path) -> Result<Self, String> {
+        let mut child = git_command()
+            .current_dir(root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not inspect handoff binary base files: {error}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "could not write git cat-file input".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "could not read git cat-file output".to_owned())?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn next_blob(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        writeln!(self.stdin, "HEAD:{path}").map_err(err)?;
+        let mut header = Vec::new();
+        self.stdout.read_until(b'\n', &mut header).map_err(err)?;
+        if header.is_empty() {
+            return Err(format!("git object for {path} is unavailable"));
+        }
+        if header.ends_with(b" missing\n") {
+            return Err(format!("git object for {path} is missing"));
+        }
+        let header = std::str::from_utf8(&header)
+            .map_err(|_| "git cat-file returned a non-UTF-8 header".to_owned())?;
+        let fields: Vec<&str> = header.split_ascii_whitespace().collect();
+        if fields.len() != 3 || fields[1] != "blob" {
+            return Err(format!("git object for {path} is not a blob"));
+        }
+        let len = fields[2]
+            .parse::<u64>()
+            .map_err(|_| format!("git object for {path} has an invalid size"))?;
+        if len > MAX_BINARY_PATCH_FILE_BYTES {
+            return Err(format!(
+                "base binary file {path} exceeds the custom delta limit"
+            ));
+        }
+        let mut blob = vec![0; len as usize];
+        self.stdout.read_exact(&mut blob).map_err(err)?;
+        let mut newline = [0];
+        self.stdout.read_exact(&mut newline).map_err(err)?;
+        if newline != *b"\n" {
+            return Err("git cat-file returned a truncated blob".to_owned());
+        }
+        Ok(blob)
+    }
+}
+
+impl Drop for CatFileBatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_binary_archive(
+    root: &Path,
+    entries: std::sync::mpsc::Receiver<Option<BinaryPatchEntry>>,
+    output: &Path,
+) -> Result<(u64, usize), String> {
+    let mut file = File::create(output).map_err(err)?;
+    file.write_all(BINARY_ARCHIVE_MAGIC).map_err(err)?;
+    let mut bases = None;
+    let mut count = 0;
+    for entry in entries {
+        count += 1;
+        if count > MAX_BINARY_PATCH_FILES {
+            return Err("too many binary files changed for the custom delta format".to_owned());
+        }
+        let Some(entry) = entry else {
+            return Err("binary patch entry could not be represented safely".to_owned());
+        };
+        let change = prepare_binary_change(root, entry)?;
+        file.write_all(&[change.operation.byte()]).map_err(err)?;
+        write_archive_entry_path(&mut file, &change.path).map_err(err)?;
+        file.write_all(&change.mode.to_be_bytes()).map_err(err)?;
+        if change.operation == BinaryWriteOperation::Delete {
+            file.write_all(&0u64.to_be_bytes()).map_err(err)?;
+            file.write_all(&0u64.to_be_bytes()).map_err(err)?;
+            continue;
+        }
+        let length_position = file.stream_position().map_err(err)?;
+        file.write_all(&0u64.to_be_bytes()).map_err(err)?;
+        file.write_all(&0u64.to_be_bytes()).map_err(err)?;
+        let base = if change.operation == BinaryWriteOperation::ReplaceWithBase {
+            if bases.is_none() {
+                bases = Some(CatFileBatch::spawn(root)?);
+            }
+            bases
+                .as_mut()
+                .expect("cat-file batch")
+                .next_blob(&change.path)?
+        } else {
+            Vec::new()
+        };
+        let source = root.join(&change.relative);
+        let mut input = File::open(&source).map_err(err)?;
+        let mut compressed_counting = CountingWriter {
+            inner: &mut file,
+            written: 0,
+        };
+        let uncompressed_len = {
+            let encoder =
+                zstd::stream::write::Encoder::with_ref_prefix(&mut compressed_counting, 3, &base)
+                    .map_err(err)?;
+            let mut uncompressed_counting = CountingWriter {
+                inner: encoder,
+                written: 0,
+            };
+            let copied =
+                copy_limited(&mut input, &mut uncompressed_counting, change.len).map_err(err)?;
+            let mut extra = [0];
+            let grew = input.read(&mut extra).map_err(err)? != 0;
+            if copied != change.len || grew {
+                return Err(format!(
+                    "binary file changed while creating the handoff: {}",
+                    change.path
+                ));
+            }
+            let written = uncompressed_counting.written;
+            uncompressed_counting.inner.finish().map_err(err)?;
+            written
+        };
+        let compressed_len = compressed_counting.written;
+        let end = compressed_counting.inner.stream_position().map_err(err)?;
+        compressed_counting
+            .inner
+            .seek(SeekFrom::Start(length_position))
+            .map_err(err)?;
+        write_u64(compressed_counting.inner, compressed_len).map_err(err)?;
+        write_u64(compressed_counting.inner, uncompressed_len).map_err(err)?;
+        compressed_counting
+            .inner
+            .seek(SeekFrom::Start(end))
+            .map_err(err)?;
+    }
+    file.write_all(&[0]).map_err(err)?;
+    file.flush().map_err(err)?;
+    let len = file.metadata().map_err(err)?.len();
+    Ok((len, count))
+}
+
+fn write_fallback_tracked_payloads(
+    root: &Path,
+    patch_path: &Path,
+) -> Result<TrackedPayloads, String> {
+    let (patch_uncompressed_len, patch_compressed_len) =
+        encode_section_payload(patch_path, true, &mut |writer| {
+            write_git_patch(root, writer)
+        })?;
+    Ok(TrackedPayloads {
+        patch_uncompressed_len,
+        patch_compressed_len,
+        binary_len: None,
+    })
+}
+
+fn write_tracked_payloads(
+    root: &Path,
+    patch_path: &Path,
+    binary_path: &Path,
+) -> Result<TrackedPayloads, String> {
+    let (binary_sender, binary_receiver) = std::sync::mpsc::channel();
+    let archive_root = root.to_path_buf();
+    let archive_path = binary_path.to_path_buf();
+    let archive = std::thread::spawn(move || {
+        write_binary_archive(&archive_root, binary_receiver, &archive_path)
+    });
+    let mut child = git_command()
+        .current_dir(root)
+        .args([
+            "diff-index",
+            "-M",
+            "--patch",
+            "--full-index",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not run git diff: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not read git diff output".to_owned())?;
+    let encoded = encode_section_payload(patch_path, true, &mut |writer| {
+        filter_binary_patch_entries(&mut stdout, writer, &binary_sender)
+    });
+    drop(binary_sender);
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("could not finish git diff: {error}"))?;
+    let archive_result = archive
+        .join()
+        .map_err(|_| "binary patch worker panicked".to_owned());
+    if !output.status.success() {
+        return Err(command_error(&output, "git diff"));
+    }
+    let (patch_uncompressed_len, patch_compressed_len) = encoded?;
+    let binary_len = match archive_result? {
+        Ok((_len, 0)) => None,
+        Ok((len, _count)) => Some(len),
+        Err(_) => return write_fallback_tracked_payloads(root, patch_path),
+    };
+    Ok(TrackedPayloads {
+        patch_uncompressed_len,
+        patch_compressed_len,
+        binary_len,
+    })
+}
+
 fn create_git_bundle(
     root: &Path,
     output: &Path,
@@ -972,6 +1594,94 @@ fn create_git_bundle(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn worktree_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = content.trim().strip_prefix("gitdir: ")?;
+    let path = Path::new(gitdir);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    })
+}
+
+fn common_git_dir(git_dir: &Path) -> PathBuf {
+    let Ok(content) = std::fs::read_to_string(git_dir.join("commondir")) else {
+        return git_dir.to_path_buf();
+    };
+    let path = Path::new(content.trim());
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        git_dir.join(path)
+    }
+}
+
+fn read_head_branch(root: &Path) -> Option<String> {
+    let git_dir = worktree_git_dir(root)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let reference = head.trim().strip_prefix("ref: ")?;
+    reference
+        .strip_prefix("refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_reference(commit_dir: &Path, reference: &str, depth: usize) -> Option<String> {
+    if depth > 8 || reference.contains("..") || reference.starts_with('/') {
+        return None;
+    }
+    let path = commit_dir.join(reference);
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        let value = content.trim();
+        if valid_commit_id(value) {
+            return Some(value.to_owned());
+        }
+        if let Some(next) = value.strip_prefix("ref: ") {
+            return read_reference(commit_dir, next, depth + 1);
+        }
+    }
+    let packed = std::fs::read_to_string(commit_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let Some((commit, candidate)) = line.split_once(' ') else {
+            continue;
+        };
+        if candidate == reference && valid_commit_id(commit) {
+            return Some(commit.to_owned());
+        }
+    }
+    None
+}
+
+fn read_head_commit(root: &Path) -> Option<String> {
+    let git_dir = worktree_git_dir(root)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if valid_commit_id(head) {
+        return Some(head.to_owned());
+    }
+    let reference = head.strip_prefix("ref: ")?;
+    read_reference(&common_git_dir(&git_dir), reference, 0)
+}
+
+fn find_worktree_root(workspace: &Path) -> Option<PathBuf> {
+    let mut candidate = Some(workspace);
+    while let Some(path) = candidate {
+        if path.join(".git").exists() {
+            return Some(path.to_path_buf());
+        }
+        candidate = path.parent();
+    }
+    None
+}
+
 fn write_container(
     output: &Path,
     root: &Path,
@@ -990,94 +1700,156 @@ fn write_container(
         .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf));
     let transcript_title = transcript.as_ref().map(|input| input.title.clone());
     let transcript_provider = transcript.as_ref().and_then(|input| input.provider.clone());
-    let (bundle_len, transcript_bytes, archive_stats, branch, config, base) =
-        std::thread::scope(|scope| {
-            let branch_root = root.to_path_buf();
-            let branch = scope.spawn(move || {
+    let transcript_native_id = transcript
+        .as_ref()
+        .and_then(|input| input.native_id.clone());
+    let patch_path = bundle_temp.path().join("tracked.patch.zst");
+    let binary_path = bundle_temp.path().join("tracked.binary");
+    let untracked_path = bundle_temp.path().join("untracked.files.zst");
+    let transcript_path = bundle_temp.path().join("transcript.jsonl.zst");
+    let (
+        bundle_len,
+        transcript_encoded,
+        archive_stats,
+        branch,
+        config,
+        base,
+        patch_encoded,
+        untracked_encoded,
+    ) = std::thread::scope(|scope| {
+        let branch_root = root.to_path_buf();
+        let branch = scope.spawn(move || {
+            read_head_branch(&branch_root).or_else(|| {
                 git_stdout(
                     &branch_root,
                     &["symbolic-ref", "--quiet", "--short", "HEAD"],
                 )
-            });
-            let config_root = root.to_path_buf();
-            let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
-            let base_root = root.to_path_buf();
-            let bundle_thread_path = bundle_path.clone();
-            let base_bundle = scope.spawn(move || {
-                let base = if full_history {
-                    None
-                } else {
-                    git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
-                };
-                let bundle_len = create_git_bundle(
+            })
+        });
+        let config_root = root.to_path_buf();
+        let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
+        let base_root = root.to_path_buf();
+        let bundle_thread_path = bundle_path.clone();
+        let base_bundle = scope.spawn(move || {
+            let base = if full_history {
+                None
+            } else {
+                git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
+            };
+            let bundle_len = create_git_bundle(
+                root,
+                &bundle_thread_path,
+                full_history,
+                base.as_deref(),
+                head,
+            )?;
+            Ok::<_, String>((base, bundle_len))
+        });
+        let patch_thread_path = patch_path.clone();
+        let binary_thread_path = binary_path.clone();
+        let patch = scope
+            .spawn(move || write_tracked_payloads(root, &patch_thread_path, &binary_thread_path));
+        let untracked_thread_path = untracked_path.clone();
+        let excluded_output_thread = excluded_output.clone();
+        let untracked = scope.spawn(move || {
+            let mut stats = ArchiveStats::default();
+            let encoded = encode_section_payload(&untracked_thread_path, true, &mut |writer| {
+                stats = write_untracked_archive(
                     root,
-                    &bundle_thread_path,
-                    full_history,
-                    base.as_deref(),
-                    head,
+                    include_ignored,
+                    excluded_output_thread.as_deref(),
+                    writer,
                 )?;
-                Ok::<_, String>((base, bundle_len))
-            });
-            sections.push(write_section(
-                &mut file,
-                SECTION_PATCH,
-                true,
-                &mut |writer| write_git_patch(root, writer),
-            )?);
-            let mut archive_stats = ArchiveStats::default();
-            sections.push(write_section(
-                &mut file,
-                SECTION_UNTRACKED,
-                true,
-                &mut |writer| {
-                    archive_stats = write_untracked_archive(
-                        root,
-                        include_ignored,
-                        excluded_output.as_deref(),
-                        writer,
-                    )?;
-                    Ok(())
-                },
-            )?);
-            let transcript_bytes = if let Some(input) = transcript.as_mut() {
-                let before = sections.len();
-                sections.push(write_section(
-                    &mut file,
-                    SECTION_TRANSCRIPT,
-                    true,
-                    &mut |writer| {
+                Ok(())
+            })?;
+            Ok::<_, String>((encoded, stats))
+        });
+        let transcript_thread_path = transcript_path.clone();
+        let transcript = transcript.take();
+        let transcript_encoded = scope.spawn(move || {
+            if let Some(input) = transcript {
+                let encoded =
+                    encode_section_payload(&transcript_thread_path, true, &mut |writer| {
                         copy_transcript_bounded(input.reader, writer).map_err(err)?;
                         Ok(())
-                    },
-                )?);
-                sections[before].uncompressed_len
+                    })?;
+                Ok::<_, String>(Some(encoded))
             } else {
-                0
-            };
-            let (base, bundle_len) = base_bundle
-                .join()
-                .map_err(|_| "git bundle worker panicked".to_owned())??;
-            if bundle_len.is_some() {
-                sections.push(write_section(
-                    &mut file,
-                    SECTION_BUNDLE,
-                    false,
-                    &mut |writer| {
-                        let mut input = File::open(&bundle_path).map_err(err)?;
-                        io::copy(&mut input, writer).map_err(err)?;
-                        Ok(())
-                    },
-                )?);
+                Ok(None)
             }
-            Ok::<_, String>((
-                bundle_len,
-                transcript_bytes,
-                archive_stats,
-                branch.join().unwrap_or(None),
-                config.join().unwrap_or(None),
-                base,
-            ))
-        })?;
+        });
+        let (base, bundle_len) = base_bundle
+            .join()
+            .map_err(|_| "git bundle worker panicked".to_owned())??;
+        let patch_encoded = patch
+            .join()
+            .map_err(|_| "tracked patch worker panicked".to_owned())??;
+        let (untracked_encoded, archive_stats) = untracked
+            .join()
+            .map_err(|_| "untracked archive worker panicked".to_owned())??;
+        let transcript_encoded = transcript_encoded
+            .join()
+            .map_err(|_| "transcript worker panicked".to_owned())??;
+        Ok::<_, String>((
+            bundle_len,
+            transcript_encoded,
+            archive_stats,
+            branch.join().unwrap_or(None),
+            config.join().unwrap_or(None),
+            base,
+            patch_encoded,
+            untracked_encoded,
+        ))
+    })?;
+    sections.push(append_section_payload(
+        &mut file,
+        SECTION_PATCH,
+        COMPRESSION_ZSTD,
+        &patch_path,
+        patch_encoded.patch_uncompressed_len,
+        patch_encoded.patch_compressed_len,
+    )?);
+    if let Some(binary_len) = patch_encoded.binary_len {
+        sections.push(append_section_payload(
+            &mut file,
+            SECTION_BINARY_PATCH,
+            COMPRESSION_NONE,
+            &binary_path,
+            binary_len,
+            binary_len,
+        )?);
+    }
+    let (untracked_uncompressed_len, untracked_compressed_len) = untracked_encoded;
+    sections.push(append_section_payload(
+        &mut file,
+        SECTION_UNTRACKED,
+        COMPRESSION_ZSTD,
+        &untracked_path,
+        untracked_uncompressed_len,
+        untracked_compressed_len,
+    )?);
+    let mut transcript_bytes = 0;
+    if let Some((uncompressed_len, compressed_len)) = transcript_encoded {
+        transcript_bytes = uncompressed_len;
+        sections.push(append_section_payload(
+            &mut file,
+            SECTION_TRANSCRIPT,
+            COMPRESSION_ZSTD,
+            &transcript_path,
+            uncompressed_len,
+            compressed_len,
+        )?);
+    }
+    if let Some(bundle_len) = bundle_len {
+        sections.push(append_section_payload(
+            &mut file,
+            SECTION_BUNDLE,
+            COMPRESSION_NONE,
+            &bundle_path,
+            bundle_len,
+            bundle_len,
+        )?);
+    }
     let config_value = |key: &str| {
         config.as_deref().and_then(|config| {
             config
@@ -1104,7 +1876,7 @@ fn write_container(
         .and_then(|remote| config_value(&format!("remote.{remote}.url")))
         .map(|url| normalize_remote_url(root, &url));
     let mut manifest = HandoffManifest {
-        version: 1,
+        version: 2,
         id: uuid::Uuid::new_v4().to_string(),
         created_at: Utc::now(),
         workspace: WorkspaceManifest {
@@ -1121,6 +1893,7 @@ fn write_container(
             title,
             transcript_bytes: 0,
             provider: transcript_provider,
+            native_id: transcript_native_id,
         }),
         warnings: Vec::new(),
     };
@@ -1164,18 +1937,25 @@ pub fn create(
     options: CreateOptions<'_>,
 ) -> Result<CreateSummary, String> {
     let workspace = std::fs::canonicalize(workspace).map_err(err)?;
-    let initial = git_stdout(&workspace, &["rev-parse", "--show-toplevel", "HEAD"])
-        .ok_or_else(|| format!("{} is not inside a git worktree", workspace.display()))?;
-    let mut initial_lines = initial.lines();
-    let root_text = initial_lines
-        .next()
-        .ok_or_else(|| format!("{} is not inside a git worktree", workspace.display()))?;
-    let root = std::fs::canonicalize(root_text).map_err(err)?;
-    let head = initial_lines
-        .next()
-        .filter(|head| head.len() >= 40)
-        .map(str::to_owned)
-        .ok_or_else(|| "cannot hand off a repository without a HEAD commit".to_owned())?;
+    let direct_root = find_worktree_root(&workspace);
+    let direct_head = direct_root.as_deref().and_then(read_head_commit);
+    let (root, head) = if let (Some(root), Some(head)) = (direct_root, direct_head) {
+        (root, head)
+    } else {
+        let initial = git_stdout(&workspace, &["rev-parse", "--show-toplevel", "HEAD"])
+            .ok_or_else(|| format!("{} is not inside a git worktree", workspace.display()))?;
+        let mut initial_lines = initial.lines();
+        let root_text = initial_lines
+            .next()
+            .ok_or_else(|| format!("{} is not inside a git worktree", workspace.display()))?;
+        let root = std::fs::canonicalize(root_text).map_err(err)?;
+        let head = initial_lines
+            .next()
+            .filter(|head| head.len() >= 40)
+            .map(str::to_owned)
+            .ok_or_else(|| "cannot hand off a repository without a HEAD commit".to_owned())?;
+        (root, head)
+    };
     let parent = output
         .parent()
         .ok_or_else(|| "handoff output path has no parent directory".to_owned())?;
@@ -1584,6 +2364,12 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
                 Ok::<_, String>(warnings)
             })
         });
+        let binary_section = section_info(&sections, SECTION_BINARY_PATCH)
+            .filter(|section| section.uncompressed_len > 0);
+        let binary = binary_section.map(|section| {
+            let target = options.target.clone();
+            scope.spawn(move || apply_binary_section(input, &section, &target))
+        });
         let transcript = transcript_section.map(|section| {
             let staging = transcript_staging.clone();
             scope.spawn(move || extract_section(input, &section, &staging))
@@ -1602,6 +2388,13 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
                     .map_err(|_| "untracked restore worker panicked".to_owned())?
             })
             .transpose();
+        let binary_result = binary
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "binary restore worker panicked".to_owned())?
+            })
+            .transpose();
         let transcript_result = transcript
             .map(|handle| {
                 handle
@@ -1610,6 +2403,7 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
             })
             .transpose();
         patch_result?;
+        binary_result?;
         transcript_result?;
         warnings.extend(untracked_result?.unwrap_or_default());
         Ok::<_, String>(())
@@ -1648,6 +2442,8 @@ pub struct HandoffInboxRecord {
     pub title: String,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub native_id: Option<String>,
     pub worktree: PathBuf,
     pub transcript: PathBuf,
     pub received_at: DateTime<Utc>,
@@ -1939,12 +2735,21 @@ mod tests {
                 transcript: Some(TranscriptInput {
                     title: "demo".into(),
                     provider: None,
+                    native_id: Some("native-1".into()),
                     reader: &mut transcript,
                 }),
             },
         )
         .unwrap();
         assert!(summary.package_bytes > 0);
+        assert_eq!(
+            summary
+                .manifest
+                .session
+                .as_ref()
+                .and_then(|session| session.native_id.as_deref()),
+            Some("native-1")
+        );
         let target = temp.path().join("restored");
         let restored = restore(
             &package,
@@ -1971,6 +2776,154 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "title\ntranscript\n");
+    }
+
+    #[test]
+    fn handoff_restores_binary_writes_additions_and_deletions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect()
+        }
+        let base = pseudo_random(0x6423_5A11, 1024 * 1024);
+        let spaced_base = pseudo_random(0x5522_9817, 64 * 1024);
+        std::fs::write(root.join("base.bin"), &base).unwrap();
+        std::fs::write(root.join("space name.bin"), &spaced_base).unwrap();
+        std::fs::write(root.join("delete.bin"), b"delete me").unwrap();
+        run(&root, &["add", "base.bin", "space name.bin", "delete.bin"]);
+        commit(&root, "binary fixtures");
+        run(&root, &["pack-refs", "--all"]);
+        let mut modified = base.clone();
+        modified[1024] ^= 0x5A;
+        modified.extend(pseudo_random(0xA51E_77D3, 32 * 1024));
+        std::fs::write(root.join("base.bin"), &modified).unwrap();
+        let mut spaced = spaced_base.clone();
+        spaced.extend(pseudo_random(0xB7A1_23CC, 4 * 1024));
+        std::fs::write(root.join("space name.bin"), &spaced).unwrap();
+        std::fs::remove_file(root.join("delete.bin")).unwrap();
+        let added = pseudo_random(0x91EB_4401, 48 * 1024);
+        std::fs::write(root.join("added.bin"), &added).unwrap();
+        run(&root, &["add", "added.bin"]);
+        std::fs::write(root.join("tracked.txt"), "one\nchanged\n").unwrap();
+        let package = temp.path().join("binary.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.manifest.version, 2);
+        let binary_section = summary
+            .sections
+            .iter()
+            .find(|section| section.name == SECTION_BINARY_PATCH)
+            .expect("custom binary section");
+        assert!(
+            binary_section.compressed_len < 200 * 1024,
+            "binary section should reference the base instead of repeating it: {}",
+            binary_section.compressed_len
+        );
+        let target = temp.path().join("restored-binary");
+        restore(
+            &package,
+            &RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: temp.path().join("cache"),
+                transcript_dir: temp.path().join("transcripts"),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(target.join("base.bin")).unwrap(), modified);
+        assert_eq!(
+            std::fs::read(target.join("space name.bin")).unwrap(),
+            spaced
+        );
+        assert_eq!(std::fs::read(target.join("added.bin")).unwrap(), added);
+        assert!(!target.join("delete.bin").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+            "one\nchanged\n"
+        );
+    }
+
+    #[test]
+    fn handoff_restores_binary_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let base: Vec<u8> = (0..16 * 1024)
+            .map(|index| if index % 257 == 0 { 0 } else { index as u8 })
+            .collect();
+        std::fs::write(root.join("base.bin"), &base).unwrap();
+        run(&root, &["add", "base.bin"]);
+        commit(&root, "binary rename fixture");
+        run(&root, &["mv", "base.bin", "renamed.bin"]);
+        let mut renamed = base.clone();
+        renamed.extend((0..1024).map(|index| (index % 251) as u8));
+        std::fs::write(root.join("renamed.bin"), &renamed).unwrap();
+        let package = temp.path().join("rename.hlhandoff");
+        create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let target = temp.path().join("restored-rename");
+        restore(
+            &package,
+            &RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: temp.path().join("cache"),
+                transcript_dir: temp.path().join("transcripts"),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(!target.join("base.bin").exists());
+        assert_eq!(std::fs::read(target.join("renamed.bin")).unwrap(), renamed);
+    }
+
+    #[test]
+    fn handoff_created_from_a_linked_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        run(
+            &root,
+            &["worktree", "add", "-q", "../linked", "-b", "linked"],
+        );
+        let linked = temp.path().join("linked");
+        std::fs::write(linked.join("tracked.txt"), "linked change\n").unwrap();
+        let package = temp.path().join("linked.hlhandoff");
+        let summary = create(
+            &linked,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.manifest.workspace.branch.as_deref(), Some("linked"));
+        assert!(summary.package_bytes > 0);
     }
 
     fn package_with_manifest(manifest: serde_json::Value, temp: &Path) -> PathBuf {
@@ -2383,6 +3336,7 @@ mod tests {
             id: "abc-123".into(),
             title: "demo".into(),
             provider: Some("claude".into()),
+            native_id: Some("native-1".into()),
             worktree,
             transcript,
             received_at: Utc::now(),
