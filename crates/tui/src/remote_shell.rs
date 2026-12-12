@@ -814,18 +814,18 @@ fn automatic_placement_failure(
             requirements.join(" ")
         };
         return format!(
-            "no reachable host matches {}; {} (run `hyperlattice nodes` for details)",
+            "no reachable host matches {}; {} (run `hyperlattice nodes plan` for a placement breakdown)",
             requirements,
             details.join("; ")
         );
     }
     if !unreachable.is_empty() {
         return format!(
-            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes` to inspect probe errors",
+            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes plan` for a placement breakdown",
             summarize_failure_list(unreachable)
         );
     }
-    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes` to inspect probe errors".into()
+    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes plan` for a placement breakdown".into()
 }
 
 struct AutoHostSelection {
@@ -1176,12 +1176,11 @@ pub(crate) async fn print_automatic_placement_plan(
         println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
     }
-    let requirements = if requirements.is_empty() {
-        "the automatic placement criteria".to_owned()
+    if requirements.is_empty() {
+        println!("automatic placement plan");
     } else {
-        requirements.join(" ")
-    };
-    println!("automatic placement plan for {requirements}");
+        println!("automatic placement plan for {}", requirements.join(" "));
+    }
     for line in auto_placement_plan_table(&plan.rows) {
         println!("{line}");
     }
@@ -1192,13 +1191,10 @@ pub(crate) async fn print_automatic_placement_plan(
         .count();
     match plan.selected {
         Some(selected) => println!(
-            "selected {selected}; {eligible}/{} nodes are eligible",
+            "selected {selected} ({eligible}/{} nodes eligible)",
             plan.rows.len()
         ),
-        None => println!(
-            "no eligible automatic-placement host; {eligible}/{} nodes are eligible",
-            plan.rows.len()
-        ),
+        None => println!("no eligible automatic-placement host"),
     }
     Ok(())
 }
@@ -2540,7 +2536,7 @@ mod tests {
         );
         assert_eq!(
             error,
-            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes` for details)"
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan` for a placement breakdown)"
         );
     }
 
