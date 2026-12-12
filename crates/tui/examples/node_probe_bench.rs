@@ -13,6 +13,7 @@ struct Measurement {
     nanoseconds: f64,
     allocations: f64,
     bytes_allocated: f64,
+    retained_bytes: f64,
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -36,12 +37,18 @@ where
             let stats = region.change();
             total.allocations += stats.allocations as f64;
             total.bytes_allocated += stats.bytes_allocated as f64;
+            // The response is still alive here, so this is retained heap growth
+            // attributable to the probe rather than gross allocation traffic.
+            total.retained_bytes += stats
+                .bytes_allocated
+                .saturating_sub(stats.bytes_deallocated) as f64;
             black_box(output);
         }
         samples.push(Measurement {
             nanoseconds: total.nanoseconds / iterations as f64,
             allocations: total.allocations / iterations as f64,
             bytes_allocated: total.bytes_allocated / iterations as f64,
+            retained_bytes: total.retained_bytes / iterations as f64,
         });
     }
     let mut nanoseconds = samples
@@ -56,10 +63,15 @@ where
         .iter()
         .map(|sample| sample.bytes_allocated)
         .collect::<Vec<_>>();
+    let mut retained_bytes = samples
+        .iter()
+        .map(|sample| sample.retained_bytes)
+        .collect::<Vec<_>>();
     Measurement {
         nanoseconds: median(&mut nanoseconds),
         allocations: median(&mut allocations),
         bytes_allocated: median(&mut bytes_allocated),
+        retained_bytes: median(&mut retained_bytes),
     }
 }
 
@@ -200,8 +212,16 @@ fn main() {
             let fresh = MuxClient::connect_root(&root, false).await.unwrap();
             fresh.request(Request::NodeStatus).await.unwrap()
         }));
+        let retained_byte_reduction = if status_only.retained_bytes >= 1.0 {
+            format!(
+                "{:.1}x",
+                detailed.retained_bytes / status_only.retained_bytes
+            )
+        } else {
+            "unbounded-below-measurement".to_owned()
+        };
         println!(
-            "node_probe_scale: sessions={session_count} panes={pane_count} iterations={iterations}x3 status_mode=compact_after_first_full detailed_ns={:.0} status_ns={:.0} ping_ns={:.0} fresh_status_ns={:.0} status_speedup={:.1}x persistent_connection_speedup={:.1}x detailed_allocs={:.1} status_allocs={:.1} ping_allocs={:.1} allocation_count_reduction={:.1}x detailed_bytes={:.0} status_bytes={:.0} ping_bytes={:.0} allocation_byte_reduction={:.1}x",
+            "node_probe_scale: sessions={session_count} panes={pane_count} iterations={iterations}x3 status_mode=compact_after_first_full detailed_ns={:.0} status_ns={:.0} ping_ns={:.0} fresh_status_ns={:.0} status_speedup={:.1}x persistent_connection_speedup={:.1}x detailed_allocs={:.1} status_allocs={:.1} ping_allocs={:.1} allocation_count_reduction={:.1}x detailed_bytes={:.0} status_bytes={:.0} ping_bytes={:.0} allocation_byte_reduction={:.1}x detailed_retained_bytes={:.0} status_retained_bytes={:.0} retained_byte_reduction={}",
             detailed.nanoseconds,
             status_only.nanoseconds,
             ping.nanoseconds,
@@ -216,6 +236,9 @@ fn main() {
             status_only.bytes_allocated,
             ping.bytes_allocated,
             detailed.bytes_allocated / status_only.bytes_allocated.max(1.0),
+            detailed.retained_bytes,
+            status_only.retained_bytes,
+            retained_byte_reduction,
         );
     }
 
