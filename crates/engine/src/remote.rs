@@ -9,7 +9,7 @@ use hl_core::{
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -883,10 +883,134 @@ fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool 
 
 type PendingRequestKey = (SessionId, RequestId);
 
+const MAX_PENDING_REQUESTS: usize = 4096;
+
+fn request_token_hash(text: &str) -> u128 {
+    xxhash_rust::xxh3::xxh3_128(text.as_bytes())
+}
+
 #[derive(Clone, Debug)]
 enum PendingRequest {
-    Permission { options: HashSet<String> },
-    Question { headers: HashSet<String> },
+    Permission { options: Box<[u128]> },
+    Question { headers: Box<[u128]> },
+}
+
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct RequestResolver {
+    pending: HashMap<PendingRequestKey, PendingRequest>,
+}
+
+impl RequestResolver {
+    pub fn track_event(&mut self, event: &EngineEvent) {
+        let EngineEvent::Agent { session, event } = event else {
+            return;
+        };
+        match event {
+            AgentEvent::PermissionRequest { id, options, .. } => {
+                if options.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Permission {
+                            options: options
+                                .iter()
+                                .map(|option| request_token_hash(&option.id))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::QuestionRequest { id, questions, .. } => {
+                if questions.is_empty() {
+                    return;
+                }
+                if self.pending.len() < MAX_PENDING_REQUESTS
+                    || self.pending.contains_key(&(*session, id.clone()))
+                {
+                    self.pending
+                        .entry((*session, id.clone()))
+                        .or_insert_with(|| PendingRequest::Question {
+                            headers: questions
+                                .iter()
+                                .map(|question| request_token_hash(&question.header))
+                                .collect(),
+                        });
+                }
+            }
+            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
+                self.pending.remove(&(*session, id.clone()));
+            }
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                self.clear_session(*session);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn accept_permission_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if !option.is_empty()
+                    && matches!(
+                        entry.get(),
+                        PendingRequest::Permission { options }
+                            if options.contains(&request_token_hash(option))
+                    ) =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn accept_question_response(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        answers: &[(String, String)],
+    ) -> bool {
+        let key = (session, request.clone());
+        match self.pending.entry(key) {
+            Entry::Occupied(entry)
+                if match entry.get() {
+                    PendingRequest::Question { headers } => {
+                        answers.len() == headers.len()
+                            && answers.iter().all(|(header, answer)| {
+                                headers.contains(&request_token_hash(header))
+                                    && !answer.trim().is_empty()
+                                    && answers.iter().filter(|(other, _)| other == header).count()
+                                        == 1
+                            })
+                    }
+                    _ => false,
+                } =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn clear_session(&mut self, session: SessionId) {
+        self.pending
+            .retain(|(pending_session, _), _| *pending_session != session);
+    }
 }
 
 struct Hub {
@@ -899,7 +1023,7 @@ struct Hub {
     broadcast: broadcast::Sender<u64>,
     commands: mpsc::UnboundedSender<EngineCommand>,
     processed_commands: RwLock<HashMap<String, u64>>,
-    pending_requests: RwLock<HashMap<PendingRequestKey, PendingRequest>>,
+    pending_requests: RwLock<RequestResolver>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     sessions: RwLock<HashSet<SessionId>>,
@@ -920,47 +1044,7 @@ struct Hub {
 
 impl Hub {
     fn track_request_event(&self, event: &EngineEvent) {
-        let EngineEvent::Agent { session, event } = event else {
-            return;
-        };
-        match event {
-            AgentEvent::PermissionRequest { id, options, .. } => {
-                let mut pending = self.pending_requests.write().unwrap();
-                if pending.len() < 4096 || pending.contains_key(&(*session, id.clone())) {
-                    pending.entry((*session, id.clone())).or_insert_with(|| {
-                        PendingRequest::Permission {
-                            options: options.iter().map(|option| option.id.clone()).collect(),
-                        }
-                    });
-                }
-            }
-            AgentEvent::QuestionRequest { id, questions, .. } => {
-                let mut pending = self.pending_requests.write().unwrap();
-                if pending.len() < 4096 || pending.contains_key(&(*session, id.clone())) {
-                    pending.entry((*session, id.clone())).or_insert_with(|| {
-                        PendingRequest::Question {
-                            headers: questions
-                                .iter()
-                                .map(|question| question.header.clone())
-                                .collect(),
-                        }
-                    });
-                }
-            }
-            AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
-                self.pending_requests
-                    .write()
-                    .unwrap()
-                    .remove(&(*session, id.clone()));
-            }
-            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
-                self.pending_requests
-                    .write()
-                    .unwrap()
-                    .retain(|(pending_session, _), _| pending_session != session);
-            }
-            _ => {}
-        }
+        self.pending_requests.write().unwrap().track_event(event);
     }
 
     fn accept_permission_response(
@@ -969,17 +1053,10 @@ impl Hub {
         request: &RequestId,
         option: &str,
     ) -> bool {
-        let key = (session, request.clone());
-        let mut pending = self.pending_requests.write().unwrap();
-        let valid = matches!(
-            pending.get(&key),
-            Some(PendingRequest::Permission { options })
-                if !option.is_empty() && options.contains(option)
-        );
-        if valid {
-            pending.remove(&key);
-        }
-        valid
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_permission_response(session, request, option)
     }
 
     fn accept_question_response(
@@ -988,23 +1065,10 @@ impl Hub {
         request: &RequestId,
         answers: &[(String, String)],
     ) -> bool {
-        let key = (session, request.clone());
-        let mut pending = self.pending_requests.write().unwrap();
-        let valid = match pending.get(&key) {
-            Some(PendingRequest::Question { headers }) => {
-                answers.len() == headers.len()
-                    && answers.iter().all(|(header, answer)| {
-                        headers.contains(header)
-                            && !answer.trim().is_empty()
-                            && answers.iter().filter(|(other, _)| other == header).count() == 1
-                    })
-            }
-            _ => false,
-        };
-        if valid {
-            pending.remove(&key);
-        }
-        valid
+        self.pending_requests
+            .write()
+            .unwrap()
+            .accept_question_response(session, request, answers)
     }
 
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
@@ -1101,7 +1165,7 @@ impl Hub {
                 self.pending_requests
                     .write()
                     .unwrap()
-                    .retain(|(pending_session, _), _| pending_session != session);
+                    .clear_session(*session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -1118,10 +1182,7 @@ impl Hub {
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
                 self.pending_handoffs.write().unwrap().remove(old);
-                self.pending_requests
-                    .write()
-                    .unwrap()
-                    .retain(|(pending_session, _), _| pending_session != old);
+                self.pending_requests.write().unwrap().clear_session(*old);
             }
             _ => {}
         }
@@ -1410,7 +1471,7 @@ async fn serve_remote_engine_inner(
         broadcast,
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
-        pending_requests: RwLock::new(HashMap::new()),
+        pending_requests: RwLock::new(RequestResolver::default()),
         capabilities: RwLock::new(NodeCapabilities {
             tags: extras.node_tags,
             ..local_capabilities()
@@ -4981,6 +5042,108 @@ mod tests {
             }
         ));
         server.abort();
+    }
+
+    #[test]
+    fn request_resolver_validates_shape_before_accepting() {
+        let session = hl_core::SessionId::from_u128(77);
+        let permission = RequestId::new("resolver-permission");
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: permission.clone(),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: vec![hl_core::PermissionOption {
+                    id: "allow-once".into(),
+                    label: "Allow once".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+        });
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-always"));
+        assert_eq!(resolver.pending_len(), 1);
+        assert!(resolver.accept_permission_response(session, &permission, "allow-once"));
+        assert!(!resolver.accept_permission_response(session, &permission, "allow-once"));
+
+        let question = RequestId::new("resolver-question");
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: question.clone(),
+                title: "Choose".into(),
+                questions: vec![
+                    hl_core::AgentQuestion {
+                        header: "First".into(),
+                        question: "First?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                    hl_core::AgentQuestion {
+                        header: "Second".into(),
+                        question: "Second?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    },
+                ],
+            },
+        });
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[("First".into(), "one".into())]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("First".into(), "duplicate".into())
+            ]
+        ));
+        assert!(!resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "   ".into())
+            ]
+        ));
+        assert!(resolver.accept_question_response(
+            session,
+            &question,
+            &[
+                ("First".into(), "one".into()),
+                ("Second".into(), "two".into())
+            ]
+        ));
+    }
+
+    #[test]
+    fn request_resolver_ignores_unanswerable_requests() {
+        let session = hl_core::SessionId::from_u128(78);
+        let mut resolver = RequestResolver::default();
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: RequestId::new("empty-permission"),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: Vec::new(),
+            },
+        });
+        resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: RequestId::new("empty-question"),
+                title: "Choose".into(),
+                questions: Vec::new(),
+            },
+        });
+        assert_eq!(resolver.pending_len(), 0);
     }
 
     async fn next_server_event(stream: &mut Transport) -> EngineEvent {

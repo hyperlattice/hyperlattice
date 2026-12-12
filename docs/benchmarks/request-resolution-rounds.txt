@@ -1,0 +1,43 @@
+baseline (full strings in HashSet values; before representation optimization)
+permission_pending entries=2048 live_bytes=744378 bytes_per_entry=363.47
+question_pending entries=2048 live_bytes=713658 bytes_per_entry=348.47
+permission_track rounds=50000 avg_ns=193.3 alloc_bytes_per_op=170.79
+permission_accept rounds=50000 avg_ns=205.9 alloc_bytes_per_op=21.78
+question_track rounds=50000 avg_ns=154.0 alloc_bytes_per_op=155.79
+question_accept rounds=50000 avg_ns=199.2 alloc_bytes_per_op=19.78
+
+optimized run 1
+permission_pending entries=2048 live_bytes=406458 bytes_per_entry=198.47
+question_pending entries=2048 live_bytes=369594 bytes_per_entry=180.47
+permission_track rounds=50000 avg_ns=95.0 alloc_bytes_per_op=69.78
+permission_accept rounds=50000 avg_ns=116.5 alloc_bytes_per_op=21.78
+question_track rounds=50000 avg_ns=85.0 alloc_bytes_per_op=51.78
+question_accept rounds=50000 avg_ns=126.1 alloc_bytes_per_op=19.78
+remote_permission clients=2 rounds=128 p50_us=72.33 p95_us=359.29 mean_us=116.85
+remote_question clients=2 rounds=128 p50_us=69.89 p95_us=221.47 mean_us=85.74
+remote_permission clients=8 rounds=64 p50_us=105.88 p95_us=507.69 mean_us=197.22
+remote_question clients=8 rounds=64 p50_us=97.30 p95_us=255.78 mean_us=132.30
+
+optimized run 2
+permission_pending entries=2048 live_bytes=406458 bytes_per_entry=198.47
+question_pending entries=2048 live_bytes=369594 bytes_per_entry=180.47
+permission_track rounds=50000 avg_ns=97.1 alloc_bytes_per_op=69.78
+permission_accept rounds=50000 avg_ns=131.5 alloc_bytes_per_op=21.78
+question_track rounds=50000 avg_ns=85.4 alloc_bytes_per_op=51.78
+question_accept rounds=50000 avg_ns=147.7 alloc_bytes_per_op=19.78
+remote_permission clients=2 rounds=128 p50_us=72.31 p95_us=346.20 mean_us=117.68
+remote_question clients=2 rounds=128 p50_us=74.92 p95_us=416.94 mean_us=130.52
+remote_permission clients=8 rounds=64 p50_us=93.21 p95_us=236.70 mean_us=114.96
+remote_question clients=8 rounds=64 p50_us=100.90 p95_us=404.65 mean_us=164.40
+
+optimized run 3
+permission_pending entries=2048 live_bytes=406458 bytes_per_entry=198.47
+question_pending entries=2048 live_bytes=369594 bytes_per_entry=180.47
+permission_track rounds=50000 avg_ns=93.0 alloc_bytes_per_op=69.78
+permission_accept rounds=50000 avg_ns=114.0 alloc_bytes_per_op=21.78
+question_track rounds=50000 avg_ns=83.4 alloc_bytes_per_op=51.78
+question_accept rounds=50000 avg_ns=125.6 alloc_bytes_per_op=19.78
+remote_permission clients=2 rounds=128 p50_us=67.70 p95_us=378.96 mean_us=118.80
+remote_question clients=2 rounds=128 p50_us=64.29 p95_us=248.14 mean_us=123.27
+remote_permission clients=8 rounds=64 p50_us=89.09 p95_us=329.07 mean_us=124.93
+remote_question clients=8 rounds=64 p50_us=89.27 p95_us=231.31 mean_us=112.88
