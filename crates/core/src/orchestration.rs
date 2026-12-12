@@ -12,6 +12,10 @@ use std::sync::{Arc, OnceLock};
 
 pub const ORCHESTRATION_SCHEMA_VERSION: u32 = 1;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Immutable text shared across orchestration fan-out paths without copying.
 pub type SharedText = Arc<str>;
 
@@ -157,6 +161,8 @@ pub enum WorkerDriver {
         provider: WorkerProvider,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<AccountId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        provider_wide_account: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<SharedText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +952,7 @@ mod tests {
             driver: WorkerDriver::Structured {
                 provider: WorkerProvider::Hyperlattice,
                 account: None,
+                provider_wide_account: false,
                 model: Some(Arc::from("devin")),
                 effort: None,
                 session_id: Some(SessionId::from_u128(3)),

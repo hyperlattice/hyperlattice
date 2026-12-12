@@ -1,6 +1,7 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneActivityInfo, PaneId, PaneInfo, SessionId,
-    SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, NodeInfo, PaneActivityInfo, PaneId, PaneInfo,
+    SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo,
+    WindowLayoutPreset,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -35,6 +36,8 @@ pub const FRAME_INPUT_V2_LZ4: u8 = 26;
 pub const FRAME_EVENT_BATCH_ZSTD: u8 = 27;
 pub const FRAME_INPUT_NACK: u8 = 28;
 pub const FRAME_STREAM_RESPONSE: u8 = 29;
+pub const FRAME_NODE_STATUS_RESPONSE: u8 = 30;
+pub const FRAME_NODE_STATUS_REQUEST: u8 = 31;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -51,6 +54,8 @@ pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
 pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
+pub const CAPABILITY_NODE_STATUS: &str = "node-status-v1";
+pub const CAPABILITY_STATUS_BINARY: &str = "status-binary-v1";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
 pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
@@ -163,6 +168,7 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    NodeStatus,
     ServerStop,
     NewSession {
         label: Option<String>,
@@ -813,6 +819,37 @@ pub struct EventJournalStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeStatus {
+    #[serde(default)]
+    pub node: Option<crate::model::NodeInfo>,
+    pub endpoint: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    pub sessions: usize,
+    pub panes: usize,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+}
+
+impl From<ServerStatus> for NodeStatus {
+    fn from(status: ServerStatus) -> Self {
+        Self {
+            node: status.node,
+            endpoint: status.endpoint,
+            os: status.os,
+            arch: status.arch,
+            sessions: status.sessions,
+            panes: status.panes,
+            active_panes: status.active_panes,
+            memory_bytes: status.memory_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -864,6 +901,7 @@ pub struct RenameResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    NodeStatus(NodeStatus),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
@@ -1225,6 +1263,182 @@ fn read_u32(bytes: &[u8], position: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+fn push_status_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_status_u64(bytes: &mut Vec<u8>, value: u64) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_status_string(bytes: &mut Vec<u8>, value: &str) -> bool {
+    let Ok(len) = u32::try_from(value.len()) else {
+        return false;
+    };
+    push_status_u32(bytes, len);
+    bytes.extend_from_slice(value.as_bytes());
+    true
+}
+
+fn push_status_strings(bytes: &mut Vec<u8>, values: &[String]) -> bool {
+    let Ok(count) = u32::try_from(values.len()) else {
+        return false;
+    };
+    push_status_u32(bytes, count);
+    values.iter().all(|value| push_status_string(bytes, value))
+}
+
+fn take_status<'a>(payload: &'a [u8], position: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = position.checked_add(len)?;
+    let bytes = payload.get(*position..end)?;
+    *position = end;
+    Some(bytes)
+}
+
+fn take_status_u32(payload: &[u8], position: &mut usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        take_status(payload, position, 4)?.try_into().ok()?,
+    ))
+}
+
+fn take_status_u64(payload: &[u8], position: &mut usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        take_status(payload, position, 8)?.try_into().ok()?,
+    ))
+}
+
+fn take_status_string(payload: &[u8], position: &mut usize) -> Option<String> {
+    let len = usize::try_from(take_status_u32(payload, position)?).ok()?;
+    String::from_utf8(take_status(payload, position, len)?.to_vec()).ok()
+}
+
+fn take_status_strings(payload: &[u8], position: &mut usize) -> Option<Vec<String>> {
+    let count = usize::try_from(take_status_u32(payload, position)?).ok()?;
+    let mut values = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        values.push(take_status_string(payload, position)?);
+    }
+    Some(values)
+}
+
+fn push_optional_count(bytes: &mut Vec<u8>, value: Option<usize>) -> Option<()> {
+    if let Some(value) = value {
+        bytes.push(1);
+        push_status_u64(bytes, u64::try_from(value).ok()?);
+    } else {
+        bytes.push(0);
+    }
+    Some(())
+}
+
+fn take_optional_count(payload: &[u8], position: &mut usize) -> Option<Option<usize>> {
+    match *take_status(payload, position, 1)?.first()? {
+        0 => Some(None),
+        1 => usize::try_from(take_status_u64(payload, position)?)
+            .ok()
+            .map(Some),
+        _ => None,
+    }
+}
+
+pub fn encode_node_status_request(request_id: u64) -> Frame {
+    Frame {
+        kind: FRAME_NODE_STATUS_REQUEST,
+        payload: Bytes::copy_from_slice(&request_id.to_le_bytes()),
+    }
+}
+
+pub fn decode_node_status_request(payload: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(payload.get(..8)?.try_into().ok()?))
+}
+
+pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Option<Frame> {
+    let mut payload = Vec::with_capacity(128);
+    push_status_u64(&mut payload, request_id);
+    push_status_u64(&mut payload, status.sessions as u64);
+    push_status_u64(&mut payload, status.panes as u64);
+    push_optional_count(&mut payload, status.active_panes)?;
+    if let Some(memory_bytes) = status.memory_bytes {
+        payload.push(1);
+        push_status_u64(&mut payload, memory_bytes);
+    } else {
+        payload.push(0);
+    }
+    if let Some(node) = status.node.as_ref() {
+        payload.push(1);
+        if !push_status_string(&mut payload, node.id.as_str())
+            || !push_status_string(&mut payload, &node.name)
+            || !push_status_string(&mut payload, &node.os)
+            || !push_status_string(&mut payload, &node.arch)
+            || !push_status_strings(&mut payload, &node.tags)
+        {
+            return None;
+        }
+    } else {
+        payload.push(0);
+    }
+    if !push_status_string(&mut payload, &status.endpoint)
+        || !push_status_string(&mut payload, &status.os)
+        || !push_status_string(&mut payload, &status.arch)
+    {
+        return None;
+    }
+    Some(Frame {
+        kind: FRAME_NODE_STATUS_RESPONSE,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub fn decode_node_status_response(payload: &[u8]) -> Option<(u64, NodeStatus)> {
+    let mut position = 0;
+    let request_id = take_status_u64(payload, &mut position)?;
+    let sessions = usize::try_from(take_status_u64(payload, &mut position)?).ok()?;
+    let panes = usize::try_from(take_status_u64(payload, &mut position)?).ok()?;
+    let active_panes = take_optional_count(payload, &mut position)?;
+    let memory_bytes = match *take_status(payload, &mut position, 1)?.first()? {
+        0 => None,
+        1 => Some(take_status_u64(payload, &mut position)?),
+        _ => return None,
+    };
+    let node = match *take_status(payload, &mut position, 1)?.first()? {
+        0 => None,
+        1 => {
+            let id = take_status_string(payload, &mut position)?;
+            let name = take_status_string(payload, &mut position)?;
+            let os = take_status_string(payload, &mut position)?;
+            let arch = take_status_string(payload, &mut position)?;
+            let tags = take_status_strings(payload, &mut position)?;
+            Some(NodeInfo {
+                id: id.parse().ok()?,
+                name,
+                os,
+                arch,
+                tags,
+            })
+        }
+        _ => return None,
+    };
+    let endpoint = take_status_string(payload, &mut position)?;
+    let os = take_status_string(payload, &mut position)?;
+    let arch = take_status_string(payload, &mut position)?;
+    if position != payload.len() {
+        return None;
+    }
+    Some((
+        request_id,
+        NodeStatus {
+            node,
+            endpoint,
+            os,
+            arch,
+            sessions,
+            panes,
+            active_panes,
+            memory_bytes,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,6 +1566,34 @@ mod tests {
             panic!("unexpected request variant");
         };
         assert!(!require_unwatched);
+    }
+
+    #[test]
+    fn binary_node_status_round_trips_and_rejects_truncation() {
+        let mut node = NodeInfo::new("builder");
+        node.tags = vec!["linux".into(), "gpu".into()];
+        let status = NodeStatus {
+            node: Some(node.clone()),
+            endpoint: "tcp://100.64.0.2:7411".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            sessions: 64,
+            panes: 112,
+            active_panes: Some(90),
+            memory_bytes: Some(1024),
+        };
+        let frame = encode_node_status_response(42, &status).unwrap();
+        assert_eq!(frame.kind, FRAME_NODE_STATUS_RESPONSE);
+        let (request_id, decoded) = decode_node_status_response(&frame.payload).unwrap();
+        assert_eq!(request_id, 42);
+        assert_eq!(decoded.sessions, 64);
+        assert_eq!(decoded.panes, 112);
+        assert_eq!(decoded.active_panes, Some(90));
+        assert_eq!(decoded.memory_bytes, Some(1024));
+        assert_eq!(decoded.endpoint, status.endpoint);
+        assert_eq!(decoded.node.as_ref().unwrap().id.as_str(), node.id.as_str());
+        assert_eq!(decoded.node.as_ref().unwrap().tags, node.tags);
+        assert!(decode_node_status_response(&frame.payload[..20]).is_none());
     }
 
     #[test]

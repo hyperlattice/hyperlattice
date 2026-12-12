@@ -2,8 +2,19 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 fn hyperlattice(home: &std::path::Path, args: &[&str]) -> Output {
+    hyperlattice_env(home, args, &[])
+}
+
+fn hyperlattice_env(
+    home: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &std::path::Path)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
     command.arg("--home").arg(home).args(args);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
     command.output().unwrap()
 }
 
@@ -269,4 +280,154 @@ endpoint = "tcp://100.64.0.20:7412"
     let report: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
     assert_eq!(report["valid"], false);
     assert!(report["error"].as_str().unwrap().contains("reserved"));
+}
+
+#[test]
+fn nodes_probe_reports_static_node_metadata_and_missing_token_env() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("nodes.toml"),
+        r##"
+version = 1
+
+[discovery]
+tailscale = false
+probe_timeout_ms = 250
+
+[[nodes]]
+name = "builder"
+endpoint = "tcp://127.0.0.1:9"
+auth = "token-env"
+token_env = "HL_TEST_MISSING_NODE_TOKEN"
+tags = ["linux", "gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 2
+"##,
+    )
+    .unwrap();
+
+    let nodes = hyperlattice(home.path(), &["nodes", "--json", "--no-autostart"]);
+    assert!(
+        nodes.status.success(),
+        "nodes failed: {}",
+        String::from_utf8_lossy(&nodes.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&nodes.stdout).unwrap();
+    let builder = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "builder")
+        .unwrap();
+    assert_eq!(builder["source"], "static");
+    assert_eq!(builder["auth_method"], "token-env");
+    assert_eq!(builder["online"], false);
+    assert!(
+        builder["error"]
+            .as_str()
+            .unwrap()
+            .contains("HL_TEST_MISSING_NODE_TOKEN")
+    );
+    assert_eq!(builder["declared"]["max_concurrency"], 2);
+    assert_eq!(
+        builder["declared"]["repositories"][0],
+        "hyperlattice/hyperlattice"
+    );
+
+    let strict = hyperlattice(
+        home.path(),
+        &["nodes", "--no-autostart", "--strict", "--timeout", "250ms"],
+    );
+    assert!(!strict.status.success());
+}
+
+#[test]
+fn tailscale_discovery_uses_cache_and_hides_unreachable_speculative_candidates() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let count = home.path().join("tailscale-count");
+    let script = format!(
+        r#"#!/bin/sh
+echo x >> '{}'
+printf '%s' '{{"Peer":{{"key:1":{{"HostName":"gpu-box","DNSName":"gpu-box.tailnet.ts.net.","OS":"linux","Online":true,"TailscaleIPs":["100.64.0.20"],"Tags":["tag:gpu"]}}}}}}'
+"#,
+        count.display()
+    );
+    let tailscale = bin.join("tailscale");
+    std::fs::write(&tailscale, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        home.path().join("nodes.toml"),
+        r##"
+version = 1
+
+[discovery]
+tailscale = true
+port = 7411
+cache_seconds = 30
+probe_timeout_ms = 250
+"##,
+    )
+    .unwrap();
+    let path = std::ffi::OsString::from(format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    ));
+
+    let args = ["nodes", "--json", "--no-autostart"];
+    let first = hyperlattice_env(home.path(), &args, &[("PATH", std::path::Path::new(&path))]);
+    assert!(
+        first.status.success(),
+        "first discovery probe failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let discovered = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source"] == "discovered")
+        .unwrap();
+    assert_eq!(discovered["name"], "gpu-box.tailnet.ts.net");
+    assert_eq!(discovered["auth_method"], "tailscale");
+    assert_eq!(discovered["endpoint"], "tcp://100.64.0.20:7411");
+    assert_eq!(discovered["online"], false);
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+
+    let second = hyperlattice_env(home.path(), &args, &[("PATH", std::path::Path::new(&path))]);
+    assert!(
+        second.status.success(),
+        "cached discovery probe failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&count).unwrap().lines().count(),
+        1,
+        "fresh discovery cache should avoid invoking tailscale again"
+    );
+
+    let table = hyperlattice_env(
+        home.path(),
+        &["nodes", "--no-autostart", "--timeout", "250ms"],
+        &[("PATH", std::path::Path::new(&path))],
+    );
+    assert!(table.status.success());
+    assert!(
+        !String::from_utf8_lossy(&table.stdout).contains("gpu-box.tailnet.ts.net"),
+        "unreachable speculative candidates should be hidden by default"
+    );
+    let all = hyperlattice_env(
+        home.path(),
+        &["nodes", "--no-autostart", "--timeout", "250ms", "--all"],
+        &[("PATH", std::path::Path::new(&path))],
+    );
+    assert!(all.status.success());
+    assert!(String::from_utf8_lossy(&all.stdout).contains("gpu-box.tailnet.ts.net"));
 }

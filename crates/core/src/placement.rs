@@ -1,4 +1,4 @@
-use crate::{NodeId, NodeStatus, SharedText, UsageState, UsageWindow};
+use crate::{NodeId, NodeStatus, SharedText, UsageState, UsageWindow, compare_quota_headroom};
 use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
 use schemars::JsonSchema;
@@ -279,6 +279,8 @@ pub struct PlacementDecision {
     pub node: NodeId,
     pub node_name: String,
     pub score: PlacementScore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_account: Option<String>,
     pub matched_constraints: Vec<String>,
 }
 
@@ -556,19 +558,36 @@ fn compact_accounts<'a>(
     accounts.get(start..end).unwrap_or(&[])
 }
 
+fn best_account(
+    accounts: &[CompactAccount],
+    node: &CompactNode,
+    account: Option<u32>,
+    provider: Option<u32>,
+) -> Option<(u32, Option<f32>)> {
+    let mut best: Option<(u32, Option<f32>)> = None;
+    for entry in compact_accounts(accounts, node)
+        .iter()
+        .filter(|entry| entry.usable)
+        .filter(|entry| account.is_none_or(|wanted| entry.slug == wanted))
+        .filter(|entry| provider.is_none_or(|wanted| entry.provider == wanted))
+    {
+        let headroom = entry.quota_headroom_pct();
+        if best.is_none_or(|(_, best_headroom)| {
+            compare_quota_headroom(headroom, best_headroom) == std::cmp::Ordering::Greater
+        }) {
+            best = Some((entry.slug, headroom));
+        }
+    }
+    best
+}
+
 fn best_quota(
     accounts: &[CompactAccount],
     node: &CompactNode,
     account: Option<u32>,
     provider: Option<u32>,
 ) -> Option<f32> {
-    compact_accounts(accounts, node)
-        .iter()
-        .filter(|entry| entry.usable)
-        .filter(|entry| account.is_none_or(|wanted| entry.slug == wanted))
-        .filter(|entry| provider.is_none_or(|wanted| entry.provider == wanted))
-        .filter_map(CompactAccount::quota_headroom_pct)
-        .max_by(f32::total_cmp)
+    best_account(accounts, node, account, provider).and_then(|(_, headroom)| headroom)
 }
 
 fn has_account(
@@ -596,39 +615,8 @@ fn account_provider_key(account: u32, provider: u32) -> u64 {
     (u64::from(account) << 32) | u64::from(provider)
 }
 
-fn usage_headroom(usage: Option<&UsageState>) -> Option<f32> {
-    let state = usage?;
-    let windows = state.windows();
-    if windows.is_empty() {
-        return match state {
-            UsageState::SignedOut => Some(0.0),
-            UsageState::Unavailable(_) | UsageState::Fresh(_) | UsageState::Stale { .. } => None,
-        };
-    }
-    Some(
-        windows
-            .iter()
-            .map(|window| (100.0 - window.used_pct).clamp(0.0, 100.0))
-            .min_by(f32::total_cmp)
-            .unwrap_or(0.0),
-    )
-}
-
 fn usage_usable(usage: Option<&UsageState>) -> bool {
     !matches!(usage, Some(UsageState::SignedOut))
-}
-
-fn quota_preference_cmp(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
-    fn class(headroom: Option<f32>) -> u8 {
-        match headroom {
-            Some(headroom) if headroom > 0.0 => 2,
-            None => 1,
-            Some(_) => 0,
-        }
-    }
-    class(left)
-        .cmp(&class(right))
-        .then_with(|| left.unwrap_or(0.0).total_cmp(&right.unwrap_or(0.0)))
 }
 
 fn ordered_candidates(
@@ -647,7 +635,7 @@ fn ordered_candidates(
         let right_node = &nodes[*right as usize];
         let left_quota = best_quota(account_data, left_node, account, provider);
         let right_quota = best_quota(account_data, right_node, account, provider);
-        quota_preference_cmp(right_quota, left_quota)
+        compare_quota_headroom(right_quota, left_quota)
             .then_with(|| {
                 left_node
                     .concurrency_ratio()
@@ -768,7 +756,10 @@ impl NodeIndex {
                 account_data.push(CompactAccount::new(
                     slug,
                     provider,
-                    usage_headroom(account.usage.as_ref()),
+                    account
+                        .usage
+                        .as_ref()
+                        .and_then(UsageState::quota_headroom_pct),
                     usable,
                 ));
             }
@@ -1122,6 +1113,13 @@ impl NodeIndex {
         reasons
     }
 
+    fn candidate_quota_account(&self, index: usize, request: &PlacementRequest) -> Option<String> {
+        let node = &self.nodes[index];
+        let (account, provider) = self.request_keys(request);
+        best_account(&self.account_data, node, account, provider)
+            .map(|(account, _)| self.interner.value(account).to_owned())
+    }
+
     fn candidate_score(&self, index: usize, request: &PlacementRequest) -> PlacementScore {
         let node = &self.nodes[index];
         let (account, provider) = self.request_keys(request);
@@ -1143,7 +1141,7 @@ impl NodeIndex {
             return Some((index, score));
         };
         let ordering =
-            quota_preference_cmp(score.quota_headroom_pct, best_score.quota_headroom_pct)
+            compare_quota_headroom(score.quota_headroom_pct, best_score.quota_headroom_pct)
                 .then_with(|| {
                     score
                         .concurrency_ratio
@@ -1258,6 +1256,7 @@ impl NodeIndex {
                 node: node.id,
                 node_name: node.name.to_string(),
                 score: self.candidate_score(index, &normalized),
+                quota_account: self.candidate_quota_account(index, &normalized),
                 matched_constraints: normalized.constraint_labels(),
             }
         });
@@ -1472,7 +1471,7 @@ mod tests {
                 resets_at: None,
             },
         ]);
-        assert_eq!(usage_headroom(Some(&usage)), Some(30.0));
+        assert_eq!(usage.quota_headroom_pct(), Some(30.0));
     }
 
     #[test]
@@ -1511,6 +1510,23 @@ mod tests {
         let mut request = PlacementRequest::default();
         request.parse_requirement("provider:codex").unwrap();
         assert_eq!(index.select(&request), Some(1));
+    }
+
+    #[test]
+    fn unknown_account_quota_outranks_exhausted_quota_on_the_same_node() {
+        let mut mixed = node("mixed");
+        mixed.accounts.push(account("codex-main", "codex", 100.0));
+        mixed.accounts.push(NodeAccountCapability {
+            slug: "codex-alt".into(),
+            provider: "codex".into(),
+            usage: None,
+        });
+        let index = NodeIndex::build(&[mixed]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("provider:codex").unwrap();
+        let decision = index.place(&request).decision.unwrap();
+        assert_eq!(decision.score.quota_headroom_pct, None);
+        assert_eq!(decision.quota_account.as_deref(), Some("codex-alt"));
     }
 
     #[test]

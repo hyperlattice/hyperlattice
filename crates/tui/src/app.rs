@@ -134,6 +134,8 @@ pub enum Action {
         title: String,
         cwd: PathBuf,
         events: Vec<AgentEvent>,
+        provider: Option<String>,
+        archive_source: Option<SessionId>,
     },
     Effect(Effect),
 }
@@ -220,6 +222,13 @@ pub enum Effect {
         content: String,
     },
     ImportSessionFile(PathBuf),
+    CreateHandoff {
+        session: SessionId,
+        node: String,
+        cwd: PathBuf,
+        title: String,
+        provider: Option<String>,
+    },
     ReloadConfig,
     SaveKeybinding {
         key: String,
@@ -317,6 +326,27 @@ struct PendingRecallLoad {
     snippet: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingHandoff {
+    session: SessionId,
+    node: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingHandoffArchive {
+    source: SessionId,
+    account: AccountId,
+    project: ProjectId,
+    title: String,
+    cwd: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubmittedResolution {
+    Permission(String),
+    Question(hl_core::QuestionAnswers),
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -355,6 +385,7 @@ pub struct AppState {
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
+    submitted_resolutions: HashMap<(SessionId, RequestId), SubmittedResolution>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
@@ -362,6 +393,8 @@ pub struct AppState {
     pending_global_search: Option<PendingGlobalSearch>,
     pending_recall_search: Option<PendingGlobalSearch>,
     pending_recall_load: Option<PendingRecallLoad>,
+    pending_handoff: Option<PendingHandoff>,
+    pending_handoff_archives: Vec<PendingHandoffArchive>,
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
@@ -451,6 +484,7 @@ impl AppState {
             compare: None,
             pending_carry_draft: None,
             focus_after_permission: None,
+            submitted_resolutions: HashMap::new(),
             last_prompts: std::collections::HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
@@ -458,6 +492,8 @@ impl AppState {
             pending_global_search: None,
             pending_recall_search: None,
             pending_recall_load: None,
+            pending_handoff: None,
+            pending_handoff_archives: Vec::new(),
             recall_hits: HashMap::new(),
             recall_query: None,
             last_global_search: None,
@@ -833,7 +869,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
         ("session.move", "Session: move to another project"),
-        ("session.handoff", "Session: hand off to a federated node"),
+        (
+            "session.handoff",
+            "Session: hand off workspace and context to a node",
+        ),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -1242,6 +1281,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             answers,
         } => {
             let answers: hl_core::QuestionAnswers = answers.into();
+            state.submitted_resolutions.insert(
+                (session, request.clone()),
+                SubmittedResolution::Question(answers.clone()),
+            );
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_question(&request, answers.clone());
             }
@@ -1409,11 +1452,25 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 "Reloaded keybindings, theme, and preferences.",
             )]
         }
-        Action::SessionImported { title, cwd, events } => {
-            let Some(account) = state
-                .model
-                .active_session()
-                .map(|s| s.account)
+        Action::SessionImported {
+            title,
+            cwd,
+            events,
+            provider,
+            archive_source,
+        } => {
+            let source_meta = archive_source.and_then(|source| state.model.session(source));
+            let provider = provider.as_deref().and_then(hl_core::ProviderId::parse);
+            let Some(account) = provider
+                .and_then(|provider| {
+                    state
+                        .model
+                        .session_accounts()
+                        .find(|account| account.provider == provider)
+                        .map(|account| account.id)
+                })
+                .or_else(|| source_meta.map(|meta| meta.account))
+                .or_else(|| state.model.active_session().map(|s| s.account))
                 .or_else(|| state.model.session_accounts().next().map(|a| a.id))
             else {
                 return vec![notice(
@@ -1421,10 +1478,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     "No account available to import session into.",
                 )];
             };
-            let Some(project) = state
-                .model
-                .active_session()
-                .map(|s| s.project)
+            let Some(project) = source_meta
+                .map(|meta| meta.project)
+                .or_else(|| state.model.active_session().map(|s| s.project))
                 .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
             else {
                 return vec![notice(
@@ -1432,7 +1488,17 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     "No project available to import session into.",
                 )];
             };
+            let handoff_replacement = archive_source.is_some();
             state.select_created_session = true;
+            if let Some(source) = archive_source {
+                state.pending_handoff_archives.push(PendingHandoffArchive {
+                    source,
+                    account,
+                    project,
+                    title: title.clone(),
+                    cwd: cwd.clone(),
+                });
+            }
             effects.push(Effect::Engine(EngineCommand::ImportSession {
                 account,
                 project,
@@ -1440,7 +1506,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 cwd,
                 events,
                 native_id: None,
-                resume_context: false,
+                resume_context: handoff_replacement,
             }));
             Vec::new()
         }
@@ -1768,6 +1834,19 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if (state.select_created_session || state.pending_side_prompt.is_some())
                 && state.model.session(meta.id).is_none() =>
         {
+            if let Some(index) = state.pending_handoff_archives.iter().position(|pending| {
+                pending.account == meta.account
+                    && pending.project == meta.project
+                    && pending.title == meta.title
+                    && pending.cwd == meta.cwd
+            }) {
+                let pending = state.pending_handoff_archives.remove(index);
+                follow_ups.push(Action::Effect(Effect::Engine(
+                    EngineCommand::ArchiveSession {
+                        session: pending.source,
+                    },
+                )));
+            }
             if state.select_created_session {
                 state.select_created_session = false;
                 follow_ups.push(Action::SelectSession(meta.id));
@@ -1813,11 +1892,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
             state.history_loading.remove(session);
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
             state.history_loading.remove(session);
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
@@ -1832,6 +1917,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if state.history_loading.remove(old) {
                 state.history_loading.insert(new.id);
             }
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != old);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
@@ -1919,11 +2007,47 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         questions: questions.clone(),
                     }));
                 }
-                AgentEvent::QuestionResolved { id, .. } if touches_active => {
-                    follow_ups.push(Action::Dialog(dialog::Msg::QuestionResolved {
-                        session: *session,
-                        request: id.clone(),
-                    }));
+                AgentEvent::PermissionResolved { id, option } => {
+                    if let Some(submitted) =
+                        state.submitted_resolutions.remove(&(*session, id.clone()))
+                        && !matches!(
+                            &submitted,
+                            SubmittedResolution::Permission(submitted_option)
+                                if submitted_option == option
+                        )
+                    {
+                        follow_ups.push(notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "Another client resolved a request in {} first; your response was not applied.",
+                                title(*session)
+                            ),
+                        ));
+                    }
+                }
+                AgentEvent::QuestionResolved { id, answers } => {
+                    if let Some(submitted) =
+                        state.submitted_resolutions.remove(&(*session, id.clone()))
+                        && !matches!(
+                            &submitted,
+                            SubmittedResolution::Question(submitted_answers)
+                                if submitted_answers == answers
+                        )
+                    {
+                        follow_ups.push(notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "Another client resolved a request in {} first; your response was not applied.",
+                                title(*session)
+                            ),
+                        ));
+                    }
+                    if touches_active {
+                        follow_ups.push(Action::Dialog(dialog::Msg::QuestionResolved {
+                            session: *session,
+                            request: id.clone(),
+                        }));
+                    }
                 }
                 AgentEvent::PlanProposal(proposal) if touches_active => {
                     follow_ups.push(Action::Dialog(dialog::Msg::OpenPlan {
@@ -2010,7 +2134,49 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             EngineEvent::SessionRemoved(_) | EngineEvent::SessionReplaced { .. }
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
+    let pending_handoff_history = match &event {
+        EngineEvent::History {
+            session, complete, ..
+        } => {
+            *complete
+                && state
+                    .pending_handoff
+                    .as_ref()
+                    .is_some_and(|pending| pending.session == *session)
+        }
+        _ => false,
+    };
+    let pending_handoff_error = match &event {
+        EngineEvent::HistoryError { session, error } => state
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+            .then(|| (*session, error.clone())),
+        _ => None,
+    };
     state.model.apply(event);
+    if pending_handoff_history
+        && let Some(pending) = state.pending_handoff.take()
+        && let Some(meta) = state.model.session(pending.session).cloned()
+    {
+        follow_ups.push(Action::Effect(Effect::CreateHandoff {
+            session: meta.id,
+            node: pending.node,
+            cwd: meta.cwd.clone(),
+            title: meta.title.clone(),
+            provider: state
+                .model
+                .account(meta.account)
+                .map(|account| account.provider.slug().to_owned()),
+        }));
+    }
+    if let Some((_session, error)) = pending_handoff_error {
+        state.pending_handoff = None;
+        follow_ups.push(notice(
+            NoticeLevel::Warning,
+            format!("Could not load chat history for handoff: {error}"),
+        ));
+    }
     if let Some(session) = continue_sync
         && let Some(after) = state.model.history_cursor(session)
     {
@@ -2305,6 +2471,151 @@ fn command_session_meta<'a>(
     command: &Command,
 ) -> Option<&'a hl_core::SessionMeta> {
     command_session(state, command).and_then(|session| state.model.session(session))
+}
+
+fn portable_handoff_actions(
+    state: &mut AppState,
+    meta: &hl_core::SessionMeta,
+    node: &str,
+) -> Vec<Action> {
+    if state.model.transcripts.contains_key(&meta.id) {
+        return vec![Action::Effect(Effect::CreateHandoff {
+            session: meta.id,
+            node: node.to_owned(),
+            cwd: meta.cwd.clone(),
+            title: meta.title.clone(),
+            provider: state
+                .model
+                .account(meta.account)
+                .map(|account| account.provider.slug().to_owned()),
+        })];
+    }
+    state.pending_handoff = Some(PendingHandoff {
+        session: meta.id,
+        node: node.to_owned(),
+    });
+    vec![
+        notice(
+            NoticeLevel::Info,
+            format!("Loading chat history before handoff to {node}…"),
+        ),
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
+            session: meta.id,
+        })),
+    ]
+}
+
+fn handoff_command_actions(state: &mut AppState, command: &Command) -> Option<Vec<Action>> {
+    let meta = command_session_meta(state, command).cloned()?;
+    let session = meta.id;
+    if matches!(
+        state.model.status_of(session),
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) {
+        return Some(vec![notice(
+            NoticeLevel::Warning,
+            "Wait until the session is idle before handing it off.",
+        )]);
+    }
+    if composer::queued(&state.composer, session) > 0 {
+        return Some(vec![notice(
+            NoticeLevel::Warning,
+            "Wait until queued prompts have been sent before handing off this session.",
+        )]);
+    }
+    let node = command
+        .arg
+        .as_deref()
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty());
+    let peer_node = node.and_then(|node| {
+        state
+            .model
+            .remote_peers
+            .values()
+            .find(|peer| {
+                peer.connected && (peer.name == node || peer.name.eq_ignore_ascii_case(node))
+            })
+            .map(|peer| peer.name.clone())
+    });
+    if node == Some("auto") || peer_node.is_some() {
+        let node = peer_node.unwrap_or_else(|| "auto".into());
+        return Some(vec![
+            Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
+                session,
+                node: node.clone(),
+            })),
+            notice(
+                NoticeLevel::Info,
+                format!("Requested handoff to federated node {node}."),
+            ),
+        ]);
+    }
+    let Some(node) = node else {
+        let provider = state
+            .model
+            .account(meta.account)
+            .map(|account| account.provider.slug().to_owned());
+        let repository = state
+            .model
+            .project(meta.project)
+            .map(|project| project.name.clone());
+        let mut items: Vec<_> = state
+            .model
+            .remote_peers
+            .values()
+            .filter(|peer| peer.connected)
+            .map(|peer| {
+                let mut detail = vec![format!("{} chats", peer.sessions.len())];
+                if let Some(load) = &peer.load {
+                    if load.active_turns > 0 {
+                        detail.push(format!("{} active", load.active_turns));
+                    }
+                    if let Some(cpu) = load.cpu_load {
+                        detail.push(format!("{:.0}% cpu", cpu * 100.0));
+                    }
+                    if let Some(memory) = load.memory_available_bytes {
+                        detail.push(format!("{:.1} GiB free", memory as f64 / 1024_f64.powi(3)));
+                    }
+                }
+                match (&provider, &repository, &peer.capabilities) {
+                    (Some(provider), Some(repository), Some(capabilities)) => {
+                        let mut missing = Vec::new();
+                        if !capabilities.providers.contains(provider) {
+                            missing.push(provider.as_str());
+                        }
+                        if !capabilities.repositories.contains(repository) {
+                            missing.push(repository.as_str());
+                        }
+                        if missing.is_empty() {
+                            detail.push("compatible".into());
+                        } else {
+                            detail.push(format!("missing {}", missing.join("+")));
+                        }
+                    }
+                    (Some(_), Some(_), None) => detail.push("capabilities unknown".into()),
+                    _ => {}
+                }
+                picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
+            })
+            .collect();
+        let has_peers = !items.is_empty();
+        if has_peers {
+            items.insert(
+                0,
+                picker::Item::new("auto", "auto").detail("best compatible node with capacity"),
+            );
+        }
+        items.push(
+            picker::Item::new("local", "local").detail("fresh portable worktree on this Mac"),
+        );
+        return Some(vec![Action::OpenPicker(picker::Spec {
+            title: "Hand off chat to node".into(),
+            kind: picker::Kind::List(items),
+            purpose: Purpose::HandoffSession(session),
+        })]);
+    };
+    Some(portable_handoff_actions(state, &meta, node))
 }
 
 fn next_attention(state: &AppState) -> Option<SessionId> {
@@ -3817,6 +4128,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ExportPath { session },
             })]
         }),
+        "session.handoff" => handoff_command_actions(state, &command),
+
         "git.branch" => command_session_meta(state, &command).map(|meta| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::CheckoutBranch {
@@ -4121,103 +4434,6 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     purpose: Purpose::MoveSession(session),
                 })]
             }),
-        "session.handoff" => command.target.or(state.model.active).map(|session| {
-            if composer::queued(&state.composer, session) > 0 {
-                return vec![notice(
-                    NoticeLevel::Warning,
-                    "Wait until queued prompts have been sent before handing off this session.",
-                )];
-            }
-            let Some(node) = command
-                .arg
-                .as_deref()
-                .map(str::trim)
-                .filter(|node| !node.is_empty())
-                .map(str::to_owned)
-            else {
-                let handoff_meta = state.model.session(session);
-                let provider = handoff_meta.and_then(|meta| {
-                    state
-                        .model
-                        .account(meta.account)
-                        .map(|account| account.provider.slug().to_owned())
-                });
-                let repository = handoff_meta.and_then(|meta| {
-                    state
-                        .model
-                        .project(meta.project)
-                        .map(|project| project.name.clone())
-                });
-                let mut items: Vec<_> = state
-                    .model
-                    .remote_peers
-                    .values()
-                    .filter(|peer| peer.connected)
-                    .map(|peer| {
-                        let mut detail = vec![format!("{} chats", peer.sessions.len())];
-                        if let Some(load) = &peer.load {
-                            if load.active_turns > 0 {
-                                detail.push(format!("{} active", load.active_turns));
-                            }
-                            if let Some(cpu) = load.cpu_load {
-                                detail.push(format!("{:.0}% cpu", cpu * 100.0));
-                            }
-                            if let Some(memory) = load.memory_available_bytes {
-                                detail.push(format!(
-                                    "{:.1} GiB free",
-                                    memory as f64 / 1024_f64.powi(3)
-                                ));
-                            }
-                        }
-                        match (&provider, &repository, &peer.capabilities) {
-                            (Some(provider), Some(repository), Some(capabilities)) => {
-                                let mut missing = Vec::new();
-                                if !capabilities.providers.contains(provider) {
-                                    missing.push(provider.as_str());
-                                }
-                                if !capabilities.repositories.contains(repository) {
-                                    missing.push(repository.as_str());
-                                }
-                                if missing.is_empty() {
-                                    detail.push("compatible".into());
-                                } else {
-                                    detail.push(format!("missing {}", missing.join("+")));
-                                }
-                            }
-                            (Some(_), Some(_), None) => detail.push("capabilities unknown".into()),
-                            _ => {}
-                        }
-                        picker::Item::new(peer.name.clone(), &peer.name).detail(detail.join(" · "))
-                    })
-                    .collect();
-                items.insert(
-                    0,
-                    picker::Item::new("auto", "auto")
-                        .detail("best compatible node with capacity"),
-                );
-                if items.len() == 1 {
-                    return vec![notice(
-                        NoticeLevel::Info,
-                        "Usage: /handoff <node>. No online federated nodes are visible yet.",
-                    )];
-                }
-                return vec![Action::OpenPicker(picker::Spec {
-                    title: "Hand off chat to node".into(),
-                    kind: picker::Kind::List(items),
-                    purpose: Purpose::HandoffSession(session),
-                })];
-            };
-            vec![
-                Action::Effect(Effect::Engine(EngineCommand::HandoffSession {
-                    session,
-                    node: node.clone(),
-                })),
-                notice(
-                    NoticeLevel::Info,
-                    format!("Requested handoff to federated node {node}."),
-                ),
-            ]
-        }),
         "session.copyPath" => target_session(state, &command)
             .and_then(|session| state.model.session(session))
             .map(|meta| {
@@ -4451,6 +4667,10 @@ fn answer_permission(state: &mut AppState, kinds: &[PermissionKind]) -> Vec<Acti
         )];
     };
     let (request, option) = (prompt.id.clone(), option.id.clone());
+    state.submitted_resolutions.insert(
+        (session, request.clone()),
+        SubmittedResolution::Permission(option.clone()),
+    );
     transcript.answer_permission(&request, &option);
     state.model.refresh_attention(session);
     if let Some(focus) = state.focus_after_permission.take() {
@@ -4834,6 +5054,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::MoveSession(session) => value
             .parse()
             .map(|project| engine(EngineCommand::MoveSession { session, project }))
+            .unwrap_or_default(),
+        Purpose::HandoffSession(session) if value == "local" => state
+            .model
+            .session(session)
+            .cloned()
+            .map(|meta| portable_handoff_actions(state, &meta, "local"))
             .unwrap_or_default(),
         Purpose::HandoffSession(session) => engine(EngineCommand::HandoffSession {
             session,
@@ -5436,7 +5662,7 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
-    use hl_core::{AgentQuestion, RequestId};
+    use hl_core::{AgentQuestion, QuestionOption, RequestId};
 
     #[test]
     fn initial_history_load_begins_event_deferral() {
@@ -5878,6 +6104,137 @@ mod tests {
         );
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("permissionPending"));
+    }
+
+    #[test]
+    fn losing_a_permission_response_race_is_called_out() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: RequestId::new("turn0-permission"),
+                    option: "reject-once".into(),
+                },
+            }),
+        );
+
+        assert!(
+            render(&state).contains("your response was not applied"),
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn winning_a_permission_response_race_does_not_warn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: RequestId::new("turn0-permission"),
+                    option: "allow-once".into(),
+                },
+            }),
+        );
+
+        assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn losing_a_question_response_race_is_called_out() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-question");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Exponential".into(),
+                                description: "Doubles each wait".into(),
+                            },
+                            QuestionOption {
+                                label: "Linear".into(),
+                                description: "Constant wait".into(),
+                            },
+                        ],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        update(
+            &mut state,
+            Action::AnswerQuestion {
+                session,
+                request: request.clone(),
+                answers: vec![("Retry".into(), "Linear".into())],
+            },
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
+                },
+            }),
+        );
+
+        assert!(
+            render(&state).contains("your response was not applied"),
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn winning_a_question_response_race_does_not_warn() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-question");
+        update(
+            &mut state,
+            Action::AnswerQuestion {
+                session,
+                request: request.clone(),
+                answers: vec![("Retry".into(), "Linear".into())],
+            },
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Linear".into())].into(),
+                },
+            }),
+        );
+
+        assert!(!render(&state).contains("your response was not applied"));
     }
 
     #[test]
@@ -6325,6 +6682,101 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn handoff_command_loads_history_then_prepares_workspace_transfer() {
+        let mut state = booted(100, 30);
+        let meta = state.model.active_session().unwrap().clone();
+        state.model.transcripts.remove(&meta.id);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.handoff", "local")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::LoadHistoryComplete {
+                session: meta.id
+            })]
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: meta.id,
+                events: vec![AgentEvent::UserMessage("hello".into())],
+                complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CreateHandoff {
+                session: meta.id,
+                node: "local".into(),
+                cwd: meta.cwd,
+                title: meta.title,
+                provider: Some("codex".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_completed_local_handoff_selects_the_import_and_archives_the_source() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let source_meta = state.model.active_session().unwrap().clone();
+        let handoff_cwd = PathBuf::from("/tmp/handoff-worktree");
+        let effects = update(
+            &mut state,
+            Action::SessionImported {
+                title: source_meta.title.clone(),
+                cwd: handoff_cwd.clone(),
+                events: Vec::new(),
+                provider: Some("codex".into()),
+                archive_source: Some(source),
+            },
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::ImportSession {
+                resume_context: true,
+                ..
+            })
+        )));
+
+        let mut imported = source_meta.clone();
+        imported.id = SessionId::from_u128(0xF01);
+        imported.cwd = handoff_cwd;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(imported)),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::ArchiveSession {
+                session: source
+            }))
+        );
+        assert_eq!(state.model.active, Some(SessionId::from_u128(0xF01)));
+    }
+
+    #[test]
+    fn handoff_command_refuses_a_running_session() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.status.insert(session, SessionStatus::Running);
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.handoff", "local")),
+        );
+
+        assert!(effects.is_empty());
+        assert!(render(&state).contains("idle before handing"));
     }
 
     #[test]
@@ -7668,6 +8120,17 @@ mod tests {
     fn handoff_dispatches_the_active_session_to_a_federated_node() {
         let mut state = booted(120, 30);
         let session = state.model.active.expect("active session");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(89),
+                name: "mars".into(),
+                connected: true,
+                sessions: Vec::new(),
+                capabilities: None,
+                load: None,
+            }),
+        );
         type_text(&mut state, "/handoff mars");
         assert_eq!(
             press(&mut state, "enter"),
@@ -7744,6 +8207,29 @@ mod tests {
                 session,
                 node: "mars".into(),
             })]
+        );
+    }
+
+    #[test]
+    fn handoff_picker_always_offers_a_local_portable_worktree() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.expect("active session");
+        type_text(&mut state, "/handoff");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("local"), "{screen}");
+        assert!(
+            screen.contains("fresh portable worktree on this Mac"),
+            "{screen}"
+        );
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::CreateHandoff { session: got, node, .. }
+                    if *got == session && node == "local"
+            )),
+            "{effects:?}"
         );
     }
 

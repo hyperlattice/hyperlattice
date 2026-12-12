@@ -92,10 +92,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         ),
         literal("Alt+1..9", "Jump to a chat by number"),
         bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
-        literal(
-            "/handoff <node|auto>",
-            "Hand off the chat to a federated node",
-        ),
+        literal("/handoff", "Move chat/workspace to a node"),
         Line::Section("Split screen"),
         literal(
             "/spawn [--node host]",

@@ -124,6 +124,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "context_cli/commands.rs",
             "daemon.rs",
             "export.rs",
+            "handoff_cli.rs",
             "headless.rs",
             "hosts.rs",
             "keymap.rs",
@@ -142,6 +143,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "settings_transfer.rs",
             "setup.rs",
             "theme.rs",
+            "transcript/mod.rs",
         ],
     );
     assert!(violations.is_empty(), "{}", violations.join("\n"));
