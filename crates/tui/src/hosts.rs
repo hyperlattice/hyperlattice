@@ -15,6 +15,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -105,6 +106,13 @@ pub enum HostsCommand {
         add: bool,
         #[arg(long, help = "Print the last discovery without invoking tailscale")]
         cached: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "cached",
+            help = "Reuse a discovery cache younger than this duration before invoking tailscale"
+        )]
+        cache_max_age: Option<String>,
     },
 }
 
@@ -870,17 +878,57 @@ fn write_tailscale_cache(paths: &Paths, peers: &[TailscalePeer]) -> Result<()> {
     Ok(())
 }
 
-fn read_tailscale_cache(paths: &Paths) -> Result<Vec<TailscalePeer>> {
-    let bytes = std::fs::read(tailscale_cache_file(paths)).map_err(|_| {
+fn read_tailscale_cache(
+    paths: &Paths,
+) -> Result<(Vec<TailscalePeer>, Option<chrono::DateTime<chrono::Utc>>)> {
+    let path = tailscale_cache_file(paths);
+    let bytes = std::fs::read(&path).map_err(|_| {
         eyre!("no cached Tailscale discovery; run `hyperlattice hosts discover` first")
     })?;
-    if let Some(compressed) = bytes.strip_prefix(TAILSCALE_CACHE_MAGIC) {
+    let generated_at = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(chrono::DateTime::from);
+    let peers = if let Some(compressed) = bytes.strip_prefix(TAILSCALE_CACHE_MAGIC) {
         let encoded = lz4_flex::block::decompress_size_prepended(compressed)?;
-        return Ok(bincode::options()
+        bincode::options()
             .with_varint_encoding()
-            .deserialize(&encoded)?);
+            .deserialize(&encoded)?
+    } else {
+        bincode::deserialize(&bytes)?
+    };
+    Ok((peers, generated_at))
+}
+
+fn cached_tailscale_peers(
+    paths: &Paths,
+    cache_max_age: Option<Duration>,
+) -> Option<(Vec<TailscalePeer>, Option<chrono::DateTime<chrono::Utc>>)> {
+    let max_age = cache_max_age?;
+    let (peers, generated_at) = read_tailscale_cache(paths).ok()?;
+    if !tailscale_cache_is_fresh(generated_at, max_age) {
+        return None;
     }
-    Ok(bincode::deserialize(&bytes)?)
+    Some((peers, generated_at))
+}
+
+fn tailscale_cache_is_fresh(
+    generated_at: Option<chrono::DateTime<chrono::Utc>>,
+    max_age: Duration,
+) -> bool {
+    generated_at.is_some_and(|generated_at| {
+        chrono::Utc::now() - generated_at
+            <= chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::MAX)
+    })
+}
+
+fn print_tailscale_cache_age(generated_at: Option<chrono::DateTime<chrono::Utc>>) {
+    let age = age_text(generated_at);
+    if age == "now" {
+        eprintln!("using cached Tailscale discovery captured just now");
+    } else {
+        eprintln!("using cached Tailscale discovery captured {age} ago");
+    }
 }
 
 fn discover_tailscale(
@@ -889,9 +937,16 @@ fn discover_tailscale(
     online_only: bool,
     add: bool,
     cached: bool,
+    cache_max_age: Option<Duration>,
 ) -> Result<()> {
-    let mut peers = if cached {
-        read_tailscale_cache(paths)?
+    let cached_peers = if cached {
+        Some(read_tailscale_cache(paths)?)
+    } else {
+        cached_tailscale_peers(paths, cache_max_age)
+    };
+    let mut peers = if let Some((peers, generated_at)) = cached_peers {
+        print_tailscale_cache_age(generated_at);
+        peers
     } else {
         let binary = tailscale_binary();
         let output = std::process::Command::new(&binary)
@@ -924,7 +979,11 @@ fn discover_tailscale(
         (0, 0, 0)
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&peers)?);
+        let stdout = std::io::stdout();
+        let mut output = std::io::BufWriter::new(stdout.lock());
+        serde_json::to_writer_pretty(&mut output, &peers)?;
+        writeln!(output)?;
+        output.flush()?;
         if add {
             eprintln!(
                 "registered {added} Tailscale peer(s); {already_registered} already registered, {skipped} skipped"
@@ -932,21 +991,34 @@ fn discover_tailscale(
         }
         return Ok(());
     }
-    println!("NAME	STATUS	OS	TAILSCALE IPS	SUGGESTED ENDPOINT");
+    let stdout = std::io::stdout();
+    let mut output = std::io::BufWriter::new(stdout.lock());
+    writeln!(output, "NAME	STATUS	OS	TAILSCALE IPS	SUGGESTED ENDPOINT")?;
     for peer in &peers {
-        println!(
-            "{}	{}	{}	{}	{}",
+        write!(
+            output,
+            "{}	{}	{}	",
             peer.registry_name,
             if peer.online { "online" } else { "offline" },
             peer.os.as_deref().unwrap_or("-"),
-            if peer.ips.is_empty() {
-                "-".into()
-            } else {
-                peer.ips.join(",")
-            },
+        )?;
+        if peer.ips.is_empty() {
+            write!(output, "-")?;
+        } else {
+            for (index, ip) in peer.ips.iter().enumerate() {
+                if index != 0 {
+                    write!(output, ",")?;
+                }
+                write!(output, "{ip}")?;
+            }
+        }
+        writeln!(
+            output,
+            "	{}",
             peer.suggested_endpoint.as_deref().unwrap_or("-"),
-        );
+        )?;
     }
+    output.flush()?;
     if add {
         println!(
             "registered {added} Tailscale peer(s); {already_registered} already registered, {skipped} skipped"
@@ -1664,8 +1736,13 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
             online,
             add,
             cached,
+            cache_max_age,
         } => {
-            discover_tailscale(paths, json, online, add, cached)?;
+            let cache_max_age = cache_max_age
+                .as_deref()
+                .map(parse_nodes_timeout)
+                .transpose()?;
+            discover_tailscale(paths, json, online, add, cached, cache_max_age)?;
         }
     }
     Ok(())
@@ -2008,7 +2085,9 @@ mod tests {
             suggested_endpoint: Some("tcp://100.64.0.2:7411".into()),
         }];
         write_tailscale_cache(&paths, &peers).unwrap();
-        assert_eq!(read_tailscale_cache(&paths).unwrap(), peers);
+        let (cached, generated_at) = read_tailscale_cache(&paths).unwrap();
+        assert_eq!(cached, peers);
+        assert!(generated_at.is_some());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -2046,7 +2125,32 @@ mod tests {
             bincode::serialize(&peers).unwrap(),
         )
         .unwrap();
-        assert_eq!(read_tailscale_cache(&paths).unwrap(), peers);
+        let (cached, generated_at) = read_tailscale_cache(&paths).unwrap();
+        assert_eq!(cached, peers);
+        assert!(generated_at.is_some());
+    }
+
+    #[test]
+    fn tailscale_cache_max_age_is_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        write_tailscale_cache(&paths, &[]).unwrap();
+        assert!(cached_tailscale_peers(&paths, None).is_none());
+        assert!(cached_tailscale_peers(&paths, Some(Duration::from_secs(60))).is_some());
+    }
+
+    #[test]
+    fn tailscale_cache_freshness_uses_capture_age() {
+        let now = chrono::Utc::now();
+        assert!(tailscale_cache_is_fresh(Some(now), Duration::from_secs(60)));
+        assert!(!tailscale_cache_is_fresh(
+            Some(now - chrono::Duration::minutes(2)),
+            Duration::from_secs(60)
+        ));
+        assert!(!tailscale_cache_is_fresh(None, Duration::from_secs(60)));
     }
 
     #[test]

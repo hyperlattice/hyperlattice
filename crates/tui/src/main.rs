@@ -13,6 +13,7 @@ use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::daemon::{self, DaemonCommand};
+use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
@@ -152,6 +153,11 @@ enum CliCommand {
     Hosts {
         #[command(subcommand)]
         command: hosts::HostsCommand,
+    },
+    #[command(about = "Create, transfer, inspect, and restore session handoff packages")]
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffCommand,
     },
     #[command(about = "Probe the local and named remote mux nodes")]
     Nodes {
@@ -861,6 +867,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
         Some(CliCommand::Hosts { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
+        }
+        Some(CliCommand::Handoff { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::handoff_cli::run(&paths, command);
         }
         Some(CliCommand::Nodes { command, probe }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -2636,7 +2646,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
             output_last_message,
             json,
             node,
-            placement,
+            mut placement,
             image,
             file,
         }) => {
@@ -2698,6 +2708,16 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 Err(report) => return Err(report),
             };
             let scan_history = !sessions.is_empty() || last || fork.is_some();
+            if matches!(node.as_deref(), Some("auto"))
+                || (node.is_none() && !placement.is_default())
+            {
+                daemon::infer_account_placement(
+                    paths.data.clone(),
+                    adopt_defaults,
+                    &mut placement,
+                    account.as_deref(),
+                )?;
+            }
             let engine_server = match node.as_deref() {
                 Some(_) if args.engine_server.is_some() => {
                     bail!("--node cannot be used with --engine-server")

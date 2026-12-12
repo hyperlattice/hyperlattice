@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(5);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
@@ -132,6 +133,12 @@ struct Entry {
     history_cutoff: Option<usize>,
 }
 
+struct HandoffState {
+    id: String,
+    transcript: PathBuf,
+    context: Option<String>,
+}
+
 enum Pending {
     Session {
         session: SessionId,
@@ -219,6 +226,7 @@ struct Live {
     usage: HashMap<AccountId, AccountState>,
     capabilities: HashMap<AccountId, Capabilities>,
     sessions: HashMap<SessionId, Entry>,
+    handoffs: HashMap<SessionId, HandoffState>,
     configs: HashMap<SessionId, SessionConfig>,
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
@@ -612,6 +620,7 @@ async fn run(
         usage: HashMap::new(),
         capabilities: initial_capabilities,
         sessions: HashMap::new(),
+        handoffs: HashMap::new(),
         configs: HashMap::new(),
         goals: HashMap::new(),
         projects: HashMap::new(),
@@ -667,6 +676,7 @@ async fn run(
             live.insert(item, true);
         }
     }
+    live.import_handoff_inbox();
     let mut sessions: Vec<SessionMeta> = live
         .sessions
         .values()
@@ -697,6 +707,10 @@ async fn run(
         live.tally(None);
     }
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
+    let mut handoff_inbox = interval_at(
+        Instant::now() + HANDOFF_INBOX_INTERVAL,
+        HANDOFF_INBOX_INTERVAL,
+    );
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -715,6 +729,9 @@ async fn run(
                 if let Some(Ok(job)) = result {
                     live.complete(job);
                 }
+            }
+            _ = handoff_inbox.tick() => {
+                live.import_handoff_inbox();
             }
             _ = interval.tick() => {
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
@@ -883,6 +900,86 @@ impl Live {
         self.start_agent(id, true);
     }
 
+    fn import_handoff_inbox(&mut self) {
+        let inbox = self.data.join("handoffs/inbox");
+        for record in crate::handoff::read_inbox_records(&inbox) {
+            if record.deleted {
+                continue;
+            }
+            let session = crate::handoff::session_id_for_handoff(&record.id);
+            if self.sessions.contains_key(&session) {
+                continue;
+            }
+            let provider = record.provider.as_deref().and_then(ProviderId::parse);
+            let Some(account) = self
+                .profiles
+                .accounts()
+                .iter()
+                .find(|candidate| Some(candidate.provider) == provider)
+                .or_else(|| self.profiles.accounts().first())
+                .map(|candidate| candidate.id)
+            else {
+                continue;
+            };
+            let new_project = !self
+                .projects
+                .contains_key(&history::project_id(&record.worktree));
+            let project = self.project_for(&record.worktree);
+            if new_project && let Some(project) = self.projects.get(&project) {
+                self.emit(EngineEvent::ProjectUpserted(project.clone()));
+            }
+            let branch = crate::process::git_command()
+                .arg("-C")
+                .arg(&record.worktree)
+                .args(["branch", "--show-current"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| {
+                    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    (!branch.is_empty()).then_some(branch)
+                });
+            let meta = SessionMeta {
+                id: session,
+                account,
+                project,
+                title: record.title.clone(),
+                cwd: record.worktree.clone(),
+                branch,
+                updated_at: record.received_at,
+                archived: record.archived,
+                worktree: true,
+                parent: None,
+            };
+            self.sessions.insert(
+                session,
+                Entry {
+                    meta: meta.clone(),
+                    account,
+                    native: None,
+                    source: None,
+                    fork: None,
+                    history_cutoff: None,
+                },
+            );
+            self.handoffs.insert(
+                session,
+                HandoffState {
+                    id: record.id.clone(),
+                    transcript: record.transcript.clone(),
+                    context: crate::handoff::transcript_context(&record.transcript, 24_000)
+                        .ok()
+                        .flatten(),
+                },
+            );
+            self.emit(EngineEvent::SessionUpserted(meta));
+            self.notice(
+                NoticeLevel::Success,
+                format!("Received handoff \"{}\" in a fresh worktree", record.title),
+            );
+        }
+    }
+
     fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
         if let Some(owner) = self
             .owners
@@ -980,6 +1077,14 @@ impl Live {
     }
 
     fn set_archived(&mut self, session: SessionId, archived: bool) {
+        if let Some(handoff) = self.handoffs.get(&session) {
+            let _ = crate::handoff::update_inbox_record(
+                &self.data.join("handoffs/inbox"),
+                &handoff.id,
+                Some(archived),
+                None,
+            );
+        }
         if let Some(native) = self
             .sessions
             .get(&session)
@@ -1424,6 +1529,14 @@ impl Live {
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
+                    if let Some(handoff) = self.handoffs.remove(&session) {
+                        let _ = crate::handoff::update_inbox_record(
+                            &self.data.join("handoffs/inbox"),
+                            &handoff.id,
+                            None,
+                            Some(true),
+                        );
+                    }
                     self.configs.remove(&session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
@@ -1947,12 +2060,36 @@ impl Live {
             self.history_tail_fingerprints.remove(&session);
             *generation
         };
-        match self
-            .sessions
-            .get(&session)
-            .map(|entry| (entry.source.clone(), entry.history_cutoff))
-        {
-            Some((Some(source), cutoff)) => {
+        match self.sessions.get(&session).map(|entry| {
+            (
+                entry.source.clone(),
+                entry.history_cutoff,
+                self.handoffs
+                    .get(&session)
+                    .map(|handoff| handoff.transcript.clone()),
+            )
+        }) {
+            Some((_, _, Some(transcript))) => {
+                self.tasks.spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::handoff::parse_transcript_events(&transcript).map(|events| {
+                            history::HistoryPage {
+                                base_seq: 0,
+                                events,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                                speculative_tail: false,
+                                has_more: false,
+                            }
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the handoff transcript".into()));
+                    Job::History(session, generation, result, complete)
+                });
+            }
+            Some((Some(source), cutoff, None)) => {
                 let cutoff = truncate_turn.or(cutoff);
                 let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
@@ -2065,7 +2202,7 @@ impl Live {
                     Job::History(session, generation, result, complete)
                 });
             }
-            Some((None, _)) => {
+            Some((None, _, None)) => {
                 let journal_supported = self.sessions.get(&session).is_some_and(|entry| {
                     matches!(
                         self.provider_of(entry.account),
@@ -2206,7 +2343,29 @@ impl Live {
         }
     }
 
-    fn dispatch(&mut self, session: SessionId, control: SessionControl) {
+    fn dispatch(&mut self, session: SessionId, mut control: SessionControl) {
+        let carries_prompt = matches!(
+            control,
+            SessionControl::Prompt { .. } | SessionControl::Steer { .. }
+        );
+        if carries_prompt
+            && let Some(context) = self
+                .handoffs
+                .get_mut(&session)
+                .and_then(|handoff| handoff.context.take())
+        {
+            control = match control {
+                SessionControl::Prompt { text, attachments } => SessionControl::Prompt {
+                    text: prompt_with_handoff_context(&context, text),
+                    attachments,
+                },
+                SessionControl::Steer { text, attachments } => SessionControl::Steer {
+                    text: prompt_with_handoff_context(&context, text),
+                    attachments,
+                },
+                other => other,
+            };
+        }
         let prompt = match &control {
             SessionControl::Prompt { text, attachments }
             | SessionControl::Steer { text, attachments } => {
@@ -3722,6 +3881,7 @@ mod tests {
             usage: HashMap::new(),
             capabilities,
             sessions: HashMap::new(),
+            handoffs: HashMap::new(),
             configs: HashMap::new(),
             goals: HashMap::new(),
             projects: HashMap::new(),
@@ -3750,6 +3910,51 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn handoff_inbox_imports_a_received_worktree_session() {
+        let (_data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let transcript = root.path().join("transcript.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"role\":\"user\",\"text\":\"continue this\"}\n",
+        )
+        .unwrap();
+        crate::handoff::write_inbox_record(
+            &live.data.join("handoffs/inbox"),
+            &crate::handoff::HandoffInboxRecord {
+                version: 1,
+                id: "incoming-1".into(),
+                title: "Migrated chat".into(),
+                provider: Some("claude".into()),
+                worktree: worktree.clone(),
+                transcript: transcript.clone(),
+                received_at: Utc::now(),
+                archived: false,
+                deleted: false,
+            },
+        )
+        .unwrap();
+
+        live.import_handoff_inbox();
+
+        let session = crate::handoff::session_id_for_handoff("incoming-1");
+        let entry = live.sessions.get(&session).unwrap();
+        assert_eq!(entry.meta.title, "Migrated chat");
+        assert_eq!(entry.meta.cwd, worktree);
+        assert_eq!(entry.account, AccountSlot::ClaudeMain.id());
+        assert_eq!(live.handoffs[&session].transcript, transcript);
+        assert!(
+            live.handoffs[&session]
+                .context
+                .as_deref()
+                .is_some_and(|context| context.contains("continue this"))
+        );
     }
 
     #[test]

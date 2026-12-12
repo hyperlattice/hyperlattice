@@ -28,7 +28,7 @@ bincode = "1.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
-compact_str = { version = "0.9", features = ["serde"] }
+compact_str = { version = "0.10", features = ["serde"] }
 eyre = "0.6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
@@ -61,7 +61,7 @@ similar = "3"
 sonic-rs = "0.5"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs", "net", "signal"] }
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 toml = "1.2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"

@@ -1022,6 +1022,11 @@ pub fn validate_ssh_endpoint(endpoint: &str) -> Result<()> {
     parse_ssh_endpoint(endpoint).map(|_| ())
 }
 
+pub fn ssh_endpoint_target(endpoint: &str) -> Result<(String, Option<String>)> {
+    let (target, port, _) = parse_ssh_endpoint(endpoint)?;
+    Ok((target, port))
+}
+
 fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
     let Some(rest) = endpoint.strip_prefix("ssh://") else {
         bail!("not an ssh endpoint");
