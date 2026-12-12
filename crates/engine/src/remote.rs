@@ -10,7 +10,7 @@ use hl_core::{
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -1013,6 +1013,86 @@ fn system_memory_load() -> Option<f32> {
     None
 }
 
+/// Returns the repository path portion and whether it is namespaced on a git
+/// hosting service rather than a machine-local path.
+fn git_remote_path(url: &str) -> Option<(&str, bool)> {
+    let url = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if url.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let (_, path) = rest.split_once('/')?;
+        return Some((path, !scheme.eq_ignore_ascii_case("file")));
+    }
+    if let Some((host, path)) = url.split_once(':') {
+        let scp_like =
+            host.len() > 1 && !host.contains('/') && !host.contains('\\') && !path.is_empty();
+        if scp_like {
+            return Some((path, true));
+        }
+    }
+    Some((url, false))
+}
+
+fn repository_labels_from_remote_url(url: &str) -> BTreeSet<String> {
+    let mut labels = BTreeSet::new();
+    let Some((path, namespaced)) = git_remote_path(url) else {
+        return labels;
+    };
+    let path = path
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(path.trim_matches('/'));
+    let segments: Vec<_> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(basename) = segments.last() else {
+        return labels;
+    };
+    labels.insert((*basename).to_owned());
+    if namespaced && segments.len() > 1 {
+        labels.insert(segments.join("/"));
+        if segments.len() > 2 {
+            labels.insert(segments[segments.len() - 2..].join("/"));
+        }
+    }
+    labels
+}
+
+fn project_repository_labels(project: &Project) -> BTreeSet<String> {
+    let mut labels = BTreeSet::new();
+    if !project.name.trim().is_empty() {
+        labels.insert(project.name.clone());
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&project.root)
+        .args(["remote", "-v"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return labels;
+    };
+    if !output.status.success() {
+        return labels;
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let _remote_name = fields.next();
+        if let Some(url) = fields.next() {
+            labels.extend(repository_labels_from_remote_url(url));
+        }
+    }
+    labels
+}
+
 fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
     match (current, next) {
         (
@@ -1676,7 +1756,7 @@ impl Hub {
             .read()
             .unwrap()
             .values()
-            .map(|project| project.name.clone())
+            .flat_map(project_repository_labels)
             .collect();
         repositories.sort();
         repositories.dedup();
@@ -5535,6 +5615,62 @@ mod tests {
             EngineServerFrame::HelloOk { latest_seq: 41, .. }
         ));
         server.abort();
+    }
+
+    #[test]
+    fn repository_labels_include_namespaced_remote_identities() {
+        let labels = repository_labels_from_remote_url(
+            "https://token@example.com/hyperlattice/hyperlattice.git",
+        );
+        assert!(labels.contains("hyperlattice/hyperlattice"));
+        assert!(labels.contains("hyperlattice"));
+        assert!(!labels.iter().any(|label| label.contains("token")));
+
+        let labels =
+            repository_labels_from_remote_url("git@example.com:group/subgroup/project.git");
+        assert!(labels.contains("group/subgroup/project"));
+        assert!(labels.contains("subgroup/project"));
+        assert!(labels.contains("project"));
+    }
+
+    #[test]
+    fn repository_labels_do_not_expose_local_paths() {
+        let labels = repository_labels_from_remote_url("/home/builder/private/project.git");
+        assert_eq!(labels.iter().collect::<Vec<_>>(), ["project"]);
+        let labels = repository_labels_from_remote_url("C:\\Users\\builder\\private\\project.git");
+        assert_eq!(labels.iter().collect::<Vec<_>>(), ["project"]);
+    }
+
+    #[test]
+    fn project_repository_labels_include_git_remotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(temp.path())
+            .arg("init")
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let remote = std::process::Command::new("git")
+            .arg("-C")
+            .arg(temp.path())
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@example.com:hyperlattice/hyperlattice.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(remote.status.success());
+        let labels = project_repository_labels(&Project {
+            id: ProjectId::from_u128(99),
+            root: temp.path().to_path_buf(),
+            name: "worktree-random".into(),
+        });
+        assert!(labels.contains("worktree-random"));
+        assert!(labels.contains("hyperlattice/hyperlattice"));
+        assert!(labels.contains("hyperlattice"));
     }
 
     #[tokio::test]
