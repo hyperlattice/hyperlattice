@@ -21,7 +21,7 @@ The benchmark exercises the production wire representation and a real loopback r
 4. **Reconnect cost:** after three rounds (384 mutations), a late client connects and the benchmark counts queue frames needed to reach the final state.
 5. **Naive comparisons:** live traffic is compared with sending one uncoalesced full queue state per mutation. Reconnect traffic is compared with replaying every one of those full states.
 
-Byte measurements are uncompressed serialized event payloads, not exact compressed transport frames. There is no meaningful pre-feature end-to-end latency baseline: queued prompts were previously stored in provider/client-local queues and were not propagated to other attached clients at all.
+The benchmark reports two byte measurements. **Serialized bytes** are uncompressed bincode event payloads and approximate in-memory representation cost. **Wire bytes** include the four-byte transport-frame header and the same per-frame LZ4/Zstd compression decisions as the production remote encoder; the benchmark mirrors that private encoder for deserialized events. There is no meaningful pre-feature end-to-end latency baseline: queued prompts were previously stored in provider/client-local queues and were not propagated to other attached clients at all.
 
 ## Results
 
@@ -44,24 +44,26 @@ Each remote row is the median of three internal rounds from the recorded run. Re
 
 ### Live propagation and reconnect traffic
 
-| queue | workload | p50 final propagation | events/client | event bytes/round | event-byte reduction | reconnect frames | reconnect-byte reduction |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 32 | burst reorder | 0.150 ms | 9.0 | 5,973 B | 70.1x | 2 | 343.8x |
-| 32 | paced reorder | 2.419 ms | 128.0 | 10,257 B | 42.8x | 1 | 377.9x |
-| 32 | burst churn | 0.167 ms | 13.0 | 11,270 B | 23.4x | 2 | 231.8x |
-| 32 | paced churn | 2.426 ms | 128.0 | 17,938 B | 14.7x | 1 | 354.7x |
-| 256 | burst reorder | 0.249 ms | 9.0 | 5,954 B | 535.2x | 1 | 394.4x |
-| 256 | paced reorder | 2.385 ms | 128.0 | 10,257 B | 307.9x | 1 | 394.4x |
-| 256 | burst churn | 0.389 ms | 11.0 | 13,726 B | 173.3x | 1 | 449.3x |
-| 256 | paced churn | 2.409 ms | 128.0 | 17,938 B | 132.6x | 1 | 449.3x |
+| queue | workload | p50 final propagation | events/client | serialized B/round | serialized reduction | wire B/round | wire reduction | reconnect frames | reconnect wire reduction |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | burst reorder | 0.113 ms | 83.0 | 8,637 B | 48.5x | 9,526 B | 8.8x | 1 | 265.9x |
+| 32 | paced reorder | 2.540 ms | 128.0 | 10,257 B | 42.8x | 12,305 B | 6.5x | 1 | 265.9x |
+| 32 | burst churn | 0.197 ms | 54.0 | 15,274 B | 17.2x | 9,813 B | 6.3x | 2 | 223.6x |
+| 32 | paced churn | 2.438 ms | 128.0 | 17,938 B | 14.7x | 19,986 B | 3.2x | 1 | 258.9x |
+| 256 | burst reorder | 0.262 ms | 114.0 | 9,753 B | 323.8x | 11,382 B | 14.2x | 1 | 282.7x |
+| 256 | paced reorder | 1.696 ms | 128.0 | 10,257 B | 307.9x | 12,305 B | 13.1x | 1 | 282.7x |
+| 256 | burst churn | 0.182 ms | 126.0 | 17,866 B | 133.1x | 19,661 B | 7.4x | 1 | 296.7x |
+| 256 | paced churn | 2.684 ms | 128.0 | 17,938 B | 132.6x | 19,986 B | 7.3x | 1 | 296.7x |
 
 ## Interpretation
 
 The largest memory win comes from broadcasting queue metadata rather than copying prompt attachments to every attached client. That is a representation-level improvement, not a fixture-specific optimization; however, it only applies when prompts actually carry attachments. The no-attachment rows intentionally show near parity.
 
-Incremental add/remove/move events avoid reserializing unchanged queue entries. The daemon coalesces bursts and adaptively converts a large incremental batch to a full state only when the full representation plus any required removal-settlement frame is smaller. Reconnect replay compacts to current state instead of replaying obsolete queue states and aggregates direct-dispatch settlement removals into one acknowledgement frame and deduplicates their ids. This is why reorder-heavy traffic and large queues exceed 100x serialized-event-byte reduction in the recorded runs.
+Incremental add/remove/move events avoid reserializing unchanged queue entries. The daemon coalesces bursts and adaptively converts a large incremental batch to a full state only when the full representation plus any required removal-settlement frame is smaller. Reconnect replay compacts to current state instead of replaying obsolete queue states and aggregates direct-dispatch settlement removals into one acknowledgement frame and deduplicates their ids. This is why reorder-heavy traffic and large queues exceed 100x serialized-event-byte reduction in the recorded runs, while reconnect replay exceeds 223x even after transport compression.
 
-The limits are also measured rather than hidden. Paced interactive edits cannot normally be coalesced, so frame count remains 1.0x even though incremental operations still reduce bytes. The 32-entry churn stress case reaches 23.4x live event-byte reduction and 231.8x reconnect-byte reduction. Live small-queue churn remains the weakest burst case because settlement removal ids must be preserved so originating clients can release optimistic payload state. Burst coalescing is scheduler-sensitive, so burst event counts and bytes vary more than the paced rows. Those lower results are correctness and timing costs, not benchmark noise to optimize away.
+The compressed-wire live reductions are much lower, 3.2x to 14.2x, and are reported rather than hidden. The naive repetitive full-state baseline compresses efficiently, while each small incremental frame still carries fixed session UUID, queue-entry UUID, sequence, enum, length, and frame-header overhead. Replaying compacted state remains 223.6x to 296.7x cheaper on the wire because it avoids hundreds of frames entirely. Chasing a uniform 100x live-wire ratio would require removing ordering/identity information or delaying user-visible mutations merely to win this fixture, so that would be overfitting rather than a correctness-preserving optimization.
+
+The other limits are also measured. Paced interactive edits cannot normally be coalesced, so frame count remains 1.0x even though incremental operations still reduce bytes. Live small-queue churn is the weakest case because settlement removal ids must be preserved so originating clients can release optimistic payload state. Burst coalescing is scheduler-sensitive, so burst event counts and bytes vary more than the paced rows. Those lower results are correctness and timing costs, not benchmark noise to optimize away.
 
 Loopback final-state propagation stayed sub-millisecond for bursts and below 3 ms for paced edits in this run. These timings are scheduler-sensitive and should not be treated as wide-area network predictions.
 
@@ -73,4 +75,4 @@ Known UX trade-offs are explicit rather than hidden by the benchmark: shell/slas
 
 ## Remaining bottlenecks and next iteration
 
-The main remaining costs are paced-edit frame count and removal-settlement ids. Real network fan-out may also behave differently because these byte measurements ignore compression and loopback hides round-trip effects. The next useful measurement is therefore multi-machine fan-out under controlled latency and packet loss, not further tuning of this loopback fixture.
+The main remaining costs are paced-edit frame count, removal-settlement ids, and fixed per-frame identity overhead. Compression cannot remove those small-frame costs, and the repetitive fixture compresses the naive baseline unusually well, so the live-wire ratios here are conservative rather than a target for further tuning. Real network fan-out may also behave differently because loopback hides round-trip and bandwidth effects. The next useful measurement is therefore multi-machine fan-out under controlled latency, bandwidth, and packet loss, not further tuning of this loopback fixture.
