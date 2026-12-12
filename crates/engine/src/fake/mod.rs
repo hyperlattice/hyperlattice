@@ -206,6 +206,15 @@ fn search_snippet(text: &str, query: &str) -> Option<String> {
     )
 }
 
+fn history_cursor(events: &[AgentEvent], seq: usize) -> u64 {
+    let mut hash = xxhash_rust::xxh3::xxh3_64(b"hyperlattice-history-event-chain-v1");
+    for event in events.iter().take(seq) {
+        let bytes = bincode::serialize(event).expect("fake history event serializes");
+        hash = xxhash_rust::xxh3::xxh3_64_with_seed(&bytes, hash);
+    }
+    hash
+}
+
 fn search_fake_histories(
     sessions: &[SessionMeta],
     histories: &HashMap<SessionId, Vec<AgentEvent>>,
@@ -244,6 +253,22 @@ fn search_fake_histories(
 impl World {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn emit_history(&self, session: SessionId, events: Vec<AgentEvent>, complete: bool) {
+        let next_seq = events.len();
+        let cursor_hash = history_cursor(&events, next_seq);
+        self.emit(EngineEvent::History {
+            session,
+            events,
+            complete,
+            base_seq: 0,
+            next_seq: next_seq as u64,
+            cursor_hash,
+            reset: true,
+            speculative_tail: false,
+            has_more: false,
+        });
     }
 
     fn tick(&mut self) -> DateTime<Utc> {
@@ -478,11 +503,7 @@ impl World {
                     session: forked.id,
                     config,
                 });
-                self.emit(EngineEvent::History {
-                    session: forked.id,
-                    events: history,
-                    complete: true,
-                });
+                self.emit_history(forked.id, history, true);
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(forked.id, usage.clone());
                     self.emit(EngineEvent::TokenUsage {
@@ -523,11 +544,7 @@ impl World {
                     session: cloned.id,
                     config,
                 });
-                self.emit(EngineEvent::History {
-                    session: cloned.id,
-                    events: history,
-                    complete: true,
-                });
+                self.emit_history(cloned.id, history, true);
                 if let Some(usage) = self.tokens.get(&session).cloned() {
                     self.tokens.insert(cloned.id, usage.clone());
                     self.emit(EngineEvent::TokenUsage {
@@ -556,11 +573,7 @@ impl World {
                 self.histories.insert(side.id, history.clone());
                 self.emit(EngineEvent::SessionUpserted(side.clone()));
                 self.emit_default_config(&side);
-                self.emit(EngineEvent::History {
-                    session: side.id,
-                    events: history,
-                    complete: true,
-                });
+                self.emit_history(side.id, history, true);
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
                 self.update_session(session, |meta| meta.cwd = cwd.clone());
@@ -640,11 +653,7 @@ impl World {
                     self.histories.insert(switched.id, history.clone());
                     self.emit(EngineEvent::SessionUpserted(switched.clone()));
                     self.emit_default_config(&switched);
-                    self.emit(EngineEvent::History {
-                        session: switched.id,
-                        events: history,
-                        complete: true,
-                    });
+                    self.emit_history(switched.id, history, true);
                     if let Some(goal) = self.goals.get(&session).cloned() {
                         self.goals.insert(switched.id, goal.clone());
                         self.emit(EngineEvent::SessionGoal {
@@ -675,6 +684,8 @@ impl World {
                 title,
                 cwd,
                 events,
+                native_id: _,
+                resume_context: _,
             } => {
                 let session = SessionMeta {
                     id: SessionId::random(),
@@ -692,11 +703,15 @@ impl World {
                 self.histories.insert(session.id, events.clone());
                 self.emit(EngineEvent::SessionUpserted(session.clone()));
                 self.emit_default_config(&session);
-                self.emit(EngineEvent::History {
-                    session: session.id,
-                    events,
-                    complete: true,
-                });
+                self.emit_history(session.id, events, true);
+            }
+            EngineCommand::HandoffSession { .. } => {
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    text:
+                        "Session handoff requires a Hyperlattice distributed daemon (demo engine)."
+                            .into(),
+                }));
             }
             EngineCommand::SignOut { .. } => {
                 self.emit(EngineEvent::Notice(Notice {
@@ -1026,10 +1041,73 @@ impl World {
             EngineCommand::LoadHistory { session } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
+                    self.emit_history(session, events, false);
+                }
+            }
+            EngineCommand::SyncFrom {
+                session,
+                after,
+                limit,
+                complete,
+                ..
+            } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let history = self.histories.get(&session).cloned().unwrap_or_default();
+                    let valid = after.seq as usize <= history.len()
+                        && history_cursor(&history, after.seq as usize) == after.hash;
+                    let base = if valid { after.seq as usize } else { 0 };
+                    let end = if valid && limit > 0 {
+                        (base + limit as usize).min(history.len())
+                    } else {
+                        history.len()
+                    };
+                    let events = history[base..end].to_vec();
+                    let cursor_hash = history_cursor(&history, end);
                     self.emit(EngineEvent::History {
                         session,
                         events,
-                        complete: false,
+                        complete,
+                        base_seq: base as u64,
+                        next_seq: end as u64,
+                        cursor_hash,
+                        reset: !valid,
+                        speculative_tail: false,
+                        has_more: valid && end < history.len(),
+                    });
+                }
+            }
+            EngineCommand::SyncBefore {
+                session,
+                before_seq,
+                after,
+                limit,
+                complete,
+                ..
+            } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let history = self.histories.get(&session).cloned().unwrap_or_default();
+                    let valid = after.seq as usize <= history.len()
+                        && history_cursor(&history, after.seq as usize) == after.hash;
+                    let end = if valid {
+                        (before_seq as usize).min(after.seq as usize)
+                    } else {
+                        0
+                    };
+                    let start = end.saturating_sub((limit as usize).max(1));
+                    self.emit(EngineEvent::History {
+                        session,
+                        events: history[start..end].to_vec(),
+                        complete: complete || start == 0,
+                        base_seq: start as u64,
+                        next_seq: after.seq,
+                        cursor_hash: if valid {
+                            after.hash
+                        } else {
+                            history_cursor(&history, 0)
+                        },
+                        reset: !valid,
+                        speculative_tail: false,
+                        has_more: false,
                     });
                 }
             }
@@ -1037,33 +1115,21 @@ impl World {
             | EngineCommand::LoadHistoryUncached { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
-                    self.emit(EngineEvent::History {
-                        session,
-                        events,
-                        complete: true,
-                    });
+                    self.emit_history(session, events, true);
                 }
             }
             EngineCommand::LoadHistoryBatch { sessions, .. } => {
                 for session in sessions {
                     if self.sessions.iter().any(|meta| meta.id == session) {
                         let events = self.histories.get(&session).cloned().unwrap_or_default();
-                        self.emit(EngineEvent::History {
-                            session,
-                            events,
-                            complete: true,
-                        });
+                        self.emit_history(session, events, true);
                     }
                 }
             }
             EngineCommand::LoadHistoryPrefilter { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
-                    self.emit(EngineEvent::History {
-                        session,
-                        events,
-                        complete: false,
-                    });
+                    self.emit_history(session, events, false);
                 }
             }
             EngineCommand::CountHistoryBatch {
@@ -1319,6 +1385,83 @@ mod tests {
                 .iter()
                 .any(|a| a.id == session.account)
         }));
+    }
+
+    #[tokio::test]
+    async fn sync_from_validates_fake_history_cursors() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let session = snapshot.sessions[0].id;
+        while engine.events.try_recv().is_ok() {}
+        engine
+            .commands
+            .send(EngineCommand::LoadHistory { session })
+            .unwrap();
+        let EngineEvent::History {
+            next_seq,
+            cursor_hash,
+            ..
+        } = next_matching(
+            &mut engine,
+            |event| matches!(event, EngineEvent::History { session: got, .. } if *got == session),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_ne!(cursor_hash, 0);
+
+        engine
+            .commands
+            .send(EngineCommand::SyncFrom {
+                session,
+                after: hl_core::HistoryCursor {
+                    seq: next_seq,
+                    hash: cursor_hash,
+                },
+                limit: 0,
+                tool_content: true,
+                complete: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            next_matching(&mut engine, |event| {
+                matches!(event, EngineEvent::History { session: got, .. } if *got == session)
+            })
+            .await,
+            EngineEvent::History {
+                events,
+                reset: false,
+                ..
+            } if events.is_empty()
+        ));
+
+        engine
+            .commands
+            .send(EngineCommand::SyncFrom {
+                session,
+                after: hl_core::HistoryCursor {
+                    seq: next_seq,
+                    hash: cursor_hash ^ 1,
+                },
+                limit: 0,
+                tool_content: true,
+                complete: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            next_matching(&mut engine, |event| {
+                matches!(event, EngineEvent::History { session: got, .. } if *got == session)
+            })
+            .await,
+            EngineEvent::History { reset: true, .. }
+        ));
     }
 
     #[tokio::test]

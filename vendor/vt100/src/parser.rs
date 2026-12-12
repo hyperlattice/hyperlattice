@@ -23,6 +23,32 @@ unsafe fn printable_ascii_scan_avx2(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn printable_ascii_scan_neon(bytes: &[u8], mut index: usize) -> usize {
+    use core::arch::aarch64::{
+        vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vcgtq_u8, vcltq_u8, vorrq_u8,
+        vreinterpretq_u64_u8,
+    };
+    unsafe {
+        let lower = vdupq_n_u8(0x20);
+        let upper = vdupq_n_u8(0x7e);
+        while index + 16 <= bytes.len() {
+            let input = vld1q_u8(bytes.as_ptr().add(index).cast());
+            let below = vcltq_u8(input, lower);
+            let above = vcgtq_u8(input, upper);
+            let invalid = vorrq_u8(below, above);
+            let invalid_bits = vreinterpretq_u64_u8(invalid);
+            if vgetq_lane_u64::<0>(invalid_bits) | vgetq_lane_u64::<1>(invalid_bits) != 0 {
+                break;
+            }
+            index += 16;
+        }
+    }
+    index
+}
+
 fn printable_ascii_len(bytes: &[u8]) -> usize {
     const ONES: u64 = u64::MAX / 0xff;
     const HIGHS: u64 = ONES * 0x80;
@@ -39,6 +65,12 @@ fn printable_ascii_len(bytes: &[u8]) -> usize {
             break;
         }
         index += 8;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if index == 32 {
+        // SAFETY: NEON is part of the aarch64 baseline, and the helper only
+        // reads in-bounds 16-byte blocks before returning the new index.
+        index = unsafe { printable_ascii_scan_neon(bytes, index) };
     }
     #[cfg(target_arch = "x86_64")]
     if index == 32 {

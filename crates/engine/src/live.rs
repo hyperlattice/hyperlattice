@@ -7,12 +7,13 @@ use crate::agent::{
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hl_core::AgentEvent;
 use hl_core::{
-    AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
-    LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel,
-    Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal,
-    SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend,
-    UsageState,
+    AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
+    HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
+    Notice, NoticeLevel, Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig,
+    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot,
+    TokenSpend, UsageState,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -152,7 +153,8 @@ struct Swap {
 enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
-    History(SessionId, u64, Result<Vec<AgentEvent>, String>, bool),
+    History(SessionId, u64, Result<history::HistoryPage, String>, bool),
+    HistoryCursorWarm(SessionId, u64, Result<Option<history::HistoryPage>, String>),
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
@@ -173,6 +175,32 @@ struct PendingRevert {
     turn: usize,
 }
 
+const MAX_INLINE_JOURNAL_CATCHUP_BYTES: u64 = 1024 * 1024;
+
+struct Xxh3Writer(u64);
+
+impl std::io::Write for Xxh3Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn history_tail_fingerprint(events: &[AgentEvent]) -> u64 {
+    let mut hash = xxhash_rust::xxh3::xxh3_64(b"hyperlattice-history-tail-v1");
+    for event in events {
+        let mut writer = Xxh3Writer(hash);
+        if bincode::serialize_into(&mut writer, event).is_ok() {
+            hash = writer.0;
+        }
+    }
+    hash
+}
+
 struct HistoryLoadOptions {
     truncate_turn: Option<usize>,
     query: Option<String>,
@@ -180,6 +208,9 @@ struct HistoryLoadOptions {
     tool_content: bool,
     prompt_commands: bool,
     complete: bool,
+    after: Option<HistoryCursor>,
+    limit: u32,
+    before: Option<(u64, usize)>,
 }
 
 struct Live {
@@ -196,10 +227,14 @@ struct Live {
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     history_generation: HashMap<SessionId, u64>,
+    cursor_warm_pending: HashMap<SessionId, u64>,
+    cursor_warming: HashSet<SessionId>,
+    history_tail_fingerprints: HashMap<SessionId, u64>,
     cleared_native: HashSet<String>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
+    resume_contexts: HashMap<SessionId, String>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -209,6 +244,88 @@ struct Live {
     next_ticket: u64,
     signing_in: Option<AccountId>,
     events: mpsc::UnboundedSender<EngineEvent>,
+}
+
+fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
+    format!(
+        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{prompt}"
+    )
+}
+
+const HANDOFF_CONTEXT_CHARS: usize = 12_000;
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let chars = text.chars().count();
+    text.chars().skip(chars.saturating_sub(limit)).collect()
+}
+
+fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
+    let mut text = String::new();
+    let mut assistant = String::new();
+    let flush_assistant = |text: &mut String, assistant: &mut String| {
+        let answer = assistant.trim();
+        if !answer.is_empty() {
+            text.push_str("Assistant: ");
+            text.push_str(answer);
+            text.push('\n');
+        }
+        assistant.clear();
+    };
+    for event in events {
+        match event {
+            AgentEvent::UserMessage(message) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("User: ");
+                text.push_str(message.trim());
+                text.push('\n');
+            }
+            AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {
+                flush_assistant(&mut text, &mut assistant);
+            }
+            AgentEvent::TextDelta(delta) => assistant.push_str(delta),
+            AgentEvent::ToolCall(tool) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Tool: ");
+                text.push_str(tool.title.trim());
+                text.push('\n');
+            }
+            AgentEvent::ShellOutput { command, .. } => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Shell: ");
+                text.push_str(command.trim());
+                text.push('\n');
+            }
+            AgentEvent::Compacted { summary, .. } => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Compacted context: ");
+                text.push_str(summary.trim());
+                text.push('\n');
+            }
+            AgentEvent::Error(error) => {
+                flush_assistant(&mut text, &mut assistant);
+                text.push_str("Error: ");
+                text.push_str(&error.message);
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    flush_assistant(&mut text, &mut assistant);
+    let text_chars = text.chars().count();
+    let compact = if text_chars <= HANDOFF_CONTEXT_CHARS {
+        text
+    } else {
+        let head = truncate_chars(&text, 2_000);
+        let tail = tail_chars(&text, HANDOFF_CONTEXT_CHARS - 2_500);
+        let kept = head.chars().count() + tail.chars().count();
+        let omitted = text_chars.saturating_sub(kept);
+        format!("{head}\n[...{omitted} characters of earlier transcript omitted...]\n{tail}")
+    };
+    (!compact.trim().is_empty()).then_some(compact)
 }
 
 fn atomic_write_path(path: &Path) -> PathBuf {
@@ -503,10 +620,14 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         history_generation: HashMap::new(),
+        cursor_warm_pending: HashMap::new(),
+        cursor_warming: HashSet::new(),
+        history_tail_fingerprints: HashMap::new(),
         cleared_native: load_cleared_native(&options.data),
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
+        resume_contexts: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
@@ -832,13 +953,22 @@ impl Live {
         if self.cleared_native.contains(&found.native_id) {
             return;
         }
+        let native_id = found.native_id.clone();
+        let account_slug = found.account.slug.clone();
         let (meta, new_project, changed) = self.insert(found, true);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
         if changed {
-            self.emit(EngineEvent::SessionUpserted(meta));
+            let session = meta.id;
+            self.emit(EngineEvent::SessionUpserted(meta.clone()));
+            self.emit(EngineEvent::SessionBound {
+                session,
+                native_id: native_id.clone(),
+                resume_session: history::session_id(&account_slug, &native_id),
+            });
         }
+        self.warm_history_cursor(meta.id);
     }
 
     fn update(&mut self, session: SessionId, change: impl FnOnce(&mut SessionMeta)) {
@@ -917,6 +1047,8 @@ impl Live {
                 for session in removed {
                     self.close_agent(session);
                     self.sessions.remove(&session);
+                    self.cursor_warm_pending.remove(&session);
+                    self.cursor_warming.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                 }
                 self.projects.remove(&project);
@@ -1148,10 +1280,16 @@ impl Live {
                 title,
                 cwd,
                 events,
+                native_id,
+                resume_context,
             } => {
                 if self.profiles.get(account).is_none() {
                     return self.notice(NoticeLevel::Warning, "That account is unavailable.");
                 }
+                let imported_native = native_id.clone();
+                let imported_context = resume_context
+                    .then(|| compact_handoff_context(&events))
+                    .flatten();
                 let meta = SessionMeta {
                     id: SessionId::random(),
                     account,
@@ -1170,19 +1308,43 @@ impl Live {
                     Entry {
                         meta: meta.clone(),
                         account,
-                        native: None,
+                        native: native_id,
                         source: None,
                         fork: None,
                         history_cutoff: None,
                     },
                 );
+                if let Some(context) = imported_context {
+                    self.resume_contexts.insert(id, context);
+                }
                 self.emit(EngineEvent::SessionUpserted(meta));
                 self.emit_prompt_commands(id);
                 self.emit(EngineEvent::History {
                     session: id,
                     events,
                     complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
+                    speculative_tail: false,
+                    has_more: false,
                 });
+                if let Some(native_id) = imported_native
+                    && let Some(record) = self.profiles.get(account)
+                {
+                    self.emit(EngineEvent::SessionBound {
+                        session: id,
+                        resume_session: history::session_id(&record.slug, &native_id),
+                        native_id,
+                    });
+                }
+            }
+            EngineCommand::HandoffSession { .. } => {
+                self.notice(
+                    NoticeLevel::Warning,
+                    "Session handoff requires a Hyperlattice distributed daemon.",
+                );
             }
             EngineCommand::AddAccount {
                 provider,
@@ -1263,6 +1425,9 @@ impl Live {
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     self.configs.remove(&session);
+                    self.cursor_warm_pending.remove(&session);
+                    self.cursor_warming.remove(&session);
+                    self.resume_contexts.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                     if entry.native.is_some() {
                         self.notice(
@@ -1285,6 +1450,51 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::SyncFrom {
+                session,
+                after,
+                limit,
+                tool_content,
+                complete,
+            } => {
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: true,
+                        tool_content,
+                        prompt_commands: false,
+                        complete,
+                        after: Some(after),
+                        limit,
+                        before: None,
+                    },
+                );
+            }
+            EngineCommand::SyncBefore {
+                session,
+                before_seq,
+                after,
+                limit,
+                tool_content,
+                complete,
+            } => {
+                self.load_history_inner(
+                    session,
+                    HistoryLoadOptions {
+                        truncate_turn: None,
+                        query: None,
+                        cache_events: true,
+                        tool_content,
+                        prompt_commands: false,
+                        complete,
+                        after: Some(after),
+                        limit,
+                        before: Some((before_seq, limit as usize)),
+                    },
+                );
+            }
             EngineCommand::LoadHistoryComplete { session } => {
                 self.load_history_inner(
                     session,
@@ -1295,6 +1505,9 @@ impl Live {
                         tool_content: true,
                         prompt_commands: false,
                         complete: true,
+                        after: None,
+                        limit: 0,
+                        before: None,
                     },
                 );
             }
@@ -1311,6 +1524,9 @@ impl Live {
                         tool_content,
                         prompt_commands: false,
                         complete: true,
+                        after: None,
+                        limit: 0,
+                        before: None,
                     },
                 );
             }
@@ -1683,6 +1899,9 @@ impl Live {
                 tool_content: true,
                 prompt_commands: true,
                 complete: false,
+                after: None,
+                limit: 0,
+                before: None,
             },
         );
     }
@@ -1697,6 +1916,9 @@ impl Live {
                 tool_content: true,
                 prompt_commands: true,
                 complete: false,
+                after: None,
+                limit: 0,
+                before: None,
             },
         );
     }
@@ -1709,13 +1931,22 @@ impl Live {
             tool_content,
             prompt_commands,
             complete,
+            after,
+            limit,
+            before,
         } = options;
         if prompt_commands {
             self.emit_prompt_commands(session);
         }
-        let generation = self.history_generation.entry(session).or_insert(0);
-        *generation += 1;
-        let generation = *generation;
+        let generation = if after.is_some() {
+            *self.history_generation.entry(session).or_insert(0)
+        } else {
+            let generation = self.history_generation.entry(session).or_insert(0);
+            *generation += 1;
+            self.cursor_warm_pending.remove(&session);
+            self.history_tail_fingerprints.remove(&session);
+            *generation
+        };
         match self
             .sessions
             .get(&session)
@@ -1723,15 +1954,14 @@ impl Live {
         {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
-                let cache_dir = self.data.join(if complete {
-                    "history-events-complete"
-                } else {
-                    "history-events"
-                });
+                let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let cache_fresh =
-                            history::cached_events_fresh(&source, &cache_dir, tool_content);
+                        let cache_lag =
+                            history::cached_events_lag(&source, &cache_dir, tool_content);
+                        let cache_fresh = cache_lag == Some(0);
+                        let cache_close =
+                            cache_lag.is_some_and(|lag| lag <= MAX_INLINE_JOURNAL_CATCHUP_BYTES);
                         let skip = !cache_fresh
                             && query.as_deref().is_some_and(|query| {
                                 let path = match &source {
@@ -1742,36 +1972,121 @@ impl Live {
                                     == Some(false)
                             });
                         if skip {
-                            Ok(Vec::new())
-                        } else if cache_events || cache_fresh {
-                            if complete {
-                                history::load_cached_complete(&source, &cache_dir, tool_content)
-                            } else {
-                                history::load_cached(&source, &cache_dir)
+                            Ok(history::HistoryPage {
+                                base_seq: 0,
+                                events: Vec::new(),
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                                speculative_tail: false,
+                                has_more: false,
+                            })
+                        } else if cache_close && !complete && after.is_none() && before.is_none() {
+                            match history::ensure_history_tail_page(
+                                &source,
+                                &cache_dir,
+                                tool_content,
+                            ) {
+                                Ok(Some(page)) => Ok(page),
+                                Ok(None) => {
+                                    let events = if tool_content {
+                                        history::load(&source)
+                                    } else {
+                                        history::load_without_tool_outputs(&source)
+                                    };
+                                    events.map(|events| history::HistoryPage {
+                                        base_seq: 0,
+                                        events,
+                                        next_seq: 0,
+                                        cursor_hash: 0,
+                                        reset: true,
+                                        speculative_tail: false,
+                                        has_more: false,
+                                    })
+                                }
+                                Err(error) => Err(error),
                             }
-                        } else if complete {
-                            history::load_complete(&source, tool_content)
-                        } else if tool_content {
-                            history::load(&source)
+                        } else if cache_fresh || (cache_events && (complete || after.is_some())) {
+                            if let (Some(after), Some((before_seq, limit))) = (after, before) {
+                                history::load_cached_range_page(
+                                    &source,
+                                    &cache_dir,
+                                    tool_content,
+                                    after,
+                                    before_seq,
+                                    limit,
+                                )
+                            } else if let Some(after) = after {
+                                history::load_cached_forward_page(
+                                    &source,
+                                    &cache_dir,
+                                    tool_content,
+                                    after,
+                                    limit,
+                                )
+                            } else {
+                                history::load_cached_page(&source, &cache_dir, tool_content, after)
+                            }
                         } else {
-                            history::load_without_tool_outputs(&source)
+                            let events = if complete {
+                                history::load_complete(&source, tool_content)
+                            } else if tool_content {
+                                history::load(&source)
+                            } else {
+                                history::load_without_tool_outputs(&source)
+                            };
+                            events.map(|events| history::HistoryPage {
+                                base_seq: 0,
+                                events,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                                speculative_tail: false,
+                                has_more: false,
+                            })
                         }
                     })
                     .await
                     .unwrap_or_else(|_| Err("Could not read the session".into()))
-                    .map(|events| {
-                        cutoff
-                            .map(|turn| history::truncate(&events, turn))
-                            .unwrap_or(events)
+                    .map(|mut page| {
+                        if let Some(turn) = cutoff {
+                            page.events = history::truncate(&page.events, turn);
+                            page.base_seq = 0;
+                            page.next_seq = 0;
+                            page.cursor_hash = 0;
+                            page.reset = true;
+                            page.speculative_tail = false;
+                        }
+                        if !complete && before.is_none() && (after.is_none() || page.reset) {
+                            page = history::bounded_history_page(page);
+                        }
+                        page
                     });
                     Job::History(session, generation, result, complete)
                 });
             }
-            Some((None, _)) => self.emit(EngineEvent::History {
-                session,
-                events: Vec::new(),
-                complete: true,
-            }),
+            Some((None, _)) => {
+                let journal_supported = self.sessions.get(&session).is_some_and(|entry| {
+                    matches!(
+                        self.provider_of(entry.account),
+                        Some(ProviderId::Codex | ProviderId::Claude)
+                    )
+                });
+                if journal_supported {
+                    self.cursor_warm_pending.insert(session, generation);
+                }
+                self.emit(EngineEvent::History {
+                    session,
+                    events: Vec::new(),
+                    complete: true,
+                    base_seq: 0,
+                    next_seq: 0,
+                    cursor_hash: 0,
+                    reset: true,
+                    speculative_tail: false,
+                    has_more: false,
+                });
+            }
             None => {}
         }
     }
@@ -1784,7 +2099,7 @@ impl Live {
                 Some((session, entry.source.clone(), entry.history_cutoff))
             })
             .collect();
-        let cache_dir = self.data.join("history-events-complete");
+        let cache_dir = self.data.join("history-events");
         let events = self.events.clone();
         self.tasks.spawn(async move {
             tokio::task::spawn_blocking(move || {
@@ -1811,6 +2126,12 @@ impl Live {
                                 session,
                                 events,
                                 complete: true,
+                                base_seq: 0,
+                                next_seq: 0,
+                                cursor_hash: 0,
+                                reset: true,
+                                speculative_tail: false,
+                                has_more: false,
                             },
                             Err(error) => EngineEvent::HistoryError { session, error },
                         };
@@ -1913,6 +2234,18 @@ impl Live {
         let cwd = entry.meta.cwd.clone();
         let native_id = entry.native.clone();
         let fork = entry.fork.clone();
+        let control = match control {
+            SessionControl::Prompt { text, attachments } => {
+                match self.resume_contexts.remove(&session) {
+                    Some(context) => SessionControl::Prompt {
+                        text: prompt_with_handoff_context(&context, text),
+                        attachments,
+                    },
+                    None => SessionControl::Prompt { text, attachments },
+                }
+            }
+            control => control,
+        };
         self.emit(EngineEvent::SessionUpserted(meta));
         self.emit(EngineEvent::SessionStatus {
             session,
@@ -2404,6 +2737,8 @@ impl Live {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
         self.sessions.remove(&session);
+        self.cursor_warm_pending.remove(&session);
+        self.cursor_warming.remove(&session);
         let id = meta.id;
         self.emit(EngineEvent::SessionReplaced {
             old: session,
@@ -2690,6 +3025,36 @@ impl Live {
         });
     }
 
+    fn warm_history_cursor(&mut self, session: SessionId) {
+        let Some(generation) = self.cursor_warm_pending.get(&session).copied() else {
+            return;
+        };
+        if self.history_generation.get(&session).copied() != Some(generation) {
+            self.cursor_warm_pending.remove(&session);
+            return;
+        }
+        if self.cursor_warming.contains(&session) {
+            return;
+        }
+        let Some(source) = self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.source.clone())
+        else {
+            return;
+        };
+        self.cursor_warming.insert(session);
+        let cache_dir = self.data.join("history-events");
+        self.tasks.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                history::ensure_history_tail_page(&source, &cache_dir, true)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Could not read the session".into()));
+            Job::HistoryCursorWarm(session, generation, result)
+        });
+    }
+
     fn complete(&mut self, job: Job) {
         match job {
             Job::Login(account, rollback_on_err, result) => {
@@ -2728,11 +3093,28 @@ impl Live {
                 if self.history_generation.get(&session).copied() != Some(generation) {
                     return;
                 }
+                let warm_cursor =
+                    !complete && result.as_ref().is_ok_and(|page| page.cursor_hash == 0);
+                let warm_fingerprint = warm_cursor
+                    .then(|| {
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|page| history_tail_fingerprint(&page.events))
+                    })
+                    .flatten();
                 match result {
-                    Ok(events) => self.emit(EngineEvent::History {
+                    Ok(page) => self.emit(EngineEvent::History {
                         session,
-                        events,
-                        complete,
+                        events: page.events,
+                        complete: complete
+                            || (!page.has_more && page.base_seq == 0 && page.cursor_hash != 0),
+                        base_seq: page.base_seq,
+                        next_seq: page.next_seq,
+                        cursor_hash: page.cursor_hash,
+                        reset: page.reset,
+                        speculative_tail: page.speculative_tail,
+                        has_more: page.has_more,
                     }),
                     Err(error) => {
                         self.emit(EngineEvent::HistoryError {
@@ -2741,6 +3123,38 @@ impl Live {
                         });
                         self.notice(NoticeLevel::Warning, error);
                     }
+                }
+                if warm_cursor {
+                    if let Some(fingerprint) = warm_fingerprint {
+                        self.history_tail_fingerprints.insert(session, fingerprint);
+                    }
+                    self.cursor_warm_pending.insert(session, generation);
+                    self.warm_history_cursor(session);
+                }
+            }
+            Job::HistoryCursorWarm(session, generation, result) => {
+                self.cursor_warming.remove(&session);
+                if self.cursor_warm_pending.get(&session).copied() == Some(generation) {
+                    self.cursor_warm_pending.remove(&session);
+                }
+                let expected_fingerprint = self.history_tail_fingerprints.remove(&session);
+                if self.history_generation.get(&session).copied() == Some(generation)
+                    && let Ok(Some(page)) = result
+                {
+                    let unchanged = expected_fingerprint.is_some_and(|fingerprint| {
+                        fingerprint == history_tail_fingerprint(&page.events)
+                    });
+                    self.emit(EngineEvent::History {
+                        session,
+                        events: if unchanged { Vec::new() } else { page.events },
+                        complete: page.base_seq == 0 && page.cursor_hash != 0,
+                        base_seq: page.base_seq,
+                        next_seq: page.next_seq,
+                        cursor_hash: page.cursor_hash,
+                        reset: !unchanged,
+                        speculative_tail: page.speculative_tail,
+                        has_more: false,
+                    });
                 }
             }
             Job::HistoryBatchComplete => {}
@@ -3248,6 +3662,38 @@ mod tests {
     use super::*;
     use crate::agent::testing::mock_connector;
 
+    #[test]
+    fn handoff_context_is_compact_and_preserves_conversation_text() {
+        let events = vec![
+            AgentEvent::UserMessage("fix the distributed daemon".into()),
+            AgentEvent::TextItemStarted,
+            AgentEvent::TextDelta("I ".into()),
+            AgentEvent::TextDelta("found the regression".into()),
+            AgentEvent::ThoughtDelta("private reasoning".into()),
+            AgentEvent::Compacted {
+                summary: "earlier implementation decisions".into(),
+                before_tokens: None,
+                after_tokens: None,
+            },
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        let context = compact_handoff_context(&events).unwrap();
+        assert!(context.contains("User: fix the distributed daemon"));
+        assert!(context.contains("Assistant: I found the regression"));
+        assert!(!context.contains("private reasoning"));
+        assert!(context.contains("Compacted context: earlier implementation decisions"));
+
+        let long = vec![AgentEvent::UserMessage("é".repeat(20_000))];
+        let compact = compact_handoff_context(&long).unwrap();
+        assert!(compact.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
+        assert!(compact.contains("omitted"));
+
+        let prompt = prompt_with_handoff_context(&context, "continue".into());
+        assert!(prompt.contains("compact transcript"));
+        assert!(prompt.contains("Assistant: I found the regression"));
+        assert!(prompt.ends_with("User's first prompt after handoff:\ncontinue"));
+    }
+
     fn profiles() -> (tempfile::TempDir, Profiles) {
         let data = tempfile::tempdir().unwrap();
         let profiles = Profiles::load(data.path().to_owned(), false);
@@ -3284,10 +3730,14 @@ mod tests {
             launches: HashMap::new(),
             agents: HashMap::new(),
             history_generation: HashMap::new(),
+            cursor_warm_pending: HashMap::new(),
+            cursor_warming: HashSet::new(),
+            history_tail_fingerprints: HashMap::new(),
             cleared_native: HashSet::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
+            resume_contexts: HashMap::new(),
             data: data.path().to_owned(),
             agent_notices,
             connector,
@@ -3352,7 +3802,15 @@ mod tests {
         live.complete(Job::History(
             session,
             1,
-            Ok(vec![AgentEvent::UserMessage("stale".into())]),
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("stale".into())],
+                next_seq: 1,
+                cursor_hash: 1,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
             false,
         ));
         assert!(events.try_recv().is_err());
@@ -3360,7 +3818,15 @@ mod tests {
         live.complete(Job::History(
             session,
             2,
-            Ok(vec![AgentEvent::UserMessage("fresh".into())]),
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("fresh".into())],
+                next_seq: 1,
+                cursor_hash: 1,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
             false,
         ));
         assert!(matches!(
@@ -3368,6 +3834,37 @@ mod tests {
             Ok(EngineEvent::History { session: got, events: items, .. })
                 if got == session && items == vec![AgentEvent::UserMessage("fresh".into())]
         ));
+    }
+
+    #[test]
+    fn cursor_history_jobs_do_not_cancel_each_other() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        for text in ["first chunk", "second chunk"] {
+            live.complete(Job::History(
+                session,
+                1,
+                Ok(history::HistoryPage {
+                    base_seq: 0,
+                    events: vec![AgentEvent::UserMessage(text.into())],
+                    next_seq: 1,
+                    cursor_hash: 1,
+                    reset: false,
+                    speculative_tail: false,
+                    has_more: false,
+                }),
+                false,
+            ));
+        }
+        for expected in ["first chunk", "second chunk"] {
+            assert!(matches!(
+                events.try_recv(),
+                Ok(EngineEvent::History { events, .. })
+                    if events == vec![AgentEvent::UserMessage(expected.into())]
+            ));
+        }
     }
 
     #[test]
@@ -3382,6 +3879,593 @@ mod tests {
             Ok(EngineEvent::HistoryError { session: got, error })
                 if got == session && error == "read failed"
         ));
+    }
+
+    #[test]
+    fn reset_history_from_the_beginning_is_complete_when_it_has_a_cursor() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("whole".into())],
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+            false,
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History {
+                complete: true,
+                reset: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_forward_history_from_the_beginning_is_not_complete() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 1);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(history::HistoryPage {
+                base_seq: 0,
+                events: vec![AgentEvent::UserMessage("first".into())],
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: false,
+                speculative_tail: false,
+                has_more: true,
+            }),
+            false,
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History {
+                complete: false,
+                has_more: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cursor_warming_starts_when_a_new_session_source_is_discovered() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "draft".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: Some("native-new".into()),
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History {
+                events,
+                cursor_hash: 0,
+                ..
+            }) if events.is_empty()
+        ));
+        assert!(live.cursor_warm_pending.contains_key(&session));
+
+        live.upsert(history::Found {
+            account: live.account_ref(account).unwrap(),
+            native_id: "native-new".into(),
+            title: "discovered".into(),
+            cwd: dir.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Codex(transcript),
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    session: got,
+                    events: items,
+                    cursor_hash,
+                    reset: true,
+                    ..
+                }) => {
+                    assert_eq!(got, session);
+                    assert_ne!(cursor_hash, 0);
+                    assert!(items.iter().any(|event| matches!(
+                        event,
+                        AgentEvent::UserMessage(text) if text == "question"
+                    )));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("missing warmed cursor history: {error}"),
+            }
+        }
+        assert!(!live.cursor_warm_pending.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn unchanged_cursor_warm_only_sends_history_metadata() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}
+"#
+            ),
+        )
+        .unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let mut histories = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::History {
+                events: items,
+                cursor_hash,
+                reset,
+                ..
+            } = event
+            {
+                histories.push((items, cursor_hash, reset));
+            }
+        }
+        assert_eq!(histories.len(), 2);
+        assert!(!histories[0].0.is_empty());
+        assert_eq!(histories[0].1, 0);
+        assert!(histories[0].2);
+        assert!(histories[1].0.is_empty());
+        assert_ne!(histories[1].1, 0);
+        assert!(!histories[1].2);
+    }
+
+    #[tokio::test]
+    async fn small_journal_catchup_returns_a_cursor_on_initial_load() {
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let source = Source::Codex(transcript.clone());
+        history::ensure_history_tail_page(&source, &data.path().join("history-events"), true)
+            .unwrap()
+            .unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", turn(1)).unwrap();
+        drop(file);
+
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(source),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    cursor_hash,
+                    ..
+                }) => {
+                    assert_ne!(cursor_hash, 0);
+                    assert!(items.iter().any(
+                        |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+                    ));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("missing cached initial history: {error}"),
+            }
+        }
+        assert!(!live.cursor_warm_pending.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn sync_from_keeps_a_full_chunk_delta_with_an_open_turn_aligned() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let mut initial_seen = false;
+        let first = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    next_seq,
+                    cursor_hash,
+                    ..
+                }) if initial_seen && cursor_hash != 0 => break (next_seq, cursor_hash),
+                Ok(EngineEvent::History { .. }) => initial_seen = true,
+                Ok(_) => continue,
+                Err(error) => panic!("missing initial history: {error}"),
+            }
+        };
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        for index in 1..=150 {
+            write!(file, "{}", turn(index)).unwrap();
+        }
+        drop(file);
+        live.handle(EngineCommand::SyncFrom {
+            session,
+            after: HistoryCursor {
+                seq: first.0,
+                hash: first.1,
+            },
+            limit: 300,
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let page = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    base_seq, reset, ..
+                }) => break (base_seq, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing history delta: {error}"),
+            }
+        };
+        assert!(!page.1);
+        assert_eq!(page.0, first.0);
+    }
+
+    #[tokio::test]
+    async fn sync_from_returns_only_appended_history_events() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let turn = |index: usize| {
+            format!(
+                concat!(
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {index}\"}}]}}}}\n",
+                    "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {index}\"}}]}}}}\n"
+                ),
+                index = index
+            )
+        };
+        std::fs::write(&transcript, turn(0)).unwrap();
+        let session = SessionId::random();
+        let account = AccountSlot::CodexMain.id();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "sync".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: Some(Source::Codex(transcript.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::LoadHistory { session });
+        let base_generation = live.history_generation[&session];
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let mut initial_seen = false;
+        let first = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    next_seq,
+                    cursor_hash,
+                    reset,
+                    ..
+                }) if initial_seen && cursor_hash != 0 => {
+                    break (items, next_seq, cursor_hash, reset);
+                }
+                Ok(EngineEvent::History {
+                    events: items,
+                    cursor_hash,
+                    reset,
+                    ..
+                }) => {
+                    assert!(!initial_seen);
+                    assert!(reset);
+                    assert_eq!(cursor_hash, 0);
+                    assert!(items.iter().any(
+                        |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+                    ));
+                    initial_seen = true;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("missing initial history: {error}"),
+            }
+        };
+        assert_ne!(first.2, 0);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(file, "{}", turn(1)).unwrap();
+        drop(file);
+        live.handle(EngineCommand::SyncFrom {
+            session,
+            after: HistoryCursor {
+                seq: first.1,
+                hash: first.2,
+            },
+            limit: 0,
+            tool_content: true,
+            complete: false,
+        });
+        assert_eq!(live.history_generation[&session], base_generation);
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let second = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    base_seq,
+                    next_seq,
+                    cursor_hash,
+                    reset,
+                    ..
+                }) => break (items, base_seq, next_seq, cursor_hash, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing history delta: {error}"),
+            }
+        };
+        assert!(!second.4);
+        assert_eq!(second.1, first.1);
+        assert!(second.2 > first.1);
+        assert!(
+            second.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+            )
+        );
+        assert!(
+            !second.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
+
+        live.handle(EngineCommand::SyncBefore {
+            session,
+            before_seq: 4,
+            after: HistoryCursor {
+                seq: second.2,
+                hash: second.3,
+            },
+            limit: 2,
+            tool_content: true,
+            complete: false,
+        });
+        assert_eq!(live.history_generation[&session], base_generation);
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let backward = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    complete,
+                    base_seq,
+                    next_seq,
+                    reset,
+                    ..
+                }) => break (items, complete, base_seq, next_seq, reset),
+                Ok(_) => continue,
+                Err(error) => panic!("missing backward history: {error}"),
+            }
+        };
+        assert!(!backward.4);
+        assert!(!backward.1);
+        assert_eq!(backward.2, 2);
+        assert_eq!(backward.3, second.2);
+        assert!(
+            backward.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 1")
+            )
+        );
+
+        live.handle(EngineCommand::SyncBefore {
+            session,
+            before_seq: backward.2,
+            after: HistoryCursor {
+                seq: second.2,
+                hash: second.3,
+            },
+            limit: 2,
+            tool_content: true,
+            complete: false,
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let beginning = loop {
+            match events.try_recv() {
+                Ok(EngineEvent::History {
+                    events: items,
+                    complete,
+                    base_seq,
+                    ..
+                }) => break (items, complete, base_seq),
+                Ok(_) => continue,
+                Err(error) => panic!("missing first history chunk: {error}"),
+            }
+        };
+        assert!(beginning.1);
+        assert_eq!(beginning.2, 0);
+        assert!(
+            beginning.0.iter().any(
+                |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
+            )
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 param(
     [string]$Version = "latest",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Hyperlattice\bin"),
-    [string]$Repo = "hyperlattice/hyperlattice-cli",
+    [string]$Repo = "hyperlattice/hyperlattice",
     [string]$ReleaseBase = "",
     [switch]$NoPath
 )
@@ -52,7 +52,7 @@ try {
             Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $assetPath
             Invoke-WebRequest -Uri "$baseUrl/$checksum" -OutFile $checksumPath
         } catch {
-            throw "Could not download the Hyperlattice release. For this private repository, run 'gh auth login' and retry. $_"
+            throw "Could not download the Hyperlattice release. Check the release tag or build from source with Cargo (see README). $_"
         }
     }
 

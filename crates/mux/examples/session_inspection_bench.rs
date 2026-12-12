@@ -29,6 +29,7 @@ fn pane(index: usize) -> PaneInfo {
         ],
         title: Some(format!("worker {index} — running tests")),
         input_locked: false,
+        output_subscribers: 0,
         activity: hl_mux::model::PaneActivity::Unknown,
         program_records: Vec::new(),
     }
@@ -54,6 +55,7 @@ fn inspection() -> SessionInspection {
             label: Some("fleet".into()),
             windows: 8,
             panes: 64,
+            pane_ids: panes.iter().map(|pane| pane.id.clone()).collect(),
         },
         active_window: Some(
             WindowId::from_str("window:00000000-0000-0000-0000-000000000000").unwrap(),

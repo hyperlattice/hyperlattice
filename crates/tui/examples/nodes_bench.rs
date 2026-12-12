@@ -1,5 +1,4 @@
-use hl_core::{NodeCapabilities, NodeId, NodeName, NodeRecord, NodeSource};
-use hyperlattice::nodes::{merge_nodes, parse_tailscale_status};
+use hyperlattice::hosts::parse_tailscale_status;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -45,26 +44,26 @@ fn tailscale_fixture(peers: usize) -> Vec<u8> {
 fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize) {
     let mut elapsed = 0_u128;
     let mut allocated = 0_usize;
-    let mut nodes_len = 0_usize;
-    let mut cache_bytes = 0_usize;
+    let mut peers_len = 0_usize;
+    let mut compact_bytes = 0_usize;
     for _ in 0..iterations {
         let start = Instant::now();
-        let (nodes, allocation) = {
+        let (peers, allocation) = {
             let region = Region::new(GLOBAL);
-            let nodes = parse_tailscale_status(black_box(bytes), None).unwrap();
-            (nodes, region.change().bytes_allocated)
+            let peers = parse_tailscale_status(black_box(bytes)).unwrap();
+            (peers, region.change().bytes_allocated)
         };
         elapsed += start.elapsed().as_nanos();
         allocated += allocation;
-        nodes_len = nodes.len();
-        cache_bytes = serde_json::to_vec(&nodes).unwrap().len();
-        black_box(nodes);
+        peers_len = peers.len();
+        compact_bytes = serde_json::to_vec(&peers).unwrap().len();
+        black_box(peers);
     }
     (
         elapsed as f64 / iterations as f64,
         allocated / iterations,
-        nodes_len,
-        cache_bytes,
+        peers_len,
+        compact_bytes,
     )
 }
 
@@ -85,58 +84,22 @@ fn value_parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize) {
     (elapsed as f64 / iterations as f64, allocated / iterations)
 }
 
-fn static_record(index: usize) -> NodeRecord {
-    let mut node = NodeRecord::new(
-        NodeId::new(format!("static:worker-{index:05}")),
-        NodeName::new(format!("worker-{index:05}")),
-        NodeSource::Static,
-    );
-    node.endpoint = Some(format!("ssh://worker-{index:05}/127.0.0.1:7411"));
-    node.capabilities = NodeCapabilities {
-        os: Some("linux".into()),
-        arch: Some("x86_64".into()),
-        tags: vec!["heavy".into()],
-        repos: vec!["hyperlattice".into()],
-    };
-    node
-}
-
-fn merge_timed(static_nodes: &[NodeRecord], discovered: &[NodeRecord]) -> (f64, usize, usize) {
-    let start = Instant::now();
-    let (merged, allocation) = {
-        let region = Region::new(GLOBAL);
-        let merged = merge_nodes(black_box(static_nodes), black_box(discovered));
-        (merged, region.change().bytes_allocated)
-    };
-    (start.elapsed().as_nanos() as f64, allocation, merged.len())
-}
-
 fn main() {
-    for peers in [25_usize, 250, 1_000] {
+    for peers in [25_usize, 250, 1_000, 5_000] {
         let fixture = tailscale_fixture(peers);
-        let iterations = if peers <= 250 { 100 } else { 20 };
-        let (typed_ns, typed_allocated, nodes, cache_bytes) = parse_timed(&fixture, iterations);
+        let iterations = match peers {
+            0..=250 => 100,
+            1_000 => 20,
+            _ => 5,
+        };
+        let (parse_ns, parse_allocated, parsed, compact_bytes) = parse_timed(&fixture, iterations);
         let (value_ns, value_allocated) = value_parse_timed(&fixture, iterations);
         println!(
-            "parse peers={peers} raw_bytes={} typed_ns={typed_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x typed_allocated_bytes={typed_allocated} value_allocated_bytes={value_allocated} allocation_reduction={:.2}x nodes={nodes} compact_cache_bytes={cache_bytes} cache_size_reduction={:.2}x",
+            "parse peers={peers} raw_bytes={} parse_ns={parse_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x parse_allocated_bytes={parse_allocated} value_allocated_bytes={value_allocated} allocation_reduction={:.2}x parsed={parsed} compact_cache_bytes={compact_bytes} cache_size_reduction={:.2}x",
             fixture.len(),
-            value_ns / typed_ns,
-            value_allocated as f64 / typed_allocated.max(1) as f64,
-            fixture.len() as f64 / cache_bytes.max(1) as f64,
-        );
-    }
-
-    for count in [100_usize, 500, 1_000] {
-        let static_nodes: Vec<_> = (0..count).map(static_record).collect();
-        let fixture = tailscale_fixture(count);
-        let discovered = parse_tailscale_status(&fixture, None)
-            .unwrap()
-            .into_iter()
-            .filter(|node| !node.local)
-            .collect::<Vec<_>>();
-        let (merge_ns, merge_allocated, merged) = merge_timed(&static_nodes, &discovered);
-        println!(
-            "merge nodes={count} merge_ns={merge_ns:.0} merge_allocated_bytes={merge_allocated} merged={merged}"
+            value_ns / parse_ns,
+            value_allocated as f64 / parse_allocated.max(1) as f64,
+            fixture.len() as f64 / compact_bytes.max(1) as f64,
         );
     }
 }
