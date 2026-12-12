@@ -3244,8 +3244,15 @@ impl Live {
         if let Some(queue) = queued {
             self.turn_queues.insert(id, queue);
         }
-        self.agents.remove(&session);
+        self.close_agent(session);
         self.active_turns.remove(&session);
+        if let Some(handoff) = self.handoffs.remove(&session) {
+            self.handoffs.insert(id, handoff);
+        }
+        if let Some(generation) = self.history_generation.remove(&session) {
+            self.history_generation.insert(id, generation);
+        }
+        self.history_tail_fingerprints.remove(&session);
         if let Some(config) = self.configs.remove(&session) {
             self.configs.insert(id, config);
         }
@@ -4661,6 +4668,15 @@ mod tests {
                 },
             }]),
         );
+        live.handoffs.insert(
+            session,
+            HandoffState {
+                id: "replacement-handoff".into(),
+                transcript: live.data.join("replacement-transcript.jsonl"),
+                context: None,
+            },
+        );
+        live.history_generation.insert(session, 7);
         let entry = live.sessions.get(&session).unwrap();
         let account = live.account_ref(entry.account).unwrap();
         let cwd = entry.meta.cwd.clone();
@@ -4678,6 +4694,13 @@ mod tests {
 
         assert!(!live.turn_queues.contains_key(&session));
         assert_eq!(live.turn_queues[&replacement].len(), 1);
+        assert!(!live.handoffs.contains_key(&session));
+        assert_eq!(
+            live.handoffs[&replacement].id.as_str(),
+            "replacement-handoff"
+        );
+        assert!(!live.history_generation.contains_key(&session));
+        assert_eq!(live.history_generation[&replacement], 8);
         let mut saw_replacement = false;
         let mut rebroadcast = None;
         while let Ok(event) = events.try_recv() {
@@ -4706,6 +4729,8 @@ mod tests {
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, account_id) = insert_test_session(&mut live, 86);
         live.active_turns.insert(session);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        live.agents.insert(session, control_tx);
         live.handle(EngineCommand::Prompt {
             session,
             text: "queued before replacement".into(),
@@ -4746,6 +4771,7 @@ mod tests {
         assert!(live.sessions.contains_key(&replacement));
         assert!(live.active_turns.contains(&replacement));
         assert!(!live.turn_queues.contains_key(&replacement));
+        assert!(matches!(control_rx.try_recv(), Ok(SessionControl::Close)));
         let mut saw_echo = false;
         while let Ok(event) = events.try_recv() {
             if let EngineEvent::Agent {
