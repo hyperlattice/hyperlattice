@@ -44,40 +44,52 @@ fn row_hash(row: &str) -> u64 {
     xxh64(row.trim_end().as_bytes(), 0)
 }
 
-fn parser(rows: u16, cols: u16, scrollback: usize, unicode: bool) -> vt100::Parser {
+#[derive(Clone, Copy)]
+enum OutputProfile {
+    Ascii,
+    Unicode,
+    Repetitive,
+}
+
+fn parser(rows: u16, cols: u16, scrollback: usize, profile: OutputProfile) -> vt100::Parser {
     let mut parser = vt100::Parser::new(rows, cols, scrollback);
     let total = scrollback + usize::from(rows) + 17;
     let mut bytes = Vec::new();
     for line in 0..total {
-        if unicode {
-            bytes.extend_from_slice(
+        match profile {
+            OutputProfile::Unicode => bytes.extend_from_slice(
                 format!(
-                    "\x1b[3{}mworker-{:04} αβγ  {}{} │
-",
+                    "\x1b[3{}mworker-{:04} αβγ  {}{} │\n",
                     line % 8,
                     line,
                     "x".repeat(line % 29),
                     "é".repeat(line % 5)
                 )
                 .as_bytes(),
-            );
-        } else {
-            bytes.extend_from_slice(
+            ),
+            OutputProfile::Ascii => bytes.extend_from_slice(
                 format!(
-                    "\x1b[3{}mworker-{:04} build chunk {} │
-",
+                    "\x1b[3{}mworker-{:04} build chunk {} │\n",
                     line % 8,
                     line,
                     "x".repeat(line % 37)
                 )
                 .as_bytes(),
-            );
-        }
-        if line + 1 != total {
-            bytes.extend_from_slice(
-                b"\
-",
-            );
+            ),
+            OutputProfile::Repetitive => {
+                if line % 11 == 0 {
+                    bytes.extend_from_slice(b"\n");
+                } else {
+                    bytes.extend_from_slice(
+                        format!(
+                            "repeated-worker-{} batch {}\n",
+                            line % 7,
+                            "x".repeat((line % 3) * 9)
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
         }
     }
     parser.process(&bytes);
@@ -158,8 +170,8 @@ fn allocation_reduction(before: f64, after: f64) -> String {
     }
 }
 
-fn run(rows: u16, cols: u16, scrollback: usize, unicode: bool) {
-    let mut parser = parser(rows, cols, scrollback, unicode);
+fn run(rows: u16, cols: u16, scrollback: usize, profile: OutputProfile, profile_name: &str) {
+    let mut parser = parser(rows, cols, scrollback, profile);
     let scrollback_rows = parser.screen().scrollback_rows();
     for (position_index, position) in [1, scrollback_rows / 4, scrollback_rows / 2]
         .into_iter()
@@ -229,7 +241,7 @@ fn run(rows: u16, cols: u16, scrollback: usize, unicode: bool) {
         let generation_bytes =
             (generation_first.bytes_allocated + generation_second.bytes_allocated) / 2.0;
         println!(
-            "rows={rows} cols={cols} scrollback={scrollback} unicode={unicode} position={position} scan_ns={rows_time:.0} folded_ns={folded_time:.0} generation_ns={generation_time:.0} scan_speedup={:.2}x folded_speedup={:.2}x scan_allocated_bytes={rows_bytes:.0} folded_allocated_bytes={folded_bytes:.0} generation_allocated_bytes={generation_bytes:.0} scan_allocation_reduction={} folded_allocation_reduction={}",
+            "rows={rows} cols={cols} scrollback={scrollback} profile={profile_name} position={position} scan_ns={rows_time:.0} folded_ns={folded_time:.0} generation_ns={generation_time:.0} scan_speedup={:.2}x folded_speedup={:.2}x scan_allocated_bytes={rows_bytes:.0} folded_allocated_bytes={folded_bytes:.0} generation_allocated_bytes={generation_bytes:.0} scan_allocation_reduction={} folded_allocation_reduction={}",
             rows_time / generation_time.max(1.0),
             folded_time / generation_time.max(1.0),
             allocation_reduction(rows_bytes, generation_bytes),
@@ -244,8 +256,9 @@ fn main() {
         .and_then(|rounds| rounds.parse().ok())
         .unwrap_or(1);
     for _ in 0..rounds {
-        run(24, 100, 300, false);
-        run(24, 100, 2_000, false);
-        run(30, 160, 2_000, true);
+        run(24, 100, 300, OutputProfile::Ascii, "ascii");
+        run(24, 100, 2_000, OutputProfile::Ascii, "ascii");
+        run(30, 160, 2_000, OutputProfile::Unicode, "unicode");
+        run(24, 100, 2_000, OutputProfile::Repetitive, "repetitive");
     }
 }
