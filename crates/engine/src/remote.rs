@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 12;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 13;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -111,6 +111,9 @@ pub enum EngineServerFrame {
     CommandAck {
         id: u64,
     },
+    Events {
+        events: Vec<(u64, EngineEvent)>,
+    },
 }
 
 #[derive(Serialize)]
@@ -140,6 +143,10 @@ enum EngineServerFrameRef<'a> {
     #[allow(dead_code)]
     CommandAck {
         id: u64,
+    },
+    #[allow(dead_code)]
+    Events {
+        events: Vec<(u64, &'a EngineEvent)>,
     },
 }
 
@@ -2716,29 +2723,39 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
 
     let transferred = tokio::time::timeout(Duration::from_secs(20), async {
         let mut acknowledged = false;
+        let mut pending_events = std::collections::VecDeque::new();
         loop {
+            if let Some(event) = pending_events.pop_front() {
+                match event {
+                    EngineEvent::SessionUpserted(imported)
+                        if !before_sessions.contains(&imported.id)
+                            && imported.account == target_account.id
+                            && imported.project == target_project.id
+                            && imported.title == meta.title =>
+                    {
+                        return Ok(imported.id);
+                    }
+                    EngineEvent::Notice(notice)
+                        if acknowledged
+                            && matches!(
+                                notice.level,
+                                NoticeLevel::Warning | NoticeLevel::Error
+                            ) =>
+                    {
+                        bail!(notice.text);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let Some(payload) = read_frame(&mut reader).await? else {
                 bail!("target daemon disconnected during handoff");
             };
             match decode_frame::<EngineServerFrame>(&payload)? {
                 EngineServerFrame::CommandAck { id: 1 } => acknowledged = true,
-                EngineServerFrame::Event {
-                    event: EngineEvent::SessionUpserted(imported),
-                    ..
-                } if !before_sessions.contains(&imported.id)
-                    && imported.account == target_account.id
-                    && imported.project == target_project.id
-                    && imported.title == meta.title =>
-                {
-                    return Ok(imported.id);
-                }
-                EngineServerFrame::Event {
-                    event: EngineEvent::Notice(notice),
-                    ..
-                } if acknowledged
-                    && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
-                {
-                    bail!(notice.text);
+                EngineServerFrame::Event { event, .. } => pending_events.push_back(event),
+                EngineServerFrame::Events { events } => {
+                    pending_events.extend(events.into_iter().map(|(_, event)| event));
                 }
                 EngineServerFrame::Error { message } => bail!(message),
                 _ => {}
@@ -3487,17 +3504,18 @@ async fn write_wire_frames(
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
         }
+        let outgoing = batch_wire_frames(&held);
         let mut frame_index = 0;
         let mut frame_offset = 0;
-        while frame_index < held.len() {
-            let mut slices = Vec::with_capacity(held.len() - frame_index);
+        while frame_index < outgoing.len() {
+            let mut slices = Vec::with_capacity(outgoing.len() - frame_index);
             slices.push(std::io::IoSlice::new(
-                &held[frame_index].bytes[frame_offset..],
+                &outgoing[frame_index][frame_offset..],
             ));
             slices.extend(
-                held[frame_index + 1..]
+                outgoing[frame_index + 1..]
                     .iter()
-                    .map(|frame| std::io::IoSlice::new(&frame.bytes)),
+                    .map(|frame| std::io::IoSlice::new(frame)),
             );
             let written = writer.write_vectored(&slices).await?;
             if written == 0 {
@@ -3508,8 +3526,8 @@ async fn write_wire_frames(
                 .into());
             }
             frame_offset += written;
-            while frame_index < held.len() && frame_offset >= held[frame_index].bytes.len() {
-                frame_offset -= held[frame_index].bytes.len();
+            while frame_index < outgoing.len() && frame_offset >= outgoing[frame_index].len() {
+                frame_offset -= outgoing[frame_index].len();
                 frame_index += 1;
             }
         }
@@ -3525,6 +3543,95 @@ fn queue_encoded_frame(sender: &FrameQueueSender, frame: &Arc<Vec<u8>>) -> Resul
 
 fn queue_frame(sender: &FrameQueueSender, frame: &impl Serialize) -> Result<()> {
     queue_encoded_frame(sender, &Arc::new(encode_frame(frame)?))
+}
+
+const EVENT_BATCH_MAX_FRAME_BYTES: usize = 16 * 1024;
+const EVENT_BATCH_MAX_BYTES: usize = 64 * 1024;
+type BatchableFrame = (Arc<Vec<u8>>, (u64, EngineEvent));
+
+fn encode_event_batch(events: &[(u64, EngineEvent)]) -> bincode::Result<Vec<u8>> {
+    let events = events
+        .iter()
+        .map(|(seq, event)| (*seq, event))
+        .collect::<Vec<_>>();
+    encode_frame(&EngineServerFrameRef::Events { events })
+}
+
+fn frame_decompressed_len(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 8 {
+        return None;
+    }
+    let header = u32::from_le_bytes(frame[..4].try_into().ok()?);
+    let compression = header & FRAME_FLAGS;
+    let length = (header & !FRAME_FLAGS) as usize;
+    if frame.len() != length + 4 {
+        return None;
+    }
+    if compression == 0 {
+        return Some(length);
+    }
+    if !matches!(compression, FRAME_COMPRESSED_LZ4 | FRAME_COMPRESSED_ZSTD) {
+        return None;
+    }
+    Some(u32::from_le_bytes(frame[4..8].try_into().ok()?) as usize)
+}
+
+fn small_batch_event(frame: &[u8]) -> Option<(usize, (u64, EngineEvent))> {
+    if frame.len() > EVENT_BATCH_MAX_FRAME_BYTES {
+        return None;
+    }
+    let decompressed_len = frame_decompressed_len(frame)?;
+    if decompressed_len > EVENT_BATCH_MAX_FRAME_BYTES {
+        return None;
+    }
+    match decode_encoded_frame::<EngineServerFrame>(frame).ok()? {
+        EngineServerFrame::Event { seq, event } => Some((decompressed_len, (seq, event))),
+        _ => None,
+    }
+}
+
+fn batch_wire_frames(frames: &[QueuedFrame]) -> Vec<Arc<Vec<u8>>> {
+    if frames.len() < 2 {
+        return frames
+            .iter()
+            .map(|frame| Arc::clone(&frame.bytes))
+            .collect();
+    }
+    let mut out = Vec::with_capacity(frames.len());
+    let mut batch: Vec<BatchableFrame> = Vec::new();
+    let mut batch_bytes = 0;
+    let flush = |out: &mut Vec<Arc<Vec<u8>>>, batch: &mut Vec<BatchableFrame>| {
+        if batch.len() == 1 {
+            out.push(Arc::clone(&batch[0].0));
+        } else if batch.len() > 1 {
+            let events = batch
+                .iter()
+                .map(|(_, event)| event.clone())
+                .collect::<Vec<_>>();
+            if let Ok(frame) = encode_event_batch(&events) {
+                out.push(Arc::new(frame));
+            } else {
+                out.extend(batch.iter().map(|(frame, _)| Arc::clone(frame)));
+            }
+        }
+        batch.clear();
+    };
+    for frame in frames {
+        if let Some((decompressed_len, event)) = small_batch_event(&frame.bytes) {
+            if batch_bytes + decompressed_len > EVENT_BATCH_MAX_BYTES {
+                flush(&mut out, &mut batch);
+                batch_bytes = 0;
+            }
+            batch_bytes += decompressed_len;
+            batch.push((Arc::clone(&frame.bytes), event));
+        } else {
+            flush(&mut out, &mut batch);
+            batch_bytes = 0;
+            out.push(Arc::clone(&frame.bytes));
+        }
+    }
+    flush(&mut out, &mut batch);
+    out
 }
 
 async fn write_client(
@@ -3573,17 +3680,36 @@ async fn write_client(
             entry = subscription.recv() => {
                 match entry {
                     Ok(seq) => {
-                        if seq <= written {
+                        let mut end = seq;
+                        let mut drained = 1;
+                        while drained < 64 {
+                            match subscription.try_recv() {
+                                Ok(next) => {
+                                    end = end.max(next);
+                                    drained += 1;
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Lagged(_))
+                                | Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
+                            }
+                        }
+                        if end <= written {
                             continue;
                         }
-                        let entry = hub
-                            .journal
-                            .read()
-                            .unwrap()
-                            .get(seq)
-                            .ok_or_else(|| eyre!("remote engine event expired before delivery"))?;
-                        written = written.max(seq);
-                        queue_encoded_frame(&writer, &entry.frame)?;
+                        let entries = {
+                            let journal = hub.journal.read().unwrap();
+                            (written + 1..=end)
+                                .map(|seq| {
+                                    journal.get(seq).ok_or_else(|| {
+                                        eyre!("remote engine event expired before delivery")
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?
+                        };
+                        written = end;
+                        for entry in entries {
+                            queue_encoded_frame(&writer, &entry.frame)?;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -3761,6 +3887,7 @@ async fn connect_and_hello_inner(
         EngineServerFrame::HelloOk { .. } => Ok((stream, frame)),
         EngineServerFrame::Error { message } => bail!(message),
         EngineServerFrame::Event { .. }
+        | EngineServerFrame::Events { .. }
         | EngineServerFrame::Ping
         | EngineServerFrame::CommandAck { .. } => {
             bail!("remote engine sent an event before handshake")
@@ -3826,6 +3953,22 @@ pub async fn send_remote_command_and_wait(
                         level: notice.level,
                         text: notice.text,
                     });
+                }
+                EngineServerFrame::Events { events } => {
+                    for (_, event) in events {
+                        let EngineEvent::Notice(notice) = event else {
+                            continue;
+                        };
+                        if notice_containing.is_some_and(|needle| notice.text.contains(needle)) {
+                            if notice.level == NoticeLevel::Error {
+                                bail!(notice.text);
+                            }
+                            return Ok(RemoteCommandResult::Notice {
+                                level: notice.level,
+                                text: notice.text,
+                            });
+                        }
+                    }
                 }
                 EngineServerFrame::Error { message } if !acknowledged => bail!(message),
                 _ => {}
@@ -4085,6 +4228,14 @@ async fn run_remote_connection(
                                 return false;
                             }
                         }
+                        EngineServerFrame::Events { events: batch } => {
+                            for (seq, event) in batch {
+                                *after_seq = Some(after_seq.map_or(seq, |seen| seen.max(seq)));
+                                if events.send(event).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
                         EngineServerFrame::CommandAck { id } => {
                             unacked.remove(&id);
                         }
@@ -4209,6 +4360,176 @@ mod tests {
                     && entries.len() == 1
                     && entries[0] == entry)
         );
+    }
+
+    async fn read_replay_server_event<R>(
+        stream: &mut R,
+        pending: &mut std::collections::VecDeque<(u64, EngineEvent)>,
+    ) -> (u64, EngineEvent)
+    where
+        R: AsyncRead + Unpin,
+    {
+        if let Some(event) = pending.pop_front() {
+            return event;
+        }
+        loop {
+            let payload = tokio::time::timeout(Duration::from_secs(2), read_frame(stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_frame::<EngineServerFrame>(&payload).unwrap() {
+                EngineServerFrame::Event { seq, event } => return (seq, event),
+                EngineServerFrame::Events { events } => {
+                    pending.extend(events);
+                    if let Some(event) = pending.pop_front() {
+                        return event;
+                    }
+                }
+                EngineServerFrame::Ping
+                | EngineServerFrame::CommandAck { .. }
+                | EngineServerFrame::HelloOk { .. } => {}
+                EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_writers_gap_fill_contiguous_events_from_the_journal() {
+        let hub = test_hub();
+        let mut subscription = hub.broadcast.subscribe();
+        for index in 0..3 {
+            hub.append_ordered_event(&EngineEvent::Notice(Notice {
+                level: NoticeLevel::Info,
+                text: format!("event {index}"),
+            }))
+            .unwrap();
+        }
+        assert!(subscription.try_recv().is_ok());
+        assert!(subscription.try_recv().is_ok());
+        let (writer, mut frames) = frame_queue(CLIENT_QUEUE_BYTES);
+        let (_control_sender, control) = mpsc::unbounded_channel();
+        let writer_task = tokio::spawn(write_client(
+            writer,
+            Arc::new(hub),
+            0,
+            Vec::new(),
+            subscription,
+            control,
+            false,
+        ));
+        let _hello = frames.recv().await.expect("hello frame");
+        for expected_seq in 1..=3 {
+            let frame = frames.recv().await.expect("contiguous event frame");
+            let EngineServerFrame::Event { seq, .. } =
+                decode_encoded_frame::<EngineServerFrame>(&frame.bytes).unwrap()
+            else {
+                panic!("expected an individual event frame");
+            };
+            assert_eq!(seq, expected_seq);
+        }
+        writer_task.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_wire_frames_are_batched_without_added_delay() {
+        let (writer, mut queued) = frame_queue(CLIENT_QUEUE_BYTES);
+        for index in 0..3 {
+            let event = EngineEvent::Notice(Notice {
+                level: NoticeLevel::Info,
+                text: format!("event {index}"),
+            });
+            writer
+                .send(Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event {
+                        seq: index + 1,
+                        event: &event,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+        }
+        let frames = vec![
+            queued.recv().await.unwrap(),
+            queued.recv().await.unwrap(),
+            queued.recv().await.unwrap(),
+        ];
+        let batched = batch_wire_frames(&frames);
+        assert_eq!(batched.len(), 1);
+        let EngineServerFrame::Events { events } =
+            decode_encoded_frame::<EngineServerFrame>(&batched[0]).unwrap()
+        else {
+            panic!("expected a batched event frame");
+        };
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_batching_does_not_cross_acknowledgement_frames() {
+        let (writer, mut queued) = frame_queue(CLIENT_QUEUE_BYTES);
+        let event = EngineEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            text: "event".into(),
+        });
+        for frame in [
+            encode_frame(&EngineServerFrameRef::Event {
+                seq: 1,
+                event: &event,
+            })
+            .unwrap(),
+            encode_frame(&EngineServerFrame::CommandAck { id: 7 }).unwrap(),
+            encode_frame(&EngineServerFrameRef::Event {
+                seq: 2,
+                event: &event,
+            })
+            .unwrap(),
+        ] {
+            writer.send(Arc::new(frame)).unwrap();
+        }
+        let frames = vec![
+            queued.recv().await.unwrap(),
+            queued.recv().await.unwrap(),
+            queued.recv().await.unwrap(),
+        ];
+        let batched = batch_wire_frames(&frames);
+        assert_eq!(batched.len(), 3);
+        assert!(matches!(
+            decode_encoded_frame::<EngineServerFrame>(&batched[1]).unwrap(),
+            EngineServerFrame::CommandAck { id: 7 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn compressed_wire_frames_can_be_batched_when_small_after_decompression() {
+        let (writer, mut queued) = frame_queue(CLIENT_QUEUE_BYTES);
+        for index in 0..2 {
+            let event = EngineEvent::Agent {
+                session: SessionId::from_u128(99),
+                event: hl_core::AgentEvent::TextDelta(format!("repeat {index} ").repeat(80)),
+            };
+            let frame = encode_frame(&EngineServerFrameRef::Event {
+                seq: index + 1,
+                event: &event,
+            })
+            .unwrap();
+            assert_ne!(
+                u32::from_le_bytes(frame[..4].try_into().unwrap()) & FRAME_FLAGS,
+                0,
+                "test frames should exercise compressed inputs"
+            );
+            writer.send(Arc::new(frame)).unwrap();
+        }
+        let frames = vec![queued.recv().await.unwrap(), queued.recv().await.unwrap()];
+        let batched = batch_wire_frames(&frames);
+        assert_eq!(batched.len(), 1);
+        assert!(matches!(
+            decode_encoded_frame::<EngineServerFrame>(&batched[0]).unwrap(),
+            EngineServerFrame::Events { .. }
+        ));
     }
 
     #[test]
@@ -5200,12 +5521,8 @@ mod tests {
             decode_frame::<EngineServerFrame>(&hello).unwrap(),
             EngineServerFrame::HelloOk { .. }
         ));
-        let payload = read_frame(&mut stream).await.unwrap().unwrap();
-        let EngineServerFrame::Event { seq, event } =
-            decode_frame::<EngineServerFrame>(&payload).unwrap()
-        else {
-            panic!("expected a replayed event");
-        };
+        let mut replay_events = std::collections::VecDeque::new();
+        let (seq, event) = read_replay_server_event(&mut stream, &mut replay_events).await;
         assert_eq!(seq, 2);
         let EngineEvent::Snapshot(snapshot) = event else {
             panic!("expected a synthesized snapshot after journal eviction");
@@ -5213,12 +5530,7 @@ mod tests {
         assert_eq!(snapshot.projects, vec![project]);
         assert_eq!(snapshot.sessions, vec![session.clone()]);
         assert_eq!(snapshot.turn_queues, vec![(session.id, vec![queue_entry])]);
-        let payload = read_frame(&mut stream).await.unwrap().unwrap();
-        let EngineServerFrame::Event { seq, event } =
-            decode_frame::<EngineServerFrame>(&payload).unwrap()
-        else {
-            panic!("expected a synthesized status after the snapshot");
-        };
+        let (seq, event) = read_replay_server_event(&mut stream, &mut replay_events).await;
         assert_eq!(seq, 3);
         assert!(matches!(
             event,
@@ -5227,12 +5539,7 @@ mod tests {
                 ..
             }
         ));
-        let payload = read_frame(&mut stream).await.unwrap().unwrap();
-        let EngineServerFrame::Event { seq, .. } =
-            decode_frame::<EngineServerFrame>(&payload).unwrap()
-        else {
-            panic!("expected the retained journal after the snapshot");
-        };
+        let (seq, _) = read_replay_server_event(&mut stream, &mut replay_events).await;
         assert_eq!(seq, 5);
         server.abort();
     }
@@ -7203,6 +7510,9 @@ mod tests {
                 .unwrap();
             match decode_frame::<EngineServerFrame>(&payload).unwrap() {
                 EngineServerFrame::Event { event, .. } => return event,
+                EngineServerFrame::Events { mut events } => {
+                    return events.remove(0).1;
+                }
                 EngineServerFrame::Ping
                 | EngineServerFrame::CommandAck { .. }
                 | EngineServerFrame::HelloOk { .. } => {}
@@ -7223,6 +7533,7 @@ mod tests {
                 EngineServerFrame::Ping
                 | EngineServerFrame::CommandAck { .. }
                 | EngineServerFrame::Event { .. }
+                | EngineServerFrame::Events { .. }
                 | EngineServerFrame::HelloOk { .. } => {}
                 EngineServerFrame::Error { message } => panic!("remote engine error: {message}"),
             }
@@ -7565,6 +7876,20 @@ mod tests {
                 .is_err()
         );
         server.abort();
+    }
+
+    #[test]
+    fn server_frame_bincode_variant_indexes_remain_append_only() {
+        fn variant_index(frame: &EngineServerFrame) -> u32 {
+            let bytes = bincode::serialize(frame).unwrap();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        }
+
+        assert_eq!(variant_index(&EngineServerFrame::CommandAck { id: 1 }), 4);
+        assert_eq!(
+            variant_index(&EngineServerFrame::Events { events: vec![] }),
+            5
+        );
     }
 
     #[test]
