@@ -8073,6 +8073,21 @@ fn compress_stream_capture_bytes(
     (bytes, None)
 }
 
+fn stream_capture_vt(parser: &vt100::Parser<PaneCallbacks>) -> Vec<u8> {
+    let mut bytes = capture_vt_limited(parser.screen(), false, false, None);
+    if let Some(title) = parser
+        .callbacks()
+        .title_state
+        .as_ref()
+        .and_then(|state| state.window_title.as_ref())
+    {
+        bytes.extend_from_slice(b"\x1b]2;");
+        bytes.extend_from_slice(title);
+        bytes.extend_from_slice(b"\x1b\\");
+    }
+    bytes
+}
+
 fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
     with_compressed_zstd_block(payload, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
         compressed.to_vec()
@@ -8148,7 +8163,7 @@ fn stream_pane(
         if incremental_bytes.len() <= OUTPUT_INCREMENTAL_COMPARE_BYTES {
             (incremental_bytes, incremental_encoding, true, false)
         } else {
-            let full_bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+            let full_bytes = stream_capture_vt(&core.parser);
             let (full_bytes, full_encoding) =
                 compress_stream_capture_bytes(full_bytes, compress, zstd);
             if incremental_bytes.len() <= full_bytes.len() {
@@ -8158,7 +8173,7 @@ fn stream_pane(
             }
         }
     } else {
-        let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
+        let bytes = stream_capture_vt(&core.parser);
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
         (bytes, encoding, false, true)
     };
@@ -10290,6 +10305,21 @@ mod tests {
             parser.callbacks().replies,
             b"\x1b]lbuild shell\x1b\\".to_vec()
         );
+    }
+
+    #[test]
+    fn stream_capture_replays_window_title() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 20, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;build shell\x07visible");
+        let capture = stream_capture_vt(&parser);
+
+        let mut restored = vt100::Parser::new_with_callbacks(4, 20, 0, PaneCallbacks::default());
+        restored.process(&capture);
+        assert_eq!(
+            restored.callbacks().title(),
+            Some(Some(b"build shell".to_vec()))
+        );
+        assert!(restored.screen().contents().contains("visible"));
     }
 
     #[test]
