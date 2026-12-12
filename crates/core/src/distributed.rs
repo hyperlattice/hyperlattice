@@ -165,6 +165,7 @@ impl PlacementConstraints {
             account: self.account.clone(),
             provider: self.provider.clone(),
             min_quota_headroom_pct: self.min_quota_headroom_pct,
+            tie_seed: None,
             require_online: true,
         }
     }
@@ -216,9 +217,19 @@ pub fn placement_outcome(
     nodes: &[NodeStatus],
     constraints: &PlacementConstraints,
 ) -> Result<PlacementOutcome, String> {
+    placement_outcome_with_tie_seed(nodes, constraints, None)
+}
+
+pub fn placement_outcome_with_tie_seed(
+    nodes: &[NodeStatus],
+    constraints: &PlacementConstraints,
+    tie_seed: Option<u64>,
+) -> Result<PlacementOutcome, String> {
     let advertisements: Vec<NodeAdvertisement> = nodes.iter().map(Into::into).collect();
     let index = NodeIndex::build(&advertisements)?;
-    Ok(index.place(&constraints.placement_request()))
+    let mut request = constraints.placement_request();
+    request.tie_seed = tie_seed;
+    Ok(index.place(&request))
 }
 
 pub fn place_node<'a>(

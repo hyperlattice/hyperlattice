@@ -2735,7 +2735,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     bail!("--node cannot be used with --engine-server")
                 }
                 Some("auto") => Some(
-                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    daemon::choose_node_endpoint_for_workload(&paths, adopt_defaults, &placement)
                         .await?
                         .endpoint,
                 ),
@@ -2744,7 +2744,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
                 Some(_) => bail!("placement constraints require --node auto"),
                 None if !placement.is_default() => Some(
-                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    daemon::choose_node_endpoint_for_workload(&paths, adopt_defaults, &placement)
                         .await?
                         .endpoint,
                 ),
