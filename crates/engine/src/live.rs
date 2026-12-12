@@ -889,6 +889,65 @@ impl Live {
         self.emit_turn_queue_change(session, change);
     }
 
+    fn edit_queued_work(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachments: Option<Vec<hl_core::Attachment>>,
+    ) {
+        if text.trim().is_empty() {
+            self.emit_turn_queue(session);
+            self.notice(
+                NoticeLevel::Warning,
+                "Queued prompts cannot be edited to an empty message.",
+            );
+            return;
+        }
+        let entry = {
+            let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                self.notice(
+                    NoticeLevel::Warning,
+                    "That queued prompt already left the queue; the edit was not applied.",
+                );
+                return;
+            };
+            let Some(work) = queue.iter_mut().find(|work| work.id == id) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                self.notice(
+                    NoticeLevel::Warning,
+                    "That queued prompt already left the queue; the edit was not applied.",
+                );
+                return;
+            };
+            let SessionControl::Prompt {
+                text: control_text,
+                attachments: control_attachments,
+            } = &mut work.control
+            else {
+                self.emit_turn_queue(session);
+                self.notice(
+                    NoticeLevel::Warning,
+                    "Only queued prompts can be edited in place.",
+                );
+                return;
+            };
+            let attachments_unchanged = attachments
+                .as_ref()
+                .is_none_or(|attachments| attachments == control_attachments);
+            if *control_text == text && attachments_unchanged {
+                return;
+            }
+            *control_text = text;
+            if let Some(attachments) = attachments {
+                *control_attachments = attachments;
+            }
+            Self::queue_entry(work)
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
+    }
+
     fn steer_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
         let work = {
             let Some(queue) = self.turn_queues.get_mut(&session) else {
@@ -1819,6 +1878,14 @@ impl Live {
             }
             EngineCommand::SteerQueuedPrompt { session, id } => {
                 self.steer_queued_work(session, id);
+            }
+            EngineCommand::EditQueuedPrompt {
+                session,
+                id,
+                text,
+                attachments,
+            } => {
+                self.edit_queued_work(session, id, text, attachments);
             }
             EngineCommand::OpenInCli { session } => {
                 self.close_agent(session);
@@ -4525,6 +4592,138 @@ mod tests {
         let queues = queue_events(&mut events, &mut queue_state);
         assert_eq!(queues.len(), 2);
         assert!(queues.iter().all(|entries| entries.len() == 1));
+    }
+
+    #[test]
+    fn editing_a_shared_prompt_updates_text_in_place_and_preserves_attachments() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 84);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8401);
+        let behind = TurnQueueId::from_u128(8402);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "before edit".into(),
+            attachments: vec![hl_core::Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        });
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: behind,
+            text: "still behind".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::EditQueuedPrompt {
+            session,
+            id,
+            text: "after edit".into(),
+            attachments: None,
+        });
+
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("edit emits a queue update");
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![id, behind],
+            "in-place edits preserve queue order"
+        );
+        assert_eq!(&*entries[0].text, "after edit");
+        assert_eq!(entries[0].attachment_count, 1);
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("edited prompt remains queued");
+        let SessionControl::Prompt { text, attachments } = &work.control else {
+            panic!("edited work must remain a prompt");
+        };
+        assert_eq!(text, "after edit");
+        assert_eq!(attachments.len(), 1);
+
+        live.handle(EngineCommand::EditQueuedPrompt {
+            session,
+            id,
+            text: "attachments replaced".into(),
+            attachments: Some(Vec::new()),
+        });
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("attachment edit emits a queue update");
+        assert_eq!(entries[0].attachment_count, 0);
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("edited prompt remains queued");
+        let SessionControl::Prompt { text, attachments } = &work.control else {
+            panic!("edited work must remain a prompt");
+        };
+        assert_eq!(text, "attachments replaced");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn editing_a_shared_prompt_without_changes_does_not_broadcast() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 89);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8901);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "already current".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::EditQueuedPrompt {
+            session,
+            id,
+            text: "already current".into(),
+            attachments: None,
+        });
+
+        assert!(
+            queue_events(&mut events, &mut queue_state).is_empty(),
+            "unchanged edits should not broadcast redundant queue state"
+        );
+    }
+
+    #[test]
+    fn editing_a_shared_prompt_rejects_empty_text_without_mutating_the_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 88);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8801);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "keep me".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::EditQueuedPrompt {
+            session,
+            id,
+            text: "   ".into(),
+            attachments: None,
+        });
+
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("rejected edits refresh the queue");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(&*entries[0].text, "keep me");
     }
 
     #[test]

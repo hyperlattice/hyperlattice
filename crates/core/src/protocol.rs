@@ -246,6 +246,12 @@ pub enum EngineCommand {
         session: SessionId,
         id: TurnQueueId,
     },
+    EditQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachments: Option<Vec<Attachment>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +550,39 @@ mod tests {
     }
 
     #[test]
+    fn enqueued_turn_queue_changes_update_existing_entries_in_place() {
+        let id = TurnQueueId::from_u128(77);
+        let other = TurnQueueId::from_u128(78);
+        let entry = |text: &str| TurnQueueEntry {
+            id,
+            kind: TurnQueueKind::Prompt,
+            text: text.into(),
+            attachment_count: 0,
+        };
+        let mut entries = vec![
+            entry("before"),
+            TurnQueueEntry {
+                id: other,
+                kind: TurnQueueKind::Prompt,
+                text: "other".into(),
+                attachment_count: 0,
+            },
+        ];
+
+        apply_turn_queue_changes(
+            &mut entries,
+            &[TurnQueueChange::Enqueued {
+                entry: entry("after"),
+            }],
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(&*entries[0].text, "after");
+        assert_eq!(entries[1].id, other);
+    }
+
+    #[test]
     fn protocol_bincode_variant_indexes_remain_append_only() {
         assert_eq!(
             variant_index(&EngineCommand::SteerTurn {
@@ -554,6 +593,15 @@ mod tests {
             22
         );
         assert_eq!(variant_index(&EngineCommand::Shutdown), 50);
+        assert_eq!(
+            variant_index(&EngineCommand::EditQueuedPrompt {
+                session: SessionId::from_u128(1),
+                id: TurnQueueId::from_u128(1),
+                text: String::new(),
+                attachments: None,
+            }),
+            55
+        );
         assert_eq!(variant_index(&EngineEvent::TokenSpendComplete), 27);
         assert_eq!(
             variant_index(&EngineEvent::PeerNode {

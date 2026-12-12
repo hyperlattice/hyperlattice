@@ -551,6 +551,7 @@ impl AppState {
             self.target.is_some() && matches!(self.focus, Focus::Composer | Focus::Transcript),
         );
         context.set("composerEmpty", composer::is_empty(&self.composer));
+        context.set("queueEditing", composer::is_editing_shared(&self.composer));
         context.set("overlayOpen", self.captures_input());
         context.set(
             "turnRunning",

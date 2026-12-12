@@ -57,6 +57,7 @@ enum FakeQueuedWork {
     Prompt {
         id: TurnQueueId,
         text: String,
+        attachment_count: usize,
     },
     Compact {
         id: TurnQueueId,
@@ -346,8 +347,12 @@ impl World {
     }
 
     fn queue_entry(work: &FakeQueuedWork) -> TurnQueueEntry {
-        let (id, kind, text) = match work {
-            FakeQueuedWork::Prompt { id, text } => (*id, TurnQueueKind::Prompt, text.clone()),
+        let (id, kind, text, attachment_count) = match work {
+            FakeQueuedWork::Prompt {
+                id,
+                text,
+                attachment_count,
+            } => (*id, TurnQueueKind::Prompt, text.clone(), *attachment_count),
             FakeQueuedWork::Compact { id, instructions } => (
                 *id,
                 TurnQueueKind::Compact,
@@ -356,6 +361,7 @@ impl World {
                     .filter(|text| !text.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| "Compact the conversation".into()),
+                0,
             ),
             FakeQueuedWork::Review { id, target } => {
                 let text = match target {
@@ -364,14 +370,14 @@ impl World {
                     ReviewTarget::Commit(commit) => format!("Review commit {commit}"),
                     ReviewTarget::Custom(instructions) => instructions.clone(),
                 };
-                (*id, TurnQueueKind::Review, text)
+                (*id, TurnQueueKind::Review, text, 0)
             }
         };
         TurnQueueEntry {
             id,
             kind,
             text: text.into(),
-            attachment_count: 0,
+            attachment_count,
         }
     }
 
@@ -404,8 +410,21 @@ impl World {
         self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
     }
 
-    fn enqueue_prompt(&mut self, session: SessionId, id: TurnQueueId, text: String) {
-        self.enqueue_work(session, FakeQueuedWork::Prompt { id, text });
+    fn enqueue_prompt(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachment_count: usize,
+    ) {
+        self.enqueue_work(
+            session,
+            FakeQueuedWork::Prompt {
+                id,
+                text,
+                attachment_count,
+            },
+        );
     }
 
     fn compact_session(&mut self, session: SessionId, instructions: Option<String>) {
@@ -981,18 +1000,25 @@ impl World {
                 self.tokens.remove(&session);
                 self.emit(EngineEvent::SessionRemoved(session));
             }
-            EngineCommand::Prompt { session, text, .. } => {
+            EngineCommand::Prompt {
+                session,
+                text,
+                attachments,
+            } => {
                 if self.turn_is_live(session) {
-                    self.enqueue_prompt(session, TurnQueueId::random(), text);
+                    self.enqueue_prompt(session, TurnQueueId::random(), text, attachments.len());
                     return;
                 }
                 self.submit_prompt(session, text);
             }
             EngineCommand::QueuePrompt {
-                session, id, text, ..
+                session,
+                id,
+                text,
+                attachments,
             } => {
                 if self.turn_is_live(session) {
-                    self.enqueue_prompt(session, id, text);
+                    self.enqueue_prompt(session, id, text, attachments.len());
                 } else {
                     self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
                     self.submit_prompt(session, text);
@@ -1030,6 +1056,48 @@ impl World {
                     queue.insert(position, work);
                     self.emit_turn_queue_change(session, TurnQueueChange::Moved { id, position });
                 }
+            }
+            EngineCommand::EditQueuedPrompt {
+                session,
+                id,
+                text,
+                attachments,
+            } => {
+                if text.trim().is_empty() {
+                    self.emit_turn_queue(session);
+                    return;
+                }
+                let entry = {
+                    let Some(queue) = self.turn_queues.get_mut(&session) else {
+                        self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                        return;
+                    };
+                    let Some(work) = queue.iter_mut().find(|work| work.id() == id) else {
+                        self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                        return;
+                    };
+                    let FakeQueuedWork::Prompt {
+                        text: control,
+                        attachment_count,
+                        ..
+                    } = work
+                    else {
+                        self.emit_turn_queue(session);
+                        return;
+                    };
+                    let attachments_unchanged = attachments
+                        .as_ref()
+                        .is_none_or(|attachments| attachments.len() == *attachment_count);
+                    if *control == text && attachments_unchanged {
+                        return;
+                    }
+                    *control = text;
+                    if let Some(attachments) = attachments {
+                        *attachment_count = attachments.len();
+                    }
+                    Self::queue_entry(work)
+                };
+                self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
             }
             EngineCommand::SteerQueuedPrompt { session, id } => {
                 let text = {
