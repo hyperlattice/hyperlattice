@@ -134,10 +134,11 @@ async fn attach_inner(
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-        draw(&snapshot, latest.as_ref())?;
+        draw(&snapshot, latest.as_ref(), cols, rows)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut resize_settle = None;
     let mut pending_input = Vec::new();
     let mut reconnect_future: Option<MuxReconnectFuture> = None;
     let mut reconnect_started: Option<std::time::Instant> = None;
@@ -196,7 +197,8 @@ async fn attach_inner(
                         snapshots = client.snapshots();
                         latest = None;
                         if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-                            draw(&snapshot, None)?;
+                            resize_settle = None;
+                            draw(&snapshot, None, cols, rows)?;
                             latest = Some(snapshot);
                         }
                         if let Err(error) =
@@ -241,7 +243,12 @@ async fn attach_inner(
                 if reconnect_future.is_none()
                     && let Some(snapshot) = snapshots.borrow_and_update().clone()
                 {
-                    draw(&snapshot, latest.as_ref())?;
+                    if resize_settle.is_none() {
+                        draw(&snapshot, latest.as_ref(), cols, rows)?;
+                    } else if viewer_fits(&snapshot, cols, rows) {
+                        resize_settle = None;
+                        draw(&snapshot, None, cols, rows)?;
+                    }
                     latest = Some(snapshot);
                     if let Err(error) =
                         replay_pending_input(&client, &latest, &mut pending_input).await
@@ -261,6 +268,20 @@ async fn attach_inner(
                         }
                         return Err(error);
                     }
+                }
+            }
+            () = async {
+                if let Some(deadline) = resize_settle {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                resize_settle = None;
+                if reconnect_future.is_none()
+                    && let Some(snapshot) = latest.as_ref()
+                {
+                    draw(snapshot, None, cols, rows)?;
                 }
             }
             _ = reconnect_tick.tick(), if reconnect_future.is_some() => {
@@ -313,6 +334,12 @@ async fn attach_inner(
                             }
                         } else if prefix {
                             prefix = false;
+                            let fits = latest
+                                .as_ref()
+                                .is_none_or(|snapshot| viewer_fits(snapshot, cols, rows));
+                            if !fits && key.code != KeyCode::Char('d') {
+                                continue;
+                            }
                             match handle_prefix(&client, session, key, &latest).await {
                                 Ok(true) => break,
                                 Ok(false) => {}
@@ -336,7 +363,10 @@ async fn attach_inner(
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
                         } else if let Some(bytes) = encode_key(key)
-                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && let Some(pane) = latest
+                                .as_ref()
+                                .filter(|snapshot| viewer_fits(snapshot, cols, rows))
+                                .and_then(focused_pane)
                             && let Err(error) = client.input(&pane, &bytes).await
                         {
                             if disconnect_error(&error)
@@ -356,9 +386,11 @@ async fn attach_inner(
                         }
                     }
                     Some(Ok(Event::Resize(next_cols, next_rows))) => {
+                        let previous_size = (cols, rows);
                         cols = next_cols;
                         rows = next_rows;
                         if reconnect_future.is_some() {
+                            resize_settle = None;
                             draw_reconnecting(
                                 cols,
                                 rows,
@@ -369,6 +401,23 @@ async fn attach_inner(
                                 reconnect_attempt_count(&reconnect_attempts),
                             )?;
                         } else {
+                            if let Some(snapshot) = latest.as_ref() {
+                                let was_fit =
+                                    viewer_fits(snapshot, previous_size.0, previous_size.1);
+                                let fits = viewer_fits(snapshot, cols, rows);
+                                if was_fit && !fits {
+                                    // A follow-client daemon may shrink the shared viewport after
+                                    // the resize request below. Wait briefly for that frame; a
+                                    // pinned daemon will send none, so keep the pause bounded.
+                                    resize_settle = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(150),
+                                    );
+                                } else {
+                                    resize_settle = None;
+                                    draw(snapshot, None, cols, rows)?;
+                                }
+                            }
                             let client = Arc::clone(&client);
                             let session = session.to_owned();
                             tokio::spawn(async move {
@@ -394,7 +443,10 @@ async fn attach_inner(
                                 pending_input.len(),
                                 reconnect_attempt_count(&reconnect_attempts),
                             )?;
-                        } else if let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        } else if let Some(pane) = latest
+                            .as_ref()
+                            .filter(|snapshot| viewer_fits(snapshot, cols, rows))
+                            .and_then(focused_pane)
                             && let Err(error) = client.input(&pane, text.as_bytes()).await
                         {
                             if disconnect_error(&error)
@@ -606,8 +658,32 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
-    let frame = render_frame(snapshot, previous)?;
+fn viewer_fits(snapshot: &Snapshot, cols: u16, rows: u16) -> bool {
+    snapshot.cols <= cols && snapshot.rows < rows
+}
+
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>, cols: u16, rows: u16) -> Result<()> {
+    let frame = if viewer_fits(snapshot, cols, rows) {
+        render_frame(
+            snapshot,
+            previous.filter(|previous| viewer_fits(previous, cols, rows)),
+        )?
+    } else {
+        if previous.is_some_and(|previous| {
+            !viewer_fits(previous, cols, rows)
+                && (previous.cols, previous.rows) == (snapshot.cols, snapshot.rows)
+        }) {
+            return Ok(());
+        }
+        let required_rows = u32::from(snapshot.rows) + 1;
+        let message = format!(
+            "Enlarge terminal to {}x{} or detach (Ctrl+B, d)",
+            snapshot.cols, required_rows
+        );
+        let mut frame = b"\x1b[?25l\x1b[2J\x1b[H".to_vec();
+        frame.extend_from_slice(clip_display_width(&message, cols).as_bytes());
+        frame
+    };
     let mut out = std::io::stdout().lock();
     out.write_all(&frame)?;
     out.flush()?;
@@ -835,6 +911,14 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn shared_viewport_reserves_one_row_for_status() {
+        let frame = snapshot("example");
+        assert!(viewer_fits(&frame, 80, 25));
+        assert!(!viewer_fits(&frame, 79, 25));
+        assert!(!viewer_fits(&frame, 80, 24));
     }
 
     #[test]
