@@ -151,6 +151,9 @@ pub enum Msg {
     },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
+    TurnQueueSnapshot {
+        entries: Vec<(SessionId, Vec<TurnQueueEntry>)>,
+    },
     TurnQueue {
         session: SessionId,
         entries: Vec<TurnQueueEntry>,
@@ -2448,6 +2451,36 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     format_size(bytes)
                 ),
             })];
+        }
+        Msg::TurnQueueSnapshot { entries } => {
+            let mut visible = HashSet::new();
+            let mut queues = HashMap::new();
+            for (session, entries) in entries {
+                if entries.is_empty() {
+                    continue;
+                }
+                for entry in &entries {
+                    if let Some((_, prompt)) = state.pending_shared_payloads.remove(&entry.id) {
+                        state.shared_payloads.insert(entry.id, prompt);
+                    }
+                    visible.insert(entry.id);
+                }
+                queues.insert(session, entries);
+            }
+            state.shared_payloads.retain(|id, _| visible.contains(id));
+            state.shared_queues = queues;
+            let ready: Vec<_> = state
+                .host_drain_pending
+                .iter()
+                .copied()
+                .filter(|session| !state.shared_queues.contains_key(session))
+                .collect();
+            let mut actions = Vec::new();
+            for session in ready {
+                state.host_drain_pending.remove(&session);
+                actions.extend(drain_local_queue(state, cx, session));
+            }
+            return actions;
         }
         Msg::TurnQueue { session, entries } => {
             for entry in &entries {
@@ -5529,6 +5562,58 @@ mod tests {
                 .pending_shared_payloads
                 .contains_key(&direct.id)
         );
+    }
+
+    #[test]
+    fn snapshot_reconciliation_preserves_unacknowledged_payloads() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(42),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued with payload".into(),
+            attachment_count: 1,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.pending_shared_payloads.insert(
+            entry.id,
+            (
+                session,
+                super::Prompt {
+                    text: entry.text.to_string(),
+                    attachments: vec![Attachment::Image {
+                        mime: "image/png".into(),
+                        data: vec![1, 2, 3].into(),
+                    }],
+                    expand_shortcuts: true,
+                },
+            ),
+        );
+        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        snapshot.turn_queues.clear();
+
+        update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
+
+        assert!(
+            state
+                .composer
+                .pending_shared_payloads
+                .contains_key(&entry.id)
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![hl_core::TurnQueueChange::Enqueued {
+                    entry: entry.clone(),
+                }],
+            }),
+        );
+        assert!(state.composer.shared_payloads.contains_key(&entry.id));
     }
 
     #[test]

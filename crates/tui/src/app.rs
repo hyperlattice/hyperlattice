@@ -1850,12 +1850,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     };
     match &event {
         EngineEvent::Snapshot(snapshot) => {
-            for (session, entries) in &snapshot.turn_queues {
-                follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
-                    session: *session,
-                    entries: entries.clone(),
-                }));
-            }
+            follow_ups.push(Action::Composer(composer::Msg::TurnQueueSnapshot {
+                entries: snapshot.turn_queues.clone(),
+            }));
         }
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -6567,6 +6564,24 @@ mod tests {
             }),
         );
         assert!(effects.is_empty(), "unexpected effects: {effects:?}");
+    }
+
+    #[test]
+    fn snapshot_clears_stale_shared_queue_entries() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "start the turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued while away");
+        press(&mut state, "tab");
+        assert_eq!(composer::queued(&state.composer, session), 1);
+
+        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        snapshot.turn_queues.clear();
+        update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
+
+        assert_eq!(composer::queued(&state.composer, session), 0);
     }
 
     #[test]
