@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(5);
+const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(1);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
@@ -241,6 +241,7 @@ struct Live {
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
+    pending_replacements: HashMap<SessionId, (Found, DateTime<Utc>)>,
     turn_queues: HashMap<SessionId, VecDeque<QueuedWork>>,
     history_generation: HashMap<SessionId, u64>,
     cursor_warm_pending: HashMap<SessionId, u64>,
@@ -637,6 +638,7 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         active_turns: HashSet::new(),
+        pending_replacements: HashMap::new(),
         turn_queues: HashMap::new(),
         history_generation: HashMap::new(),
         cursor_warm_pending: HashMap::new(),
@@ -1120,16 +1122,17 @@ impl Live {
                 continue;
             }
             let provider = record.provider.as_deref().and_then(ProviderId::parse);
-            let Some(account) = self
+            let Some(account_record) = self
                 .profiles
                 .accounts()
                 .iter()
                 .find(|candidate| Some(candidate.provider) == provider)
                 .or_else(|| self.profiles.accounts().first())
-                .map(|candidate| candidate.id)
             else {
                 continue;
             };
+            let account = account_record.id;
+            let account_slug = account_record.slug.clone();
             let new_project = !self
                 .projects
                 .contains_key(&history::project_id(&record.worktree));
@@ -1165,7 +1168,7 @@ impl Live {
                 Entry {
                     meta: meta.clone(),
                     account,
-                    native: None,
+                    native: record.native_id.clone(),
                     source: None,
                     fork: None,
                     history_cutoff: None,
@@ -1182,6 +1185,13 @@ impl Live {
                 },
             );
             self.emit(EngineEvent::SessionUpserted(meta));
+            if let Some(native_id) = record.native_id.clone() {
+                self.emit(EngineEvent::SessionBound {
+                    session,
+                    resume_session: history::session_id(&account_slug, &native_id),
+                    native_id,
+                });
+            }
             self.notice(
                 NoticeLevel::Success,
                 format!("Received handoff \"{}\" in a fresh worktree", record.title),
@@ -1700,6 +1710,7 @@ impl Live {
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.pending_replacements.remove(&session);
                 self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
@@ -1748,6 +1759,7 @@ impl Live {
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.pending_replacements.remove(&session);
                 self.turn_queues.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     if let Some(handoff) = self.handoffs.remove(&session) {
@@ -2963,8 +2975,17 @@ impl Live {
         }
     }
 
+    fn finish_pending_replacement(&mut self, session: SessionId) -> Option<SessionId> {
+        let (item, started) = self.pending_replacements.remove(&session)?;
+        let replacement = item.session_id();
+        self.resolve(&mut vec![item], session, started);
+        (!self.sessions.contains_key(&session) && self.sessions.contains_key(&replacement))
+            .then_some(replacement)
+    }
+
     fn notice_turn_finished(&mut self, session: SessionId, account: AccountId) {
         self.active_turns.remove(&session);
+        let session = self.finish_pending_replacement(session).unwrap_or(session);
         if let Some(entry) = self.sessions.get_mut(&session) {
             entry.meta.updated_at = Utc::now();
             let meta = entry.meta.clone();
@@ -2977,6 +2998,7 @@ impl Live {
 
     fn notice_startup_cancelled(&mut self, session: SessionId) {
         self.active_turns.remove(&session);
+        let session = self.finish_pending_replacement(session).unwrap_or(session);
         self.cancel_turn_queue(session);
         if self
             .agents
@@ -2990,6 +3012,7 @@ impl Live {
 
     fn notice_disconnected(&mut self, session: SessionId) {
         self.active_turns.remove(&session);
+        let session = self.finish_pending_replacement(session).unwrap_or(session);
         self.cancel_turn_queue(session);
         if self
             .agents
@@ -3199,6 +3222,11 @@ impl Live {
         let Some(index) = candidate else {
             return;
         };
+        if self.active_turns.contains(&session) {
+            let item = found.remove(index);
+            self.pending_replacements.insert(session, (item, started));
+            return;
+        }
         let mut item = found.remove(index);
         if item.account.id != target_ref.id {
             self.owners
@@ -3212,17 +3240,60 @@ impl Live {
             return;
         }
         let (meta, new_project, _) = self.insert(item, false);
+        let native_id = self
+            .sessions
+            .get(&meta.id)
+            .and_then(|entry| entry.native.clone());
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
         self.sessions.remove(&session);
         self.cursor_warm_pending.remove(&session);
         self.cursor_warming.remove(&session);
+        let queued = self.turn_queues.remove(&session);
         let id = meta.id;
+        let migrated_queue = queued.is_some();
+        if let Some(queue) = queued {
+            self.turn_queues.insert(id, queue);
+        }
+        self.close_agent(session);
+        self.active_turns.remove(&session);
+        if let Some(handoff) = self.handoffs.remove(&session) {
+            self.handoffs.insert(id, handoff);
+        }
+        if let Some(generation) = self.history_generation.remove(&session) {
+            self.history_generation.insert(id, generation);
+        }
+        self.history_tail_fingerprints.remove(&session);
+        if let Some(config) = self.configs.remove(&session) {
+            self.configs.insert(id, config);
+        }
+        if let Some(goal) = self.goals.remove(&session) {
+            self.goals.insert(id, goal);
+        }
+        if self.steered.remove(&session) {
+            self.steered.insert(id);
+        }
+        if let Some(reverting) = self.reverting.remove(&session) {
+            self.reverting.insert(id, reverting);
+        }
+        if let Some(context) = self.resume_contexts.remove(&session) {
+            self.resume_contexts.insert(id, context);
+        }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
             new: meta,
         });
+        if let Some(native_id) = native_id {
+            self.emit(EngineEvent::SessionBound {
+                session: id,
+                native_id,
+                resume_session: id,
+            });
+        }
+        if migrated_queue {
+            self.emit_turn_queue(id);
+        }
         self.load_history(id, None);
     }
 
@@ -4211,6 +4282,7 @@ mod tests {
             launches: HashMap::new(),
             agents: HashMap::new(),
             active_turns: HashSet::new(),
+            pending_replacements: HashMap::new(),
             turn_queues: HashMap::new(),
             history_generation: HashMap::new(),
             cursor_warm_pending: HashMap::new(),
@@ -4600,6 +4672,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_a_session_preserves_and_rebroadcasts_its_shared_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 85);
+        let queued_id = TurnQueueId::from_u128(8501);
+        live.turn_queues.insert(
+            session,
+            VecDeque::from([QueuedWork {
+                id: queued_id,
+                control: SessionControl::Prompt {
+                    text: "queued across replacement".into(),
+                    attachments: Vec::new(),
+                },
+            }]),
+        );
+        live.handoffs.insert(
+            session,
+            HandoffState {
+                id: "replacement-handoff".into(),
+                transcript: live.data.join("replacement-transcript.jsonl"),
+                context: None,
+            },
+        );
+        live.history_generation.insert(session, 7);
+        let entry = live.sessions.get(&session).unwrap();
+        let account = live.account_ref(entry.account).unwrap();
+        let cwd = entry.meta.cwd.clone();
+        let found = crate::history::Found {
+            account,
+            native_id: "replacement-native".into(),
+            title: "replacement".into(),
+            cwd,
+            updated_at: Utc::now(),
+            source: crate::history::Source::Codex(PathBuf::new()),
+        };
+        let replacement = found.session_id();
+
+        live.resolve(&mut vec![found], session, Utc::now());
+
+        assert!(!live.turn_queues.contains_key(&session));
+        assert_eq!(live.turn_queues[&replacement].len(), 1);
+        assert!(!live.handoffs.contains_key(&session));
+        assert_eq!(
+            live.handoffs[&replacement].id.as_str(),
+            "replacement-handoff"
+        );
+        assert!(!live.history_generation.contains_key(&session));
+        assert_eq!(live.history_generation[&replacement], 8);
+        let mut saw_replacement = false;
+        let mut saw_bound = false;
+        let mut rebroadcast = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::SessionReplaced { old, new } => {
+                    saw_replacement = old == session && new.id == replacement;
+                }
+                EngineEvent::SessionBound {
+                    session: bound_session,
+                    native_id,
+                    resume_session,
+                } if bound_session == replacement => {
+                    saw_bound = native_id == "replacement-native" && resume_session == replacement;
+                }
+                EngineEvent::TurnQueue {
+                    session: queued_session,
+                    entries,
+                } if queued_session == replacement => {
+                    rebroadcast = Some(entries);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_replacement);
+        assert!(saw_bound);
+        let entries = rebroadcast.expect("migrated queues are rebroadcast for replay clients");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, queued_id);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_active_session_is_deferred_until_the_turn_finishes() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account_id) = insert_test_session(&mut live, 86);
+        live.active_turns.insert(session);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        live.agents.insert(session, control_tx);
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "queued before replacement".into(),
+            attachments: Vec::new(),
+        });
+        let _ = events.try_recv();
+        let entry = live.sessions.get(&session).unwrap();
+        let account = live.account_ref(entry.account).unwrap();
+        let cwd = entry.meta.cwd.clone();
+        let found = crate::history::Found {
+            account,
+            native_id: "active-replacement-native".into(),
+            title: "active replacement".into(),
+            cwd,
+            updated_at: Utc::now(),
+            source: crate::history::Source::Codex(PathBuf::new()),
+        };
+        let replacement = found.session_id();
+        let mut found = vec![found];
+
+        live.resolve(&mut found, session, Utc::now());
+
+        assert!(found.is_empty());
+        assert!(live.sessions.contains_key(&session));
+        assert!(!live.sessions.contains_key(&replacement));
+        assert!(
+            events.try_recv().is_err(),
+            "active replacement should not emit yet"
+        );
+
+        live.handle_notice(SessionNotice::TurnFinished {
+            session,
+            account: account_id,
+        });
+
+        assert!(found.is_empty());
+        assert!(!live.sessions.contains_key(&session));
+        assert!(live.sessions.contains_key(&replacement));
+        assert!(live.active_turns.contains(&replacement));
+        assert!(!live.turn_queues.contains_key(&replacement));
+        assert!(matches!(control_rx.try_recv(), Ok(SessionControl::Close)));
+        let mut saw_echo = false;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::Agent {
+                session: echoed_session,
+                event: AgentEvent::UserMessage(text),
+            } = event
+                && echoed_session == replacement
+                && text == "queued before replacement"
+            {
+                saw_echo = true;
+            }
+        }
+        assert!(saw_echo);
+    }
+
+    #[tokio::test]
     async fn steering_a_non_front_shared_prompt_replays_the_authoritative_queue() {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
@@ -4662,6 +4878,7 @@ mod tests {
                 id: "incoming-1".into(),
                 title: "Migrated chat".into(),
                 provider: Some("claude".into()),
+                native_id: Some("native-1".into()),
                 worktree: worktree.clone(),
                 transcript: transcript.clone(),
                 received_at: Utc::now(),
@@ -4678,6 +4895,7 @@ mod tests {
         assert_eq!(entry.meta.title, "Migrated chat");
         assert_eq!(entry.meta.cwd, worktree);
         assert_eq!(entry.account, AccountSlot::ClaudeMain.id());
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
         assert_eq!(live.handoffs[&session].transcript, transcript);
         assert!(
             live.handoffs[&session]

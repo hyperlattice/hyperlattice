@@ -8,14 +8,15 @@ content so a smaller/faster run cannot pass by omitting workspace state.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import random
+import re
 import shutil
 import statistics
 import subprocess
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,78 +165,38 @@ def write_transcript(path, wanted):
             index += 1
 
 
-def process_rows():
-    result = run(['ps', '-axo', 'pid=,ppid=,rss='])
-    rows = {}
-    if result.returncode != 0:
-        return rows
-    for line in result.stdout.decode(errors='replace').splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            try:
-                rows[int(parts[0])] = (int(parts[1]), int(parts[2]) * 1024)
-            except ValueError:
-                pass
-    return rows
-
-
-def process_tree_rss(root):
-    rows = process_rows()
-    if root not in rows:
-        return None
-    seen = {root}
-    changed = True
-    while changed:
-        changed = False
-        for pid, (ppid, _rss) in rows.items():
-            if ppid in seen and pid not in seen:
-                seen.add(pid)
-                changed = True
-    return sum(rows.get(pid, (0, 0))[1] for pid in seen)
-
-
-class RssSampler:
-    def __init__(self, pid):
-        self.pid = pid
-        self.peak = 0
-        self.samples = 0
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.loop, daemon=True)
-
-    def loop(self):
-        while not self.stop.is_set():
-            rss = process_tree_rss(self.pid)
-            if rss is not None:
-                self.peak = max(self.peak, rss)
-                self.samples += 1
-            time.sleep(0.005)
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_args):
-        self.stop.set()
-        self.thread.join()
-
-
 def measure(command):
     started = time.perf_counter()
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    with RssSampler(proc.pid) as sampler:
-        stdout, stderr = proc.communicate()
+    timed_command = ['/usr/bin/time', '-l', *command]
+    proc = subprocess.run(timed_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     wall = time.perf_counter() - started
+    rss_match = re.search(rb'(\d+)\s+maximum resident set size', proc.stderr)
+    peak_rss_bytes = int(rss_match.group(1)) if rss_match else 0
     if proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(map(str, command))} failed: {stderr.decode(errors='replace')}")
+        stderr = proc.stderr.decode(errors='replace')
+        raise RuntimeError(f"{' '.join(map(str, command))} failed: {stderr}")
     return {
         'wall_s': wall,
-        'peak_tree_rss_bytes': sampler.peak,
-        'rss_samples': sampler.samples,
-        'stdout': stdout,
+        'peak_rss_bytes': peak_rss_bytes,
+        'stdout': proc.stdout,
     }
 
 
-def verify_restore(target):
+def included_file_hashes(root):
+    tracked = git(root, ['ls-files', '-z']).stdout.split(b'\0')
+    untracked = git(root, ['ls-files', '-z', '--others', '--exclude-standard']).stdout.split(b'\0')
+    paths = sorted({path.decode() for path in tracked + untracked if path})
+    hashes = {}
+    for relative in paths:
+        path = root / relative
+        if path.is_symlink():
+            hashes[relative] = 'symlink:' + str(path.readlink())
+        elif path.is_file():
+            hashes[relative] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def verify_restore(target, expected_hashes):
     feature = target / 'src/feature_handoff.rs'
     if 'handoff_benchmark_feature' not in feature.read_text():
         raise RuntimeError('restored worktree is missing the committed feature payload')
@@ -251,6 +212,18 @@ def verify_restore(target):
         raise RuntimeError('restored worktree is missing dirty binary state')
     if (target / 'build/intermediate.tmp').exists():
         raise RuntimeError('restore included ignored build output despite the default filter')
+    actual_hashes = included_file_hashes(target)
+    if actual_hashes != expected_hashes:
+        missing = sorted(set(expected_hashes) - set(actual_hashes))[:5]
+        extra = sorted(set(actual_hashes) - set(expected_hashes))[:5]
+        changed = sorted(
+            path for path in set(expected_hashes) & set(actual_hashes)
+            if expected_hashes[path] != actual_hashes[path]
+        )[:5]
+        raise RuntimeError(
+            'restored workspace content differs from the source: '
+            f'missing={missing} extra={extra} changed={changed}'
+        )
 
 
 def repo_bytes(root):
@@ -274,11 +247,11 @@ def summarize(rows):
             'package_bytes': statistics.median(row['package_bytes'] for row in values),
             'workspace_bytes': values[0]['workspace_bytes'],
             'create_wall_s': statistics.median(row['create']['wall_s'] for row in values),
-            'create_peak_tree_rss_bytes': max(row['create']['peak_tree_rss_bytes'] for row in values),
+            'create_peak_rss_bytes': max(row['create']['peak_rss_bytes'] for row in values),
             'cold_restore_wall_s': statistics.median(row['cold_restore']['wall_s'] for row in values),
-            'cold_restore_peak_tree_rss_bytes': max(row['cold_restore']['peak_tree_rss_bytes'] for row in values),
+            'cold_restore_peak_rss_bytes': max(row['cold_restore']['peak_rss_bytes'] for row in values),
             'warm_restore_wall_s': statistics.median(row['warm_restore']['wall_s'] for row in values),
-            'warm_restore_peak_tree_rss_bytes': max(row['warm_restore']['peak_tree_rss_bytes'] for row in values),
+            'warm_restore_peak_rss_bytes': max(row['warm_restore']['peak_rss_bytes'] for row in values),
         }
         item['package_reduction_vs_workspace'] = item['workspace_bytes'] / max(1, item['package_bytes'])
         out[f'{scenario}/{mode}'] = item
@@ -294,7 +267,7 @@ def summarize(rows):
 
 def markdown(summary):
     lines = [
-        '| workload | mode | package | create s | create peak RSS | cold restore s | cold peak RSS | warm restore s | warm peak RSS | package reduction vs full |',
+        '| workload | mode | package | create s | create max RSS | cold restore s | cold max RSS | warm restore s | warm max RSS | package reduction vs full |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for key in sorted(summary):
@@ -303,14 +276,14 @@ def markdown(summary):
         reduction = row.get('package_reduction_vs_full')
         lines.append(
             f"| {scenario} | {mode} | {row['package_bytes'] / 1e6:.3f} MB | "
-            f"{row['create_wall_s']:.3f} | {row['create_peak_tree_rss_bytes'] / 1e6:.1f} MB | "
-            f"{row['cold_restore_wall_s']:.3f} | {row['cold_restore_peak_tree_rss_bytes'] / 1e6:.1f} MB | "
-            f"{row['warm_restore_wall_s']:.3f} | {row['warm_restore_peak_tree_rss_bytes'] / 1e6:.1f} MB | "
+            f"{row['create_wall_s']:.3f} | {row['create_peak_rss_bytes'] / 1e6:.1f} MB | "
+            f"{row['cold_restore_wall_s']:.3f} | {row['cold_restore_peak_rss_bytes'] / 1e6:.1f} MB | "
+            f"{row['warm_restore_wall_s']:.3f} | {row['warm_restore_peak_rss_bytes'] / 1e6:.1f} MB | "
             f"{reduction:.1f}x |" if reduction else
             f"| {scenario} | {mode} | {row['package_bytes'] / 1e6:.3f} MB | "
-            f"{row['create_wall_s']:.3f} | {row['create_peak_tree_rss_bytes'] / 1e6:.1f} MB | "
-            f"{row['cold_restore_wall_s']:.3f} | {row['cold_restore_peak_tree_rss_bytes'] / 1e6:.1f} MB | "
-            f"{row['warm_restore_wall_s']:.3f} | {row['warm_restore_peak_tree_rss_bytes'] / 1e6:.1f} MB | — |"
+            f"{row['create_wall_s']:.3f} | {row['create_peak_rss_bytes'] / 1e6:.1f} MB | "
+            f"{row['cold_restore_wall_s']:.3f} | {row['cold_restore_peak_rss_bytes'] / 1e6:.1f} MB | "
+            f"{row['warm_restore_wall_s']:.3f} | {row['warm_restore_peak_rss_bytes'] / 1e6:.1f} MB | — |"
         )
     return '\n'.join(lines) + '\n'
 
@@ -323,6 +296,7 @@ def main():
     parser.add_argument('--json-out', required=True)
     parser.add_argument('--markdown-out')
     parser.add_argument('--large', action='store_true', help='include a larger, slower workload')
+    parser.add_argument('--keep-work', action='store_true', help='keep per-repeat packages and restored worktrees')
     args = parser.parse_args()
 
     specs = {
@@ -370,6 +344,7 @@ def main():
                 ]
                 if mode == 'full':
                     create_command.append('--full-history')
+                expected_hashes = included_file_hashes(repo)
                 create = measure(create_command)
                 create_payload = json.loads(create.pop('stdout').decode())
                 restore_home = work / f'restore-{scenario}-{mode}-{repeat}'
@@ -381,14 +356,14 @@ def main():
                     str(binary), '--home', str(restore_home), 'handoff', 'restore', str(package), str(cold_target), '--json',
                 ])
                 cold.pop('stdout')
-                verify_restore(cold_target)
+                verify_restore(cold_target, expected_hashes)
                 warm_target = work / f'warm-{scenario}-{mode}-{repeat}'
                 shutil.rmtree(warm_target, ignore_errors=True)
                 warm = measure([
                     str(binary), '--home', str(restore_home), 'handoff', 'restore', str(package), str(warm_target), '--json',
                 ])
                 warm.pop('stdout')
-                verify_restore(warm_target)
+                verify_restore(warm_target, expected_hashes)
                 rows.append({
                     'scenario': scenario,
                     'mode': mode,
@@ -401,13 +376,21 @@ def main():
                     'warm_restore': warm,
                 })
                 print(f'{scenario}/{mode} repeat {repeat + 1}: create {create["wall_s"]:.3f}s, package {create_payload["package_bytes"]} bytes')
+                if not args.keep_work:
+                    shutil.rmtree(home, ignore_errors=True)
+                    shutil.rmtree(restore_home, ignore_errors=True)
+                    shutil.rmtree(cold_target, ignore_errors=True)
+                    shutil.rmtree(warm_target, ignore_errors=True)
+                    package.unlink(missing_ok=True)
 
+    baseline_rss = measure([str(binary), '--version'])['peak_rss_bytes']
     result = {
         'generated_at': datetime.now(timezone.utc).isoformat(),
         'platform': platform.platform(),
         'machine': platform.machine(),
         'binary': str(binary),
-        'method': 'median wall time; process-tree peak RSS sampled every 5 ms; content verified after every restore',
+        'baseline_version_max_rss_bytes': baseline_rss,
+        'method': 'median wall time; macOS maximum resident set size reported by /usr/bin/time -l; content verified after every restore',
         'rows': rows,
         'summary': summarize(rows),
     }
