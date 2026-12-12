@@ -52,24 +52,24 @@ The shared representation keeps the same serialized shape as the prior `String`/
 
 ## Transcript application
 
-Question resolutions are applied to a transcript through a request-position index instead of scanning the transcript. The comparison uses the pre-optimization reverse scan with early exit and the same already-shared answer payload for both algorithms, so it isolates lookup cost. Positions cover the worst, middle, and best cases rather than only the most favorable case:
+Question resolutions are applied to a transcript through a request-position index instead of scanning the transcript. The comparison uses the same already-shared answer payload for every algorithm, so it isolates lookup cost. `forward scan` is the pre-optimization production algorithm, which scanned the whole transcript without an early exit. `reverse early exit` is the best simpler alternative rather than the old production behavior; it is included so the favorable end position is not hidden. Positions cover worst, middle, and best cases:
 
-| transcript items | question position | reverse scan | indexed lookup | reverse-to-indexed speedup |
-| ---: | --- | ---: | ---: | ---: |
-| 100 | start | 68.1 ns | 21.1 ns | 3.23x |
-| 100 | middle | 38.6 ns | 21.2 ns | 1.83x |
-| 100 | end | 14.0 ns | 21.5 ns | 0.65x |
-| 1,000 | start | 733.2 ns | 20.6 ns | 35.56x |
-| 1,000 | middle | 605.0 ns | 21.7 ns | 27.84x |
-| 1,000 | end | 14.1 ns | 21.7 ns | 0.65x |
-| 10,000 | start | 6,247.7 ns | 24.3 ns | 257.41x |
-| 10,000 | middle | 6,731.2 ns | 22.0 ns | 306.17x |
-| 10,000 | end | 13.5 ns | 21.8 ns | 0.62x |
-| 50,000 | start | 158,184.8 ns | 25.1 ns | 6,295.91x |
-| 50,000 | middle | 28,743.4 ns | 23.9 ns | 1,200.64x |
-| 50,000 | end | 13.3 ns | 23.5 ns | 0.57x |
+| transcript items | question position | forward scan | reverse early exit | indexed lookup | forward/indexed | reverse/indexed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | start | 55.5 ns | 40.5 ns | 17.4 ns | 3.18x | 2.32x |
+| 100 | middle | 55.5 ns | 19.7 ns | 17.0 ns | 3.26x | 1.16x |
+| 100 | end | 52.6 ns | 11.0 ns | 17.0 ns | 3.09x | 0.65x |
+| 1,000 | start | 374.7 ns | 350.1 ns | 17.3 ns | 21.65x | 20.23x |
+| 1,000 | middle | 453.1 ns | 144.6 ns | 19.0 ns | 23.81x | 7.60x |
+| 1,000 | end | 528.8 ns | 10.8 ns | 17.0 ns | 31.10x | 0.63x |
+| 10,000 | start | 3,975.4 ns | 3,359.3 ns | 17.2 ns | 230.77x | 195.00x |
+| 10,000 | middle | 4,534.5 ns | 1,623.4 ns | 17.1 ns | 265.52x | 95.06x |
+| 10,000 | end | 4,982.1 ns | 10.8 ns | 17.1 ns | 291.24x | 0.63x |
+| 50,000 | start | 112,587.9 ns | 144,464.3 ns | 18.1 ns | 6,204.04x | 7,960.56x |
+| 50,000 | middle | 112,707.6 ns | 20,093.7 ns | 18.4 ns | 6,129.58x | 1,092.79x |
+| 50,000 | end | 113,766.6 ns | 11.1 ns | 17.6 ns | 6,455.76x | 0.63x |
 
-For the common case where the active question is still the final transcript item, the old reverse scan is already slightly faster because it finds the prompt immediately; the index costs about 8-10 ns more. The index is still useful because it makes resolution bounded at roughly 20-25 ns even when an unanswered prompt is buried under tens of thousands of later items. This avoids claiming a user-visible improvement for a case that does not have one.
+The production baseline scans every item even when the prompt is the final transcript item, so the index is 3.09x faster even in that smallest favorable case and 6,455.76x faster at 50,000 items. A simple reverse scan with early exit would be about 6 ns faster than the index when the prompt is still at the end, but remains linear in the distance from the end and costs 144.5 µs in the 50,000-item worst case. The index instead stays bounded at roughly 17-19 ns. This comparison intentionally shows both where indexing helps most and where a simpler scan would already win by a few nanoseconds.
 
 ## Client-visible resolution latency
 

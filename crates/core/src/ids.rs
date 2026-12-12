@@ -78,8 +78,8 @@ uuid_id!(WorkerId);
 uuid_id!(SessionId);
 string_id!(NodeName);
 
-// Request ids are cloned into every client transcript and resolution event;
-// sharing the text keeps fanout from allocating per clone.
+// Request ids are cloned through in-process fanout, transcripts, and resolution
+// events; sharing the text avoids a heap copy for each clone.
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]

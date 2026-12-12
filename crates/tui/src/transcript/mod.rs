@@ -2909,6 +2909,20 @@ mod tests {
         }
     }
 
+    fn answer_question_forward_scan(
+        items: &mut [Item],
+        request: &RequestId,
+        answers: &QuestionAnswers,
+    ) {
+        for item in items {
+            if let Item::Question(prompt) = item
+                && prompt.id == *request
+            {
+                prompt.answers = Some(answers.clone());
+            }
+        }
+    }
+
     #[test]
     #[ignore = "manual transcript performance benchmark"]
     fn benchmark_atomic_resolution_application() {
@@ -2938,20 +2952,29 @@ mod tests {
                     answer_question_reverse_scan(&mut transcript.items, &request, &answers);
                 }
                 std::hint::black_box(&mut transcript);
+                let reverse_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    answer_question_forward_scan(&mut transcript.items, &request, &answers);
+                }
+                std::hint::black_box(&mut transcript);
                 let forward_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
                 rows.push(serde_json::json!({
                     "transcript_items": item_count,
                     "question_position": position,
                     "iterations": iterations,
-                    "reverse_scan_ns_per_resolution": forward_ns,
+                    "forward_scan_ns_per_resolution": forward_ns,
+                    "reverse_scan_ns_per_resolution": reverse_ns,
                     "indexed_lookup_ns_per_resolution": indexed_ns,
-                    "reverse_to_indexed_speedup": forward_ns / indexed_ns,
+                    "forward_to_indexed_speedup": forward_ns / indexed_ns,
+                    "reverse_to_indexed_speedup": reverse_ns / indexed_ns,
                 }));
             }
         }
         let report = serde_json::json!({
             "workload": "apply a shared question-resolution event to a transcript",
-            "note": "reverse_scan is the pre-optimization algorithm with early exit; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
+            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
             "rows": rows,
         });
         let path = "/tmp/hyperlattice-atomic-resolution-transcript-benchmark.json";
