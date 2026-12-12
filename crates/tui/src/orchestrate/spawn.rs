@@ -1,10 +1,11 @@
 use super::print::print_json_line;
 use super::{DriverKind, OrchestrateContext, RunSelector, open_store};
+use crate::nodes;
 use eyre::{Result, bail, eyre};
 use hl_engine::accounts::Profiles;
 use hl_engine::orchestrator::{
-    self, AccountId, OrchestratorStore, WorkerDriver, WorkerLabel, WorkerProvider, WorkerRecord,
-    structured_driver,
+    self, AccountId, NewWorker, OrchestratorStore, WorkerDriver, WorkerLabel, WorkerProvider,
+    WorkerRecord, structured_driver,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -177,6 +178,35 @@ fn spawn_structured(
         let mut env = BTreeMap::new();
         env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
         env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
+        if let Some(endpoint) = worker
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.endpoint.as_ref())
+        {
+            let endpoint = nodes::parse_ssh_endpoint(endpoint)
+                .map_err(|error| invalid_launch(&error.to_string()))?;
+            let command = nodes::remote_hyperlattice_command(&worker.cwd, &args, &env);
+            let mut ssh_args = vec![
+                "-T".into(),
+                "-o".into(),
+                "BatchMode=yes".into(),
+                "-o".into(),
+                "ConnectTimeout=10".into(),
+            ];
+            if let Some(port) = endpoint.port {
+                ssh_args.push("-p".into());
+                ssh_args.push(port.to_string());
+            }
+            ssh_args.push(endpoint.destination);
+            ssh_args.push(command);
+            return Ok(orchestrator::ProcessLaunch {
+                program: PathBuf::from("ssh"),
+                args: ssh_args,
+                env: BTreeMap::new(),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+            });
+        }
         Ok(orchestrator::ProcessLaunch {
             program: executable.clone(),
             args,
@@ -205,6 +235,8 @@ pub(super) fn spawn_worker(
     owns: Vec<String>,
     prompt: Option<String>,
     cwd: Option<PathBuf>,
+    node: Option<String>,
+    requirements: Vec<String>,
     selector: RunSelector,
     json: bool,
 ) -> Result<()> {
@@ -226,14 +258,16 @@ pub(super) fn spawn_worker(
         DriverKind::Cloud => bail!("cloud orchestrator workers are not implemented yet"),
     };
     let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
-    let worker = store.add_worker(
-        WorkerLabel::new(&label),
+    let placement = nodes::resolve_placement(&context.config, node.as_deref(), &requirements)?;
+    let worker = store.add_worker_with_placement(NewWorker {
+        label: WorkerLabel::new(&label),
         driver,
         owns,
         cwd,
         worktree,
         branch,
-    )?;
+        placement,
+    })?;
     let worker = if prompt.is_some() {
         spawn_structured(context, &mut store, &label, prompt.as_deref())?
     } else {
