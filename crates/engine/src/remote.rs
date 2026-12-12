@@ -2338,7 +2338,7 @@ async fn select_auto_handoff_peer(
     }
     let constraints = hl_core::PlacementConstraints {
         provider: Some(provider.to_owned()),
-        repository: Some(repository.to_owned()),
+        repositories: vec![repository.to_owned()],
         ..hl_core::PlacementConstraints::default()
     };
     let selected = hl_core::place_node(&statuses, &constraints).ok_or_else(|| {
