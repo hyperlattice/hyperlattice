@@ -21,6 +21,8 @@ fn make_state(markdown: &str, repeats: usize, salt: usize) -> hyperlattice::app:
         .expect("fixture session")
         .id;
     state.model.active = Some(session);
+    // Start with an empty session so history reconciliation installs the fixture.
+    state.model.transcripts.remove(&session);
     let mut events = Vec::new();
     for _ in 0..repeats {
         events.push(AgentEvent::UserMessage(
@@ -44,6 +46,7 @@ fn make_state(markdown: &str, repeats: usize, salt: usize) -> hyperlattice::app:
         speculative_tail: false,
         has_more: false,
     });
+    assert!(!state.model.transcripts[&session].items.is_empty() || repeats == 0);
     state
 }
 
