@@ -791,19 +791,20 @@ fn edit_queued(state: &mut State, session: Option<SessionId>, arg: Option<String
     let Some(session) = session else {
         return notice("Open a chat before editing queued follow-ups.".into());
     };
-    let usage = "Use /queue-edit <position>.";
-    let Some(arg) = arg.filter(|arg| !arg.trim().is_empty()) else {
-        return notice(usage.into());
-    };
-    let Ok(position) = arg.trim().parse::<usize>() else {
-        return notice(usage.into());
-    };
+    let usage = "Use /queue-edit [position].";
     let shared_len = state.shared_queues.get(&session).map_or(0, Vec::len);
     let local_len = state.queues.get(&session).map_or(0, VecDeque::len);
     let total = shared_len + local_len;
     if total == 0 {
         return notice("No follow-ups are queued.".into());
     }
+    let position = match arg.filter(|arg| !arg.trim().is_empty()) {
+        Some(arg) => match arg.trim().parse::<usize>() {
+            Ok(position) => position,
+            Err(_) => return notice(usage.into()),
+        },
+        None => total,
+    };
     if position == 0 || position > total {
         return notice(format!(
             "Queued position {position} is outside 1 through {total}."
@@ -6553,6 +6554,25 @@ mod tests {
         let remaining = state.composer.shared_queues.get(&session).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, entries[1].id);
+    }
+
+    #[test]
+    fn queue_edit_defaults_to_the_newest_queued_prompt() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue newest follow-up");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+
+        assert_eq!(state.composer.input.lines().join("\n"), "newest follow-up");
+        assert_eq!(super::queued(&state.composer, session), 1);
     }
 
     #[test]
