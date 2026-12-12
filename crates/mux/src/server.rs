@@ -10967,10 +10967,7 @@ mod tests {
             "builder@example.com"
         );
         for task in rest {
-            assert_eq!(
-                task.await.unwrap().unwrap().as_str(),
-                "builder@example.com"
-            );
+            assert_eq!(task.await.unwrap().unwrap().as_str(), "builder@example.com");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
