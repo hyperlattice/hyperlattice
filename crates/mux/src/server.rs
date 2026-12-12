@@ -5450,6 +5450,11 @@ async fn send_response_frame(
         };
         let _ = outgoing.send(frame).await;
     }
+    if !capabilities.stream_metadata
+        && let Some(Response::Capture(capture)) = response.response.as_mut()
+    {
+        capture.scrollback_generation = None;
+    }
     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
         let _ = outgoing.send(frame).await;
     }
@@ -10114,6 +10119,53 @@ mod tests {
     use super::{Layout, TITLE_SLOTS, Window};
     use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
+
+    fn stream_capture_with_metadata() -> wire::CaptureResult {
+        wire::CaptureResult {
+            pane: "pane:00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            bytes_base64: "cGF5bG9hZA==".into(),
+            binary: false,
+            binary_bytes: None,
+            encoding: None,
+            status: crate::model::PaneStatus::Running,
+            revision: "stream-json:42".into(),
+            unchanged: false,
+            output_offset: Some(42),
+            output_delta: false,
+            available_from: Some(0),
+            resumed: false,
+            scrollback_complete: true,
+            scrollback_generation: Some(1_234),
+        }
+    }
+
+    async fn json_capture_for_capabilities(capabilities: &[String]) -> wire::CaptureResult {
+        let (outgoing, mut incoming) = mpsc::channel(1);
+        send_response_frame(
+            outgoing,
+            ClientCapabilities::new(capabilities),
+            7,
+            Ok(Response::Capture(stream_capture_with_metadata())),
+        )
+        .await;
+        let frame = incoming.recv().await.unwrap();
+        assert_eq!(frame.kind, wire::FRAME_RESPONSE);
+        let envelope: wire::ResponseEnvelope = frame.parse_json().unwrap();
+        let Some(Response::Capture(capture)) = envelope.response else {
+            panic!("expected capture response");
+        };
+        capture
+    }
+
+    #[tokio::test]
+    async fn stream_metadata_json_follows_capability_negotiation() {
+        let legacy = json_capture_for_capabilities(&[]).await;
+        assert_eq!(legacy.scrollback_generation, None);
+
+        let negotiated =
+            json_capture_for_capabilities(&[wire::CAPABILITY_STREAM_METADATA.into()]).await;
+        assert_eq!(negotiated.scrollback_generation, Some(1_234));
+    }
 
     #[test]
     fn output_journal_is_bounded_in_bytes_and_blocks() {
