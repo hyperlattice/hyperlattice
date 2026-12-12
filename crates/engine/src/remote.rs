@@ -4176,7 +4176,21 @@ mod tests {
             new: new.clone(),
         })
         .unwrap();
+        hub.append_ordered_event(&EngineEvent::SessionBound {
+            session: new.id,
+            native_id: "replacement-native".into(),
+            resume_session: new.id,
+        })
+        .unwrap();
 
+        assert_eq!(
+            hub.session_native
+                .read()
+                .unwrap()
+                .get(&new.id)
+                .map(String::as_str),
+            Some("replacement-native")
+        );
         assert!(!hub.turn_queues.read().unwrap().contains_key(&old));
         assert_eq!(
             hub.turn_queues.read().unwrap().get(&new.id),

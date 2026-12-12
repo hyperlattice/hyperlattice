@@ -3232,6 +3232,10 @@ impl Live {
             return;
         }
         let (meta, new_project, _) = self.insert(item, false);
+        let native_id = self
+            .sessions
+            .get(&meta.id)
+            .and_then(|entry| entry.native.clone());
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
@@ -3272,6 +3276,13 @@ impl Live {
             old: session,
             new: meta,
         });
+        if let Some(native_id) = native_id {
+            self.emit(EngineEvent::SessionBound {
+                session: id,
+                native_id,
+                resume_session: id,
+            });
+        }
         if migrated_queue {
             self.emit_turn_queue(id);
         }
@@ -4702,11 +4713,19 @@ mod tests {
         assert!(!live.history_generation.contains_key(&session));
         assert_eq!(live.history_generation[&replacement], 8);
         let mut saw_replacement = false;
+        let mut saw_bound = false;
         let mut rebroadcast = None;
         while let Ok(event) = events.try_recv() {
             match event {
                 EngineEvent::SessionReplaced { old, new } => {
                     saw_replacement = old == session && new.id == replacement;
+                }
+                EngineEvent::SessionBound {
+                    session: bound_session,
+                    native_id,
+                    resume_session,
+                } if bound_session == replacement => {
+                    saw_bound = native_id == "replacement-native" && resume_session == replacement;
                 }
                 EngineEvent::TurnQueue {
                     session: queued_session,
@@ -4718,6 +4737,7 @@ mod tests {
             }
         }
         assert!(saw_replacement);
+        assert!(saw_bound);
         let entries = rebroadcast.expect("migrated queues are rebroadcast for replay clients");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, queued_id);
