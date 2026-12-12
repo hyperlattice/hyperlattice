@@ -730,6 +730,12 @@ fn installed_providers() -> Vec<String> {
     providers
 }
 
+fn default_max_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get().saturating_mul(4))
+        .unwrap_or(4)
+}
+
 fn local_capabilities() -> NodeCapabilities {
     NodeCapabilities {
         os: std::env::consts::OS.into(),
@@ -737,9 +743,7 @@ fn local_capabilities() -> NodeCapabilities {
         tags: Vec::new(),
         repositories: Vec::new(),
         providers: Vec::new(),
-        max_concurrency: std::thread::available_parallelism()
-            .map(|parallelism| parallelism.get().saturating_mul(4))
-            .unwrap_or(4),
+        max_concurrency: default_max_concurrency(),
     }
 }
 
@@ -1436,6 +1440,7 @@ struct RemoteServerExtras {
     journal_path: Option<PathBuf>,
     peers: Vec<DaemonPeer>,
     node_tags: Vec<String>,
+    max_concurrency: Option<usize>,
     mux_proxy: MuxProxyMode,
 }
 
@@ -1510,6 +1515,13 @@ async fn serve_remote_engine_inner(
     };
     let next_seq = journal.latest_seq().saturating_add(1).max(1);
     let pending_requests = replay_request_resolver(&journal);
+    let mut capabilities = NodeCapabilities {
+        tags: extras.node_tags,
+        ..local_capabilities()
+    };
+    if let Some(max_concurrency) = extras.max_concurrency {
+        capabilities.max_concurrency = max_concurrency;
+    }
     let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
     let hub = Arc::new(Hub {
         token,
@@ -1523,10 +1535,7 @@ async fn serve_remote_engine_inner(
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
         pending_requests: RwLock::new(pending_requests),
-        capabilities: RwLock::new(NodeCapabilities {
-            tags: extras.node_tags,
-            ..local_capabilities()
-        }),
+        capabilities: RwLock::new(capabilities),
         session_status: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
@@ -3026,6 +3035,7 @@ pub async fn run_daemon(
     live_options: LiveOptions,
     node_name: Option<String>,
     node_tags: Vec<String>,
+    max_concurrency: Option<usize>,
     mux_proxy: Option<String>,
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
@@ -3063,6 +3073,7 @@ pub async fn run_daemon(
             journal_path: Some(root.join("events.journal")),
             peers: read_daemon_peers(&root),
             node_tags,
+            max_concurrency,
             mux_proxy: mux_proxy.map_or(MuxProxyMode::Auto, MuxProxyMode::Fixed),
         },
     )
@@ -4552,6 +4563,7 @@ mod tests {
             },
             RemoteServerExtras {
                 node_tags: vec!["heavy".into()],
+                max_concurrency: Some(3),
                 ..RemoteServerExtras::default()
             },
         ));
@@ -4565,6 +4577,7 @@ mod tests {
         };
         assert_eq!(capabilities.tags, vec!["heavy"]);
         assert_eq!(capabilities.os, std::env::consts::OS);
+        assert_eq!(capabilities.max_concurrency, 3);
         assert_eq!(load.active_turns, 0);
         server.abort();
     }
