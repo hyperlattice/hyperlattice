@@ -195,3 +195,78 @@ fn nodes_and_daemon_status_report_the_local_node() {
             .any(|session| session["label"] == "global-federation")
     );
 }
+
+#[test]
+fn nodes_config_init_validate_and_list_are_offline_safe() {
+    let home = tempfile::tempdir().unwrap();
+    let init = hyperlattice(home.path(), &["nodes", "init"]);
+    assert!(
+        init.status.success(),
+        "nodes init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let config = home.path().join("nodes.toml");
+    assert!(config.exists());
+    let template = std::fs::read_to_string(&config).unwrap();
+    assert!(template.contains("[discovery]"));
+    assert!(!template.contains("HYPERLATTICE_BUILDER_MUX_TOKEN=\""));
+
+    let validate = hyperlattice(home.path(), &["nodes", "validate", "--json"]);
+    assert!(
+        validate.status.success(),
+        "nodes validate failed: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&validate.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["configured"], true);
+
+    std::fs::write(
+        &config,
+        r##"
+version = 1
+
+[discovery]
+tailscale = true
+port = 7412
+cache_seconds = 30
+probe_timeout_ms = 750
+
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.20:7412"
+auth = "tailscale"
+tags = ["linux", "gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 4
+"##,
+    )
+    .unwrap();
+    let list = hyperlattice(home.path(), &["nodes", "ls", "--json"]);
+    assert!(
+        list.status.success(),
+        "nodes ls failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(report["nodes"][0]["name"], "builder");
+    assert_eq!(report["nodes"][0]["max_concurrency"], 4);
+    assert_eq!(report["auth"][0], "tailscale");
+    assert_eq!(report["discovery"]["probe_timeout_ms"], 750);
+
+    std::fs::write(
+        &config,
+        r##"
+[[nodes]]
+name = "auto"
+endpoint = "tcp://100.64.0.20:7412"
+"##,
+    )
+    .unwrap();
+    let invalid = hyperlattice(home.path(), &["nodes", "validate", "--json"]);
+    assert!(!invalid.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(report["valid"], false);
+    assert!(report["error"].as_str().unwrap().contains("reserved"));
+}

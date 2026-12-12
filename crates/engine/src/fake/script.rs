@@ -408,7 +408,7 @@ mod tests {
         let events = turn_events("add retry", 3);
         assert!(matches!(
             events.last(),
-            Some(AgentEvent::PermissionRequest { id, .. }) if id.0 == "turn3-permission"
+            Some(AgentEvent::PermissionRequest { id, .. }) if &*id.0 == "turn3-permission"
         ));
     }
 

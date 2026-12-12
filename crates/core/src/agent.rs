@@ -1,7 +1,10 @@
 use crate::ids::{RequestId, ToolCallId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
+
+pub type QuestionAnswers = Arc<[(String, String)]>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -52,7 +55,7 @@ pub enum AgentEvent {
     Error(ProviderError),
     QuestionResolved {
         id: RequestId,
-        answers: Vec<(String, String)>,
+        answers: QuestionAnswers,
     },
 }
 
@@ -504,7 +507,7 @@ pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
         }
         AgentEvent::PermissionResolved { option, .. } => push_search_text(out, option),
         AgentEvent::QuestionResolved { answers, .. } => {
-            for (header, answer) in answers {
+            for (header, answer) in answers.iter() {
                 push_search_text(out, header);
                 push_search_text(out, answer);
             }

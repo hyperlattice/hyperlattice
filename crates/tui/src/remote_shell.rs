@@ -86,6 +86,40 @@ fn remote_attach_target_fatal(error: &eyre::Report) -> bool {
         || text.contains("invalid remote pane target")
 }
 
+#[derive(Debug)]
+struct ExactPaneWatched;
+
+impl std::fmt::Display for ExactPaneWatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("exact pane is already attached elsewhere")
+    }
+}
+
+impl std::error::Error for ExactPaneWatched {}
+
+fn exact_pane_watched(error: &eyre::Report) -> bool {
+    error.downcast_ref::<ExactPaneWatched>().is_some()
+        || error
+            .to_string()
+            .contains("pane already has output subscribers")
+}
+
+fn parse_persisted_mux_identity(
+    session: String,
+    pane: String,
+) -> Option<(SessionId, hl_mux::model::PaneId)> {
+    let valid = |value: &str, prefix: &str| {
+        value.len() <= 256
+            && value
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.parse::<uuid::Uuid>().is_ok())
+    };
+    if !valid(&session, "session:") || !valid(&pane, "pane:") {
+        return None;
+    }
+    Some((session.parse().ok()?, pane.parse().ok()?))
+}
+
 fn split_attach_host(host: &str) -> Option<(&str, &str)> {
     let (host, session) = host.split_once('@')?;
     (!host.is_empty() && !session.contains('@')).then_some((host, session))
@@ -312,6 +346,7 @@ pub(crate) fn open_remote_shell(
     host: ShellHost,
     requirements: Vec<String>,
     cwd: Option<PathBuf>,
+    mux_identity: Option<(String, String)>,
     rows: u16,
     cols: u16,
     scrollback: usize,
@@ -365,12 +400,15 @@ pub(crate) fn open_remote_shell(
     });
     let attached = matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
     let kill_on_close = matches!(&host, ShellHost::Remote(_)) && !attached;
+    let initial_ids =
+        mux_identity.and_then(|(session, pane)| parse_persisted_mux_identity(session, pane));
     let task_shared = Arc::clone(&shared);
     let task = tokio::spawn(remote_shell_task(
         pane,
         host,
         requirements,
         cwd,
+        initial_ids,
         actions,
         paths,
         task_shared,
@@ -724,11 +762,16 @@ async fn scan_reattach(
     found
 }
 
+struct RestoreTarget<'a> {
+    ids: Option<&'a (SessionId, hl_mux::model::PaneId)>,
+    resume_output_offset: Option<u64>,
+    require_unwatched: bool,
+}
+
 async fn connect_remote(
     host: &ShellHost,
     cwd: Option<&PathBuf>,
-    ids: Option<&(SessionId, hl_mux::model::PaneId)>,
-    resume_output_offset: Option<u64>,
+    restore: RestoreTarget<'_>,
     shared: &Arc<RemoteShared>,
     paths: &Paths,
     scrollback: usize,
@@ -741,6 +784,11 @@ async fn connect_remote(
     bool,
     Option<i32>,
 )> {
+    let RestoreTarget {
+        ids,
+        resume_output_offset,
+        require_unwatched,
+    } = restore;
     let host_name = match host {
         ShellHost::Local => "",
         ShellHost::Remote(name) => endpoint_host(name),
@@ -808,34 +856,48 @@ async fn connect_remote(
         }
         _ => None,
     };
+    let scan_claim = reattached.is_some();
     let ids = reattached.as_ref().or(attached.as_ref()).or(ids);
     if let Some((session, pane)) = ids {
-        outputs.set_pane(pane.as_str());
-        if shared.applied_size() != Some((rows, cols)) {
-            client
-                .request(Request::ResizePane {
-                    pane: pane.to_string(),
+        let require_unwatched = require_unwatched || scan_claim;
+        let atomic_unwatched = require_unwatched
+            && attach_session.is_none()
+            && client.supports_capability(hl_mux::wire::CAPABILITY_STREAM_EXCLUSIVE);
+        if require_unwatched && attach_session.is_none() && !atomic_unwatched {
+            let Response::Pane(info) = client
+                .request(Request::InspectPane {
+                    target: pane.to_string(),
                     session: Some(session.to_string()),
-                    rows,
-                    cols,
+                    since_revision: None,
                 })
-                .await?;
-            shared.mark_size_applied_if_current(rows, cols);
+                .await?
+            else {
+                eyre::bail!("unexpected exact pane inspection response");
+            };
+            if info.output_subscribers > 0 {
+                return Err(ExactPaneWatched.into());
+            }
         }
+        outputs.set_pane(pane.as_str());
+        let wants_resize = shared.applied_size() != Some((rows, cols));
         let Response::Capture(baseline) = client
             .request(Request::StreamPane {
                 pane: pane.to_string(),
                 session: Some(session.to_string()),
-                rows: None,
-                cols: None,
+                rows: wants_resize.then_some(rows),
+                cols: wants_resize.then_some(cols),
                 compressed: true,
                 since_output_offset: resume_output_offset,
                 after: None,
+                require_unwatched: atomic_unwatched,
             })
             .await?
         else {
             eyre::bail!("unexpected remote stream response");
         };
+        if wants_resize {
+            shared.mark_size_applied_if_current(rows, cols);
+        }
         let bytes = baseline
             .decode_bytes()
             .ok_or_else(|| eyre::eyre!("invalid remote baseline encoding"))?;
@@ -1153,6 +1215,7 @@ async fn resync_remote(
         compressed: true,
         since_output_offset,
         after: None,
+        require_unwatched: false,
     });
     tokio::pin!(request);
     let timeout = tokio::time::sleep(RESYNC_TIMEOUT);
@@ -1279,6 +1342,7 @@ async fn remote_shell_task(
     host: ShellHost,
     requirements: Vec<String>,
     cwd: Option<PathBuf>,
+    initial_ids: Option<(SessionId, hl_mux::model::PaneId)>,
     actions: ActionSender,
     paths: Paths,
     shared: Arc<RemoteShared>,
@@ -1325,7 +1389,8 @@ async fn remote_shell_task(
     } else {
         host
     };
-    let mut ids: Option<(SessionId, hl_mux::model::PaneId)> = None;
+    let mut ids = initial_ids;
+    let mut exact_restore_unverified = ids.is_some();
     let mut resume_output_offset = None;
     let attach_mode = matches!(&host, ShellHost::Remote(name) if split_attach_host(name).is_some());
     let mut reconnect_delay = Duration::from_millis(100);
@@ -1349,8 +1414,11 @@ async fn remote_shell_task(
         let established = connect_remote(
             &host,
             cwd.as_ref(),
-            ids.as_ref(),
-            resume_output_offset,
+            RestoreTarget {
+                ids: ids.as_ref(),
+                resume_output_offset,
+                require_unwatched: exact_restore_unverified,
+            },
             &shared,
             &paths,
             scrollback,
@@ -1363,6 +1431,23 @@ async fn remote_shell_task(
                 Err(error) => {
                     if shared.closed() {
                         break;
+                    }
+                    if exact_restore_unverified
+                        && (exact_pane_watched(&error) || remote_target_missing(&error))
+                    {
+                        if exact_pane_watched(&error) {
+                            let _ = actions.send(Action::Notify(hl_core::Notice {
+                                level: hl_core::NoticeLevel::Info,
+                                text: format!(
+                                    "Shell on {} is already attached in another window; opened a new shell instead",
+                                    host.describe()
+                                ),
+                            }));
+                        }
+                        ids = None;
+                        resume_output_offset = None;
+                        exact_restore_unverified = false;
+                        continue;
                     }
                     if ids.is_some() && remote_target_missing(&error) {
                         let _ = actions.send(Action::Notify(hl_core::Notice {
@@ -1430,9 +1515,15 @@ async fn remote_shell_task(
         }
         initial_connect_delay = Duration::from_millis(500);
         let connected_at = Instant::now();
+        exact_restore_unverified = false;
         if ids.is_none() {
             ids = Some((connection.session.clone(), connection.pane.clone()));
         }
+        let _ = actions.send(Action::Terminal(shell::Msg::MuxIdentity {
+            pane,
+            session: connection.session.to_string(),
+            mux_pane: connection.pane.to_string(),
+        }));
         shared.set_connection(connection.clone());
         if let Some(bytes) = baseline
             && !apply_remote_baseline(pane, bytes, baseline_delta, &actions, &flow).await
@@ -1723,6 +1814,7 @@ mod tests {
             ShellHost::Remote("missing-builder".into()),
             Vec::new(),
             None,
+            None,
             actions,
             paths,
             Arc::new(RemoteShared::new(24, 80)),
@@ -1765,7 +1857,7 @@ mod tests {
             scrollback: Some(0),
             rows: None,
             cols: None,
-            stream_output: true,
+            stream_output: false,
         }
     }
 
@@ -1782,6 +1874,15 @@ mod tests {
             panic!("unexpected response");
         };
         created
+    }
+
+    #[test]
+    fn persisted_mux_identity_requires_well_formed_ids() {
+        let session = "session:00000000-0000-0000-0000-000000000001".to_owned();
+        let pane = "pane:00000000-0000-0000-0000-000000000002".to_owned();
+        assert!(parse_persisted_mux_identity(session.clone(), pane.clone()).is_some());
+        assert!(parse_persisted_mux_identity(session.clone(), "pane:not-an-id".into()).is_none());
+        assert!(parse_persisted_mux_identity("session:not-an-id".into(), pane).is_none());
     }
 
     #[test]
@@ -1883,6 +1984,7 @@ mod tests {
             ShellHost::Remote("local@".to_owned()),
             Vec::new(),
             None,
+            None,
             24,
             80,
             0,
@@ -1927,6 +2029,190 @@ mod tests {
         assert!(matches!(inspection.panes[0].status, PaneStatus::Running));
     }
 
+    async fn wait_for_mux_identity(
+        received: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        pane: shell::PaneId,
+    ) -> (String, String) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mux identity"
+            );
+            let action = tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("remote shell actions closed before mux identity");
+            if let Action::Terminal(shell::Msg::MuxIdentity {
+                pane: id,
+                session,
+                mux_pane,
+            }) = action
+                && id == pane
+            {
+                return (session, mux_pane);
+            }
+        }
+    }
+
+    async fn local_test_mux(temp: &tempfile::TempDir) -> (Arc<MuxClient>, Paths) {
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server(root.clone(), 4096));
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().to_path_buf(),
+        };
+        (client, paths)
+    }
+
+    #[tokio::test]
+    async fn exact_restore_streams_the_same_mux_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let (client, paths) = local_test_mux(&temp).await;
+        let created = create_sleep_session(&client, LOCAL_SESSION_LABEL).await;
+        let original_session = created.session_id.to_string();
+        let original_pane = created.pane_ids[0].to_string();
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Local,
+            Vec::new(),
+            None,
+            Some((original_session.clone(), original_pane.clone())),
+            24,
+            80,
+            0,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        assert_eq!(
+            wait_for_mux_identity(&mut received, pane).await,
+            (original_session, original_pane)
+        );
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap()
+        else {
+            panic!("unexpected session list response");
+        };
+        assert_eq!(sessions.len(), 1, "exact restore created a replacement");
+        remote.close();
+    }
+
+    #[tokio::test]
+    async fn exact_restore_does_not_steal_a_pane_watched_by_another_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let (client, paths) = local_test_mux(&temp).await;
+        let created = create_sleep_session(&client, LOCAL_SESSION_LABEL).await;
+        let original_session = created.session_id.to_string();
+        let original_pane = created.pane_ids[0].to_string();
+        let watcher_outputs = client.outputs();
+        watcher_outputs.set_pane(&original_pane);
+        let Response::Capture(_) = client
+            .request(Request::StreamPane {
+                pane: original_pane.clone(),
+                session: Some(original_session.clone()),
+                rows: None,
+                cols: None,
+                compressed: true,
+                since_output_offset: None,
+                after: None,
+                require_unwatched: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected watcher stream response");
+        };
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: original_pane.clone(),
+                session: Some(original_session.clone()),
+                since_revision: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected inspect response");
+        };
+        assert_eq!(info.output_subscribers, 1);
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Local,
+            Vec::new(),
+            None,
+            Some((original_session.clone(), original_pane.clone())),
+            24,
+            80,
+            0,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let (session, restored_pane) = wait_for_mux_identity(&mut received, pane).await;
+        assert_ne!(
+            (session, restored_pane),
+            (original_session, original_pane),
+            "exact restore stole the watched pane"
+        );
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap()
+        else {
+            panic!("unexpected session list response");
+        };
+        assert_eq!(
+            sessions.len(),
+            2,
+            "watched pane did not fall back to a new shell"
+        );
+        remote.close();
+        drop(watcher_outputs);
+    }
+
+    #[tokio::test]
+    async fn missing_exact_restore_falls_back_to_a_new_shell() {
+        let temp = tempfile::tempdir().unwrap();
+        let (client, paths) = local_test_mux(&temp).await;
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Local,
+            Vec::new(),
+            None,
+            Some(("session:missing".into(), "pane:missing".into())),
+            24,
+            80,
+            0,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let (session, restored_pane) = wait_for_mux_identity(&mut received, pane).await;
+        assert_ne!(session, "session:missing");
+        assert_ne!(restored_pane, "pane:missing");
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap()
+        else {
+            panic!("unexpected session list response");
+        };
+        assert_eq!(sessions.len(), 1);
+        remote.close();
+    }
+
     #[tokio::test]
     async fn ambiguous_single_host_attach_exits_with_a_session_choice_error() {
         let temp = tempfile::tempdir().unwrap();
@@ -1951,6 +2237,7 @@ mod tests {
             pane,
             ShellHost::Remote("local@".into()),
             Vec::new(),
+            None,
             None,
             actions,
             paths,

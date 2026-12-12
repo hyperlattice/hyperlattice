@@ -4,6 +4,29 @@ use hl_core::{
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, upper: u64) -> u64 {
+        self.next() % upper
+    }
+
+    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.below(denominator) < numerator
+    }
+
+    fn f32(&mut self) -> f32 {
+        (self.below(1_000_000) as f32) / 1_000_000.0
+    }
+}
+
 fn account(slug: &str, provider: &str, used_pct: f32) -> NodeAccountCapability {
     NodeAccountCapability {
         slug: slug.into(),
@@ -16,49 +39,59 @@ fn account(slug: &str, provider: &str, used_pct: f32) -> NodeAccountCapability {
     }
 }
 
-fn nodes(count: usize) -> Vec<NodeAdvertisement> {
+fn generate_nodes(count: usize, seed: u64) -> Vec<NodeAdvertisement> {
+    let mut rng = Rng(seed);
     (0..count)
         .map(|index| {
             let mut node = NodeAdvertisement::local(format!("node-{index:05}"));
-            node.endpoint =
-                (index % 3 != 0).then(|| format!("ssh://builder{:03}.example.com", index % 128));
-            node.online = index % 97 != 0;
-            node.os = match index % 17 {
-                0 => "macos".into(),
-                1 => "windows".into(),
-                _ => "linux".into(),
+            node.online = rng.chance(98, 100);
+            node.os = match rng.below(100) {
+                0..=84 => "linux".into(),
+                85..=94 => "macos".into(),
+                _ => "windows".into(),
             };
-            node.arch = if index % 5 == 0 { "aarch64" } else { "x86_64" }.into();
-            if index % 2 == 0 {
+            node.arch = if rng.chance(4, 5) {
+                "x86_64"
+            } else {
+                "aarch64"
+            }
+            .into();
+            if rng.chance(60, 100) {
                 node.tags.insert("linux".into());
             }
-            if index % 8 == 0 {
+            if rng.chance(12, 100) {
                 node.tags.insert("batch".into());
             }
-            if index % 257 == 0 {
+            if rng.chance(4, 1000) {
                 node.tags.insert("pinpoint".into());
             }
-            if index % 16 == 0 {
+            if rng.chance(8, 100) {
                 node.tags.insert("gpu".into());
             }
-            if index % 4 == 0 {
+            if rng.chance(35, 100) {
                 node.repos.insert("hyperlattice".into());
             }
-            if index % 11 == 0 {
+            if rng.chance(12, 100) {
                 node.repos.insert("infra".into());
             }
-            if index % 3 != 0 {
-                node.accounts
-                    .push(account("codex-main", "codex", 10.0 + (index % 70) as f32));
+            if rng.chance(70, 100) {
+                node.accounts.push(account(
+                    "codex-main",
+                    "codex",
+                    (rng.f32() * 85.0 * 10.0).round() / 10.0,
+                ));
             }
-            if index % 7 == 0 {
-                node.accounts
-                    .push(account("claude-main", "claude", 20.0 + (index % 50) as f32));
+            if rng.chance(18, 100) {
+                node.accounts.push(account(
+                    "claude-main",
+                    "claude",
+                    (rng.f32() * 85.0 * 10.0).round() / 10.0,
+                ));
             }
-            node.max_concurrency = 2 + (index % 5) as u32;
-            node.active_turns = index as u32 % node.max_concurrency;
-            node.cpu_load = ((index % 80) as f32) / 100.0;
-            node.memory_load = ((index % 60) as f32) / 100.0;
+            node.max_concurrency = 2 + rng.below(7) as u32;
+            node.active_turns = rng.below(node.max_concurrency as u64 + 1) as u32;
+            node.cpu_load = (rng.f32() * 100.0).round() / 100.0;
+            node.memory_load = (rng.f32() * 100.0).round() / 100.0;
             node
         })
         .collect()
@@ -72,9 +105,21 @@ fn request(requirements: &[&str]) -> PlacementRequest {
     request
 }
 
-fn quota(node: &NodeAdvertisement, provider: Option<&str>) -> Option<f32> {
+fn account_usable(account: &NodeAccountCapability) -> bool {
+    !matches!(account.usage, Some(UsageState::SignedOut))
+}
+
+fn quota(
+    node: &NodeAdvertisement,
+    account_selector: Option<&str>,
+    provider: Option<&str>,
+) -> Option<f32> {
     node.accounts
         .iter()
+        .filter(|account| account_usable(account))
+        .filter(|account| {
+            account_selector.is_none_or(|selector| account.slug.eq_ignore_ascii_case(selector))
+        })
         .filter(|account| provider.is_none_or(|provider| account.provider == provider))
         .filter_map(|account| account.usage.as_ref())
         .filter_map(|usage| {
@@ -88,6 +133,26 @@ fn quota(node: &NodeAdvertisement, provider: Option<&str>) -> Option<f32> {
             })
         })
         .max_by(f32::total_cmp)
+}
+
+fn naive_better(
+    nodes: &[NodeAdvertisement],
+    candidate: (usize, f32, f32, f32, f32),
+    current: (usize, f32, f32, f32, f32),
+) -> bool {
+    if candidate.1 != current.1 {
+        return candidate.1 > current.1;
+    }
+    if candidate.2 != current.2 {
+        return candidate.2 < current.2;
+    }
+    if candidate.3 != current.3 {
+        return candidate.3 < current.3;
+    }
+    if candidate.4 != current.4 {
+        return candidate.4 < current.4;
+    }
+    nodes[candidate.0].name < nodes[current.0].name
 }
 
 fn naive_select(nodes: &[NodeAdvertisement], request: &PlacementRequest) -> Option<usize> {
@@ -119,18 +184,21 @@ fn naive_select(nodes: &[NodeAdvertisement], request: &PlacementRequest) -> Opti
                 !node
                     .accounts
                     .iter()
-                    .any(|entry| entry.slug.eq_ignore_ascii_case(account))
+                    .any(|entry| account_usable(entry) && entry.slug.eq_ignore_ascii_case(account))
             })
             || request.provider.as_ref().is_some_and(|provider| {
-                !node
-                    .accounts
-                    .iter()
-                    .any(|entry| entry.provider.eq_ignore_ascii_case(provider))
+                !node.accounts.iter().any(|entry| {
+                    account_usable(entry) && entry.provider.eq_ignore_ascii_case(provider)
+                })
             })
         {
             continue;
         }
-        let quota = quota(node, request.provider.as_deref());
+        let quota = quota(
+            node,
+            request.account.as_deref(),
+            request.provider.as_deref(),
+        );
         if let Some(required) = request.min_quota_headroom_pct
             && quota.is_none_or(|headroom| headroom < required)
         {
@@ -146,17 +214,7 @@ fn naive_select(nodes: &[NodeAdvertisement], request: &PlacementRequest) -> Opti
         );
         best = match best {
             None => Some(candidate),
-            Some(current)
-                if candidate.1 > current.1
-                    || (candidate.1 == current.1
-                        && (candidate.2 < current.2
-                            || (candidate.2 == current.2
-                                && (candidate.3 < current.3
-                                    || (candidate.3 == current.3
-                                        && candidate.4 < current.4))))) =>
-            {
-                Some(candidate)
-            }
+            Some(current) if naive_better(nodes, candidate, current) => Some(candidate),
             Some(current) => Some(current),
         };
     }
@@ -170,7 +228,6 @@ fn logical_advertisement_bytes(nodes: &[NodeAdvertisement]) -> usize {
             .map(|node| {
                 std::mem::size_of::<NodeAdvertisement>()
                     + node.name.len()
-                    + node.endpoint.as_ref().map_or(0, |value| value.len())
                     + node.os.len()
                     + node.arch.len()
                     + node
@@ -241,6 +298,20 @@ fn time_selection(rounds: usize, mut select: impl FnMut() -> Option<usize>) -> (
     (start.elapsed() / rounds as u32, checksum)
 }
 
+fn print_result(
+    label: &str,
+    indexed_time: Duration,
+    naive_time: Duration,
+    indexed_memory: usize,
+    naive_memory: usize,
+) {
+    let speedup = naive_time.as_secs_f64() / indexed_time.as_secs_f64().max(1e-9);
+    println!(
+        "{label}: indexed={indexed_time:?}/op naive={naive_time:?}/op speedup={speedup:.1}x indexed_logical_scan={indexed_memory}B naive_logical_scan={naive_memory}B scan_memory_reduction={:.1}x",
+        naive_memory as f64 / indexed_memory.max(1) as f64
+    );
+}
+
 fn bench_scenario(
     label: &str,
     nodes: &[NodeAdvertisement],
@@ -248,6 +319,7 @@ fn bench_scenario(
     requirements: &[&str],
 ) {
     let request = request(requirements);
+    assert_eq!(index.select(&request), naive_select(nodes, &request));
     let rounds = 2_000;
     let (indexed_time, indexed_checksum) =
         time_selection(rounds, || black_box(index.select(black_box(&request))));
@@ -255,40 +327,109 @@ fn bench_scenario(
         black_box(naive_select(black_box(nodes), black_box(&request)))
     });
     assert_eq!(indexed_checksum, naive_checksum);
-    let naive_memory = naive_scan_bytes(nodes, &request);
-    let indexed_memory = index.scan_memory_estimate(&request);
-    let speedup = naive_time.as_secs_f64() / indexed_time.as_secs_f64().max(1e-9);
-    println!(
-        "{label}: indexed={indexed_time:?}/op naive={naive_time:?}/op speedup={speedup:.1}x indexed_scan_memory={indexed_memory}B naive_scan_memory={naive_memory}B scan_memory_reduction={:.1}x",
-        naive_memory as f64 / indexed_memory.max(1) as f64
+    print_result(
+        label,
+        indexed_time,
+        naive_time,
+        index.scan_memory_estimate(&request),
+        naive_scan_bytes(nodes, &request),
+    );
+}
+
+fn bench_rotating(nodes: &[NodeAdvertisement], index: &NodeIndex, scenarios: &[&[&str]]) {
+    let requests: Vec<_> = scenarios.iter().map(|scenario| request(scenario)).collect();
+    for request in &requests {
+        assert_eq!(index.select(request), naive_select(nodes, request));
+    }
+    let rounds = 4_000;
+    let mut indexed_rotation = 0usize;
+    let (indexed_time, indexed_checksum) = time_selection(rounds, || {
+        let request = &requests[indexed_rotation % requests.len()];
+        indexed_rotation += 1;
+        black_box(index.select(black_box(request)))
+    });
+    let mut naive_rotation = 0usize;
+    let (naive_time, naive_checksum) = time_selection(rounds, || {
+        let request = &requests[naive_rotation % requests.len()];
+        naive_rotation += 1;
+        black_box(naive_select(black_box(nodes), black_box(request)))
+    });
+    assert_eq!(indexed_checksum, naive_checksum);
+    let indexed_memory = requests
+        .iter()
+        .map(|request| index.scan_memory_estimate(request))
+        .sum::<usize>()
+        / requests.len();
+    let naive_memory = requests
+        .iter()
+        .map(|request| naive_scan_bytes(nodes, request))
+        .sum::<usize>()
+        / requests.len();
+    print_result(
+        "rotating mixed workload",
+        indexed_time,
+        naive_time,
+        indexed_memory,
+        naive_memory,
     );
 }
 
 fn main() {
-    let nodes = nodes(20_000);
+    let nodes = generate_nodes(20_000, 0x5eed_d15e_5eed_d15e);
+    let build_start = Instant::now();
     let index = NodeIndex::build(&nodes).unwrap();
+    let build_time = build_start.elapsed();
     let logical = logical_advertisement_bytes(&nodes);
     let compact = index.memory_estimate();
     println!(
-        "nodes=20000 logical_advertisement_bytes={logical} compact_index_bytes={compact} retained_reduction={:.1}x",
-        logical as f64 / compact as f64
+        "nodes=20000 logical_advertisement_bytes={logical} compact_index_bytes={compact} retained_reduction={:.1}x build_time={build_time:?} build_ns_per_node={:.1}",
+        logical as f64 / compact as f64,
+        build_time.as_nanos() as f64 / nodes.len() as f64,
     );
+    let selective = &[
+        "tag:pinpoint",
+        "repo:hyperlattice",
+        "provider:codex",
+        "quota:20",
+    ];
+    let medium = &["tag:batch", "repo:hyperlattice", "provider:codex"];
+    let broad = &["tag:linux"];
+    let saturated = &["tag:linux", "provider:codex", "quota:99"];
+    let exact_account = &[
+        "tag:batch",
+        "repo:hyperlattice",
+        "account:codex-main",
+        "provider:codex",
+    ];
+    let absent = &["tag:no-such-capability", "provider:codex"];
+    for validation_seed in [1_u64, 2, 3] {
+        let validation_nodes = generate_nodes(2_000, validation_seed);
+        let validation_index = NodeIndex::build(&validation_nodes).unwrap();
+        let validation_scenarios: &[&[&str]] =
+            &[selective, medium, broad, saturated, exact_account, absent];
+        for requirements in validation_scenarios {
+            let validation_request = request(requirements);
+            assert_eq!(
+                validation_index.select(&validation_request),
+                naive_select(&validation_nodes, &validation_request),
+                "seed {validation_seed} requirements {requirements:?}"
+            );
+        }
+    }
+    bench_scenario("selective mixed constraints", &nodes, &index, selective);
+    bench_scenario("medium batch constraints", &nodes, &index, medium);
+    bench_scenario("broad tag-only constraint", &nodes, &index, broad);
+    bench_scenario("adversarial high-quota scan", &nodes, &index, saturated);
     bench_scenario(
-        "selective mixed constraints",
+        "exact account-provider constraints",
         &nodes,
         &index,
-        &[
-            "tag:pinpoint",
-            "repo:hyperlattice",
-            "provider:codex",
-            "quota:20",
-        ],
+        exact_account,
     );
-    bench_scenario(
-        "medium batch constraints",
+    bench_scenario("absent capability constraint", &nodes, &index, absent);
+    bench_rotating(
         &nodes,
         &index,
-        &["tag:batch", "repo:hyperlattice", "provider:codex"],
+        &[selective, medium, broad, saturated, absent],
     );
-    bench_scenario("broad os-only constraint", &nodes, &index, &["tag:linux"]);
 }

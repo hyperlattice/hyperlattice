@@ -1,7 +1,9 @@
 use super::print::print_json_line;
 use super::{DriverKind, OrchestrateContext, RunSelector, open_store};
-use crate::nodes;
+use crate::daemon;
+use crate::paths::Paths;
 use eyre::{Result, bail, eyre};
+use hl_core::{PlacementConstraints, WorkerPlacement};
 use hl_engine::accounts::Profiles;
 use hl_engine::orchestrator::{
     self, AccountId, NewWorker, OrchestratorStore, WorkerDriver, WorkerLabel, WorkerProvider,
@@ -144,6 +146,14 @@ fn spawn_structured(
             args.push("--data-dir".into());
             args.push(context.data.to_string_lossy().into_owned());
         }
+        if let Some(endpoint) = worker
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.endpoint.as_ref())
+        {
+            args.push("--engine-server".into());
+            args.push(endpoint.to_string());
+        }
         args.extend(["exec".into(), prompt.into(), "--json".into()]);
         if let Some(session) = worker.session_id() {
             args.push("--session".into());
@@ -178,35 +188,6 @@ fn spawn_structured(
         let mut env = BTreeMap::new();
         env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
         env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
-        if let Some(endpoint) = worker
-            .placement
-            .as_ref()
-            .and_then(|placement| placement.endpoint.as_ref())
-        {
-            let endpoint = nodes::parse_ssh_endpoint(endpoint)
-                .map_err(|error| invalid_launch(&error.to_string()))?;
-            let command = nodes::remote_hyperlattice_command(&worker.cwd, &args, &env);
-            let mut ssh_args = vec![
-                "-T".into(),
-                "-o".into(),
-                "BatchMode=yes".into(),
-                "-o".into(),
-                "ConnectTimeout=10".into(),
-            ];
-            if let Some(port) = endpoint.port {
-                ssh_args.push("-p".into());
-                ssh_args.push(port.to_string());
-            }
-            ssh_args.push(endpoint.destination);
-            ssh_args.push(command);
-            return Ok(orchestrator::ProcessLaunch {
-                program: PathBuf::from("ssh"),
-                args: ssh_args,
-                env: BTreeMap::new(),
-                stdout: stdout.clone(),
-                stderr: stderr.clone(),
-            });
-        }
         Ok(orchestrator::ProcessLaunch {
             program: executable.clone(),
             args,
@@ -220,8 +201,98 @@ fn invalid_launch(message: &str) -> orchestrator::OrchestratorError {
     orchestrator::OrchestratorError::Invalid(message.into())
 }
 
+fn infer_worker_provider_requirement(
+    node: Option<&str>,
+    requirements: &[String],
+    provider: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut requirements = requirements.to_vec();
+    let Some(provider) = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    else {
+        return Ok(requirements);
+    };
+    let provider = provider.to_ascii_lowercase();
+    if provider == "hyperlattice" {
+        return Ok(requirements);
+    }
+    let automatic_placement = node
+        .map(str::trim)
+        .filter(|node| !node.is_empty())
+        .is_some_and(|node| node == "auto")
+        || !requirements.is_empty();
+    if !automatic_placement {
+        return Ok(requirements);
+    }
+    let mut parsed = PlacementConstraints::default();
+    for requirement in &requirements {
+        parsed
+            .parse_requirement(requirement)
+            .map_err(|error| eyre!("invalid placement constraint {requirement:?}: {error}"))?;
+    }
+    if let Some(existing) = parsed.provider {
+        if !existing.eq_ignore_ascii_case(&provider) {
+            bail!(
+                "worker provider {provider:?} conflicts with placement constraint provider:{existing}"
+            );
+        }
+    } else {
+        requirements.push(format!("provider:{provider}"));
+    }
+    Ok(requirements)
+}
+
+async fn resolve_worker_placement(
+    context: &OrchestrateContext,
+    node: Option<&str>,
+    requirements: &[String],
+) -> Result<Option<WorkerPlacement>> {
+    let node = node.map(str::trim).filter(|node| !node.is_empty());
+    if node.is_none() && requirements.is_empty() {
+        return Ok(None);
+    }
+    let paths = Paths {
+        config: context.config.clone(),
+        data: context.data.clone(),
+    };
+    if let Some(node) = node.filter(|node| *node != "auto") {
+        if !requirements.is_empty() {
+            bail!("placement constraints require --node auto");
+        }
+        if node.eq_ignore_ascii_case("local") {
+            return Ok(Some(WorkerPlacement {
+                node: "local".into(),
+                automatic: false,
+                endpoint: None,
+                constraints: Vec::new(),
+            }));
+        }
+        return Ok(Some(WorkerPlacement {
+            node: node.into(),
+            automatic: false,
+            endpoint: Some(daemon::remote_node_endpoint(&paths, node).into()),
+            constraints: Vec::new(),
+        }));
+    }
+    if node.is_none() && requirements.is_empty() {
+        return Ok(None);
+    }
+    let placement = daemon::PlacementOptions {
+        requirements: requirements.to_vec(),
+        ..daemon::PlacementOptions::default()
+    };
+    let choice = daemon::choose_node_endpoint(&paths, context.adopt, &placement).await?;
+    Ok(Some(WorkerPlacement {
+        node: choice.name.into(),
+        automatic: true,
+        endpoint: Some(choice.endpoint.into()),
+        constraints: requirements.iter().cloned().map(Into::into).collect(),
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_worker(
+pub(super) async fn spawn_worker(
     context: &OrchestrateContext,
     label: String,
     driver: DriverKind,
@@ -258,7 +329,9 @@ pub(super) fn spawn_worker(
         DriverKind::Cloud => bail!("cloud orchestrator workers are not implemented yet"),
     };
     let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
-    let placement = nodes::resolve_placement(&context.config, node.as_deref(), &requirements)?;
+    let requirements =
+        infer_worker_provider_requirement(node.as_deref(), &requirements, provider.as_deref())?;
+    let placement = resolve_worker_placement(context, node.as_deref(), &requirements).await?;
     let worker = store.add_worker_with_placement(NewWorker {
         label: WorkerLabel::new(&label),
         driver,
@@ -291,4 +364,71 @@ pub(super) fn send_worker(
     let worker = spawn_structured(context, &mut store, &label, Some(&prompt))?;
     println!("{}\t{}\t{}", worker.label, worker.id, worker.status);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_placement_infers_the_explicit_worker_provider() {
+        let requirements = infer_worker_provider_requirement(
+            Some("auto"),
+            &["tag:linux".to_owned()],
+            Some("codex"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["tag:linux", "provider:codex"]);
+    }
+
+    #[test]
+    fn placement_requirements_also_trigger_worker_provider_inference() {
+        let requirements = infer_worker_provider_requirement(
+            None,
+            &["repo:hyperlattice".to_owned()],
+            Some("claude"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["repo:hyperlattice", "provider:claude"]);
+    }
+
+    #[test]
+    fn local_and_hyperlattice_workers_do_not_infer_provider_requirements() {
+        assert!(
+            infer_worker_provider_requirement(None, &[], Some("codex"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            infer_worker_provider_requirement(Some("auto"), &[], Some("hyperlattice"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_provider_constraints_are_rejected() {
+        let error = infer_worker_provider_requirement(
+            Some("auto"),
+            &["provider:claude".to_owned()],
+            Some("codex"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with placement constraint")
+        );
+    }
+
+    #[test]
+    fn matching_provider_constraints_are_not_duplicated() {
+        let requirements = infer_worker_provider_requirement(
+            Some("auto"),
+            &["provider:codex".to_owned()],
+            Some("Codex"),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["provider:codex"]);
+    }
 }

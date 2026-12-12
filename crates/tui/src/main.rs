@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
@@ -112,6 +112,28 @@ struct Args {
     command: Option<CliCommand>,
 }
 
+#[derive(Debug, ClapArgs)]
+struct NodeProbeArgs {
+    #[arg(long, help = "Print machine-readable JSON")]
+    json: bool,
+    #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
+    timeout: String,
+    #[arg(
+        long,
+        default_value_t = 16,
+        help = "Maximum concurrent node probes (1-64)"
+    )]
+    jobs: usize,
+    #[arg(long, help = "Do not start missing mux servers while probing")]
+    no_autostart: bool,
+    #[arg(long, help = "Read the last probe results without contacting nodes")]
+    cached: bool,
+    #[arg(long, help = "Fail when any node is offline")]
+    strict: bool,
+    #[arg(long, help = "Continuously refresh the live node table")]
+    watch: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum CliCommand {
     #[command(about = "Run and manage the distributed Hyperlattice daemon")]
@@ -133,24 +155,10 @@ enum CliCommand {
     },
     #[command(about = "Probe the local and named remote mux nodes")]
     Nodes {
-        #[arg(long, help = "Print machine-readable JSON")]
-        json: bool,
-        #[arg(long, default_value = "3s", help = "Per-node connect/status timeout")]
-        timeout: String,
-        #[arg(
-            long,
-            default_value_t = 16,
-            help = "Maximum concurrent node probes (1-64)"
-        )]
-        jobs: usize,
-        #[arg(long, help = "Do not start missing mux servers while probing")]
-        no_autostart: bool,
-        #[arg(long, help = "Read the last probe results without contacting nodes")]
-        cached: bool,
-        #[arg(long, help = "Fail when any node is offline")]
-        strict: bool,
-        #[arg(long, help = "Continuously refresh the live node table")]
-        watch: bool,
+        #[command(subcommand)]
+        command: Option<hosts::NodesCommand>,
+        #[command(flatten)]
+        probe: NodeProbeArgs,
     },
     #[command(about = "Coordinate multiple agent workers")]
     Orchestrate {
@@ -824,19 +832,9 @@ async fn run_cli(mut args: Args) -> Result<()> {
             args.data_dir.clone(),
             args.home.clone(),
         )?;
-        args.engine_server = Some(if let Some(node) = node {
-            if node == "auto" {
-                daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
-                    .await?
-                    .endpoint
-            } else if placement.is_default() {
-                daemon::remote_node_endpoint(&paths, &node)
-            } else {
-                return Err(eyre!("placement constraints require --node auto"));
-            }
-        } else {
-            daemon::connect_or_start(&paths, adopt_defaults).await?
-        });
+        args.engine_server = Some(
+            daemon::connect_endpoint(&paths, adopt_defaults, node.as_deref(), &placement).await?,
+        );
         args.command = session.map(|session| CliCommand::Open { session });
     }
     let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();
@@ -864,33 +862,44 @@ async fn run_cli(mut args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
         }
-        Some(CliCommand::Nodes {
-            json,
-            timeout,
-            jobs,
-            no_autostart,
-            cached,
-            strict,
-            watch,
-        }) => {
+        Some(CliCommand::Nodes { command, probe }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let timeout = hosts::parse_nodes_timeout(&timeout)?;
-            if watch {
-                if json || cached {
+            if let Some(command) = command {
+                hosts::run_nodes_command(&paths, command)?;
+                return Ok(());
+            }
+            let timeout = hosts::parse_nodes_timeout(&probe.timeout)?;
+            if probe.watch {
+                if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
                 loop {
                     print!("\x1b[2J\x1b[H");
-                    let reports =
-                        hosts::nodes(&paths, false, timeout, jobs, !no_autostart, false).await?;
-                    if strict && reports.iter().any(|report| !report.online) {
+                    let reports = hosts::nodes(
+                        &paths,
+                        false,
+                        timeout,
+                        probe.jobs,
+                        !probe.no_autostart,
+                        false,
+                    )
+                    .await?;
+                    if probe.strict && reports.iter().any(|report| !report.online) {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
-            let reports = hosts::nodes(&paths, json, timeout, jobs, !no_autostart, cached).await?;
-            if strict && reports.iter().any(|report| !report.online) {
+            let reports = hosts::nodes(
+                &paths,
+                probe.json,
+                timeout,
+                probe.jobs,
+                !probe.no_autostart,
+                probe.cached,
+            )
+            .await?;
+            if probe.strict && reports.iter().any(|report| !report.online) {
                 bail!("one or more mux nodes are offline");
             }
             return Ok(());

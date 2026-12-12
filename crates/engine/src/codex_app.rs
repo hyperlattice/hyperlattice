@@ -584,8 +584,8 @@ impl Client {
                     Some(SessionControl::RespondQuestion { request, answers }) => {
                         if let Some(Ask::Question { rpc, ids }) = self.asks.remove(&request) {
                             let mut map = Map::new();
-                            for (header, answer) in answers {
-                                if let Some((_, id)) = ids.iter().find(|(name, _)| *name == header) {
+                            for (header, answer) in answers.iter() {
+                                if let Some((_, id)) = ids.iter().find(|(name, _)| name == header) {
                                     map.insert(id.clone(), json!({ "answers": [answer] }));
                                 }
                             }

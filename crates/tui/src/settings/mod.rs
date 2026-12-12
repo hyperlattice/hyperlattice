@@ -835,7 +835,9 @@ mod tests {
                     sessions: 1,
                     cpu_load: Some(0.5),
                     memory_available_bytes: Some(8 * 1024 * 1024 * 1024),
+                    memory_load: Some(0.5),
                     provider_headroom: Default::default(),
+                    accounts: Vec::new(),
                 }),
             }),
         );

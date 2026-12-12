@@ -48,7 +48,7 @@ impl Cell {
         usize::from(self.len & LEN_BITS)
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         if let Some(overflow) = &self.overflow {
             &overflow[..self.len()]
         } else {

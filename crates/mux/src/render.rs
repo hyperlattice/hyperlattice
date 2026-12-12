@@ -695,7 +695,9 @@ fn push_hyperlink(out: &mut Vec<u8>, hyperlink: Option<&str>) {
 }
 
 fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
+    let cells = cells
+        .take(usize::from(width))
+        .collect::<smallvec::SmallVec<[_; 256]>>();
     let mut end = cells.len();
     while end > 0 {
         let cell = cells[end - 1];
@@ -740,13 +742,108 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     capture_vt_limited(screen, trim, unwrap, None)
 }
 
+fn append_capture_vt_line_ending(out: &mut Vec<u8>, wrapped: bool) {
+    if !wrapped {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+fn append_capture_vt_row<'a>(
+    out: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a vt100::Cell>,
+    cols: u16,
+    wrapped: bool,
+) {
+    render_vt_row(out, cells, cols);
+    append_capture_vt_line_ending(out, wrapped);
+}
+
+fn capture_vt_line_ending_len(wrapped: bool) -> usize {
+    if wrapped { 0 } else { 2 }
+}
+
+fn finish_capture_vt(mut out: Vec<u8>) -> Vec<u8> {
+    // Row separators are terminal input, not text-file newlines. A separator
+    // after the bottom row scrolls the replayed screen one row too far.
+    if out.ends_with(b"\r\n") {
+        out.truncate(out.len() - 2);
+    }
+    out
+}
+
+fn full_capture_vt_capacity(screen: &vt100::Screen, rows: u16, cols: u16) -> usize {
+    let row_len = |len: Option<usize>, wrapped: bool| {
+        len.unwrap_or(usize::from(cols)) + capture_vt_line_ending_len(wrapped)
+    };
+    let scrollback = screen
+        .scrollback_row_views()
+        .map(|row| row_len(row.plain_contents_len(cols), row.wrapped()))
+        .sum::<usize>();
+    let visible = (0..rows)
+        .map(|row| {
+            row_len(
+                screen.plain_row_contents_len(row, cols),
+                screen.row_wrapped(row),
+            )
+        })
+        .sum::<usize>();
+    scrollback + visible + 2
+}
+
 pub fn capture_vt_limited(
     screen: &vt100::Screen,
     trim: bool,
-    unwrap: bool,
+    _unwrap: bool,
     lines: Option<usize>,
 ) -> Vec<u8> {
     let (rows, cols) = screen.size();
+    if !trim {
+        let mut out = if lines.is_none() {
+            Vec::with_capacity(full_capture_vt_capacity(screen, rows, cols))
+        } else {
+            Vec::with_capacity((rows as usize + 1) * (cols as usize + 2))
+        };
+        let visible_skip = if let Some(lines) = lines {
+            let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
+            for row in scrollback_tail_views(screen, scrollback_take) {
+                let rendered = row.write_plain_contents_bytes(&mut out, cols)
+                    || row.write_styled_plain_contents_bytes(&mut out, cols)
+                    || row.write_cells_contents_bytes(&mut out, cols);
+                if rendered {
+                    append_capture_vt_line_ending(&mut out, row.wrapped());
+                } else {
+                    append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped());
+                }
+            }
+            visible_skip
+        } else {
+            for row in screen.scrollback_row_views() {
+                let rendered = row.write_plain_contents_bytes(&mut out, cols)
+                    || row.write_styled_plain_contents_bytes(&mut out, cols)
+                    || row.write_cells_contents_bytes(&mut out, cols);
+                if rendered {
+                    append_capture_vt_line_ending(&mut out, row.wrapped());
+                } else {
+                    append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped());
+                }
+            }
+            0
+        };
+        for row in (visible_skip as u16)..rows {
+            let wrapped = screen.row_wrapped(row);
+            let rendered = screen.write_plain_row_contents_bytes(row, &mut out, cols)
+                || screen.write_styled_plain_row_contents_bytes(row, &mut out, cols)
+                || screen.write_cells_row_contents_bytes(row, &mut out, cols);
+            if rendered {
+                append_capture_vt_line_ending(&mut out, wrapped);
+            } else if let Some(cells) = screen.row_cells(row) {
+                append_capture_vt_row(&mut out, cells, cols, wrapped);
+            } else {
+                append_capture_vt_row(&mut out, std::iter::empty(), cols, wrapped);
+            }
+        }
+        return finish_capture_vt(out);
+    }
     let mut rendered = Vec::new();
     let visible_skip = if let Some(lines) = lines {
         let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
@@ -779,14 +876,11 @@ pub fn capture_vt_limited(
     let mut out = Vec::new();
     for (row, wrapped) in rendered {
         out.extend_from_slice(&row);
-        if !(unwrap && wrapped) {
+        if !wrapped {
             out.extend_from_slice(b"\r\n");
         }
     }
-    if !out.ends_with(b"\n") {
-        out.extend_from_slice(b"\r\n");
-    }
-    out
+    finish_capture_vt(out)
 }
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
@@ -1180,8 +1274,104 @@ mod tests {
         assert!(html.contains("plain <span"));
         let vt = capture_vt(parser.screen(), false, false);
         assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
-        assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
-        assert!(vt.ends_with(b"\r\n"));
+        assert!(
+            vt.windows(4).any(|bytes| bytes == b"1;32")
+                || vt.windows(4).any(|bytes| bytes == b"32;1")
+        );
+    }
+
+    fn reference_capture_vt(screen: &vt100::Screen, _unwrap: bool) -> Vec<u8> {
+        let (rows, cols) = screen.size();
+        let mut rendered = Vec::new();
+        for row in screen.scrollback_row_views() {
+            let mut bytes = Vec::new();
+            render_vt_row(&mut bytes, row.cells(), cols);
+            rendered.push((bytes, row.wrapped()));
+        }
+        for row in 0..rows {
+            let mut bytes = Vec::new();
+            if let Some(cells) = screen.row_cells(row) {
+                render_vt_row(&mut bytes, cells, cols);
+            }
+            rendered.push((bytes, screen.row_wrapped(row)));
+        }
+        let mut out = Vec::new();
+        for (row, wrapped) in rendered {
+            out.extend_from_slice(&row);
+            if !wrapped {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        finish_capture_vt(out)
+    }
+
+    fn assert_screens_equivalent(left: &vt100::Screen, right: &vt100::Screen, rows: u16) {
+        assert_eq!(left.contents(), right.contents());
+        assert_eq!(left.scrollback_rows(), right.scrollback_rows());
+        for (left_row, right_row) in left
+            .scrollback_row_views()
+            .zip(right.scrollback_row_views())
+        {
+            assert!(left_row.cells().eq(right_row.cells()));
+            assert_eq!(left_row.wrapped(), right_row.wrapped());
+        }
+        for row in 0..rows {
+            assert_eq!(left.row_wrapped(row), right.row_wrapped(row));
+            match (left.row_cells(row), right.row_cells(row)) {
+                (Some(left_cells), Some(right_cells)) => assert!(left_cells.eq(right_cells)),
+                (None, None) => {}
+                _ => panic!("one replay is missing row {row}"),
+            }
+        }
+    }
+
+    fn assert_vt_replays_equivalent(left: &[u8], right: &[u8], rows: u16, cols: u16) {
+        let mut left_parser = vt100::Parser::new(rows, cols, 10);
+        let mut right_parser = vt100::Parser::new(rows, cols, 10);
+        left_parser.process(left);
+        right_parser.process(right);
+        assert_screens_equivalent(left_parser.screen(), right_parser.screen(), rows);
+    }
+
+    fn assert_capture_replays_screen(screen: &vt100::Screen, capture: &[u8], rows: u16, cols: u16) {
+        let mut replay = vt100::Parser::new(rows, cols, 10);
+        replay.process(capture);
+        assert_screens_equivalent(screen, replay.screen(), rows);
+    }
+
+    #[test]
+    fn capture_vt_fast_paths_match_row_rendering() {
+        let cases: &[(u16, u16, &[u8])] = &[
+            (3, 8, b"ab  cd"),
+            (4, 10, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n"),
+            (3, 12, b"\x1b[31mred\x1b[0m plain"),
+            (3, 12, "unicode 🙂 e\u{301}".as_bytes()),
+            (2, 8, b"wrap around text"),
+            (3, 12, b"\x1b[41m   "),
+            (3, 20, b"\x1b[1mbold \x1b[31mred\x1b[0m plain"),
+            (
+                3,
+                20,
+                b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain",
+            ),
+        ];
+        for (rows, cols, input) in cases {
+            let mut parser = vt100::Parser::new(*rows, *cols, 10);
+            parser.process(input);
+            for unwrap in [false, true] {
+                let capture = capture_vt_limited(parser.screen(), false, unwrap, None);
+                let reference = reference_capture_vt(parser.screen(), unwrap);
+                assert_vt_replays_equivalent(&capture, &reference, *rows, *cols);
+                assert_capture_replays_screen(parser.screen(), &capture, *rows, *cols);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
+        let mut parser = vt100::Parser::new(3, 8, 10);
+        parser.process(b"ab  cd");
+        assert_eq!(capture_vt(parser.screen(), false, false), b"ab  cd\r\n\r\n");
     }
 
     #[test]
