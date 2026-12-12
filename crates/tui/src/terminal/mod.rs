@@ -2767,7 +2767,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if let Some(area) = cx.layout.terminal
                 && let Some(tab) = state.tabs.get_mut(state.tab)
-                && let Some((id, _)) = terminal_regions(
+                && let Some((id, rect)) = terminal_regions(
                     area,
                     &tab.splits,
                     tab.panes[tab.active].id,
@@ -2779,12 +2779,34 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
                 && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
             {
+                let mut actions = Vec::new();
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    return vec![Action::Command(Command::with_arg(
+                    actions.push(Action::Command(Command::with_arg(
                         "terminal.selectPane",
                         id.0.to_string(),
-                    ))];
-                } else if let Some(parser) = tab.panes[index].parser.as_mut() {
+                    )));
+                }
+                let content =
+                    pane_content(tab.panes[index].kind, tab.panes.len(), tab.zoomed, rect);
+                if !ui::contains(content, mouse.column, mouse.row) {
+                    return actions;
+                }
+                if let Some(parser) = tab.panes[index].parser.as_mut() {
+                    let mode = parser.screen().mouse_protocol_mode();
+                    if mode != vt100::MouseProtocolMode::None {
+                        let column = mouse.column - content.x + 1;
+                        let row = mouse.row - content.y + 1;
+                        if let Some(bytes) = encode_mouse_event(
+                            mouse,
+                            column,
+                            row,
+                            mode,
+                            parser.screen().mouse_protocol_encoding(),
+                        ) {
+                            actions.push(effect(Operation::Write { pane: id, bytes }));
+                        }
+                        return actions;
+                    }
                     let screen = parser.screen_mut();
                     let offset = screen.scrollback();
                     match mouse.kind {
@@ -2795,10 +2817,108 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         _ => {}
                     }
                 }
+                return actions;
             }
         }
     }
     Vec::new()
+}
+
+fn mouse_button_bits(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn push_mouse_encoding_value(bytes: &mut Vec<u8>, value: u16) {
+    let value = u32::from(value) + 32;
+    if let Some(ch) = char::from_u32(value) {
+        let mut encoded = [0; 4];
+        bytes.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+    }
+}
+
+fn encode_mouse_event(
+    mouse: MouseEvent,
+    column: u16,
+    row: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    let (base, press, release, drag, moved, scroll) = match mouse.kind {
+        MouseEventKind::Down(button) => {
+            (mouse_button_bits(button), true, false, false, false, false)
+        }
+        MouseEventKind::Up(button) => (mouse_button_bits(button), false, true, false, false, false),
+        MouseEventKind::Drag(button) => (
+            32 + mouse_button_bits(button),
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        MouseEventKind::Moved => (35, false, false, false, true, false),
+        MouseEventKind::ScrollUp => (64, false, false, false, false, true),
+        MouseEventKind::ScrollDown => (65, false, false, false, false, true),
+        MouseEventKind::ScrollLeft => (66, false, false, false, false, true),
+        MouseEventKind::ScrollRight => (67, false, false, false, false, true),
+    };
+    let report = match mode {
+        vt100::MouseProtocolMode::None => false,
+        vt100::MouseProtocolMode::Press => press || scroll,
+        vt100::MouseProtocolMode::PressRelease => press || release || scroll,
+        vt100::MouseProtocolMode::ButtonMotion => press || release || drag || scroll,
+        vt100::MouseProtocolMode::AnyMotion => press || release || drag || moved || scroll,
+    };
+    if !report {
+        return None;
+    }
+
+    let mut code = base;
+    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+        code += 4;
+    }
+    if mouse.modifiers.contains(KeyModifiers::ALT) {
+        code += 8;
+    }
+    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+        code += 16;
+    }
+    if encoding == vt100::MouseProtocolEncoding::Sgr {
+        return Some(
+            format!(
+                "\x1b[<{code};{column};{row}{}",
+                if release { 'm' } else { 'M' }
+            )
+            .into_bytes(),
+        );
+    }
+
+    if release {
+        code = 3;
+        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            code += 4;
+        }
+        if mouse.modifiers.contains(KeyModifiers::ALT) {
+            code += 8;
+        }
+        if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+            code += 16;
+        }
+    }
+    if encoding == vt100::MouseProtocolEncoding::Default
+        && (column > 223 || row > 223 || code > 223)
+    {
+        return None;
+    }
+    let mut bytes = b"\x1b[M".to_vec();
+    push_mouse_encoding_value(&mut bytes, u16::from(code));
+    push_mouse_encoding_value(&mut bytes, column);
+    push_mouse_encoding_value(&mut bytes, row);
+    Some(bytes)
 }
 
 fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
@@ -3169,11 +3289,12 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{
         Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell, RestoredSplit,
-        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, parse_attach_target,
-        parse_spawn_target, search_scrollback, shell_split_layouts,
+        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, encode_mouse_event,
+        parse_attach_target, parse_spawn_target, search_scrollback, shell_split_layouts,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use hl_core::EngineCommand;
     use std::path::PathBuf;
 
@@ -4084,6 +4205,130 @@ mod tests {
         );
         update(&mut state, Action::Terminal(Msg::Exited(pane, Some(17))));
         assert!(render(&state).contains("exited with status 17"));
+    }
+
+    #[test]
+    fn mouse_events_encode_sgr_presses_releases_and_scrolls() {
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<16;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Up(MouseButton::Left)),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<16;3;4m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::ScrollUp),
+                3,
+                4,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            Some(b"\x1b[<80;3;4M".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_events_follow_the_negotiated_reporting_mode() {
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Drag(MouseButton::Left)),
+                4,
+                5,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Drag(MouseButton::Left)),
+                4,
+                5,
+                vt100::MouseProtocolMode::ButtonMotion,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M@$%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Up(MouseButton::Right)),
+                4,
+                5,
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M#$%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse(MouseEventKind::Moved),
+                4,
+                5,
+                vt100::MouseProtocolMode::AnyMotion,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[MC$%".to_vec())
+        );
+    }
+
+    #[test]
+    fn restored_mouse_modes_forward_mouse_scrolls_to_the_shell() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let modes = b"\x1b[?1000h\x1b[?1006h".to_vec();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: modes,
+                scrollback_complete: true,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 75,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            })),
+        );
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("mouse scroll was not forwarded to the shell: {effects:?}");
+        };
+        assert!(
+            bytes.starts_with(b"\x1b[<64;") && bytes.ends_with(b"M"),
+            "unexpected mouse report: {bytes:?}"
+        );
     }
 
     #[test]
