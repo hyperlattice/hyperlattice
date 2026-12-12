@@ -10,7 +10,7 @@ The harness runs a loopback mux daemon as an eligible builder. The degraded case
 
 | Scenario | Cached selection | Live probe selection | Speedup |
 | --- | ---: | ---: | ---: |
-| One healthy loopback host | 0.202 ms | 0.248 ms | 1.22x |
-| One healthy host plus one blackholed host | 0.184 ms | 3002.755 ms | 16327.48x |
+| One healthy loopback host | 0.187 ms | 0.223 ms | 1.19x |
+| One healthy host plus one blackholed host | 0.205 ms | 3005.337 ms | 14678.15x |
 
 The degraded case is a tail-latency scenario, not a universal speedup claim. Its 3.0 second live time is the existing selection deadline while waiting for the blackholed target. In an all-healthy loopback cluster, live probing is already fast and the cache gives only a small latency improvement; there is no universal 100x latency win. The large benefit is tail latency and reduced probe fan-out. The cache path also reduces simultaneous probe connections from every eligible target to the single selected target, while keeping the live fan-out path as the fallback for missing, stale, or incomplete cache entries.
