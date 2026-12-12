@@ -17,7 +17,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -1499,6 +1499,57 @@ fn decode_compressed_cache<T: DeserializeOwned>(bytes: &[u8], magic: &[u8; 5]) -
         .deserialize_from(lz4_flex::frame::FrameDecoder::new(compressed))?)
 }
 
+fn fold_legacy_json_cache<T: DeserializeOwned, A>(
+    reader: impl std::io::Read,
+    mut acc: A,
+    mut fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    for item in serde_json::from_reader::<_, Vec<T>>(reader)? {
+        fold(&mut acc, item);
+    }
+    Ok(acc)
+}
+
+fn fold_compressed_cache_reader<T: DeserializeOwned, A>(
+    mut reader: impl std::io::Read,
+    mut acc: A,
+    mut fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    let len: u64 = bincode::options()
+        .with_varint_encoding()
+        .deserialize_from(&mut reader)?;
+    for _ in 0..len {
+        let item = bincode::options()
+            .with_varint_encoding()
+            .deserialize_from(&mut reader)?;
+        fold(&mut acc, item);
+    }
+    Ok(acc)
+}
+
+fn fold_cache_file<T: DeserializeOwned, A>(
+    mut file: std::fs::File,
+    magic: &[u8; 5],
+    acc: A,
+    fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    let mut prefix = vec![0; magic.len()];
+    match file.read_exact(&mut prefix) {
+        Ok(()) if prefix == magic => {
+            fold_compressed_cache_reader(lz4_flex::frame::FrameDecoder::new(file), acc, fold)
+        }
+        Ok(()) => {
+            file.rewind()?;
+            fold_legacy_json_cache(file, acc, fold)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            file.rewind()?;
+            fold_legacy_json_cache(file, acc, fold)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn write_owner_only_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1557,16 +1608,36 @@ fn write_node_cache_from_host_sessions(
     write_cached_node_cache(paths, &CachedNodeReportSource::HostSessions(reports))
 }
 
-pub(crate) fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+pub(crate) fn read_node_cache_bytes(paths: &Paths) -> Result<Vec<u8>> {
     match std::fs::read(node_cache_file(paths)) {
-        Ok(bytes) => decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC),
+        Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let bytes = std::fs::read(legacy_node_cache_file(paths))
-                .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
-            Ok(serde_json::from_slice(&bytes)?)
+            std::fs::read(legacy_node_cache_file(paths))
+                .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))
         }
         Err(error) => Err(error.into()),
     }
+}
+
+#[doc(hidden)]
+pub fn fold_node_cache<A>(
+    paths: &Paths,
+    acc: A,
+    fold: impl FnMut(&mut A, NodeReport),
+) -> Result<A> {
+    match std::fs::File::open(node_cache_file(paths)) {
+        Ok(file) => return fold_cache_file(file, NODE_CACHE_MAGIC, acc, fold),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = std::fs::File::open(legacy_node_cache_file(paths))
+        .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
+    fold_legacy_json_cache(file, acc, fold)
+}
+
+pub(crate) fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+    let bytes = read_node_cache_bytes(paths)?;
+    decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC)
 }
 
 fn cached_nodes(paths: &Paths, json: bool, show_all: bool) -> Result<Vec<NodeReport>> {

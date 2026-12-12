@@ -3,23 +3,55 @@ use hl_mux::model::{NodeInfo, PaneId, SessionId, SessionInfo};
 use hyperlattice::hosts::{
     CachedHostSessionReportList as BenchHostSessionReportList,
     CachedNodeReportSource as BenchNodeReportSource, HostSessionsReport, NodeReport,
+    fold_node_cache,
 };
 use hyperlattice::node_config::{DeclaredNodeCapabilities, NodeAuthMethod, NodeSource};
+use hyperlattice::paths::Paths;
 use serde::{Serialize, de::DeserializeOwned};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
 use std::hint::black_box;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Instant;
 
 #[global_allocator]
 static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static START_PEAK_SAMPLER: Once = Once::new();
+
+fn current_bytes() -> usize {
+    let stats = INSTRUMENTED_SYSTEM.stats();
+    stats
+        .bytes_allocated
+        .saturating_sub(stats.bytes_deallocated)
+}
+
+fn start_peak_sampler() {
+    START_PEAK_SAMPLER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                PEAK_BYTES.fetch_max(current_bytes(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_micros(10));
+            }
+        });
+    });
+}
+
+fn reset_peak(base: usize) {
+    PEAK_BYTES.store(base, Ordering::Relaxed);
+}
+
+fn peak_bytes() -> usize {
+    PEAK_BYTES.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Measurement {
     nanoseconds: f64,
     allocations: f64,
     bytes_allocated: f64,
+    peak_bytes: f64,
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -28,11 +60,14 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 fn measure<T>(iterations: usize, mut operation: impl FnMut() -> T) -> Measurement {
+    start_peak_sampler();
     black_box(operation());
     let mut samples = Vec::new();
     for _ in 0..3 {
         let mut total = Measurement::default();
         for _ in 0..iterations {
+            let base_current = current_bytes();
+            reset_peak(base_current);
             let region = Region::new(GLOBAL);
             let started = Instant::now();
             let output = operation();
@@ -40,12 +75,14 @@ fn measure<T>(iterations: usize, mut operation: impl FnMut() -> T) -> Measuremen
             let stats = region.change();
             total.allocations += stats.allocations as f64;
             total.bytes_allocated += stats.bytes_allocated as f64;
+            total.peak_bytes += peak_bytes().saturating_sub(base_current) as f64;
             black_box(output);
         }
         samples.push(Measurement {
             nanoseconds: total.nanoseconds / iterations as f64,
             allocations: total.allocations / iterations as f64,
             bytes_allocated: total.bytes_allocated / iterations as f64,
+            peak_bytes: total.peak_bytes / iterations as f64,
         });
     }
     let mut nanoseconds = samples
@@ -60,10 +97,15 @@ fn measure<T>(iterations: usize, mut operation: impl FnMut() -> T) -> Measuremen
         .iter()
         .map(|sample| sample.bytes_allocated)
         .collect::<Vec<_>>();
+    let mut peak_bytes = samples
+        .iter()
+        .map(|sample| sample.peak_bytes)
+        .collect::<Vec<_>>();
     Measurement {
         nanoseconds: median(&mut nanoseconds),
         allocations: median(&mut allocations),
         bytes_allocated: median(&mut bytes_allocated),
+        peak_bytes: median(&mut peak_bytes),
     }
 }
 
@@ -296,6 +338,66 @@ fn projection_row(label: &str, reports: &[HostSessionsReport], iterations: usize
     );
 }
 
+fn scan_report_load(acc: &mut usize, report: &NodeReport) {
+    if report.online && report.node.is_some() {
+        *acc += report.active_panes.or(report.panes).unwrap_or(0);
+    }
+}
+
+fn materializing_cache_file_scan(path: &std::path::Path) -> usize {
+    let bytes = std::fs::read(path).unwrap();
+    let reports = decode_frame::<Vec<NodeReport>>(bytes.strip_prefix(b"HLNC1").unwrap());
+    let mut acc = 0;
+    for report in &reports {
+        scan_report_load(&mut acc, report);
+    }
+    black_box(reports);
+    acc
+}
+
+fn streaming_cache_file_scan(paths: &Paths) -> usize {
+    fold_node_cache(paths, 0usize, |acc, report| {
+        scan_report_load(acc, &report);
+    })
+    .unwrap()
+}
+
+fn node_cache_bytes(nodes: &[NodeReport]) -> Vec<u8> {
+    let mut bytes = b"HLNC1".to_vec();
+    bytes.extend(encode_frame(&BenchNodeReportSource::Nodes(nodes)));
+    bytes
+}
+
+fn cache_scan_row(label: &str, bytes: &[u8], iterations: usize) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config: temp.path().join("config"),
+        data: temp.path().join("data"),
+    };
+    std::fs::create_dir_all(&paths.data).unwrap();
+    let cache_file = paths.data.join("node-cache.bin");
+    std::fs::write(&cache_file, bytes).unwrap();
+    assert_eq!(
+        materializing_cache_file_scan(&cache_file),
+        streaming_cache_file_scan(&paths)
+    );
+    let materialized = measure(iterations, || materializing_cache_file_scan(&cache_file));
+    let streamed = measure(iterations, || streaming_cache_file_scan(&paths));
+    println!(
+        "{label}: materializing-scan={:.1}us/{:.0}alloc/{:.1}KiB-gross/{:.1}KiB-peak streaming-scan={:.1}us/{:.0}alloc/{:.1}KiB-gross/{:.1}KiB-peak ({:.2}x faster, {:.1}x less peak memory)",
+        materialized.nanoseconds / 1_000.0,
+        materialized.allocations,
+        materialized.bytes_allocated / 1024.0,
+        materialized.peak_bytes / 1024.0,
+        streamed.nanoseconds / 1_000.0,
+        streamed.allocations,
+        streamed.bytes_allocated / 1024.0,
+        streamed.peak_bytes / 1024.0,
+        materialized.nanoseconds / streamed.nanoseconds,
+        materialized.peak_bytes / streamed.peak_bytes.max(1.0),
+    );
+}
+
 fn report_rows<'a, J, B>(
     label: &str,
     json_values: &'a [J],
@@ -369,6 +471,11 @@ fn main() {
             30,
             BenchNodeReportSource::Nodes,
         );
+        cache_scan_row(
+            &format!("node-cache-file-scan[{count}]"),
+            &node_cache_bytes(&nodes),
+            30,
+        );
         let sessions = (0..count).map(host_session_report).collect::<Vec<_>>();
         report_rows(
             &format!("host-session-reports[{count}]"),
@@ -378,4 +485,11 @@ fn main() {
         );
         projection_row(&format!("host-to-node-projection[{count}]"), &sessions, 20);
     }
+    let count = 25_000usize;
+    let nodes = (0..count).map(node_report).collect::<Vec<_>>();
+    cache_scan_row(
+        &format!("node-cache-file-scan[{count}]"),
+        &node_cache_bytes(&nodes),
+        20,
+    );
 }

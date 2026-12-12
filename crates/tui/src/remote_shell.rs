@@ -851,54 +851,84 @@ fn cached_auto_host_candidate(
     targets: &[crate::hosts::NodePlacementTarget],
     requirements: &[String],
 ) -> Option<(usize, AutoHostScore)> {
-    let reports = hosts::read_node_cache(paths).ok()?;
     let now = chrono::Utc::now();
-    let mut by_name = HashMap::<&str, &hosts::NodeReport>::new();
-    for report in &reports {
-        by_name.insert(report.name.as_str(), report);
-        for alias in &report.aliases {
-            by_name.insert(alias.as_str(), report);
+    let mut target_indices = HashMap::<&str, usize>::new();
+    for (index, target) in targets.iter().enumerate() {
+        target_indices.insert(target.host.name.as_str(), index);
+        for alias in &target.aliases {
+            target_indices.insert(alias.as_str(), index);
         }
     }
+    let mut seen_targets = targets
+        .iter()
+        .map(|target| target.pre_error.is_some())
+        .collect::<Vec<_>>();
     let mut candidates = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        let report = target
-            .aliases
-            .iter()
-            .find_map(|alias| by_name.get(alias.as_str()))
-            .or_else(|| by_name.get(target.host.name.as_str()))
-            .copied()?;
+    let mut cache_usable = true;
+    hosts::fold_node_cache(paths, (), |_, report| {
+        if !cache_usable {
+            return;
+        }
+        let mut matched = Vec::new();
+        if let Some(index) = target_indices.get(report.name.as_str()) {
+            matched.push(*index);
+        }
+        for alias in &report.aliases {
+            if let Some(index) = target_indices.get(alias.as_str()) {
+                matched.push(*index);
+            }
+        }
+        if matched.is_empty() {
+            return;
+        }
+        matched.sort_unstable();
+        matched.dedup();
         if !report.probed_at.is_some_and(|probed_at| {
             (now - probed_at).num_seconds() <= AUTO_PLACEMENT_CACHE_MAX_AGE_SECONDS
         }) {
-            return None;
+            cache_usable = false;
+            return;
         }
-        if target.pre_error.is_some() || !report.online {
-            continue;
+        for index in matched {
+            seen_targets[index] = true;
+            let target = &targets[index];
+            if target.pre_error.is_some() || !report.online {
+                continue;
+            }
+            let Some(node) = report.node.as_ref() else {
+                cache_usable = false;
+                return;
+            };
+            if !dynamic_requirements_match(&node.os, &node.arch, requirements) {
+                continue;
+            }
+            let Some(active_panes) = report.active_panes.or(report.panes) else {
+                cache_usable = false;
+                return;
+            };
+            if target
+                .declared
+                .as_ref()
+                .and_then(|declared| declared.max_concurrency)
+                .is_some_and(|max| active_panes >= max)
+            {
+                continue;
+            }
+            candidates.push((
+                index,
+                AutoHostScore {
+                    active_panes,
+                    latency_micros: report
+                        .rtt_ms
+                        .map_or(u64::MAX, |rtt| (rtt * 1_000.0).min(u64::MAX as f64) as u64),
+                    speculative: usize::from(target.speculative),
+                },
+            ));
         }
-        let node = report.node.as_ref()?;
-        if !dynamic_requirements_match(&node.os, &node.arch, requirements) {
-            continue;
-        }
-        let active_panes = report.active_panes.or(report.panes)?;
-        if target
-            .declared
-            .as_ref()
-            .and_then(|declared| declared.max_concurrency)
-            .is_some_and(|max| active_panes >= max)
-        {
-            continue;
-        }
-        candidates.push((
-            index,
-            AutoHostScore {
-                active_panes,
-                latency_micros: report
-                    .rtt_ms
-                    .map_or(u64::MAX, |rtt| (rtt * 1_000.0).min(u64::MAX as f64) as u64),
-                speculative: usize::from(target.speculative),
-            },
-        ));
+    })
+    .ok()?;
+    if !cache_usable || seen_targets.iter().any(|seen| !seen) {
+        return None;
     }
     candidates.into_iter().min_by_key(|(_, score)| *score)
 }
