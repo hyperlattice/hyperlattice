@@ -528,6 +528,101 @@ fn peer_placement_blocker(
     None
 }
 
+const PLACEMENT_LEASE_TTL_SECONDS: i64 = 30;
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct PlacementLease {
+    node: NodeId,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn placement_lease_root(root: &Path) -> PathBuf {
+    root.join("placement-leases")
+}
+
+fn active_placement_leases(root: &Path) -> std::collections::HashMap<NodeId, usize> {
+    let now = chrono::Utc::now();
+    let mut active = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(placement_lease_root(root)) else {
+        return active;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let lease = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PlacementLease>(&bytes).ok());
+        match lease {
+            Some(lease) if lease.expires_at > now => {
+                *active.entry(lease.node).or_insert(0) += 1;
+            }
+            Some(_) | None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    active
+}
+
+fn write_placement_lease(root: &Path, node: NodeId) -> Result<()> {
+    let directory = placement_lease_root(root);
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let lease = PlacementLease {
+        node,
+        expires_at: chrono::Utc::now() + chrono::Duration::seconds(PLACEMENT_LEASE_TTL_SECONDS),
+    };
+    let id = uuid::Uuid::new_v4();
+    let temporary = directory.join(format!(".{id}.tmp"));
+    let path = directory.join(format!("{id}.json"));
+    std::fs::write(&temporary, serde_json::to_vec(&lease)?)
+        .with_context(|| format!("could not write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("could not publish {}", path.display()))
+}
+
+async fn lock_placement_leases(root: &Path) -> Result<std::fs::File> {
+    let directory = placement_lease_root(root);
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let path = directory.join("placement.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    for attempt in 0..200 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 199 => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("timed out waiting for {}", path.display());
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("could not lock {}", path.display()));
+            }
+        }
+    }
+    unreachable!("placement lease lock attempts always return")
+}
+
+fn apply_placement_leases(
+    nodes: &mut [NodeStatus],
+    leases: &std::collections::HashMap<NodeId, usize>,
+) {
+    for node in nodes {
+        if let Some(pending) = leases.get(&node.node) {
+            node.load.active_turns = node.load.active_turns.saturating_add(*pending);
+        }
+    }
+}
+
 fn apply_peer_probe(
     status: &mut remote::DaemonPeerStatus,
     probe: Result<remote::EngineServerFrame>,
@@ -645,7 +740,7 @@ pub async fn choose_node_endpoint(
     adopt: bool,
     placement: &PlacementOptions,
 ) -> Result<PlacementChoice> {
-    choose_node_endpoint_inner(paths, adopt, placement, None).await
+    choose_node_endpoint_inner(paths, adopt, placement, None, false).await
 }
 
 pub async fn choose_node_endpoint_for_workload(
@@ -654,7 +749,7 @@ pub async fn choose_node_endpoint_for_workload(
     placement: &PlacementOptions,
 ) -> Result<PlacementChoice> {
     let tie_seed = uuid::Uuid::new_v4().as_u128() as u64;
-    choose_node_endpoint_inner(paths, adopt, placement, Some(tie_seed)).await
+    choose_node_endpoint_inner(paths, adopt, placement, Some(tie_seed), true).await
 }
 
 async fn choose_node_endpoint_inner(
@@ -662,6 +757,7 @@ async fn choose_node_endpoint_inner(
     adopt: bool,
     placement: &PlacementOptions,
     tie_seed: Option<u64>,
+    reserve: bool,
 ) -> Result<PlacementChoice> {
     connect_or_start(paths, adopt).await?;
     let file = read_file(paths)?;
@@ -731,6 +827,21 @@ async fn choose_node_endpoint_inner(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
+    let _placement_lock = if reserve {
+        match lock_placement_leases(&daemon_root).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!("could not serialize placement leases: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if reserve {
+        let leases = active_placement_leases(&daemon_root);
+        apply_placement_leases(&mut nodes, &leases);
+    }
     let outcome = placement_outcome_with_tie_seed(&nodes, &constraints, tie_seed)
         .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
     let Some(decision) = outcome.decision else {
@@ -782,6 +893,9 @@ async fn choose_node_endpoint_inner(
         .get(&selected.node)
         .cloned()
         .ok_or_else(|| eyre::eyre!("selected daemon node has no endpoint"))?;
+    if reserve && let Err(error) = write_placement_lease(&daemon_root, selected.node) {
+        eprintln!("could not record placement lease: {error}");
+    }
     Ok(PlacementChoice {
         node: selected.node,
         name: if local {
@@ -2658,6 +2772,89 @@ mod tests {
             &capabilities,
             &load
         ));
+    }
+
+    #[test]
+    fn placement_leases_count_active_nodes_and_expire() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let directory = placement_lease_root(root);
+        std::fs::create_dir_all(&directory).unwrap();
+        let active_node = NodeId::from_u128(50);
+        let expired_node = NodeId::from_u128(51);
+        write_placement_lease(root, active_node).unwrap();
+        std::fs::write(
+            directory.join("expired.json"),
+            serde_json::to_vec(&PlacementLease {
+                node: expired_node,
+                expires_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(directory.join("corrupt.json"), b"not json").unwrap();
+
+        let active = active_placement_leases(root);
+        assert_eq!(active.get(&active_node), Some(&1));
+        assert!(!active.contains_key(&expired_node));
+        assert!(!directory.join("expired.json").exists());
+        assert!(!directory.join("corrupt.json").exists());
+    }
+
+    #[tokio::test]
+    async fn placement_lease_lock_excludes_another_handle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let lock = lock_placement_leases(temporary.path()).await.unwrap();
+        let path = placement_lease_root(temporary.path()).join("placement.lock");
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(second.try_lock().is_err());
+        drop(lock);
+        let third = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(third.try_lock().is_ok());
+    }
+
+    #[test]
+    fn placement_leases_increase_advertised_concurrency_safely() {
+        let node = NodeId::from_u128(52);
+        let mut nodes = vec![NodeStatus {
+            node,
+            name: NodeName::new("builder"),
+            capabilities: NodeCapabilities::default(),
+            load: NodeLoad {
+                active_turns: usize::MAX - 1,
+                ..NodeLoad::default()
+            },
+            online: true,
+        }];
+        let leases = std::collections::HashMap::from([(node, 10)]);
+        apply_placement_leases(&mut nodes, &leases);
+        assert_eq!(nodes[0].load.active_turns, usize::MAX);
+    }
+
+    #[test]
+    fn placement_leases_steer_the_next_workload_to_a_free_node() {
+        let leased = NodeId::from_u128(54);
+        let free = NodeId::from_u128(55);
+        let status = |node, name| NodeStatus {
+            node,
+            name: NodeName::new(name),
+            capabilities: NodeCapabilities::default(),
+            load: NodeLoad::default(),
+            online: true,
+        };
+        let mut nodes = vec![status(leased, "leased"), status(free, "free")];
+        apply_placement_leases(&mut nodes, &std::collections::HashMap::from([(leased, 1)]));
+
+        let outcome = hl_core::placement_outcome(&nodes, &PlacementConstraints::default()).unwrap();
+        assert_eq!(outcome.decision.map(|decision| decision.node), Some(free));
     }
 
     #[test]
