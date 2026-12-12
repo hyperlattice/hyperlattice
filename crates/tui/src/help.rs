@@ -97,6 +97,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
             "/spawn [--node host]",
             "Add a local or remote shell/agent pane",
         ),
+        literal("/handoff <node|local>", "Move chat and workspace to a node"),
         bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
         bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
         bound(

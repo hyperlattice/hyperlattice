@@ -134,6 +134,7 @@ pub enum Action {
         title: String,
         cwd: PathBuf,
         events: Vec<AgentEvent>,
+        provider: Option<String>,
     },
     Effect(Effect),
 }
@@ -220,6 +221,13 @@ pub enum Effect {
         content: String,
     },
     ImportSessionFile(PathBuf),
+    CreateHandoff {
+        session: SessionId,
+        node: String,
+        cwd: PathBuf,
+        title: String,
+        provider: Option<String>,
+    },
     ReloadConfig,
     SaveKeybinding {
         key: String,
@@ -317,6 +325,12 @@ struct PendingRecallLoad {
     snippet: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingHandoff {
+    session: SessionId,
+    node: String,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -362,6 +376,7 @@ pub struct AppState {
     pending_global_search: Option<PendingGlobalSearch>,
     pending_recall_search: Option<PendingGlobalSearch>,
     pending_recall_load: Option<PendingRecallLoad>,
+    pending_handoff: Option<PendingHandoff>,
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
@@ -458,6 +473,7 @@ impl AppState {
             pending_global_search: None,
             pending_recall_search: None,
             pending_recall_load: None,
+            pending_handoff: None,
             recall_hits: HashMap::new(),
             recall_query: None,
             last_global_search: None,
@@ -843,6 +859,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.retry", "Session: retry the last prompt"),
         ("session.import", "Session: import a JSONL session"),
+        (
+            "session.handoff",
+            "Session: hand off workspace and context to a node",
+        ),
         (
             "session.info",
             "Session: show session information and statistics",
@@ -1394,11 +1414,22 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 "Reloaded keybindings, theme, and preferences.",
             )]
         }
-        Action::SessionImported { title, cwd, events } => {
-            let Some(account) = state
-                .model
-                .active_session()
-                .map(|s| s.account)
+        Action::SessionImported {
+            title,
+            cwd,
+            events,
+            provider,
+        } => {
+            let provider = provider.as_deref().and_then(hl_core::ProviderId::parse);
+            let Some(account) = provider
+                .and_then(|provider| {
+                    state
+                        .model
+                        .session_accounts()
+                        .find(|account| account.provider == provider)
+                        .map(|account| account.id)
+                })
+                .or_else(|| state.model.active_session().map(|s| s.account))
                 .or_else(|| state.model.session_accounts().next().map(|a| a.id))
             else {
                 return vec![notice(
@@ -1950,7 +1981,44 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             EngineEvent::SessionRemoved(_) | EngineEvent::SessionReplaced { .. }
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
+    let pending_handoff_history = match &event {
+        EngineEvent::History { session, .. } => state
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session),
+        _ => false,
+    };
+    let pending_handoff_error = match &event {
+        EngineEvent::HistoryError { session, error } => state
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+            .then(|| (*session, error.clone())),
+        _ => None,
+    };
     state.model.apply(event);
+    if pending_handoff_history
+        && let Some(pending) = state.pending_handoff.take()
+        && let Some(meta) = state.model.session(pending.session).cloned()
+    {
+        follow_ups.push(Action::Effect(Effect::CreateHandoff {
+            session: meta.id,
+            node: pending.node,
+            cwd: meta.cwd.clone(),
+            title: meta.title.clone(),
+            provider: state
+                .model
+                .account(meta.account)
+                .map(|account| account.provider.slug().to_owned()),
+        }));
+    }
+    if let Some((_session, error)) = pending_handoff_error {
+        state.pending_handoff = None;
+        follow_ups.push(notice(
+            NoticeLevel::Warning,
+            format!("Could not load chat history for handoff: {error}"),
+        ));
+    }
     if let Some((session, _)) = state.model.take_history_prepend()
         && active == Some(session)
     {
@@ -2218,6 +2286,46 @@ fn command_session_meta<'a>(
     command: &Command,
 ) -> Option<&'a hl_core::SessionMeta> {
     command_session(state, command).and_then(|session| state.model.session(session))
+}
+
+fn handoff_command_actions(state: &mut AppState, command: &Command) -> Option<Vec<Action>> {
+    let meta = command_session_meta(state, command).cloned()?;
+    let Some(node) = command
+        .arg
+        .as_deref()
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty())
+    else {
+        return Some(vec![notice(
+            NoticeLevel::Info,
+            "Usage: /handoff <node|local>",
+        )]);
+    };
+    if state.model.transcripts.contains_key(&meta.id) {
+        return Some(vec![Action::Effect(Effect::CreateHandoff {
+            session: meta.id,
+            node: node.to_owned(),
+            cwd: meta.cwd.clone(),
+            title: meta.title.clone(),
+            provider: state
+                .model
+                .account(meta.account)
+                .map(|account| account.provider.slug().to_owned()),
+        })]);
+    }
+    state.pending_handoff = Some(PendingHandoff {
+        session: meta.id,
+        node: node.to_owned(),
+    });
+    Some(vec![
+        notice(
+            NoticeLevel::Info,
+            format!("Loading chat history before handoff to {node}…"),
+        ),
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+            session: meta.id,
+        })),
+    ])
 }
 
 fn next_attention(state: &AppState) -> Option<SessionId> {
@@ -3730,6 +3838,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ExportPath { session },
             })]
         }),
+        "session.handoff" => handoff_command_actions(state, &command),
+
         "git.branch" => command_session_meta(state, &command).map(|meta| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::CheckoutBranch {
@@ -6032,6 +6142,40 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn handoff_command_loads_history_then_prepares_workspace_transfer() {
+        let mut state = booted(100, 30);
+        let meta = state.model.active_session().unwrap().clone();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.handoff", "local")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::LoadHistory {
+                session: meta.id
+            })]
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: meta.id,
+                events: vec![AgentEvent::UserMessage("hello".into())],
+                complete: true,
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CreateHandoff {
+                session: meta.id,
+                node: "local".into(),
+                cwd: meta.cwd,
+                title: meta.title,
+                provider: Some("codex".into()),
+            }]
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
 use crate::clipboard;
+use crate::hosts;
 use crate::keymap::Keymap;
 use crate::output::BatchBackend;
 use crate::paths::Launch;
@@ -690,6 +691,58 @@ async fn event_loop(
                         Err(error) => Some(format!("Could not export transcript: {error}")),
                     }
                 }
+                Effect::CreateHandoff {
+                    session,
+                    node,
+                    cwd,
+                    title,
+                    provider,
+                } => {
+                    let transcript_dir = paths.data.join("handoffs/transcripts");
+                    let transcript_path = transcript_dir.join(format!(
+                        "outgoing-{}-{}.jsonl",
+                        session,
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    let prepared = std::fs::create_dir_all(&transcript_dir).and_then(|()| {
+                        let file = std::fs::File::create(&transcript_path)?;
+                        let transcript =
+                            state.model.transcripts.get(&session).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::NotFound, "transcript is not loaded")
+                            })?;
+                        transcript.write_jsonl_with_cwd(
+                            std::io::BufWriter::new(file),
+                            &title,
+                            Some(cwd.as_path()),
+                        )
+                    });
+                    if let Err(error) = prepared {
+                        let _ = actions.send(Action::Notify(Notice {
+                            level: NoticeLevel::Error,
+                            text: format!("Could not prepare handoff transcript: {error}"),
+                        }));
+                        None
+                    } else {
+                        let _ = actions.send(Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: format!("Creating handoff package for {node}…"),
+                        }));
+                        let actions = actions.clone();
+                        let paths = paths.clone();
+                        tokio::task::spawn_blocking(move || {
+                            run_handoff_effect(
+                                node,
+                                cwd,
+                                title,
+                                provider,
+                                transcript_path,
+                                paths,
+                                actions,
+                            );
+                        });
+                        None
+                    }
+                }
                 Effect::ImportSessionFile(path) => {
                     match read_import_file(&path, MAX_IMPORT_FILE_BYTES) {
                         Ok(content) => {
@@ -710,8 +763,12 @@ async fn event_loop(
                                     })
                                     .or_else(|| std::env::current_dir().ok())
                                     .unwrap_or_else(|| PathBuf::from("."));
-                                let _ =
-                                    actions.send(Action::SessionImported { title, cwd, events });
+                                let _ = actions.send(Action::SessionImported {
+                                    title,
+                                    cwd,
+                                    events,
+                                    provider: None,
+                                });
                                 None
                             }
                         }
@@ -1982,6 +2039,186 @@ async fn pump_ticks(actions: ActionSender) {
             break;
         }
     }
+}
+
+struct HandoffRunResult {
+    message: String,
+    local_import: Option<(String, PathBuf, Vec<AgentEvent>)>,
+}
+
+fn compact_handoff_output(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return "remote handoff completed".into();
+    }
+    let mut compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() > 240 {
+        compact = compact.chars().take(239).collect::<String>() + "…";
+    }
+    compact
+}
+
+fn run_handoff_effect(
+    node: String,
+    cwd: PathBuf,
+    title: String,
+    provider: Option<String>,
+    transcript_path: PathBuf,
+    paths: Paths,
+    actions: ActionSender,
+) {
+    let result = create_and_transfer_handoff(
+        &node,
+        &cwd,
+        &title,
+        provider.as_deref(),
+        &transcript_path,
+        &paths,
+    );
+    match result {
+        Ok(result) => {
+            if let Some((title, cwd, events)) = result.local_import {
+                let _ = actions.send(Action::SessionImported {
+                    title,
+                    cwd,
+                    events,
+                    provider,
+                });
+            }
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text: result.message,
+            }));
+        }
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Error,
+                text: error,
+            }));
+        }
+    }
+}
+
+fn create_and_transfer_handoff(
+    node: &str,
+    cwd: &Path,
+    title: &str,
+    provider: Option<&str>,
+    transcript_path: &Path,
+    paths: &Paths,
+) -> Result<HandoffRunResult, String> {
+    let outgoing = paths.data.join("handoffs/outgoing");
+    std::fs::create_dir_all(&outgoing).map_err(|error| error.to_string())?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let package = outgoing.join(format!("handoff-{}.hlhandoff", &id[..8]));
+    let mut transcript = std::fs::File::open(transcript_path).map_err(|error| error.to_string())?;
+    let summary = hl_engine::handoff::create(
+        cwd,
+        &package,
+        hl_engine::handoff::CreateOptions {
+            full_history: false,
+            include_ignored: false,
+            transcript: Some(hl_engine::handoff::TranscriptInput {
+                title: title.to_owned(),
+                provider: provider.map(str::to_owned),
+                reader: &mut transcript,
+            }),
+        },
+    )?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+
+    if matches!(node, "local" | "localhost") {
+        let target = paths
+            .data
+            .join("handoffs/worktrees")
+            .join(&summary.manifest.id);
+        let restored = hl_engine::handoff::restore(
+            &package,
+            &hl_engine::handoff::RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: paths.data.join("handoffs/repositories"),
+                transcript_dir: paths.data.join("handoffs/transcripts"),
+                force: false,
+            },
+        )?;
+        let local_import = restored
+            .transcript
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|content| {
+                let (imported_title, _, events) =
+                    crate::transcript::Transcript::from_jsonl(&content);
+                (
+                    imported_title.unwrap_or_else(|| title.to_owned()),
+                    target.clone(),
+                    events,
+                )
+            });
+        let _ = std::fs::remove_file(&package);
+        return Ok(HandoffRunResult {
+            message: format!(
+                "Handoff restored locally at {} ({} bytes transferred).",
+                target.display(),
+                summary.package_bytes
+            ),
+            local_import,
+        });
+    }
+
+    let endpoint = hosts::resolve(paths, node).map_err(|error| error.to_string())?;
+    let (destination, port) =
+        hl_mux::client::ssh_endpoint_target(&endpoint).map_err(|error| error.to_string())?;
+    let input = std::fs::File::open(&package).map_err(|error| error.to_string())?;
+    let remote_command = "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi";
+    let mut command = hl_engine::process::blocking_command("ssh");
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2");
+    if let Some(port) = port {
+        command.arg("-p").arg(port);
+    }
+    command
+        .arg(destination)
+        .arg(remote_command)
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command
+        .output()
+        .map_err(|error| format!("could not connect to {node}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "remote handoff failed on {node}: {}",
+            compact_handoff_output(&String::from_utf8_lossy(&output.stderr))
+        ));
+    }
+    let _ = std::fs::remove_file(&package);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = serde_json::from_str::<serde_json::Value>(stdout.trim())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("worktree")
+                .and_then(|worktree| worktree.as_str())
+                .map(|worktree| format!(" at {worktree}"))
+        })
+        .unwrap_or_else(|| format!(": {}", compact_handoff_output(&stdout)));
+    Ok(HandoffRunResult {
+        message: format!(
+            "Handoff transferred to {node}{detail} ({} bytes).",
+            summary.package_bytes
+        ),
+        local_import: None,
+    })
 }
 
 fn read_import_file(path: &Path, limit: u64) -> io::Result<String> {

@@ -3354,7 +3354,7 @@ async fn handle_request_inner(
             window_label,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(&output_subscriber);
+            let stream_output = spawn.stream_output.then(output_subscriber);
             new_session(&state, label, window_label, spawn, stream_output)
                 .map(Response::CreatedSession)
         }
@@ -3387,7 +3387,7 @@ async fn handle_request_inner(
             focus,
             spawn,
         } => {
-            let stream_output = spawn.stream_output.then(&output_subscriber);
+            let stream_output = spawn.stream_output.then(output_subscriber);
             create_pane(
                 &state,
                 session,

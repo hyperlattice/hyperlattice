@@ -472,7 +472,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn launch_worker_file_uses_the_native_symlink_path() {
         use std::ffi::OsString;

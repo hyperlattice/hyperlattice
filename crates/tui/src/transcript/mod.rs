@@ -603,16 +603,19 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
-    pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
-        let mut lines = Vec::new();
-        lines.push(
-            serde_json::json!({
-                "cwd": cwd.map(|path| path.to_string_lossy()),
-                "title": title,
-                "type": "session",
-            })
-            .to_string(),
-        );
+    pub fn write_jsonl_with_cwd<W: std::io::Write>(
+        &self,
+        mut writer: W,
+        title: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        let header = serde_json::json!({
+            "cwd": cwd.map(|path| path.to_string_lossy()),
+            "title": title,
+            "type": "session",
+        });
+        serde_json::to_writer(&mut writer, &header)?;
+        writer.write_all(b"\n")?;
         for item in &self.items {
             let value = match item {
                 Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
@@ -648,9 +651,17 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 Item::StatusNote(note) => serde_json::json!({ "role": "note", "text": note }),
                 _ => continue,
             };
-            lines.push(value.to_string());
+            serde_json::to_writer(&mut writer, &value)?;
+            writer.write_all(b"\n")?;
         }
-        lines.join("\n") + "\n"
+        writer.flush()
+    }
+
+    pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
+        let mut bytes = Vec::new();
+        self.write_jsonl_with_cwd(&mut bytes, title, cwd)
+            .expect("writing transcript JSONL to memory cannot fail");
+        String::from_utf8(bytes).expect("transcript JSONL is UTF-8")
     }
 
     pub fn from_jsonl(content: &str) -> (Option<String>, Option<PathBuf>, Vec<AgentEvent>) {
