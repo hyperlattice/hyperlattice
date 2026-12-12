@@ -2902,6 +2902,97 @@ mod tests {
         assert!(table[1].contains("filtered"));
     }
 
+    #[tokio::test]
+    async fn automatic_placement_plan_ignores_selection_cache_for_live_breakdowns() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = socket.into_split();
+                    let Ok(Some(hello)) = hl_mux::wire::read_frame(&mut reader).await else {
+                        return;
+                    };
+                    if hello.kind != hl_mux::wire::FRAME_HELLO {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let Ok(frame) = hl_mux::wire::Frame::json(
+                        hl_mux::wire::FRAME_HELLO_OK,
+                        &hl_mux::wire::HelloOk {
+                            protocol: hl_mux::model::PROTOCOL_VERSION,
+                            server: "stalling-test-mux".into(),
+                            capabilities: Vec::new(),
+                        },
+                    ) else {
+                        return;
+                    };
+                    if hl_mux::wire::write_frame(&mut writer, &frame).await.is_ok() {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let hosts = vec![
+            crate::hosts::RemoteHost {
+                name: "stalled".into(),
+                endpoint: stalled_endpoint.clone(),
+                tags: vec!["gpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+            crate::hosts::RemoteHost {
+                name: "cpu-only".into(),
+                endpoint: "tcp://127.0.0.1:1".into(),
+                tags: vec!["cpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+        ];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        crate::hosts::write_node_cache(
+            &paths,
+            &[
+                cached_node_report("stalled", &stalled_endpoint, true),
+                cached_node_report("cpu-only", "tcp://127.0.0.1:1", true),
+            ],
+        )
+        .unwrap();
+
+        let plan = automatic_placement_plan(&paths, &["tag:gpu".into()])
+            .await
+            .unwrap();
+        let stalled = plan
+            .rows
+            .iter()
+            .find(|row| row.name == "stalled")
+            .expect("stalled row exists");
+        assert_eq!(stalled.result, "timeout");
+        let filtered = plan
+            .rows
+            .iter()
+            .find(|row| row.name == "cpu-only")
+            .expect("filtered row exists");
+        assert_eq!(filtered.result, "filtered");
+    }
+
     #[test]
     fn automatic_placement_failure_names_rejection_reasons() {
         let incompatible = vec!["builder(macos/aarch64)".to_owned()];
