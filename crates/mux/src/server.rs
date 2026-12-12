@@ -7937,6 +7937,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
             inner.unindex_pane(&removed);
+            removed.deactivate();
             let status = removed.core.lock().unwrap().status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
