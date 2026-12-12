@@ -1030,12 +1030,26 @@ fn node_summary_text(reports: &[NodeReport], visible: usize, show_all: bool) -> 
     summary
 }
 
+fn node_capacity_text(report: &NodeReport) -> String {
+    let Some(max_concurrency) = report
+        .declared
+        .as_ref()
+        .and_then(|declared| declared.max_concurrency)
+    else {
+        return "-".into();
+    };
+    match report.active_panes.or(report.panes) {
+        Some(active) => format!("{active}/{max_concurrency}"),
+        None => format!("-/{max_concurrency}"),
+    }
+}
+
 fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
-    const HEADERS: [&str; 13] = [
+    const HEADERS: [&str; 14] = [
         "NAME", "STATUS", "SOURCE", "AUTH", "NODE", "PLATFORM", "TAGS", "SESSIONS", "PANES",
-        "MEMORY", "RTT", "AGE", "ENDPOINT",
+        "CAPACITY", "MEMORY", "RTT", "AGE", "ENDPOINT",
     ];
-    const OPTIONAL_DETAIL_COLUMNS: std::ops::Range<usize> = 4..11;
+    const OPTIONAL_DETAIL_COLUMNS: std::ops::Range<usize> = 4..12;
 
     let rows = visible
         .iter()
@@ -1066,6 +1080,7 @@ fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
                     (_, Some(panes)) => panes.to_string(),
                     _ => "-".into(),
                 },
+                node_capacity_text(report),
                 memory_text(report.memory_bytes),
                 report
                     .rtt_ms
@@ -3974,6 +3989,31 @@ cache_seconds = 30
         );
         let lines = node_table_lines(&[&reports[0]]);
         assert!(lines[1].split_whitespace().any(|cell| cell == "1/4"));
+    }
+
+    #[test]
+    fn node_table_shows_declared_automatic_capacity() {
+        let mut report = cached_report("builder", 4, 1024 * 1024, 0);
+        report.active_panes = Some(2);
+        report.declared = Some(DeclaredNodeCapabilities {
+            tags: Vec::new(),
+            os: None,
+            arch: None,
+            repositories: Vec::new(),
+            providers: Vec::new(),
+            max_concurrency: Some(8),
+        });
+
+        let lines = node_table_lines(&[&report]);
+        assert!(lines[0].contains("CAPACITY"));
+        assert!(lines[1].split_whitespace().any(|cell| cell == "2/8"));
+    }
+
+    #[test]
+    fn node_table_hides_capacity_without_declared_limits() {
+        let report = cached_report("builder", 4, 1024 * 1024, 0);
+        let lines = node_table_lines(&[&report]);
+        assert!(!lines[0].contains("CAPACITY"));
     }
 
     #[test]
