@@ -2679,13 +2679,6 @@ impl PaneHandle {
         }
     }
 
-    fn unsubscribe_output(&self, client: &str) {
-        let mut subscribers = self.output_subscribers.lock().unwrap();
-        subscribers.retain(|subscriber| subscriber.id != client);
-        self.output_subscriber_count
-            .store(subscribers.len(), Ordering::Relaxed);
-    }
-
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
     /// stream resynchronization cannot interleave a baseline with live output.
     fn publish_output_locked(&self, bytes: &[u8], offset: u64) {
@@ -7931,13 +7924,8 @@ fn stream_pane(
     if require_unwatched && pane.subscriber_count() > 0 {
         bail!("pane already has output subscribers");
     }
-    pane.subscribe_output(outgoing);
-    if let Some((rows, cols)) = resize
-        && let Err(error) =
-            pane.resize_for_client_locked(state.resize_policy, &client_id, rows, cols)
-    {
-        pane.unsubscribe_output(&client_id);
-        return Err(error);
+    if let Some((rows, cols)) = resize {
+        pane.resize_for_client_locked(state.resize_policy, &client_id, rows, cols)?;
     }
     let core = pane.core.lock().unwrap();
     let current_output_offset = core.output_bytes;
@@ -7989,6 +7977,10 @@ fn stream_pane(
         (bytes, encoding, false)
     };
     drop(core);
+    // output_lock makes the ownership check and subscription atomic. Subscribing
+    // after the baseline also keeps resize output already represented in that
+    // baseline out of the live stream.
+    pane.subscribe_output(outgoing);
     drop(output);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),

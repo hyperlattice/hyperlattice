@@ -1,7 +1,8 @@
 //! Compare scan-based shell rediscovery with exact mux-session/pane reattachment.
 //!
-//! The target pane emits a screenful of shell output before timing is measured so the
-//! exact path cannot win merely by restoring an empty terminal.
+//! The target pane emits 80 varied shell lines and retains scrollback before timing is
+//! measured so the exact path cannot win merely by restoring an empty or compressible
+//! terminal.
 
 use hl_mux::client::MuxClient;
 use hl_mux::model::PaneStatus;
