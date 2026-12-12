@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use hashbrown::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1016,15 +1017,11 @@ impl NodeIndex {
             + self.all.memory()
     }
 
-    fn indexed_sets<'a>(&'a self, request: &'a PlacementRequest) -> Option<Vec<&'a CandidateSet>> {
-        let mut sets = Vec::with_capacity(
-            request.tags.len()
-                + request.repos.len()
-                + usize::from(request.os.is_some())
-                + usize::from(request.arch.is_some())
-                + usize::from(request.account.is_some())
-                + usize::from(request.provider.is_some()),
-        );
+    fn indexed_sets<'a>(
+        &'a self,
+        request: &'a PlacementRequest,
+    ) -> Option<SmallVec<[&'a CandidateSet; 8]>> {
+        let mut sets = SmallVec::new();
         for tag in &request.tags {
             let key = self.interner.lookup(tag)?;
             sets.push(self.tags.get(&key)?);
@@ -1340,10 +1337,16 @@ impl NodeIndex {
     /// sensitive launch paths and call `place` only when failure diagnostics
     /// are needed.
     pub fn select_decision(&self, request: &PlacementRequest) -> Option<PlacementDecision> {
-        let mut normalized = request.clone();
-        normalized.dedupe();
-        self.select(&normalized)
-            .map(|index| self.decision_at(index, &normalized))
+        let mut normalized;
+        let request = if request.is_normalized() {
+            request
+        } else {
+            normalized = request.clone();
+            normalized.dedupe();
+            &normalized
+        };
+        self.select(request)
+            .map(|index| self.decision_at(index, request))
     }
 
     /// Places a workload and returns an operator-facing explanation for both the

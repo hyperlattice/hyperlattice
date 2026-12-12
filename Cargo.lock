@@ -1109,6 +1109,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "smallvec",
  "unicode-normalization",
  "uuid",
 ]
