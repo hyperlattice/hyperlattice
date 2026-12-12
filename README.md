@@ -157,6 +157,8 @@ Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattic
 
 `hyperlattice nodes` probes local, static, registered, and automatically discovered Tailscale nodes together. When `[discovery].tailscale` is enabled, fresh Tailscale results are reused for `cache_seconds` and each candidate is probed with a lightweight node-status request rather than a detailed session catalog. Long-lived probe loops reuse mux connections. Speculative discovered candidates that do not answer are hidden from the human table by default; use `--all` to show them, `--json` for complete machine-readable results, `--strict` to fail on offline nodes, or `--watch` for a continuously refreshed table.
 
+The same static, registered, and freshly discovered nodes can be selected interactively with `/spawn --node <name>`. `/spawn --node auto` probes eligible remote nodes concurrently and picks the least-loaded lowest-latency candidate. `--require tag:<tag>`, `--require repo:<repo>`, `--require provider:<provider>`, `--require os:<os>`, and `--require arch:<arch>` narrow automatic placement; declared `max_concurrency` makes a saturated node ineligible. Explicitly configured nodes win ties over speculative Tailscale candidates.
+
 ```toml
 version = 1
 

@@ -425,6 +425,24 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     }) {
         return Ok(host.clone());
     }
+    let discovery = &nodes_file.discovery;
+    if discovery.tailscale
+        && let Ok((peers, generated_at)) = read_tailscale_cache(paths)
+        && tailscale_cache_is_fresh(
+            generated_at,
+            Duration::from_secs(u64::from(discovery.cache_seconds)),
+        )
+        && let Some((_, host)) = peers.iter().find_map(|peer| {
+            let matches = tailscale_target_name(peer).eq_ignore_ascii_case(name)
+                || peer.registry_name.eq_ignore_ascii_case(name)
+                || peer.name.eq_ignore_ascii_case(name);
+            matches
+                .then(|| discovered_remote_host(peer, discovery.port))
+                .flatten()
+        })
+    {
+        return Ok(host);
+    }
     Err(eyre!("remote host not found: {name}"))
 }
 
@@ -1745,6 +1763,28 @@ fn tailscale_target_name(peer: &TailscalePeer) -> String {
     candidate.unwrap_or(peer.registry_name.as_ref()).to_owned()
 }
 
+fn discovered_remote_host(peer: &TailscalePeer, port: u16) -> Option<(String, RemoteHost)> {
+    let endpoint = tailscale_endpoint_for_port(peer, port)?;
+    let name = tailscale_target_name(peer);
+    let tags = peer
+        .tags
+        .iter()
+        .map(|tag| tag.strip_prefix("tag:").unwrap_or(tag.as_ref()).to_owned())
+        .collect();
+    Some((
+        name.clone(),
+        RemoteHost {
+            name,
+            endpoint,
+            tags,
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: true,
+        },
+    ))
+}
+
 async fn node_target_plan(
     paths: &Paths,
     autostart: bool,
@@ -1827,21 +1867,15 @@ async fn node_target_plan(
             if discovery.online_only && !peer.online {
                 continue;
             }
-            let Some(endpoint) = tailscale_endpoint_for_port(&peer, discovery.port) else {
+            let Some((name, host)) = discovered_remote_host(&peer, discovery.port) else {
                 continue;
             };
-            let name = tailscale_target_name(&peer);
             if targets
                 .iter()
                 .any(|target| target.name.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            let tags = peer
-                .tags
-                .iter()
-                .map(|tag| tag.strip_prefix("tag:").unwrap_or(tag.as_ref()).to_owned())
-                .collect();
             push_probe_target(
                 &mut targets,
                 &mut endpoint_index,
@@ -1849,19 +1883,14 @@ async fn node_target_plan(
                     index: 0,
                     name: name.clone(),
                     aliases: Vec::new(),
-                    host: Some(RemoteHost {
-                        name,
-                        endpoint,
-                        tags,
-                        repos: Vec::new(),
-                        engine_endpoint: None,
-                        token: None,
-                        tailscale: true,
-                    }),
+                    host: Some(host),
                     autostart: false,
                     source: NodeSource::Discovered,
                     auth_method: NodeAuthMethod::Tailscale,
-                    declared: None,
+                    declared: peer.os.as_ref().map(|os| DeclaredNodeCapabilities {
+                        os: Some(os.to_string()),
+                        ..DeclaredNodeCapabilities::default()
+                    }),
                     probe_timeout: Some(Duration::from_millis(u64::from(
                         discovery.probe_timeout_ms,
                     ))),
@@ -1876,6 +1905,36 @@ async fn node_target_plan(
         target.index = index;
     }
     Ok(NodeTargetPlan { targets, warnings })
+}
+
+#[derive(Clone, Debug)]
+pub struct NodePlacementTarget {
+    pub host: RemoteHost,
+    pub aliases: Vec<String>,
+    pub source: NodeSource,
+    pub auth_method: NodeAuthMethod,
+    pub declared: Option<DeclaredNodeCapabilities>,
+    pub speculative: bool,
+    pub pre_error: Option<String>,
+}
+
+pub async fn node_placement_targets(paths: &Paths) -> Result<Vec<NodePlacementTarget>> {
+    let plan = node_target_plan(paths, false, None).await?;
+    Ok(plan
+        .targets
+        .into_iter()
+        .filter_map(|target| {
+            target.host.map(|host| NodePlacementTarget {
+                host,
+                aliases: target.aliases,
+                source: target.source,
+                auth_method: target.auth_method,
+                declared: target.declared,
+                speculative: target.speculative,
+                pre_error: target.pre_error,
+            })
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2577,6 +2636,89 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[tokio::test]
+    async fn placement_targets_include_declared_static_capabilities() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r##"
+version = 1
+
+[discovery]
+tailscale = false
+
+[[nodes]]
+name = "builder"
+endpoint = "ssh://builder@example.com/127.0.0.1:7411"
+auth = "ssh"
+tags = ["gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 3
+"##,
+        )
+        .unwrap();
+
+        let targets = node_placement_targets(&paths).await.unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target.host.name == "builder")
+            .expect("static placement target");
+        assert_eq!(target.source, NodeSource::Static);
+        assert_eq!(
+            target.declared.as_ref().unwrap().repositories[0],
+            "hyperlattice/hyperlattice"
+        );
+        assert_eq!(target.declared.as_ref().unwrap().providers[0], "codex");
+        assert_eq!(target.declared.as_ref().unwrap().max_concurrency, Some(3));
+    }
+
+    #[test]
+    fn resolve_uses_fresh_discovered_cache_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r##"
+version = 1
+
+[discovery]
+tailscale = true
+port = 7412
+cache_seconds = 30
+"##,
+        )
+        .unwrap();
+        write_tailscale_cache(
+            &paths,
+            &[TailscalePeer {
+                name: "gpu-box.tailnet.ts.net".into(),
+                registry_name: "gpu-box".into(),
+                dns_name: Some("gpu-box.tailnet.ts.net".into()),
+                os: Some("linux".into()),
+                online: true,
+                ips: vec!["100.64.0.20".into()],
+                tags: vec!["tag:gpu".into()],
+                suggested_endpoint: None,
+            }],
+        )
+        .unwrap();
+
+        let host = resolve(&paths, "gpu-box").unwrap();
+        assert_eq!(host.endpoint, "tcp://100.64.0.20:7412");
+        assert_eq!(host.tags, vec!["gpu"]);
+        assert!(host.tailscale);
     }
 
     #[tokio::test]
