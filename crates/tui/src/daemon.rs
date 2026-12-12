@@ -317,7 +317,7 @@ async fn wait_for_daemon(paths: &Paths, pid: u32) -> Result<DaemonFile> {
     for _ in 0..50 {
         if let Some(file) = remote::read_daemon_file(&daemon_root(paths))
             && file.pid == pid
-            && remote::ping_remote(&file.endpoint, &file.token)
+            && remote::probe_remote_capacity(&file.endpoint, &file.token)
                 .await
                 .is_ok()
         {
@@ -676,7 +676,7 @@ async fn refresh_connected_peer_statuses(
             .map(|peer| async move {
                 (
                     peer.name.clone(),
-                    remote::ping_remote(&peer.endpoint, &peer.token).await,
+                    remote::probe_remote_capacity(&peer.endpoint, &peer.token).await,
                 )
             }),
     )
@@ -710,7 +710,7 @@ async fn wait_for_local_placement_hello(
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        hello = remote::ping_remote(endpoint, token).await?;
+        hello = remote::probe_remote_capacity(endpoint, token).await?;
     }
     Ok(hello)
 }
@@ -765,7 +765,7 @@ async fn choose_node_endpoint_inner(
     let peers = load_peers(paths);
     let daemon_root = daemon_root(paths);
     let statuses = remote::read_daemon_peer_status(&daemon_root);
-    let hello = remote::ping_remote(&file.endpoint, &file.token).await?;
+    let hello = remote::probe_remote_capacity(&file.endpoint, &file.token).await?;
     let local_wait = wait_for_local_placement_hello(
         &file.endpoint,
         &file.token,
@@ -912,7 +912,7 @@ async fn choose_node_endpoint_inner(
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
     if let Ok(file) = read_file(paths)
-        && remote::ping_remote(&file.endpoint, &file.token)
+        && remote::probe_remote_capacity(&file.endpoint, &file.token)
             .await
             .is_ok()
     {
@@ -1050,7 +1050,9 @@ async fn probe_ssh_daemon(name: String) -> Option<DiscoveredPeer> {
     let discovered = remote::discover_ssh_daemon(&connect_endpoint).await.ok()?;
     let endpoint = discovered_ssh_endpoint(&connect_endpoint, &discovered.endpoint);
     let token = discovered.token;
-    let hello = remote::ping_remote(&endpoint, &token).await.ok()?;
+    let hello = remote::probe_remote_capacity(&endpoint, &token)
+        .await
+        .ok()?;
     let EngineServerFrame::HelloOk {
         node,
         node_name,
@@ -1219,7 +1221,7 @@ async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
                     if let Ok(discovered) = remote::discover_ssh_daemon(&endpoint).await {
                         let discovered_endpoint =
                             discovered_ssh_endpoint(&endpoint, &discovered.endpoint);
-                        if remote::ping_remote(&discovered_endpoint, &discovered.token)
+                        if remote::probe_remote_capacity(&discovered_endpoint, &discovered.token)
                             .await
                             .is_ok()
                         {
@@ -1503,7 +1505,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             validate_max_concurrency(max_concurrency)?;
             require_loopback_or_insecure(host, insecure_listen)?;
             if let Ok(file) = read_file(paths)
-                && remote::ping_remote(&file.endpoint, &file.token)
+                && remote::probe_remote_capacity(&file.endpoint, &file.token)
                     .await
                     .is_ok()
             {
