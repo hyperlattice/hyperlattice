@@ -749,10 +749,22 @@ impl AcpClient {
         request: &RequestId,
         option: &str,
     ) -> Result<(), String> {
+        if !matches!(
+            self.pending_permissions.get(request),
+            Some(pending) if pending.options.iter().any(|candidate| candidate.id == option)
+        ) {
+            return Ok(());
+        }
         let Some(pending) = self.pending_permissions.remove(request) else {
             return Ok(());
         };
         self.select_option(pending.rpc, option).await?;
+        if pending.kind != ToolKind::SwitchMode {
+            self.emit_agent(AgentEvent::PermissionResolved {
+                id: request.clone(),
+                option: option.to_owned(),
+            });
+        }
         if self.pending_permissions.is_empty() && self.active_prompt_id.is_some() {
             self.emit_status(SessionStatus::Running);
         }
@@ -815,10 +827,6 @@ impl AcpClient {
             })
             .collect();
         for (request, option) in approved {
-            self.emit_agent(AgentEvent::PermissionResolved {
-                id: request.clone(),
-                option: option.clone(),
-            });
             self.respond_permission(&request, &option).await?;
         }
         Ok(())
@@ -2256,6 +2264,7 @@ mod tests {
         let mut saw_text = false;
         let mut saw_usage = false;
         let mut saw_turn_end = false;
+        let mut resolutions = 0;
 
         while let Some(event) = events_rx.recv().await {
             match event {
@@ -2289,10 +2298,23 @@ mod tests {
                     assert_eq!(options.len(), 2);
                     handle
                         .send(SessionControl::RespondPermission {
+                            request: id.clone(),
+                            option: "not-an-option".into(),
+                        })
+                        .unwrap();
+                    handle
+                        .send(SessionControl::RespondPermission {
                             request: id,
                             option: "allow-once".into(),
                         })
                         .unwrap();
+                }
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionResolved { option, .. },
+                    ..
+                } => {
+                    assert_eq!(option, "allow-once");
+                    resolutions += 1;
                 }
                 EngineEvent::Agent {
                     event: AgentEvent::ToolUpdate(update),
@@ -2339,6 +2361,7 @@ mod tests {
         assert!(saw_text);
         assert!(saw_usage);
         assert!(saw_turn_end);
+        assert_eq!(resolutions, 1);
 
         let mut bound = None;
         let mut command_names = Vec::new();

@@ -473,6 +473,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("!overlayOpen"),
     ),
     (
+        "ctrl+alt+shift+d",
+        "terminal.splitShellDown",
+        None,
+        Some("!overlayOpen"),
+    ),
+    (
         "ctrl+shift+d",
         "terminal.splitDown",
         None,

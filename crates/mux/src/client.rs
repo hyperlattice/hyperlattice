@@ -561,6 +561,9 @@ impl MuxClient {
                         if let Some((request_id, capture)) =
                             wire::decode_stream_response(&frame.payload)
                         {
+                            for chunk in read_outputs.register_stream_pane(capture.pane.as_str()) {
+                                read_outputs.send(chunk).await;
+                            }
                             let sender = read_pending.lock().unwrap().remove(&request_id);
                             if let Some(sender) = sender {
                                 let _ = sender.send(Ok(Response::Capture(capture)));

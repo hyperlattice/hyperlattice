@@ -76,8 +76,8 @@ pub enum RestoredSplitAxis {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoredSplit {
-    // Leaf indexes use the order restore recreates shells in: original pane order
-    // with each tab's active shell moved last.
+    // Leaf indexes use the order restore recreates shells in: restorable shell
+    // order with each tab's active shell moved last.
     Leaf(usize),
     Pair {
         axis: RestoredSplitAxis,
@@ -394,6 +394,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.newShell", "Terminal: new shell tab"),
         ("terminal.split", "Terminal: split the selected tab"),
         ("terminal.splitShell", "Terminal: split with a shell"),
+        (
+            "terminal.splitShellDown",
+            "Terminal: split below with a shell",
+        ),
         ("terminal.splitDown", "Terminal: split below"),
         ("terminal.zoom", "Terminal: toggle split zoom"),
         (
@@ -503,14 +507,15 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
 }
 
 fn restore_ordered_pane_indices(tab: &Tab) -> std::collections::HashMap<PaneId, usize> {
+    let restorable = |pane: &Pane| pane.kind == PaneKind::Shell && !pane.ended;
     let mut order: Vec<PaneId> = tab
         .panes
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != tab.active)
+        .filter(|(index, pane)| *index != tab.active && restorable(pane))
         .map(|(_, pane)| pane.id)
         .collect();
-    if let Some(active) = tab.panes.get(tab.active) {
+    if let Some(active) = tab.panes.get(tab.active).filter(|pane| restorable(pane)) {
         order.push(active.id);
     }
     order
@@ -532,16 +537,24 @@ fn encode_existing_split(
             second,
             first_weight,
             second_weight,
-        } => Some(RestoredSplit::Pair {
-            axis: match axis {
-                SplitAxis::Columns => RestoredSplitAxis::Columns,
-                SplitAxis::Rows => RestoredSplitAxis::Rows,
-            },
-            first: Box::new(encode_existing_split(first, indices)?),
-            second: Box::new(encode_existing_split(second, indices)?),
-            first_weight: *first_weight,
-            second_weight: *second_weight,
-        }),
+        } => {
+            let encoded_first = encode_existing_split(first, indices);
+            let encoded_second = encode_existing_split(second, indices);
+            match (encoded_first, encoded_second) {
+                (Some(first), Some(second)) => Some(RestoredSplit::Pair {
+                    axis: match axis {
+                        SplitAxis::Columns => RestoredSplitAxis::Columns,
+                        SplitAxis::Rows => RestoredSplitAxis::Rows,
+                    },
+                    first: Box::new(first),
+                    second: Box::new(second),
+                    first_weight: *first_weight,
+                    second_weight: *second_weight,
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
     }
 }
 
@@ -559,11 +572,11 @@ pub fn shell_split_layouts(state: &State) -> Vec<(usize, RestoredSplit)> {
         .iter()
         .enumerate()
         .filter(|(_, tab)| {
-            tab.panes.len() > 1
-                && tab
-                    .panes
-                    .iter()
-                    .all(|pane| pane.kind == PaneKind::Shell && !pane.ended)
+            tab.panes
+                .iter()
+                .filter(|pane| pane.kind == PaneKind::Shell && !pane.ended)
+                .count()
+                > 1
         })
         .filter_map(|(index, tab)| {
             let indices = restore_ordered_pane_indices(tab);
@@ -1786,17 +1799,22 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 },
             }));
         }
-        "terminal.split" | "terminal.splitDown" | "terminal.splitShell" => {
-            let axis = if command.id == "terminal.splitDown" {
-                SplitAxis::Rows
-            } else {
-                SplitAxis::Columns
-            };
-            let kind = if command.id == "terminal.splitShell" {
-                PaneKind::Shell
-            } else {
-                PaneKind::Chat
-            };
+        "terminal.split"
+        | "terminal.splitDown"
+        | "terminal.splitShell"
+        | "terminal.splitShellDown" => {
+            let axis =
+                if command.id == "terminal.splitDown" || command.id == "terminal.splitShellDown" {
+                    SplitAxis::Rows
+                } else {
+                    SplitAxis::Columns
+                };
+            let kind =
+                if command.id == "terminal.splitShell" || command.id == "terminal.splitShellDown" {
+                    PaneKind::Shell
+                } else {
+                    PaneKind::Chat
+                };
             let fits = |tab: &Tab| {
                 let Some(area) = cx.layout.terminal.filter(|_| state.open) else {
                     return !state.open;
@@ -3360,6 +3378,62 @@ mod tests {
             }),
             first_weight: 1,
             second_weight: 1,
+        };
+        assert_eq!(layouts, vec![(0, expected)]);
+    }
+
+    #[test]
+    fn shell_split_layouts_collapse_chat_panes_without_dropping_shells() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                defer_layout: false,
+            }))
+        };
+        update(&mut state, restored(false));
+        update(&mut state, restored(false));
+        let ids = state.terminal.tabs[0]
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        state.terminal.tabs[0].splits = crate::layout::Splits::Pair {
+            axis: crate::layout::SplitAxis::Columns,
+            first: Box::new(crate::layout::Splits::Pane(ids[0])),
+            second: Box::new(crate::layout::Splits::Pair {
+                axis: crate::layout::SplitAxis::Rows,
+                first: Box::new(crate::layout::Splits::Pane(ids[1])),
+                second: Box::new(crate::layout::Splits::Pane(ids[2])),
+                first_weight: 3,
+                second_weight: 2,
+            }),
+            first_weight: 1,
+            second_weight: 1,
+        };
+
+        let layouts = shell_split_layouts(&state.terminal);
+        let expected = RestoredSplit::Pair {
+            axis: RestoredSplitAxis::Rows,
+            first: Box::new(RestoredSplit::Leaf(0)),
+            second: Box::new(RestoredSplit::Leaf(1)),
+            first_weight: 3,
+            second_weight: 2,
         };
         assert_eq!(layouts, vec![(0, expected)]);
     }
