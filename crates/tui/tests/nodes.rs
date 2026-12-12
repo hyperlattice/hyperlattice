@@ -493,6 +493,91 @@ fn nodes_watch_rejects_too_short_interval_before_probing() {
 
 #[cfg(unix)]
 #[test]
+fn nodes_watch_exits_with_q() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::{Read as _, Write as _};
+    use std::sync::mpsc;
+
+    let home = tempfile::tempdir().unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.arg("--home");
+    command.arg(home.path());
+    command.args([
+        "nodes",
+        "--watch",
+        "--interval",
+        "100ms",
+        "--timeout",
+        "50ms",
+        "--no-autostart",
+    ]);
+    let mut child = pty.slave.spawn_command(command).unwrap();
+    drop(pty.slave);
+    let mut input = pty.master.take_writer().unwrap();
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let cache = home.path().join("node-cache.bin");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cache.exists() {
+        assert!(Instant::now() < deadline, "watch did not probe nodes");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    input.write_all(b"q").unwrap();
+    input.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                child.kill().unwrap();
+                panic!("watch did not exit after q");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(30));
+    let mut raw = Vec::new();
+    while let Ok(chunk) = output.try_recv() {
+        raw.extend_from_slice(&chunk);
+    }
+    let stdout = String::from_utf8_lossy(&raw);
+    let enter = stdout.find("\x1b[?1049h");
+    let leave = stdout.find("\x1b[?1049l");
+    assert!(
+        enter.is_some(),
+        "missing alternate-screen enter: {stdout:?}"
+    );
+    assert!(
+        leave.is_some(),
+        "missing alternate-screen leave: {stdout:?}"
+    );
+    assert!(
+        enter < leave,
+        "alternate screen left before use: {stdout:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn nodes_watch_restores_the_alternate_screen_on_sigint() {
     let home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
