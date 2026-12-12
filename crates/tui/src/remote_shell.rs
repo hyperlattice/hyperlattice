@@ -549,10 +549,23 @@ fn dynamic_requirements_match(os: &str, arch: &str, requirements: &[String]) -> 
 
 enum AutoProbeOutcome {
     Candidate(String, AutoHostScore, Arc<MuxClient>),
-    Incompatible,
-    AtCapacity,
-    Misconfigured,
-    Unreachable,
+    Incompatible {
+        name: String,
+        os: std::sync::Arc<str>,
+        arch: std::sync::Arc<str>,
+    },
+    AtCapacity {
+        name: String,
+        active_panes: usize,
+        max_concurrency: usize,
+    },
+    Misconfigured {
+        name: String,
+        error: String,
+    },
+    Unreachable {
+        name: String,
+    },
 }
 
 struct AutoProbeStatus {
@@ -588,13 +601,18 @@ async fn probe_auto_host(
     target: crate::hosts::NodePlacementTarget,
     requirements: Vec<String>,
 ) -> AutoProbeOutcome {
-    if target.pre_error.is_some() {
-        return AutoProbeOutcome::Misconfigured;
+    if let Some(error) = target.pre_error.clone() {
+        return AutoProbeOutcome::Misconfigured {
+            name: target.host.name.clone(),
+            error,
+        };
     }
     let client =
         tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await;
     let Ok(Ok(client)) = client else {
-        return AutoProbeOutcome::Unreachable;
+        return AutoProbeOutcome::Unreachable {
+            name: target.host.name.clone(),
+        };
     };
     let request = if client.supports_capability(hl_mux::wire::CAPABILITY_NODE_STATUS) {
         Request::NodeStatus
@@ -606,18 +624,32 @@ async fn probe_auto_host(
     let status = match response {
         Ok(Ok(Response::NodeStatus(status))) => AutoProbeStatus::from(status),
         Ok(Ok(Response::ServerStatus(status))) => AutoProbeStatus::from(status),
-        _ => return AutoProbeOutcome::Unreachable,
+        _ => {
+            return AutoProbeOutcome::Unreachable {
+                name: target.host.name.clone(),
+            };
+        }
     };
     if !dynamic_requirements_match(&status.os, &status.arch, &requirements) {
-        return AutoProbeOutcome::Incompatible;
+        return AutoProbeOutcome::Incompatible {
+            name: target.host.name.clone(),
+            os: status.os,
+            arch: status.arch,
+        };
     }
-    if target
+    if let Some(max_concurrency) = target
         .declared
         .as_ref()
         .and_then(|declared| declared.max_concurrency)
-        .is_some_and(|max| status.active_panes.unwrap_or(status.panes) >= max)
     {
-        return AutoProbeOutcome::AtCapacity;
+        let active_panes = status.active_panes.unwrap_or(status.panes);
+        if active_panes >= max_concurrency {
+            return AutoProbeOutcome::AtCapacity {
+                name: target.host.name.clone(),
+                active_panes,
+                max_concurrency,
+            };
+        }
     }
     let latency = started.elapsed();
     AutoProbeOutcome::Candidate(
@@ -629,6 +661,63 @@ async fn probe_auto_host(
         },
         client,
     )
+}
+
+fn summarize_failure_list(values: &[String]) -> String {
+    const SHOWN: usize = 4;
+    let shown = values.len().min(SHOWN);
+    let mut summary = values[..shown].join(", ");
+    if values.len() > shown {
+        summary = format!("{summary}, +{} more", values.len() - shown);
+    }
+    summary
+}
+
+fn automatic_placement_failure(
+    requirements: &[String],
+    incompatible: &[String],
+    at_capacity: &[String],
+    misconfigured: &[String],
+    unreachable: &[String],
+) -> String {
+    let mut details = Vec::new();
+    if !incompatible.is_empty() {
+        details.push(format!(
+            "os/arch mismatch: {}",
+            summarize_failure_list(incompatible)
+        ));
+    }
+    if !at_capacity.is_empty() {
+        details.push(format!(
+            "at capacity: {}",
+            summarize_failure_list(at_capacity)
+        ));
+    }
+    if !misconfigured.is_empty() {
+        details.push(format!(
+            "misconfigured: {}",
+            summarize_failure_list(misconfigured)
+        ));
+    }
+    if !details.is_empty() {
+        let requirements = if requirements.is_empty() {
+            "the automatic placement criteria".to_owned()
+        } else {
+            requirements.join(" ")
+        };
+        return format!(
+            "no reachable host matches {}; {} (run `hyperlattice nodes` for details)",
+            requirements,
+            details.join("; ")
+        );
+    }
+    if !unreachable.is_empty() {
+        return format!(
+            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes` to inspect probe errors",
+            summarize_failure_list(unreachable)
+        );
+    }
+    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes` to inspect probe errors".into()
 }
 
 struct AutoHostSelection {
@@ -666,9 +755,10 @@ async fn select_auto_host(
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut probes = Vec::new();
-    let mut incompatible = 0usize;
-    let mut at_capacity = 0usize;
-    let mut misconfigured = 0usize;
+    let mut incompatible = Vec::new();
+    let mut at_capacity = Vec::new();
+    let mut misconfigured = Vec::new();
+    let mut unreachable = Vec::new();
     while !pending.is_empty() {
         let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
             break;
@@ -677,10 +767,20 @@ async fn select_auto_host(
             Some(AutoProbeOutcome::Candidate(name, score, client)) => {
                 probes.push((name, score, client));
             }
-            Some(AutoProbeOutcome::Incompatible) => incompatible += 1,
-            Some(AutoProbeOutcome::AtCapacity) => at_capacity += 1,
-            Some(AutoProbeOutcome::Misconfigured) => misconfigured += 1,
-            Some(AutoProbeOutcome::Unreachable) => {}
+            Some(AutoProbeOutcome::Incompatible { name, os, arch }) => {
+                incompatible.push(format!("{name}({os}/{arch})"));
+            }
+            Some(AutoProbeOutcome::AtCapacity {
+                name,
+                active_panes,
+                max_concurrency,
+            }) => {
+                at_capacity.push(format!("{name}({active_panes}/{max_concurrency})"));
+            }
+            Some(AutoProbeOutcome::Misconfigured { name, error }) => {
+                misconfigured.push(format!("{name}({error})"));
+            }
+            Some(AutoProbeOutcome::Unreachable { name }) => unreachable.push(name),
             None => break,
         }
     }
@@ -691,16 +791,13 @@ async fn select_auto_host(
             .collect(),
     )
     .ok_or_else(|| {
-        if incompatible > 0 || at_capacity > 0 || misconfigured > 0 {
-            eyre::eyre!(
-                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch, {at_capacity} reached their declared concurrency limit, and {misconfigured} need configuration repair (run `hyperlattice nodes` for details)",
-                requirements.join(" ")
-            )
-        } else {
-            eyre::eyre!(
-                "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes` to inspect probe errors"
-            )
-        }
+        eyre::eyre!(automatic_placement_failure(
+            requirements,
+            &incompatible,
+            &at_capacity,
+            &misconfigured,
+            &unreachable,
+        ))
     })?;
     let (_, score, client) = probes
         .into_iter()
@@ -1917,14 +2014,14 @@ mod tests {
         create_sleep_session(&client, "occupies-capacity").await;
         assert!(matches!(
             probe_auto_host(target.clone(), Vec::new()).await,
-            AutoProbeOutcome::AtCapacity
+            AutoProbeOutcome::AtCapacity { .. }
         ));
 
         let mut broken = target.clone();
         broken.pre_error = Some("missing token env".into());
         assert!(matches!(
             probe_auto_host(broken, Vec::new()).await,
-            AutoProbeOutcome::Misconfigured
+            AutoProbeOutcome::Misconfigured { .. }
         ));
     }
 
@@ -1997,6 +2094,40 @@ mod tests {
             .unwrap()
             .name,
             "local"
+        );
+    }
+
+    #[test]
+    fn automatic_placement_failure_names_rejection_reasons() {
+        let incompatible = vec!["builder(macos/aarch64)".to_owned()];
+        let at_capacity = vec!["gpu-one(8/8)".to_owned()];
+        let misconfigured = vec!["broken(missing token env)".to_owned()];
+        let error = automatic_placement_failure(
+            &["tag:gpu".to_owned()],
+            &incompatible,
+            &at_capacity,
+            &misconfigured,
+            &[],
+        );
+        assert_eq!(
+            error,
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes` for details)"
+        );
+    }
+
+    #[test]
+    fn automatic_placement_failure_summarizes_unreachable_hosts() {
+        let unreachable = vec![
+            "one".to_owned(),
+            "two".to_owned(),
+            "three".to_owned(),
+            "four".to_owned(),
+            "five".to_owned(),
+        ];
+        let error = automatic_placement_failure(&[], &[], &[], &[], &unreachable);
+        assert!(
+            error.contains("(one, two, three, four, +1 more)"),
+            "unexpected error: {error}"
         );
     }
 
