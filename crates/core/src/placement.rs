@@ -754,6 +754,24 @@ impl NodeIndex {
             .copied()
             .unwrap_or(&self.all);
         let candidates = scan.len();
+        if candidates * candidates > self.nodes.len() {
+            let inspected = self
+                .priority_order(request, candidates)
+                .map(|order| {
+                    order
+                        .iter()
+                        .position(|index| {
+                            let index = *index as usize;
+                            sets.iter().all(|set| set.contains(index))
+                                && self.passes_dynamic_hard(index, request)
+                        })
+                        .map(|position| position + 1)
+                        .unwrap_or(order.len())
+                })
+                .unwrap_or(0);
+            return scan.memory()
+                + inspected * (std::mem::size_of::<CompactNode>() + 4 + sets.len() * 8);
+        }
         scan.memory()
             + candidates * std::mem::size_of::<CompactNode>()
             + candidates * sets.len() * 8
@@ -834,6 +852,20 @@ impl NodeIndex {
             sets.push(self.providers.get(provider.as_str())?);
         }
         Some(sets)
+    }
+
+    fn priority_order(&self, request: &PlacementRequest, scan_len: usize) -> Option<&Vec<u32>> {
+        if let Some(account) = &request.account
+            && self.accounts.get(account.as_str()).map(CandidateSet::len) == Some(scan_len)
+        {
+            return self.account_orders.get(account.as_str());
+        }
+        if let Some(provider) = &request.provider
+            && self.providers.get(provider.as_str()).map(CandidateSet::len) == Some(scan_len)
+        {
+            return self.provider_orders.get(provider.as_str());
+        }
+        Some(&self.base_order)
     }
 
     fn passes_dynamic_hard(&self, index: usize, request: &PlacementRequest) -> bool {
@@ -981,14 +1013,8 @@ impl NodeIndex {
             .min_by_key(|set| set.len())
             .copied()
             .unwrap_or(&self.all);
-        if scan.len() > 64 {
-            let order = if let Some(account) = &request.account {
-                self.account_orders.get(account.as_str())
-            } else if let Some(provider) = &request.provider {
-                self.provider_orders.get(provider.as_str())
-            } else {
-                Some(&self.base_order)
-            }?;
+        if scan.len() * scan.len() > self.nodes.len() {
+            let order = self.priority_order(request, scan.len())?;
             for index in order {
                 let index = usize::try_from(*index).ok()?;
                 if !sets.iter().all(|set| set.contains(index)) {
@@ -1129,7 +1155,6 @@ mod tests {
         let outcome = index.place(&request);
         assert_eq!(outcome.decision.unwrap().node_name, "second");
     }
-
 
     #[test]
     fn dense_candidate_sets_iterate_each_matching_node_once() {
