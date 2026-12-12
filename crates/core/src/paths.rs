@@ -52,12 +52,19 @@ mod tests {
 
     #[test]
     fn repeated_separators_do_not_change_identity() {
-        assert_eq!(identity_text(Path::new("/tmp/project/")), "/tmp/project");
+        assert_eq!(
+            identity_text(Path::new("/tmp/project/")),
+            if cfg!(windows) {
+                r"\tmp\project"
+            } else {
+                "/tmp/project"
+            }
+        );
     }
 
     #[test]
     fn filesystem_root_keeps_its_identity() {
-        assert_eq!(identity_text(Path::new("/")), "/");
+        assert_eq!(identity_text(Path::new("/")), std::path::MAIN_SEPARATOR_STR);
         assert!(!equivalent(Path::new("/"), Path::new("")));
     }
 

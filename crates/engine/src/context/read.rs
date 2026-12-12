@@ -11,6 +11,36 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn sequence_bound(sequence: u64) -> i64 {
+    // SQLite row IDs are signed. An out-of-range cursor is beyond every event.
+    i64::try_from(sequence).unwrap_or(i64::MAX)
+}
+
+// Sorted prefixes with a common ancestor are contiguous. Keeping only the
+// shortest one makes result pages and counts disjoint before reading SQLite.
+fn entry_filters<'a>(
+    keys: &'a [String],
+    prefixes: &'a [String],
+) -> Result<(Vec<&'a str>, Vec<&'a str>)> {
+    let mut keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for key in &keys {
+        validate_key(key)?;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut prefixes: Vec<_> = prefixes.iter().map(String::as_str).collect();
+    for prefix in &prefixes {
+        validate_key_prefix(prefix)?;
+    }
+    prefixes.sort_unstable();
+    prefixes.dedup_by(|next, prev| next.starts_with(*prev));
+    keys.retain(|key| {
+        let end = prefixes.partition_point(|prefix| prefix <= key);
+        end == 0 || !key.starts_with(prefixes[end - 1])
+    });
+    Ok((keys, prefixes))
+}
+
 impl ContextStore {
     pub fn brief(&self, scope: ContextScope) -> Result<Option<RunBrief>> {
         self.connection
@@ -692,7 +722,11 @@ impl ContextStore {
              LIMIT ?3",
         )?;
         let rows = statement.query_map(
-            params![scope.storage_key(), after_sequence as i64, limit as i64],
+            params![
+                scope.storage_key(),
+                sequence_bound(after_sequence),
+                limit as i64
+            ],
             update_row,
         )?;
         rows.map(|row| decode_update(scope, row?)).collect()
@@ -716,7 +750,7 @@ impl ContextStore {
             params![
                 scope.storage_key(),
                 kind.slug(),
-                after_sequence as i64,
+                sequence_bound(after_sequence),
                 limit as i64
             ],
             update_row,
@@ -812,7 +846,7 @@ impl ContextStore {
             params![
                 scope.storage_key(),
                 key,
-                after_sequence as i64,
+                sequence_bound(after_sequence),
                 limit as i64
             ],
             update_row,
@@ -844,7 +878,7 @@ impl ContextStore {
             params![
                 scope.storage_key(),
                 key,
-                after_sequence as i64,
+                sequence_bound(after_sequence),
                 limit as i64
             ],
             update_row,
@@ -950,7 +984,7 @@ impl ContextStore {
                 scope.storage_key(),
                 worker.to_string(),
                 kind.slug(),
-                after_sequence as i64,
+                sequence_bound(after_sequence),
                 limit as i64
             ],
             update_row,
@@ -984,7 +1018,7 @@ impl ContextStore {
                 scope.storage_key(),
                 kind.slug(),
                 worker.to_string(),
-                after_sequence as i64,
+                sequence_bound(after_sequence),
                 limit as i64
             ],
             update_row,
@@ -1170,32 +1204,6 @@ impl ContextStore {
         Ok(selected)
     }
 
-    pub(super) fn entry_keys_in_prefix(
-        &self,
-        scope: ContextScope,
-        prefix: &str,
-    ) -> Result<Vec<String>> {
-        let upper = update_prefix_successor(prefix);
-        let mut sql = String::from(
-            "SELECT subject_key FROM context_latest_events
-             WHERE scope = ?1 AND kind = 'entry' AND subject_worker = '' AND subject_key >= ?2",
-        );
-        let mut bindings = vec![
-            rusqlite::types::Value::from(scope.storage_key()),
-            rusqlite::types::Value::from(prefix.to_owned()),
-        ];
-        if let Some(upper) = upper {
-            sql.push_str(&format!(" AND subject_key < ?{}", bindings.len() + 1));
-            bindings.push(upper.into());
-        }
-        sql.push_str(" ORDER BY subject_key");
-        let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows =
-            statement.query_map(params_from_iter(bindings), |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
     pub fn entry_updates_since_prefix(
         &self,
         scope: ContextScope,
@@ -1208,17 +1216,72 @@ impl ContextStore {
         }
         validate_key_prefix(prefix)?;
         let _snapshot = ConsistentRead::begin(&self.connection)?;
-        let keys = self.entry_keys_in_prefix(scope, prefix)?;
-        let mut selected = Vec::new();
-        for key in keys {
-            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
-            if selected.len() > limit {
-                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-                selected.truncate(limit);
-            }
+        self.entry_prefix_page(scope, prefix, after_sequence, limit)
+    }
+
+    fn entry_prefix_page(
+        &self,
+        scope: ContextScope,
+        prefix: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ContextUpdate>> {
+        if limit == 0 || after_sequence > i64::MAX as u64 {
+            return Ok(Vec::new());
         }
-        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-        Ok(selected)
+        // Probe at most one watch page of subjects. A selective prefix can seek
+        // directly to each key. A broad prefix should stop at the first full page.
+        const PROBE_KEYS: i64 = 100;
+        let scope_key = scope.storage_key();
+        let mut probe = self.connection.prepare_cached(
+            "SELECT subject_key FROM context_latest_events
+             WHERE scope = ?1 AND kind = 'entry' AND subject_worker = ''
+                AND subject_key >= ?2
+             ORDER BY subject_key LIMIT ?3 OFFSET ?4",
+        )?;
+        // Inspect the last candidate first. Broad watches only need one key
+        // from SQLite, regardless of the number of matching subjects.
+        let broad = probe
+            .query_row(params![scope_key, prefix, 1, PROBE_KEYS], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .is_some_and(|key| key.starts_with(prefix));
+        if !broad {
+            let mut subjects = probe.query(params![scope_key, prefix, PROBE_KEYS, 0])?;
+            let mut selected = Vec::new();
+            while let Some(row) = subjects.next()? {
+                let key = row.get::<_, String>(0)?;
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
+                if selected.len() > limit {
+                    selected.sort_unstable_by_key(|update| update.sequence);
+                    selected.truncate(limit);
+                }
+            }
+            selected.sort_unstable_by_key(|update| update.sequence);
+            return Ok(selected);
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, kind, key, worker, updated_at
+             FROM context_events INDEXED BY context_events_scope_kind_id
+             WHERE scope = ?1 AND kind = 'entry' AND id > ?2
+                AND key >= ?3 AND (?4 IS NULL OR key < ?4)
+             ORDER BY id LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![
+                scope_key,
+                sequence_bound(after_sequence),
+                prefix,
+                update_prefix_successor(prefix),
+                limit as i64
+            ],
+            update_row,
+        )?;
+        rows.map(|row| decode_update(scope, row?)).collect()
     }
 
     pub fn coalesced_entry_updates_since_prefix(
@@ -1250,7 +1313,7 @@ impl ContextStore {
         );
         let mut bindings = vec![
             rusqlite::types::Value::from(scope.storage_key()),
-            rusqlite::types::Value::from(after_sequence as i64),
+            rusqlite::types::Value::from(sequence_bound(after_sequence)),
             rusqlite::types::Value::from(prefix.to_owned()),
         ];
         if let Some(upper) = upper {
@@ -1274,42 +1337,7 @@ impl ContextStore {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
-        let mut unique = std::collections::BTreeSet::new();
-        for prefix in prefixes {
-            unique.insert(prefix.as_str());
-        }
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key_prefix(prefix)?;
-        }
-        if unique.iter().any(|prefix| prefix.is_empty()) {
-            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
-        }
-        if unique.len() == 1 {
-            return self.entry_updates_since_prefix(
-                scope,
-                unique.iter().next().expect("one unique prefix"),
-                after_sequence,
-                limit,
-            );
-        }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
-        let mut keys = std::collections::BTreeSet::new();
-        for prefix in unique {
-            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
-        }
-        let mut selected = Vec::new();
-        for key in keys {
-            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
-            if selected.len() > limit {
-                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-                selected.truncate(limit);
-            }
-        }
-        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-        Ok(selected)
+        self.filtered_entry_updates(scope, &[], prefixes, after_sequence, limit, false)
     }
 
     pub fn coalesced_entry_updates_since_prefixes(
@@ -1319,52 +1347,7 @@ impl ContextStore {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
-        let mut unique = std::collections::BTreeSet::new();
-        for prefix in prefixes {
-            unique.insert(prefix.as_str());
-        }
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-        for prefix in unique.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key_prefix(prefix)?;
-        }
-        if unique.iter().any(|prefix| prefix.is_empty()) {
-            return self.coalesced_updates_since_kind(
-                scope,
-                ContextUpdateKind::Entry,
-                after_sequence,
-                limit,
-            );
-        }
-        if unique.len() == 1 {
-            return self.coalesced_entry_updates_since_prefix(
-                scope,
-                unique.iter().next().expect("one unique prefix"),
-                after_sequence,
-                limit,
-            );
-        }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
-        let mut keys = std::collections::BTreeSet::new();
-        for prefix in unique {
-            keys.extend(self.entry_keys_in_prefix(scope, prefix)?);
-        }
-        let mut selected = Vec::new();
-        for key in keys {
-            selected.extend(self.coalesced_entry_updates_since(
-                scope,
-                &key,
-                after_sequence,
-                limit,
-            )?);
-            if selected.len() > limit {
-                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-                selected.truncate(limit);
-            }
-        }
-        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-        Ok(selected)
+        self.filtered_entry_updates(scope, &[], prefixes, after_sequence, limit, true)
     }
 
     pub fn entry_updates_since_keys_and_prefixes(
@@ -1375,44 +1358,7 @@ impl ContextStore {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
-        let unique_keys: std::collections::BTreeSet<&str> =
-            keys.iter().map(String::as_str).collect();
-        let unique_prefixes: std::collections::BTreeSet<&str> =
-            prefixes.iter().map(String::as_str).collect();
-        for key in &unique_keys {
-            validate_key(key)?;
-        }
-        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key_prefix(prefix)?;
-        }
-        if unique_keys.is_empty() && unique_prefixes.is_empty() {
-            return Ok(Vec::new());
-        }
-        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
-            return self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit);
-        }
-        if unique_prefixes.is_empty() {
-            return self.entry_updates_since_keys(scope, keys, after_sequence, limit);
-        }
-        if unique_keys.is_empty() {
-            return self.entry_updates_since_prefixes(scope, prefixes, after_sequence, limit);
-        }
-        let _snapshot = ConsistentRead::begin(&self.connection)?;
-        let mut subjects: std::collections::BTreeSet<String> =
-            unique_keys.iter().map(|key| (*key).to_owned()).collect();
-        for prefix in unique_prefixes {
-            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
-        }
-        let mut selected = Vec::new();
-        for key in subjects {
-            selected.extend(self.entry_updates_since(scope, &key, after_sequence, limit)?);
-            if selected.len() > limit {
-                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-                selected.truncate(limit);
-            }
-        }
-        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
-        Ok(selected)
+        self.filtered_entry_updates(scope, keys, prefixes, after_sequence, limit, false)
     }
 
     pub fn coalesced_entry_updates_since_keys_and_prefixes(
@@ -1423,58 +1369,63 @@ impl ContextStore {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<ContextUpdate>> {
-        let unique_keys: std::collections::BTreeSet<&str> =
-            keys.iter().map(String::as_str).collect();
-        let unique_prefixes: std::collections::BTreeSet<&str> =
-            prefixes.iter().map(String::as_str).collect();
-        for key in &unique_keys {
-            validate_key(key)?;
+        self.filtered_entry_updates(scope, keys, prefixes, after_sequence, limit, true)
+    }
+
+    fn filtered_entry_updates(
+        &self,
+        scope: ContextScope,
+        keys: &[String],
+        prefixes: &[String],
+        after_sequence: u64,
+        limit: usize,
+        coalesced: bool,
+    ) -> Result<Vec<ContextUpdate>> {
+        if prefixes.is_empty() {
+            return if coalesced {
+                self.coalesced_entry_updates_since_keys(scope, keys, after_sequence, limit)
+            } else {
+                self.entry_updates_since_keys(scope, keys, after_sequence, limit)
+            };
         }
-        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key_prefix(prefix)?;
-        }
-        if unique_keys.is_empty() && unique_prefixes.is_empty() {
-            return Ok(Vec::new());
-        }
-        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
-            return self.coalesced_updates_since_kind(
-                scope,
-                ContextUpdateKind::Entry,
-                after_sequence,
-                limit,
-            );
-        }
-        if unique_prefixes.is_empty() {
-            return self.coalesced_entry_updates_since_keys(scope, keys, after_sequence, limit);
-        }
-        if unique_keys.is_empty() {
-            return self.coalesced_entry_updates_since_prefixes(
-                scope,
-                prefixes,
-                after_sequence,
-                limit,
-            );
+        let (keys, prefixes) = entry_filters(keys, prefixes)?;
+        if prefixes.first() == Some(&"") {
+            return if coalesced {
+                self.coalesced_updates_since_kind(
+                    scope,
+                    ContextUpdateKind::Entry,
+                    after_sequence,
+                    limit,
+                )
+            } else {
+                self.updates_since_kind(scope, ContextUpdateKind::Entry, after_sequence, limit)
+            };
         }
         let _snapshot = ConsistentRead::begin(&self.connection)?;
-        let mut subjects: std::collections::BTreeSet<String> =
-            unique_keys.iter().map(|key| (*key).to_owned()).collect();
-        for prefix in unique_prefixes {
-            subjects.extend(self.entry_keys_in_prefix(scope, prefix)?);
-        }
         let mut selected = Vec::new();
-        for key in subjects {
-            selected.extend(self.coalesced_entry_updates_since(
-                scope,
-                &key,
-                after_sequence,
-                limit,
-            )?);
+        // The filters are disjoint. No stream can contribute more than one page.
+        let mut merge = |page: Vec<ContextUpdate>| {
+            selected.extend(page);
             if selected.len() > limit {
-                selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+                selected.sort_unstable_by_key(|update| update.sequence);
                 selected.truncate(limit);
             }
+        };
+        for key in keys {
+            merge(if coalesced {
+                self.coalesced_entry_updates_since(scope, key, after_sequence, limit)?
+            } else {
+                self.entry_updates_since(scope, key, after_sequence, limit)?
+            });
         }
-        selected.sort_unstable_by_key(|update: &ContextUpdate| update.sequence);
+        for prefix in prefixes {
+            merge(if coalesced {
+                self.coalesced_entry_updates_since_prefix(scope, prefix, after_sequence, limit)?
+            } else {
+                self.entry_prefix_page(scope, prefix, after_sequence, limit)?
+            });
+        }
+        selected.sort_unstable_by_key(|update| update.sequence);
         Ok(selected)
     }
 
@@ -1512,7 +1463,7 @@ impl ContextStore {
         );
         let mut bindings = vec![
             rusqlite::types::Value::from(scope.storage_key()),
-            rusqlite::types::Value::from(after_sequence as i64),
+            rusqlite::types::Value::from(sequence_bound(after_sequence)),
         ];
         if let Some(kind) = kind {
             sql.push_str(" AND kind = ?3");
@@ -1552,7 +1503,7 @@ impl ContextStore {
             format!("SELECT COUNT(*) FROM {table} INDEXED BY {index} WHERE scope = ?1 AND id > ?2");
         let mut bindings = vec![
             rusqlite::types::Value::from(scope.storage_key()),
-            rusqlite::types::Value::from(after_sequence as i64),
+            rusqlite::types::Value::from(sequence_bound(after_sequence)),
         ];
         if let Some(kind) = kind {
             sql.push_str(" AND kind = ?3");
@@ -1661,7 +1612,7 @@ impl ContextStore {
                         scope.storage_key().into(),
                         worker.to_string().into(),
                         kind.slug().to_owned().into(),
-                        (after_sequence as i64).into(),
+                        (sequence_bound(after_sequence)).into(),
                     ],
                 )?;
             }
@@ -1698,7 +1649,7 @@ impl ContextStore {
                         scope.storage_key().into(),
                         kind.slug().to_owned().into(),
                         worker.to_string().into(),
-                        (after_sequence as i64).into(),
+                        (sequence_bound(after_sequence)).into(),
                     ],
                 )?;
             }
@@ -1714,20 +1665,8 @@ impl ContextStore {
         after_sequence: u64,
         coalesced: bool,
     ) -> Result<u64> {
-        let unique_keys: std::collections::BTreeSet<&str> =
-            keys.iter().map(String::as_str).collect();
-        let unique_prefixes: std::collections::BTreeSet<&str> =
-            prefixes.iter().map(String::as_str).collect();
-        for key in &unique_keys {
-            validate_key(key)?;
-        }
-        for prefix in unique_prefixes.iter().filter(|prefix| !prefix.is_empty()) {
-            validate_key_prefix(prefix)?;
-        }
-        if unique_keys.is_empty() && unique_prefixes.is_empty() {
-            return Ok(0);
-        }
-        if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
+        let (keys, prefixes) = entry_filters(keys, prefixes)?;
+        if prefixes.first() == Some(&"") {
             return self.count_update_stream(
                 scope,
                 if coalesced {
@@ -1744,21 +1683,9 @@ impl ContextStore {
                 after_sequence,
             );
         }
-        let mut canonical = Vec::new();
-        'prefixes: for prefix in unique_prefixes.iter().copied() {
-            for other in unique_prefixes.iter().copied() {
-                if other.len() < prefix.len() && prefix.starts_with(other) {
-                    continue 'prefixes;
-                }
-            }
-            canonical.push(prefix);
-        }
         let _snapshot = ConsistentRead::begin(&self.connection)?;
         let mut total = 0;
-        for key in unique_keys {
-            if canonical.iter().any(|prefix| key.starts_with(prefix)) {
-                continue;
-            }
+        for key in keys {
             total += if coalesced {
                 self.count_rows(
                     "SELECT COUNT(*) FROM context_latest_events
@@ -1766,7 +1693,7 @@ impl ContextStore {
                     vec![
                         scope.storage_key().into(),
                         key.to_owned().into(),
-                        (after_sequence as i64).into(),
+                        (sequence_bound(after_sequence)).into(),
                     ],
                 )?
             } else {
@@ -1776,41 +1703,34 @@ impl ContextStore {
                     vec![
                         scope.storage_key().into(),
                         key.to_owned().into(),
-                        (after_sequence as i64).into(),
+                        (sequence_bound(after_sequence)).into(),
                     ],
                 )?
             };
         }
-        for prefix in canonical {
-            if coalesced {
-                let upper = update_prefix_successor(prefix);
-                let mut sql = String::from(
-                    "SELECT COUNT(*) FROM context_latest_events
-                     WHERE scope = ?1 AND kind = 'entry' AND subject_key >= ?2 AND id > ?3",
-                );
-                let mut bindings = vec![
-                    rusqlite::types::Value::from(scope.storage_key()),
-                    rusqlite::types::Value::from(prefix.to_owned()),
-                    rusqlite::types::Value::from(after_sequence as i64),
-                ];
-                if let Some(upper) = upper {
-                    sql.push_str(&format!(" AND subject_key < ?{}", bindings.len() + 1));
-                    bindings.push(upper.into());
-                }
-                total += self.count_rows(&sql, bindings)?;
+        for prefix in prefixes {
+            let (table, column) = if coalesced {
+                ("context_latest_events", "subject_key")
             } else {
-                for key in self.entry_keys_in_prefix(scope, prefix)? {
-                    total += self.count_rows(
-                        "SELECT COUNT(*) FROM context_events INDEXED BY context_events_scope_key_id
-                         WHERE scope = ?1 AND key = ?2 AND kind = 'entry' AND id > ?3",
-                        vec![
-                            scope.storage_key().into(),
-                            key.into(),
-                            (after_sequence as i64).into(),
-                        ],
-                    )?;
-                }
+                (
+                    "context_events INDEXED BY context_events_scope_key_id",
+                    "key",
+                )
+            };
+            let mut sql = format!(
+                "SELECT COUNT(*) FROM {table}
+                 WHERE scope = ?1 AND kind = 'entry' AND {column} >= ?2 AND id > ?3"
+            );
+            let mut bindings = vec![
+                rusqlite::types::Value::from(scope.storage_key()),
+                prefix.to_owned().into(),
+                (sequence_bound(after_sequence)).into(),
+            ];
+            if let Some(upper) = update_prefix_successor(prefix) {
+                sql.push_str(&format!(" AND {column} < ?4"));
+                bindings.push(upper.into());
             }
+            total += self.count_rows(&sql, bindings)?;
         }
         Ok(total)
     }

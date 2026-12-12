@@ -862,10 +862,8 @@ fn compact_incremental_queue_replay(
         };
         final_positions.insert(session, index);
         match event(entry) {
-            Some(EngineEvent::TurnQueue { entries, .. }) => {
-                if !entries.is_empty() {
-                    visible_sessions.insert(session);
-                }
+            Some(EngineEvent::TurnQueue { entries, .. }) if !entries.is_empty() => {
+                visible_sessions.insert(session);
             }
             Some(EngineEvent::TurnQueueChanges { changes, .. }) => {
                 for change in changes {
@@ -1331,15 +1329,10 @@ impl Journal {
     }
 
     fn is_snapshot_entry(entry: &JournalEntry) -> bool {
-        decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok_and(|frame| {
-            matches!(
-                frame,
-                EngineServerFrame::Event {
-                    event: EngineEvent::Snapshot(_),
-                    ..
-                }
-            )
-        })
+        matches!(
+            entry.replay_class(),
+            ReplayClass::Critical(CriticalJournalAction::TrackBase)
+        )
     }
 
     fn starts_with_snapshot(&self) -> bool {
@@ -1457,6 +1450,7 @@ fn executable_in_path(binary: &str) -> bool {
     })
 }
 
+#[cfg(any(unix, test))]
 fn normalized_load_average(one_minute: f64, cpus: usize) -> Option<f32> {
     if !one_minute.is_finite() || one_minute < 0.0 || cpus == 0 {
         return None;
@@ -1565,16 +1559,6 @@ fn system_memory() -> Option<(u64, f32)> {
     memory_sample(total, available).map(|(available, used)| (available.saturating_mul(1024), used))
 }
 
-#[cfg(target_os = "linux")]
-fn system_memory_available_bytes() -> Option<u64> {
-    system_memory().map(|(available, _)| available)
-}
-
-#[cfg(target_os = "linux")]
-fn system_memory_load() -> Option<f32> {
-    system_memory().map(|(_, load)| load)
-}
-
 #[cfg(not(target_os = "linux"))]
 fn system_memory() -> Option<(u64, f32)> {
     let mut system = sysinfo::System::new();
@@ -1582,16 +1566,6 @@ fn system_memory() -> Option<(u64, f32)> {
     let total = system.total_memory();
     let available = system.available_memory();
     memory_sample(total, available)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn system_memory_available_bytes() -> Option<u64> {
-    system_memory().map(|(available, _)| available)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn system_memory_load() -> Option<f32> {
-    system_memory().map(|(_, load)| load)
 }
 
 /// Returns the repository path portion and whether it is namespaced on a git
@@ -1796,12 +1770,12 @@ fn compact_turn_queue_batch_with_state(
     };
     let mut entries = initial_entries.to_vec();
     apply_turn_queue_changes(&mut entries, changes);
-    let full = EngineEvent::TurnQueue {
-        session: *session,
-        entries: entries.clone(),
-    };
     let initial_ids: HashSet<TurnQueueId> = initial_entries.iter().map(|entry| entry.id).collect();
     let final_ids: HashSet<TurnQueueId> = entries.iter().map(|entry| entry.id).collect();
+    let full = EngineEvent::TurnQueue {
+        session: *session,
+        entries,
+    };
     let mut acknowledged = HashSet::new();
     let acknowledgements: Vec<_> = changes
         .iter()
@@ -1840,26 +1814,26 @@ fn compact_turn_queue_batch_with_state(
     }
 }
 
-fn compact_turn_queue_batch(hub: &Hub, event: &EngineEvent) -> Vec<EngineEvent> {
-    let EngineEvent::TurnQueueChanges { session, .. } = event else {
-        return vec![event.clone()];
-    };
-    let initial = hub
-        .turn_queues
-        .read()
-        .unwrap()
-        .get(session)
-        .cloned()
-        .unwrap_or_default();
-    compact_turn_queue_batch_with_state(event, &initial)
-}
-
 fn append_coalesced_event(hub: &Hub, event: &EngineEvent) {
     let _order = hub.append_order.lock().unwrap();
-    for event in compact_turn_queue_batch(hub, event) {
+    let compacted;
+    let batch = if let EngineEvent::TurnQueueChanges { session, .. } = event {
+        let initial = hub
+            .turn_queues
+            .read()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_default();
+        compacted = compact_turn_queue_batch_with_state(event, &initial);
+        compacted.as_slice()
+    } else {
+        std::slice::from_ref(event)
+    };
+    for event in batch {
         let snapshot = matches!(event, EngineEvent::Snapshot(_));
         let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
-        if let Err(error) = hub.append_event(seq, &event) {
+        if let Err(error) = hub.append_event(seq, event) {
             eprintln!("could not encode remote engine event: {error}");
         }
         if !snapshot {
@@ -1996,25 +1970,21 @@ impl RequestResolver {
             return true;
         };
         match event {
-            AgentEvent::PermissionRequest { id, options, .. } => {
-                if !options.is_empty() {
-                    self.track_request(*session, id, || PendingRequest::Permission {
-                        options: options
-                            .iter()
-                            .map(|option| request_token_hash(&option.id))
-                            .collect(),
-                    });
-                }
+            AgentEvent::PermissionRequest { id, options, .. } if !options.is_empty() => {
+                self.track_request(*session, id, || PendingRequest::Permission {
+                    options: options
+                        .iter()
+                        .map(|option| request_token_hash(&option.id))
+                        .collect(),
+                });
             }
-            AgentEvent::QuestionRequest { id, questions, .. } => {
-                if !questions.is_empty() {
-                    self.track_request(*session, id, || PendingRequest::Question {
-                        headers: questions
-                            .iter()
-                            .map(|question| request_token_hash(&question.header))
-                            .collect(),
-                    });
-                }
+            AgentEvent::QuestionRequest { id, questions, .. } if !questions.is_empty() => {
+                self.track_request(*session, id, || PendingRequest::Question {
+                    headers: questions
+                        .iter()
+                        .map(|question| request_token_hash(&question.header))
+                        .collect(),
+                });
             }
             AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
                 return self.record_resolution(*session, id);
@@ -2210,13 +2180,13 @@ impl Hub {
                     .write()
                     .unwrap()
                     .insert(account.id, account.clone());
-                self.refresh_capabilities();
+                self.refresh_providers();
             }
             EngineEvent::AccountRemoved(account) => {
                 self.accounts.write().unwrap().remove(account);
                 self.account_capabilities.write().unwrap().remove(account);
                 self.usage.write().unwrap().remove(account);
-                self.refresh_capabilities();
+                self.refresh_providers();
             }
             EngineEvent::ProjectUpserted(project) => {
                 self.projects
@@ -2461,12 +2431,13 @@ impl Hub {
             }
         }
         account_statuses.sort_by(|left, right| left.slug.cmp(&right.slug));
+        let (memory_available_bytes, memory_load) = system_memory().unzip();
         NodeLoad {
             active_turns,
             sessions: self.sessions.read().unwrap().len(),
             cpu_load: system_cpu_load(),
-            memory_available_bytes: system_memory_available_bytes(),
-            memory_load: system_memory_load(),
+            memory_available_bytes,
+            memory_load,
             provider_headroom,
             accounts: account_statuses,
         }

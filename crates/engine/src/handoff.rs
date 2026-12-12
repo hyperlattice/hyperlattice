@@ -752,6 +752,7 @@ fn restore_untracked_archive(
         reader.read_exact(&mut path).map_err(err)?;
         let mut mode = [0; 8];
         reader.read_exact(&mut mode).map_err(err)?;
+        #[cfg(unix)]
         let mode = u64::from_be_bytes(mode);
         let mut len = [0; 8];
         reader.read_exact(&mut len).map_err(err)?;
@@ -889,6 +890,7 @@ fn apply_binary_archive(reader: &mut dyn Read, root: &Path) -> Result<(), String
         reader.read_exact(&mut path).map_err(err)?;
         let mut mode = [0; 8];
         reader.read_exact(&mut mode).map_err(err)?;
+        #[cfg(unix)]
         let mode = u64::from_be_bytes(mode);
         let mut compressed_len = [0; 8];
         reader.read_exact(&mut compressed_len).map_err(err)?;
@@ -2114,6 +2116,18 @@ fn repository_key(manifest: &HandoffManifest) -> String {
 }
 
 fn local_remote_path(remote: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = Path::new(remote).components().next()
+        && matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+        && Path::new(remote).is_absolute()
+    {
+        // Git interprets the colon in a verbatim drive path as an SSH separator.
+        let local = PathBuf::from(remote.strip_prefix(r"\\?\").unwrap_or(remote));
+        return local.exists().then_some(local);
+    }
     if remote.contains("://")
         || remote
             .split('/')

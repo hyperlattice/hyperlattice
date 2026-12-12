@@ -128,40 +128,34 @@ pub fn scan_headless_output(path: &Path, cursor: &mut OutputCursor) -> Result<u6
 }
 
 pub fn scan_stderr(path: &Path, cursor: &mut OutputCursor) -> Result<u64> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let length = path.metadata()?.len();
-    if length < cursor.stderr_offset {
-        cursor.stderr_offset = 0;
-    }
-    if length == cursor.stderr_offset {
-        return Ok(0);
-    }
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(cursor.stderr_offset))?;
-    let mut read = 0_u64;
-    let mut tail = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        let count = file.read(&mut chunk)? as u64;
-        if count == 0 {
-            break;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    // Sample one end position. Appends after this point belong to the next poll.
+    let end = file.metadata()?.len();
+    let delta = end.checked_sub(cursor.stderr_offset).unwrap_or(end);
+    if delta != 0 && cursor.last_error.is_none() {
+        let mut tail = [0; 4096];
+        let len = delta.min(tail.len() as u64);
+        file.seek(SeekFrom::Start(end - len))?;
+        if let Err(error) = file.read_exact(&mut tail[..len as usize]) {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                // A concurrent truncation invalidated the sample. Retry the new
+                // log from the beginning on the next poll.
+                cursor.stderr_offset = 0;
+                return Ok(0);
+            }
+            return Err(error.into());
         }
-        read += count;
-        tail.extend_from_slice(&chunk[..count as usize]);
-        if tail.len() > 4096 {
-            tail.drain(..tail.len() - 4096);
-        }
-    }
-    cursor.stderr_offset += read;
-    if cursor.last_error.is_none() {
-        let text = String::from_utf8_lossy(&tail);
+        let text = String::from_utf8_lossy(&tail[..len as usize]);
         if let Some(last) = text.lines().rfind(|line| !line.trim().is_empty()) {
             cursor.last_error = Some(last.chars().take(500).collect());
         }
     }
-    Ok(read)
+    cursor.stderr_offset = end;
+    Ok(delta)
 }
 
 fn scan_process_output(worker: &mut WorkerRecord) -> Result<()> {
