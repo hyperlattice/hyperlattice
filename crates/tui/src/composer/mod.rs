@@ -135,6 +135,10 @@ pub enum Msg {
     ExternalEdited(String),
     SessionChanged,
     SessionRemoved(SessionId),
+    SessionReplaced {
+        old: SessionId,
+        new: SessionId,
+    },
     Files {
         session: SessionId,
         paths: Vec<String>,
@@ -2187,6 +2191,36 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.slash = None;
             state.modal = None;
             state.mention_request = None;
+        }
+        Msg::SessionReplaced { old, new } => {
+            if let Some(queue) = state.queues.remove(&old) {
+                state.queues.insert(new, queue);
+            }
+            if let Some(entries) = state.shared_queues.remove(&old) {
+                state.shared_queues.insert(new, entries);
+            }
+            if state.host_drain_pending.remove(&old) {
+                state.host_drain_pending.insert(new);
+            }
+            if let Some(cancelled) = state.cancelled_shared.remove(&old) {
+                state.cancelled_shared.insert(new, cancelled);
+            }
+            for (session, _) in state.pending_shared_payloads.values_mut() {
+                if *session == old {
+                    *session = new;
+                }
+            }
+            if let Some(draft) = state.drafts.remove(&old) {
+                state.drafts.insert(new, draft);
+            }
+            if state.session == Some(old) {
+                state.session = Some(new);
+            }
+            if let Some((session, row, column)) = state.mention_request
+                && session == old
+            {
+                state.mention_request = Some((new, row, column));
+            }
         }
         Msg::SessionRemoved(session) => {
             state.queues.remove(&session);

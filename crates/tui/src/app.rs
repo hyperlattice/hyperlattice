@@ -1979,6 +1979,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Composer(composer::Msg::SessionReplaced {
+                old: *old,
+                new: new.id,
+            }));
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -9497,6 +9501,39 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.model.session_tags(other).is_empty());
+    }
+
+    #[test]
+    fn session_replaced_preserves_the_shared_queue() {
+        let mut state = booted(120, 30);
+        let old = state.model.active.unwrap();
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(999);
+        state.model.status.insert(old, SessionStatus::Running);
+        type_text(&mut state, "queued across replacement");
+        let effects = press(&mut state, "tab");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::QueuePrompt { session, .. })] if *session == old
+            ),
+            "expected a shared queue command: {effects:?}"
+        );
+        assert!(render(&state).contains("1 queued"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+
+        assert!(render(&state).contains("1 queued"));
+        type_text(&mut state, "/queue");
+        press(&mut state, "enter");
+        let picker = render(&state);
+        assert!(picker.contains("queued across replacement"), "{picker}");
     }
 
     #[test]

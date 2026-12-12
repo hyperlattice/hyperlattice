@@ -1612,7 +1612,11 @@ impl Hub {
                 metas.remove(old);
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
-                self.turn_queues.write().unwrap().remove(old);
+                let mut queues = self.turn_queues.write().unwrap();
+                if let Some(entries) = queues.remove(old) {
+                    queues.insert(new.id, entries);
+                }
+                drop(queues);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
             }

@@ -3218,11 +3218,19 @@ impl Live {
         self.sessions.remove(&session);
         self.cursor_warm_pending.remove(&session);
         self.cursor_warming.remove(&session);
+        let queued = self.turn_queues.remove(&session);
         let id = meta.id;
+        let migrated_queue = queued.is_some();
+        if let Some(queue) = queued {
+            self.turn_queues.insert(id, queue);
+        }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
             new: meta,
         });
+        if migrated_queue {
+            self.emit_turn_queue(id);
+        }
         self.load_history(id, None);
     }
 
@@ -4597,6 +4605,61 @@ mod tests {
         assert_eq!(queues.len(), 1);
         assert!(queues[0].is_empty());
         assert!(!live.turn_queues.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn replacing_a_session_preserves_and_rebroadcasts_its_shared_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 85);
+        let queued_id = TurnQueueId::from_u128(8501);
+        live.turn_queues.insert(
+            session,
+            VecDeque::from([QueuedWork {
+                id: queued_id,
+                control: SessionControl::Prompt {
+                    text: "queued across replacement".into(),
+                    attachments: Vec::new(),
+                },
+            }]),
+        );
+        let entry = live.sessions.get(&session).unwrap();
+        let account = live.account_ref(entry.account).unwrap();
+        let cwd = entry.meta.cwd.clone();
+        let found = crate::history::Found {
+            account,
+            native_id: "replacement-native".into(),
+            title: "replacement".into(),
+            cwd,
+            updated_at: Utc::now(),
+            source: crate::history::Source::Codex(PathBuf::new()),
+        };
+        let replacement = found.session_id();
+
+        live.resolve(&mut vec![found], session, Utc::now());
+
+        assert!(!live.turn_queues.contains_key(&session));
+        assert_eq!(live.turn_queues[&replacement].len(), 1);
+        let mut saw_replacement = false;
+        let mut rebroadcast = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::SessionReplaced { old, new } => {
+                    saw_replacement = old == session && new.id == replacement;
+                }
+                EngineEvent::TurnQueue {
+                    session: queued_session,
+                    entries,
+                } if queued_session == replacement => {
+                    rebroadcast = Some(entries);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_replacement);
+        let entries = rebroadcast.expect("migrated queues are rebroadcast for replay clients");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, queued_id);
     }
 
     #[tokio::test]

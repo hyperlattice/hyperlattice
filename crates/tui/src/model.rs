@@ -695,6 +695,9 @@ impl Model {
                 if let Some(deferred) = self.deferred_history_events.remove(&old) {
                     self.deferred_history_events.insert(id, deferred);
                 }
+                if let Some(entries) = self.turn_queues.remove(&old) {
+                    self.turn_queues.insert(id, entries);
+                }
                 for thought in [false, true] {
                     if let Some(tail) = self.journaled_text_tails.remove(&(old, thought)) {
                         self.journaled_text_tails.insert((id, thought), tail);
