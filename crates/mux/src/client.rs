@@ -333,6 +333,38 @@ fn response_output_panes(response: &Response) -> Vec<String> {
     }
 }
 
+#[derive(Clone)]
+struct NodeStatusIdentity {
+    node: Option<Arc<crate::model::NodeInfo>>,
+    endpoint: Arc<str>,
+    os: Arc<str>,
+    arch: Arc<str>,
+}
+
+impl NodeStatusIdentity {
+    fn from_status(status: &wire::NodeStatus) -> Self {
+        Self {
+            node: status.node.clone(),
+            endpoint: Arc::clone(&status.endpoint),
+            os: Arc::clone(&status.os),
+            arch: Arc::clone(&status.arch),
+        }
+    }
+
+    fn into_status(self, dynamic: wire::NodeStatusDynamic) -> wire::NodeStatus {
+        wire::NodeStatus {
+            node: self.node,
+            endpoint: self.endpoint,
+            os: self.os,
+            arch: self.arch,
+            sessions: dynamic.sessions,
+            panes: dynamic.panes,
+            active_panes: dynamic.active_panes,
+            memory_bytes: dynamic.memory_bytes,
+        }
+    }
+}
+
 pub struct MuxClient {
     writer: tokio::sync::Mutex<TransportWriter>,
     _transport_child: Option<tokio::process::Child>,
@@ -348,6 +380,7 @@ pub struct MuxClient {
     outputs: Arc<OutputHub>,
     snapshots: watch::Sender<Option<Snapshot>>,
     server_capabilities: Vec<String>,
+    node_status_identity: Arc<Mutex<Option<NodeStatusIdentity>>>,
     read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -463,6 +496,7 @@ impl MuxClient {
                         wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
                         wire::CAPABILITY_NODE_STATUS.into(),
                         wire::CAPABILITY_STATUS_BINARY.into(),
+                        wire::CAPABILITY_STATUS_COMPACT.into(),
                     ],
                 },
             )?,
@@ -496,6 +530,8 @@ impl MuxClient {
         let read_events = events.clone();
         let read_outputs = Arc::clone(&outputs);
         let read_snapshots = snapshots.clone();
+        let node_status_identity = Arc::new(Mutex::new(None));
+        let read_node_status_identity = Arc::clone(&node_status_identity);
         let read_task = tokio::spawn(async move {
             let mut current_snapshot = None;
             let mut zstd_decompressor = None;
@@ -551,9 +587,32 @@ impl MuxClient {
                         if let Some((request_id, status)) =
                             wire::decode_node_status_response(&frame.payload)
                         {
+                            *read_node_status_identity.lock().unwrap() =
+                                Some(NodeStatusIdentity::from_status(&status));
                             let sender = read_pending.lock().unwrap().remove(&request_id);
                             if let Some(sender) = sender {
                                 let _ = sender.send(Ok(Response::NodeStatus(status)));
+                            }
+                        }
+                    }
+                    wire::FRAME_NODE_STATUS_COMPACT_RESPONSE => {
+                        if let Some((request_id, dynamic)) =
+                            wire::decode_node_status_compact_response(&frame.payload)
+                        {
+                            let identity = read_node_status_identity.lock().unwrap().clone();
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let result =
+                                    identity.map_or_else(
+                                        || {
+                                            Err("compact mux node status arrived before identity"
+                                                .into())
+                                        },
+                                        |identity| {
+                                            Ok(Response::NodeStatus(identity.into_status(dynamic)))
+                                        },
+                                    );
+                                let _ = sender.send(result);
                             }
                         }
                     }
@@ -858,6 +917,7 @@ impl MuxClient {
             outputs,
             snapshots,
             server_capabilities,
+            node_status_identity,
             read_task,
         })
     }
@@ -903,8 +963,11 @@ impl MuxClient {
         self.pending.lock().unwrap().insert(request_id, sender);
         let binary_node_status = matches!(op, Request::NodeStatus)
             && self.supports_capability(wire::CAPABILITY_STATUS_BINARY);
+        let compact_node_status = binary_node_status
+            && self.supports_capability(wire::CAPABILITY_STATUS_COMPACT)
+            && self.node_status_identity.lock().unwrap().is_some();
         let frame = if binary_node_status {
-            wire::encode_node_status_request(request_id)
+            wire::encode_node_status_request_mode(request_id, compact_node_status)
         } else {
             Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?
         };

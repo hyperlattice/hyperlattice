@@ -558,8 +558,17 @@ impl JournalStorage {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&self.pending)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            let pending_start = self.len.saturating_sub(self.pending.len() as u64);
+            self.file.write_all_at(&self.pending, pending_start)?;
+        }
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::End(0))?;
+            self.file.write_all(&self.pending)?;
+        }
         self.pending.clear();
         Ok(())
     }
@@ -621,6 +630,25 @@ impl JournalStorage {
 impl Drop for JournalStorage {
     fn drop(&mut self) {
         let _ = self.flush();
+    }
+}
+
+fn requires_immediate_journal_flush(event: &EngineEvent) -> bool {
+    match event {
+        EngineEvent::SessionRemoved(_)
+        | EngineEvent::SessionReverted { .. }
+        | EngineEvent::SessionCleared { .. }
+        | EngineEvent::SessionReplaced { .. } => true,
+        EngineEvent::Agent { event, .. } => matches!(
+            event,
+            AgentEvent::PermissionRequest { .. }
+                | AgentEvent::PermissionResolved { .. }
+                | AgentEvent::QuestionRequest { .. }
+                | AgentEvent::QuestionResolved { .. }
+                | AgentEvent::TurnEnded(_)
+                | AgentEvent::Error(_)
+        ),
+        _ => false,
     }
 }
 
@@ -825,13 +853,23 @@ impl Journal {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, entry: Arc<JournalEntry>, replaces_state: bool) -> Result<()> {
+        self.push_with_flush(entry, replaces_state, false)
+    }
+
+    fn push_with_flush(
+        &mut self,
+        entry: Arc<JournalEntry>,
+        replaces_state: bool,
+        flush: bool,
+    ) -> Result<()> {
         if replaces_state && let Some(storage) = &mut self.storage {
             storage.clear()?;
         }
         if let Some(storage) = &mut self.storage {
             storage.append(entry.seq, &entry.frame)?;
-            if replaces_state {
+            if replaces_state || flush {
                 storage.flush()?;
             }
         }
@@ -923,6 +961,21 @@ fn executable_in_path(binary: &str) -> bool {
     })
 }
 
+fn normalized_load_average(one_minute: f64, cpus: usize) -> Option<f32> {
+    if !one_minute.is_finite() || one_minute < 0.0 || cpus == 0 {
+        return None;
+    }
+    Some(((one_minute / cpus as f64) as f32).clamp(0.0, 1.0))
+}
+
+fn memory_sample(total: u64, available: u64) -> Option<(u64, f32)> {
+    if total == 0 {
+        return None;
+    }
+    let used = 1.0 - (available as f32 / total as f32);
+    Some((available, used.clamp(0.0, 1.0)))
+}
+
 fn installed_providers() -> Vec<String> {
     let mut providers: Vec<_> = ProviderId::ALL
         .into_iter()
@@ -960,13 +1013,26 @@ fn local_capabilities() -> NodeCapabilities {
 fn system_cpu_load() -> Option<f32> {
     let load = std::fs::read_to_string("/proc/loadavg").ok()?;
     let one_minute = load.split_whitespace().next()?.parse::<f32>().ok()?;
-    let cpus = std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get() as f32)
-        .unwrap_or(1.0);
-    Some((one_minute / cpus).clamp(0.0, 1.0))
+    normalized_load_average(
+        f64::from(one_minute),
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1),
+    )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), target_family = "unix"))]
+fn system_cpu_load() -> Option<f32> {
+    let load = sysinfo::System::load_average();
+    normalized_load_average(
+        load.one,
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1),
+    )
+}
+
+#[cfg(not(target_family = "unix"))]
 fn system_cpu_load() -> Option<f32> {
     None
 }
@@ -985,12 +1051,7 @@ fn system_memory() -> Option<(u64, f32)> {
     };
     let total = value("MemTotal:")?;
     let available = value("MemAvailable:")?;
-    let used = if total == 0 {
-        0.0
-    } else {
-        1.0 - (available as f32 / total as f32)
-    };
-    Some((available.saturating_mul(1024), used.clamp(0.0, 1.0)))
+    memory_sample(total, available).map(|(available, used)| (available.saturating_mul(1024), used))
 }
 
 #[cfg(target_os = "linux")]
@@ -1004,13 +1065,22 @@ fn system_memory_load() -> Option<f32> {
 }
 
 #[cfg(not(target_os = "linux"))]
+fn system_memory() -> Option<(u64, f32)> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let total = system.total_memory();
+    let available = system.available_memory();
+    memory_sample(total, available)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn system_memory_available_bytes() -> Option<u64> {
-    None
+    system_memory().map(|(available, _)| available)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory_load() -> Option<f32> {
-    None
+    system_memory().map(|(_, load)| load)
 }
 
 /// Returns the repository path portion and whether it is namespaced on a git
@@ -1704,10 +1774,11 @@ impl Hub {
             frame,
             replay_class(event),
         ));
-        self.journal
-            .write()
-            .unwrap()
-            .push(entry, matches!(event, EngineEvent::Snapshot(_)))?;
+        self.journal.write().unwrap().push_with_flush(
+            entry,
+            matches!(event, EngineEvent::Snapshot(_)),
+            requires_immediate_journal_flush(event),
+        )?;
         let _ = self.broadcast.send(seq);
         Ok(())
     }
@@ -4737,6 +4808,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_lifecycle_events_flush_the_persistent_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(84),
+            "journal-flush".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                journal_path: Some(path.clone()),
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let session = SessionId::from_u128(84);
+        let request = RequestId::new("flush-question");
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick".into(),
+                    questions: vec![hl_core::AgentQuestion {
+                        header: "Strategy".into(),
+                        question: "Which strategy?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                },
+            })
+            .unwrap();
+        let after_request = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let len = std::fs::metadata(&path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                if len > JOURNAL_MAGIC.len() as u64 {
+                    break len;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("question request was not flushed to the journal");
+
+        send_remote_command(
+            &endpoint,
+            "token",
+            EngineCommand::RespondQuestion {
+                session,
+                request,
+                answers: vec![("Strategy".into(), "Linear".into())].into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv()).await,
+            Ok(Some(EngineCommand::RespondQuestion { .. }))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let len = std::fs::metadata(&path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                if len > after_request {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("question resolution was not flushed to the journal");
+        server.abort();
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.replay(None).len(), 2);
+    }
+
+    #[tokio::test]
     async fn reconnect_after_a_journal_reset_receives_the_full_snapshot() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -5615,6 +5775,22 @@ mod tests {
             EngineServerFrame::HelloOk { latest_seq: 41, .. }
         ));
         server.abort();
+    }
+
+    #[test]
+    fn normalized_load_average_rejects_invalid_samples() {
+        assert_eq!(normalized_load_average(2.0, 4), Some(0.5));
+        assert_eq!(normalized_load_average(8.0, 4), Some(1.0));
+        assert_eq!(normalized_load_average(-1.0, 4), None);
+        assert_eq!(normalized_load_average(f64::NAN, 4), None);
+        assert_eq!(normalized_load_average(1.0, 0), None);
+    }
+
+    #[test]
+    fn memory_sample_clamps_platform_counters() {
+        assert_eq!(memory_sample(100, 25), Some((25, 0.75)));
+        assert_eq!(memory_sample(100, 125), Some((125, 0.0)));
+        assert_eq!(memory_sample(0, 25), None);
     }
 
     #[test]
@@ -6711,6 +6887,34 @@ mod tests {
     }
 
     #[test]
+    fn only_arbitration_lifecycle_events_flush_the_journal_immediately() {
+        let session = SessionId::from_u128(90);
+        let request = RequestId::new("flush-classification");
+        for event in [
+            EngineEvent::SessionRemoved(session),
+            EngineEvent::SessionReverted { session, turn: 0 },
+            EngineEvent::SessionCleared { session },
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: request.clone(),
+                    option: "allow-once".into(),
+                },
+            },
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            },
+        ] {
+            assert!(requires_immediate_journal_flush(&event));
+        }
+        assert!(!requires_immediate_journal_flush(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("output".into()),
+        }));
+    }
+
+    #[test]
     fn request_resolver_broadcasts_a_resolution_only_once() {
         let session = hl_core::SessionId::from_u128(80);
         let request = RequestId::new("resolver-first-win");
@@ -7346,6 +7550,20 @@ mod tests {
         let persistent_append_elapsed = persistent_start.elapsed();
         drop(persistent);
 
+        let mut critical = Journal::load(&temp.path().join("critical-events.journal")).unwrap();
+        let critical_start = Instant::now();
+        for seq in 1..=4096 {
+            critical
+                .push_with_flush(
+                    Arc::new(JournalEntry::new(seq, Arc::clone(&persistent_frame))),
+                    false,
+                    true,
+                )
+                .unwrap();
+        }
+        let critical_append_elapsed = critical_start.elapsed();
+        drop(critical);
+
         let report = serde_json::json!({
             "event_raw_bytes": raw.len() + 4,
             "event_compressed_frame_bytes": compressed.len(),
@@ -7362,6 +7580,9 @@ mod tests {
             "delta_byte_reduction": full_bytes as f64 / delta_bytes.max(1) as f64,
             "persistent_append_4096_ms": persistent_append_elapsed.as_secs_f64() * 1000.0,
             "persistent_appends_per_second": 4096.0 / persistent_append_elapsed.as_secs_f64().max(0.000001),
+            "critical_flush_append_4096_ms": critical_append_elapsed.as_secs_f64() * 1000.0,
+            "critical_flush_appends_per_second": 4096.0 / critical_append_elapsed.as_secs_f64().max(0.000001),
+            "critical_flush_cost_ratio": critical_append_elapsed.as_secs_f64() / persistent_append_elapsed.as_secs_f64().max(0.000001),
         });
         let path = std::env::temp_dir().join("hyperlattice-remote-benchmark.json");
         std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
