@@ -834,6 +834,7 @@ struct AutoStaticFilter {
 struct AutoProbeBatch {
     statically_filtered: Vec<AutoStaticFilter>,
     probed_hosts: Vec<String>,
+    capacity_limits: HashMap<String, usize>,
     outcomes: Vec<AutoProbeOutcome>,
 }
 
@@ -864,6 +865,16 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
         .iter()
         .map(|target| target.host.name.clone())
         .collect();
+    let capacity_limits = matched
+        .iter()
+        .filter_map(|target| {
+            let limit = target
+                .declared
+                .as_ref()
+                .and_then(|declared| declared.max_concurrency)?;
+            Some((target.host.name.clone(), limit))
+        })
+        .collect();
     let mut pending: FuturesUnordered<_> = matched
         .into_iter()
         .map(|target| probe_auto_host(target, requirements.to_vec()))
@@ -882,6 +893,7 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
     Ok(AutoProbeBatch {
         statically_filtered,
         probed_hosts,
+        capacity_limits,
         outcomes,
     })
 }
@@ -982,8 +994,14 @@ async fn automatic_placement_plan(
             })
             .collect(),
     );
+    let AutoProbeBatch {
+        statically_filtered,
+        probed_hosts,
+        capacity_limits,
+        outcomes,
+    } = batch;
     let mut rows = Vec::new();
-    for filtered in batch.statically_filtered {
+    for filtered in statically_filtered {
         rows.push(AutoPlacementPlanRow {
             name: filtered.name,
             result: "filtered".into(),
@@ -995,11 +1013,12 @@ async fn automatic_placement_plan(
         });
     }
     let mut completed = HashSet::new();
-    for outcome in batch.outcomes {
+    for outcome in outcomes {
         match outcome {
             AutoProbeOutcome::Candidate(name, score, _) => {
                 completed.insert(name.clone());
                 let is_selected = selected.as_ref() == Some(&name);
+                let max_concurrency = capacity_limits.get(&name).copied();
                 rows.push(AutoPlacementPlanRow {
                     name,
                     result: if is_selected {
@@ -1008,7 +1027,7 @@ async fn automatic_placement_plan(
                         "candidate".into()
                     },
                     active_panes: Some(score.active_panes),
-                    max_concurrency: None,
+                    max_concurrency,
                     latency_ms: Some(score.latency_micros / 1000),
                     detail: if score.speculative == 0 {
                         "eligible".into()
@@ -1072,7 +1091,7 @@ async fn automatic_placement_plan(
             }
         }
     }
-    for name in batch.probed_hosts {
+    for name in probed_hosts {
         if !completed.contains(&name) {
             rows.push(AutoPlacementPlanRow {
                 name,
