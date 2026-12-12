@@ -10,7 +10,9 @@ use hl_core::{
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{
+    BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque, hash_map::Entry,
+};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 14;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 15;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -58,6 +60,8 @@ struct HelloOptions {
     control_snapshot: bool,
     include_sessions: bool,
     probe_only: bool,
+    session_summary_version: Option<u64>,
+    session_summary_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +80,10 @@ pub enum EngineClientFrame {
         include_sessions: bool,
         #[serde(default)]
         probe_only: bool,
+        #[serde(default)]
+        session_summary_version: Option<u64>,
+        #[serde(default)]
+        session_summary_epoch: Option<u64>,
     },
     Command {
         id: u64,
@@ -97,6 +105,8 @@ enum EngineClientFrameRef<'a> {
         control_snapshot: bool,
         include_sessions: bool,
         probe_only: bool,
+        session_summary_version: Option<u64>,
+        session_summary_epoch: Option<u64>,
     },
     Command {
         id: u64,
@@ -1606,6 +1616,7 @@ struct Hub {
     node_name: String,
     epoch: u64,
     next_seq: AtomicU64,
+    session_summary_version: AtomicU64,
     append_order: Mutex<()>,
     journal: RwLock<Journal>,
     broadcast: broadcast::Sender<u64>,
@@ -1669,6 +1680,20 @@ impl Hub {
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
         if !self.track_request_event(event) {
             return Ok(());
+        }
+        if matches!(
+            event,
+            EngineEvent::Snapshot(_)
+                | EngineEvent::ProjectUpserted(_)
+                | EngineEvent::ProjectRemoved(_)
+                | EngineEvent::SessionUpserted(_)
+                | EngineEvent::SessionRemoved(_)
+                | EngineEvent::SessionReplaced { .. }
+                | EngineEvent::SessionReverted { .. }
+                | EngineEvent::SessionCleared { .. }
+                | EngineEvent::SessionStatus { .. }
+        ) {
+            self.session_summary_version.fetch_add(1, Ordering::Relaxed);
         }
         match event {
             EngineEvent::Snapshot(snapshot) => {
@@ -1835,30 +1860,62 @@ impl Hub {
     }
 
     fn session_summaries(&self) -> Vec<NodeSessionSummary> {
-        let metas = self.session_meta.read().unwrap().clone();
-        let statuses = self.session_status.read().unwrap().clone();
-        let projects = self.projects.read().unwrap().clone();
-        let mut sessions: Vec<_> = metas
-            .values()
-            .filter(|session| !session.archived)
-            .map(|session| NodeSessionSummary {
-                session: session.id,
-                project: session.project,
+        const SUMMARY_LIMIT: usize = 64;
+
+        let selected = {
+            let metas = self.session_meta.read().unwrap();
+            let summary = |session: &SessionMeta| {
+                (
+                    session.id,
+                    session.project,
+                    session.title.clone(),
+                    session.updated_at,
+                )
+            };
+            let mut selected: Vec<_> = if metas.len() <= SUMMARY_LIMIT {
+                metas
+                    .values()
+                    .filter(|session| !session.archived)
+                    .map(summary)
+                    .collect()
+            } else {
+                let mut newest = BinaryHeap::with_capacity(SUMMARY_LIMIT + 1);
+                for session in metas.values().filter(|session| !session.archived) {
+                    newest.push((
+                        std::cmp::Reverse((session.updated_at, session.id)),
+                        session.id,
+                    ));
+                    if newest.len() > SUMMARY_LIMIT {
+                        newest.pop();
+                    }
+                }
+                newest
+                    .into_iter()
+                    .filter_map(|(_, id)| metas.get(&id).map(summary))
+                    .collect()
+            };
+            selected.sort_by_key(|session| std::cmp::Reverse(session.3));
+            selected
+        };
+        let statuses = self.session_status.read().unwrap();
+        let projects = self.projects.read().unwrap();
+        selected
+            .iter()
+            .map(|(session, project, title, updated_at)| NodeSessionSummary {
+                session: *session,
+                project: *project,
                 project_name: projects
-                    .get(&session.project)
+                    .get(project)
                     .map(|project| project.name.clone())
                     .unwrap_or_else(|| "unknown".into()),
-                title: session.title.clone(),
+                title: title.clone(),
                 status: statuses
-                    .get(&session.id)
+                    .get(session)
                     .copied()
                     .unwrap_or(SessionStatus::Idle),
-                updated_at: session.updated_at,
+                updated_at: *updated_at,
             })
-            .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        sessions.truncate(64);
-        sessions
+            .collect()
     }
 
     fn refresh_providers(&self) {
@@ -1923,6 +1980,7 @@ impl Hub {
         NodeLoad {
             active_turns,
             sessions: self.sessions.read().unwrap().len(),
+            session_summary_version: self.session_summary_version.load(Ordering::Relaxed),
             cpu_load: system_cpu_load(),
             memory_available_bytes: system_memory_available_bytes(),
             memory_load: system_memory_load(),
@@ -2137,6 +2195,7 @@ async fn serve_remote_engine_inner(
         node_name,
         epoch: uuid::Uuid::new_v4().as_u128() as u64,
         next_seq: AtomicU64::new(next_seq),
+        session_summary_version: AtomicU64::new(0),
         append_order: Mutex::new(()),
         journal: RwLock::new(journal),
         broadcast,
@@ -2277,6 +2336,7 @@ fn same_observed_load(first: &NodeLoad, second: &NodeLoad) -> bool {
     };
     first.active_turns == second.active_turns
         && first.sessions == second.sessions
+        && first.session_summary_version == second.session_summary_version
         && cpu_close
         && memory_close
         && first.provider_headroom == second.provider_headroom
@@ -2962,6 +3022,8 @@ struct ObservedPeer {
     node_name: String,
     connected: bool,
     sessions: Vec<NodeSessionSummary>,
+    session_summary_version: u64,
+    session_summary_epoch: u64,
     capabilities: NodeCapabilities,
     load: NodeLoad,
 }
@@ -3051,15 +3113,45 @@ fn spawn_peer_watcher(
             if hub.stopped.load(Ordering::Relaxed) {
                 return;
             }
-            match ping_remote(&peer.endpoint, &peer.token).await {
+            let known_session_summary =
+                current
+                    .as_ref()
+                    .filter(|observed| observed.connected)
+                    .map(|observed| {
+                        (
+                            observed.session_summary_version,
+                            observed.session_summary_epoch,
+                        )
+                    });
+            match probe_remote_peer(
+                &peer.endpoint,
+                &peer.token,
+                known_session_summary.map(|(version, _)| version),
+                known_session_summary.map(|(_, epoch)| epoch),
+            )
+            .await
+            {
                 Ok(EngineServerFrame::HelloOk {
                     node,
                     node_name,
                     capabilities,
                     load,
                     sessions,
+                    epoch,
                     ..
                 }) => {
+                    let session_summary_epoch = epoch.unwrap_or_default();
+                    let reuse_sessions = known_session_summary
+                        == Some((load.session_summary_version, session_summary_epoch))
+                        && sessions.is_empty();
+                    let sessions = if reuse_sessions {
+                        current
+                            .as_ref()
+                            .map(|observed| observed.sessions.clone())
+                            .unwrap_or_default()
+                    } else {
+                        sessions
+                    };
                     let changed = current.as_ref().is_none_or(|observed| {
                         observed.node != node
                             || observed.node_name != node_name
@@ -3086,6 +3178,8 @@ fn spawn_peer_watcher(
                         node_name: node_name.clone(),
                         connected: true,
                         sessions: sessions.clone(),
+                        session_summary_version: load.session_summary_version,
+                        session_summary_epoch,
                         capabilities: capabilities.clone(),
                         load: load.clone(),
                     });
@@ -3330,6 +3424,8 @@ async fn handle_client_with_first_payload(
         control_snapshot,
         include_sessions,
         probe_only,
+        session_summary_version,
+        session_summary_epoch,
     } = hello
     else {
         bail!("remote engine client did not start with a handshake");
@@ -3361,7 +3457,10 @@ async fn handle_client_with_first_payload(
         let latest_seq = hub.journal.read().unwrap().latest_seq();
         let capabilities = hub.capabilities.read().unwrap().clone();
         let load = hub.load();
-        let sessions = if include_sessions {
+        let sessions = if include_sessions
+            && !(session_summary_version == Some(load.session_summary_version)
+                && session_summary_epoch == Some(hub.epoch))
+        {
             hub.session_summaries()
         } else {
             Vec::new()
@@ -3408,6 +3507,8 @@ async fn handle_client_with_first_payload(
             HelloOptions {
                 control_snapshot,
                 include_sessions,
+                session_summary_version,
+                session_summary_epoch,
                 ..HelloOptions::default()
             },
         )
@@ -3729,6 +3830,15 @@ async fn write_client(
     mut control: mpsc::UnboundedReceiver<u64>,
     hello_options: HelloOptions,
 ) -> Result<()> {
+    let load = hub.load();
+    let sessions = if hello_options.include_sessions
+        && !(hello_options.session_summary_version == Some(load.session_summary_version)
+            && hello_options.session_summary_epoch == Some(hub.epoch))
+    {
+        hub.session_summaries()
+    } else {
+        Vec::new()
+    };
     queue_frame(
         &writer,
         &EngineServerFrame::HelloOk {
@@ -3737,12 +3847,8 @@ async fn write_client(
             node_name: hub.node_name.clone(),
             latest_seq,
             capabilities: hub.capabilities.read().unwrap().clone(),
-            load: hub.load(),
-            sessions: if hello_options.include_sessions {
-                hub.session_summaries()
-            } else {
-                Vec::new()
-            },
+            load,
+            sessions,
             snapshot: hello_options.control_snapshot.then(|| hub.snapshot()),
             epoch: Some(hub.epoch),
         },
@@ -3976,6 +4082,8 @@ async fn connect_and_hello_inner(
             control_snapshot: hello_options.control_snapshot,
             include_sessions: hello_options.include_sessions,
             probe_only: hello_options.probe_only,
+            session_summary_version: hello_options.session_summary_version,
+            session_summary_epoch: hello_options.session_summary_epoch,
         },
     )
     .await?;
@@ -4091,6 +4199,30 @@ pub async fn ping_remote(endpoint: &str, token: &str) -> Result<EngineServerFram
             skip_replay: true,
             include_sessions: true,
             probe_only: true,
+            ..HelloOptions::default()
+        },
+    )
+    .await?;
+    Ok(hello)
+}
+
+async fn probe_remote_peer(
+    endpoint: &str,
+    token: &str,
+    session_summary_version: Option<u64>,
+    session_summary_epoch: Option<u64>,
+) -> Result<EngineServerFrame> {
+    let (_, hello) = connect_and_hello_inner(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        HelloOptions {
+            skip_replay: true,
+            include_sessions: true,
+            probe_only: true,
+            session_summary_version,
+            session_summary_epoch,
             ..HelloOptions::default()
         },
     )
@@ -4378,7 +4510,11 @@ async fn run_remote_connection(
 mod tests {
     use super::*;
     use hl_core::Snapshot;
+    use stats_alloc::INSTRUMENTED_SYSTEM;
     use std::sync::atomic::AtomicUsize;
+
+    #[global_allocator]
+    static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
     fn frame_roundtrip(frame: EngineClientFrame) {
         let bytes = encode_frame(&frame).unwrap();
@@ -4394,6 +4530,7 @@ mod tests {
             node_name: "ordering".into(),
             epoch: 1,
             next_seq: AtomicU64::new(1),
+            session_summary_version: AtomicU64::new(0),
             append_order: Mutex::new(()),
             journal: RwLock::new(Journal::default()),
             broadcast,
@@ -4708,6 +4845,9 @@ mod tests {
         second.accounts[0].quota_headroom_pct = Some(70.0);
         assert!(!same_observed_load(&first, &second));
         second.accounts[0].quota_headroom_pct = None;
+        assert!(!same_observed_load(&first, &second));
+        second.accounts[0].quota_headroom_pct = Some(80.0);
+        second.session_summary_version += 1;
         assert!(!same_observed_load(&first, &second));
     }
 
@@ -5598,6 +5738,8 @@ mod tests {
                 control_snapshot: false,
                 include_sessions: false,
                 probe_only: false,
+                session_summary_version: None,
+                session_summary_epoch: None,
             },
         )
         .await
@@ -5712,6 +5854,8 @@ mod tests {
                 control_snapshot: false,
                 include_sessions: false,
                 probe_only: false,
+                session_summary_version: None,
+                session_summary_epoch: None,
             },
         )
         .await
@@ -6281,6 +6425,8 @@ mod tests {
             control_snapshot: false,
             include_sessions: false,
             probe_only: false,
+            session_summary_version: None,
+            session_summary_epoch: None,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_eq!(encoded[4], 0);
@@ -6385,6 +6531,8 @@ mod tests {
             control_snapshot: false,
             include_sessions: false,
             probe_only: false,
+            session_summary_version: None,
+            session_summary_epoch: None,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_ne!(
@@ -6521,6 +6669,48 @@ mod tests {
         assert!(labels.contains("hyperlattice"));
     }
 
+    #[test]
+    fn session_summaries_are_bounded_to_the_newest_unarchived_sessions() {
+        let hub = test_hub();
+        let project = ProjectId::from_u128(993);
+        let account = AccountId::from_u128(994);
+        let started = chrono::Utc::now();
+        for index in 0..70_u128 {
+            let id = SessionId::from_u128(20_000 + index);
+            hub.sessions.write().unwrap().insert(id);
+            hub.session_meta.write().unwrap().insert(
+                id,
+                SessionMeta {
+                    id,
+                    account,
+                    project,
+                    title: format!("session {index}"),
+                    cwd: PathBuf::from("/tmp/probe-bench"),
+                    branch: None,
+                    updated_at: started + chrono::Duration::seconds(index as i64),
+                    archived: index == 69,
+                    worktree: false,
+                    parent: None,
+                },
+            );
+        }
+
+        let summaries = hub.session_summaries();
+        assert_eq!(summaries.len(), 64);
+        assert_eq!(summaries[0].title, "session 68");
+        assert_eq!(summaries[63].title, "session 5");
+        assert!(
+            !summaries
+                .iter()
+                .any(|session| session.title == "session 69")
+        );
+        assert!(
+            summaries
+                .windows(2)
+                .all(|pair| pair[0].updated_at >= pair[1].updated_at)
+        );
+    }
+
     #[tokio::test]
     async fn hello_reports_node_capabilities_and_load() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -6648,6 +6838,112 @@ mod tests {
         };
         assert!(light_sessions.is_empty());
         assert_eq!(load.sessions, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_probes_refetch_session_summaries_only_when_they_change() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(91),
+            "watched-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        let project = ProjectId::from_u128(9101);
+        let session = SessionId::from_u128(9102);
+        engine_outbox
+            .send(EngineEvent::Snapshot(hl_core::Snapshot {
+                projects: vec![hl_core::Project {
+                    id: project,
+                    root: "/tmp/watched".into(),
+                    name: "watched".into(),
+                }],
+                sessions: vec![SessionMeta {
+                    id: session,
+                    account: AccountId::from_u128(9103),
+                    project,
+                    title: "watched chat".into(),
+                    cwd: "/tmp/watched".into(),
+                    branch: None,
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                }],
+                ..hl_core::Snapshot::default()
+            }))
+            .unwrap();
+
+        let mut first = None;
+        for _ in 0..20 {
+            if let Ok(frame @ EngineServerFrame::HelloOk { .. }) =
+                probe_remote_peer(&endpoint, "token", None, None).await
+            {
+                let EngineServerFrame::HelloOk {
+                    sessions,
+                    load,
+                    epoch,
+                    ..
+                } = frame
+                else {
+                    unreachable!();
+                };
+                if sessions.len() == 1 {
+                    first = Some((load.session_summary_version, epoch.unwrap()));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (version, epoch) = first.expect("initial peer probe did not include the session");
+
+        let EngineServerFrame::HelloOk {
+            sessions: cached_sessions,
+            load: cached_load,
+            ..
+        } = probe_remote_peer(&endpoint, "token", Some(version), Some(epoch))
+            .await
+            .unwrap()
+        else {
+            panic!("expected hello ok");
+        };
+        assert!(cached_sessions.is_empty());
+        assert_eq!(cached_load.session_summary_version, version);
+        assert_eq!(cached_load.sessions, 1);
+
+        engine_outbox
+            .send(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            })
+            .unwrap();
+        let mut refreshed = Vec::new();
+        for _ in 0..20 {
+            let EngineServerFrame::HelloOk { sessions, .. } =
+                probe_remote_peer(&endpoint, "token", Some(version), Some(epoch))
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected hello ok");
+            };
+            if sessions.len() == 1 {
+                refreshed = sessions;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].status, SessionStatus::Running);
         server.abort();
     }
 
@@ -8279,6 +8575,54 @@ mod tests {
             .write()
             .unwrap()
             .insert(project.id, project.clone());
+        fn legacy_session_summaries(hub: &Hub) -> Vec<NodeSessionSummary> {
+            let metas = hub.session_meta.read().unwrap().clone();
+            let statuses = hub.session_status.read().unwrap().clone();
+            let projects = hub.projects.read().unwrap().clone();
+            let mut sessions: Vec<_> = metas
+                .values()
+                .filter(|session| !session.archived)
+                .map(|session| NodeSessionSummary {
+                    session: session.id,
+                    project: session.project,
+                    project_name: projects
+                        .get(&session.project)
+                        .map(|project| project.name.clone())
+                        .unwrap_or_else(|| "unknown".into()),
+                    title: session.title.clone(),
+                    status: statuses
+                        .get(&session.id)
+                        .copied()
+                        .unwrap_or(SessionStatus::Idle),
+                    updated_at: session.updated_at,
+                })
+                .collect();
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            sessions.truncate(64);
+            sessions
+        }
+
+        fn measure_summary_generation(
+            iterations: usize,
+            mut operation: impl FnMut() -> Vec<NodeSessionSummary>,
+        ) -> (f64, f64, f64) {
+            for _ in 0..10 {
+                std::hint::black_box(operation());
+            }
+            let before = GLOBAL.stats();
+            let started = Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(operation());
+            }
+            let elapsed = started.elapsed().as_micros() as f64 / iterations as f64;
+            let after = GLOBAL.stats();
+            (
+                elapsed,
+                (after.bytes_allocated - before.bytes_allocated) as f64 / iterations as f64,
+                (after.allocations - before.allocations) as f64 / iterations as f64,
+            )
+        }
+
         let mut reports = Vec::new();
         for session_count in [0_usize, 8, 64, 256] {
             hub.session_meta.write().unwrap().clear();
@@ -8307,11 +8651,10 @@ mod tests {
             }
 
             let iterations = 200;
-            let started = Instant::now();
-            for _ in 0..iterations {
-                std::hint::black_box(hub.session_summaries());
-            }
-            let summaries_us = started.elapsed().as_micros() as f64 / iterations as f64;
+            let (legacy_us, legacy_allocated_bytes, legacy_allocations) =
+                measure_summary_generation(iterations, || legacy_session_summaries(&hub));
+            let (summaries_us, allocated_bytes, allocations) =
+                measure_summary_generation(iterations, || hub.session_summaries());
             let summaries = hub.session_summaries();
             let frame = |sessions: Vec<NodeSessionSummary>| EngineServerFrame::HelloOk {
                 protocol: REMOTE_ENGINE_PROTOCOL,
@@ -8333,7 +8676,14 @@ mod tests {
             reports.push(serde_json::json!({
                 "daemon_sessions": session_count,
                 "summarized_sessions": session_count.min(64),
+                "legacy_summary_generation_us": legacy_us,
                 "summary_generation_us": summaries_us,
+                "summary_generation_speedup": legacy_us / summaries_us.max(0.001),
+                "legacy_summary_allocated_bytes": legacy_allocated_bytes,
+                "summary_allocated_bytes": allocated_bytes,
+                "summary_allocation_reduction": legacy_allocated_bytes / allocated_bytes.max(1.0),
+                "legacy_summary_allocation_count": legacy_allocations,
+                "summary_allocation_count": allocations,
                 "full_probe_raw_bytes": full_raw_bytes,
                 "capacity_probe_raw_bytes": light_raw_bytes,
                 "raw_byte_reduction": full_raw_bytes as f64 / light_raw_bytes.max(1) as f64,
