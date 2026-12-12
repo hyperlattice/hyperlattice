@@ -89,6 +89,7 @@ pub struct State {
     shared_payloads: HashMap<QueuePayloadKey, SharedPromptPayload>,
     pending_shared_payloads: HashMap<QueuePayloadKey, SharedPromptPayload>,
     owned_shared: HashSet<QueuePayloadKey>,
+    editing_shared: Option<QueuePayloadKey>,
     queue_action: Option<(SessionId, QueueSelection)>,
     host_drain_pending: HashSet<SessionId>,
     cancelled_shared: HashMap<SessionId, Vec<Prompt>>,
@@ -150,6 +151,7 @@ struct Draft {
     attachments: Vec<Attachment>,
     history: Option<(usize, TextArea<'static>)>,
     suppress_input_shortcuts: bool,
+    editing_shared: Option<QueuePayloadKey>,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +245,7 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
+        ("composer.cancelEdit", "Composer: cancel queued-prompt edit"),
         ("composer.stash", "Composer: stash or restore the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
         (
@@ -382,6 +385,10 @@ pub fn is_vim_insert(state: &State) -> bool {
 
 pub fn captures_input(state: &State) -> bool {
     state.slash.is_some() || state.modal.is_some()
+}
+
+pub(crate) fn is_editing_shared(state: &State) -> bool {
+    state.editing_shared.is_some()
 }
 
 pub fn is_empty(state: &State) -> bool {
@@ -576,7 +583,15 @@ fn queue_overview(state: &State, session: Option<SessionId>) -> Vec<Action> {
         .enumerate()
         .map(|(index, entry)| {
             let key = (session, entry.id);
-            let origin = if state.pending_shared_payloads.contains_key(&key) {
+            let origin = if state.editing_shared == Some(key) {
+                if state.owned_shared.contains(&key)
+                    || state.pending_shared_payloads.contains_key(&key)
+                {
+                    "editing · you"
+                } else {
+                    "editing · shared"
+                }
+            } else if state.pending_shared_payloads.contains_key(&key) {
                 "you · sending"
             } else if state.owned_shared.contains(&key) {
                 "you"
@@ -708,10 +723,11 @@ fn open_queue_actions(
     let total = shared_len + local_len;
     let mut items = Vec::new();
     if queue_selection_editable(state, session, selection) {
-        items.push(
-            Item::new("edit", "Edit in composer")
-                .detail("remove it from the queue and restore its text"),
-        );
+        let detail = match selection {
+            QueueSelection::Shared(_) => "edit it in place from the composer",
+            QueueSelection::Local(_) => "remove it from the queue and restore its text",
+        };
+        items.push(Item::new("edit", "Edit in composer").detail(detail));
     }
     if position == 1 {
         items.push(
@@ -947,7 +963,7 @@ fn remove_queued(
 }
 
 fn restore_prompt_in_editor(state: &mut State, prompt: Prompt) {
-    state.input = TextArea::default();
+    reset_input(state);
     state.input.insert_str(&prompt.text);
     state.attachments = prompt.attachments;
     state.suppress_input_shortcuts = !prompt.expand_shortcuts;
@@ -996,6 +1012,41 @@ fn restore_shared_prompt(
     ]
 }
 
+fn edit_shared_prompt_in_place(
+    state: &mut State,
+    session: SessionId,
+    entry: TurnQueueEntry,
+) -> Vec<Action> {
+    if entry.kind != TurnQueueKind::Prompt {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Only queued prompts can be edited in place.".into(),
+        })];
+    }
+    let key = (session, entry.id);
+    let payload = state
+        .shared_payloads
+        .get(&key)
+        .or_else(|| state.pending_shared_payloads.get(&key))
+        .cloned();
+    let prompt = payload
+        .map(|payload| payload.into_prompt(entry.text.to_string()))
+        .unwrap_or_else(|| Prompt {
+            text: entry.text.to_string(),
+            attachments: Vec::new(),
+            expand_shortcuts: true,
+        });
+    restore_prompt_in_editor(state, prompt);
+    state.editing_shared = Some(key);
+    vec![
+        Action::Focus(Focus::Composer),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Editing the queued prompt in place; Ctrl+C cancels the edit.".into(),
+        }),
+    ]
+}
+
 fn edit_queued(state: &mut State, session: Option<SessionId>, arg: Option<String>) -> Vec<Action> {
     let notice = |text: String| {
         vec![Action::Notify(Notice {
@@ -1034,7 +1085,7 @@ fn edit_queued(state: &mut State, session: Option<SessionId>, arg: Option<String
         else {
             return notice("That shared queued follow-up is no longer available.".into());
         };
-        return restore_shared_prompt(state, session, entry);
+        return edit_shared_prompt_in_place(state, session, entry);
     }
     let local_position = position - shared_len;
     let Some(queue) = state.queues.get_mut(&session) else {
@@ -1653,7 +1704,20 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return stash_or_restore(state);
             }
+            "composer.cancelEdit" => {
+                if state.editing_shared.take().is_some() {
+                    reset_input(state);
+                    state.attachments.clear();
+                    state.last_ctrl_c = None;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cancelled the queued-prompt edit.".into(),
+                    })];
+                }
+                return Vec::new();
+            }
             "composer.clear" => {
+                state.editing_shared = None;
                 if !is_empty(state) {
                     reset_input(state);
                     state.attachments.clear();
@@ -2484,16 +2548,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     attachments: std::mem::take(&mut state.attachments),
                     history: state.history.take(),
                     suppress_input_shortcuts: state.suppress_input_shortcuts,
+                    editing_shared: state.editing_shared.take(),
                 };
                 state.suppress_input_shortcuts = false;
                 if let Some(session) = state.session
                     && (!draft.input.is_empty()
                         || !draft.attachments.is_empty()
-                        || draft.history.is_some())
+                        || draft.history.is_some()
+                        || draft.editing_shared.is_some())
                 {
                     state.drafts.insert(session, draft);
                 }
                 state.session = cx.active;
+                state.editing_shared = None;
                 if let Some(session) = state.session
                     && let Some(draft) = state.drafts.remove(&session)
                 {
@@ -2501,6 +2568,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.attachments = draft.attachments;
                     state.history = draft.history;
                     state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
+                    state.editing_shared = draft.editing_shared;
                 }
             }
             state.slash = None;
@@ -2523,6 +2591,18 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             migrate_queue_payload_keys(&mut state.shared_payloads, old, new);
             migrate_queue_payload_keys(&mut state.pending_shared_payloads, old, new);
             migrate_owned_queue_keys(&mut state.owned_shared, old, new);
+            if let Some((owner, _)) = &mut state.editing_shared
+                && *owner == old
+            {
+                *owner = new;
+            }
+            for draft in state.drafts.values_mut() {
+                if let Some((owner, _)) = &mut draft.editing_shared
+                    && *owner == old
+                {
+                    *owner = new;
+                }
+            }
             if let Some((owner, _)) = &mut state.queue_action
                 && *owner == old
             {
@@ -2555,6 +2635,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 .is_some_and(|(owner, _)| owner == session)
             {
                 state.queue_action = None;
+            }
+            if state
+                .editing_shared
+                .is_some_and(|(owner, _)| owner == session)
+            {
+                state.editing_shared = None;
             }
             state.host_drain_pending.remove(&session);
             state.cancelled_shared.remove(&session);
@@ -2837,6 +2923,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.owned_shared.retain(|key| {
                 visible.contains(key) || state.pending_shared_payloads.contains_key(key)
             });
+            if state
+                .editing_shared
+                .is_some_and(|key| !visible.contains(&key))
+            {
+                state.editing_shared = None;
+            }
             state.shared_queues = queues;
             let ready: Vec<_> = state
                 .host_drain_pending
@@ -2867,6 +2959,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     || visible.contains(key)
                     || state.pending_shared_payloads.contains_key(key)
             });
+            if state
+                .editing_shared
+                .is_some_and(|key| key.0 == session && !visible.contains(&key))
+            {
+                state.editing_shared = None;
+            }
             if entries.is_empty() {
                 state.shared_queues.remove(&session);
                 if state.host_drain_pending.remove(&session) {
@@ -2911,6 +3009,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     || visible.contains(key)
                     || state.pending_shared_payloads.contains_key(key)
             });
+            if state
+                .editing_shared
+                .is_some_and(|key| key.0 == session && !visible.contains(&key))
+            {
+                state.editing_shared = None;
+            }
             if empty {
                 state.shared_queues.remove(&session);
                 if state.host_drain_pending.remove(&session) {
@@ -2938,6 +3042,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if !prompts.is_empty() {
                 state.cancelled_shared.insert(session, prompts);
+            }
+            if state.editing_shared.is_some_and(|key| key.0 == session) {
+                state.editing_shared = None;
             }
             state.shared_queues.remove(&session);
             state.host_drain_pending.remove(&session);
@@ -3011,6 +3118,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     attachments: Vec::new(),
                     history: None,
                     suppress_input_shortcuts: false,
+                    editing_shared: None,
                 });
                 let queued = texts.join("\n\n");
                 let merged = |existing: String| {
@@ -3310,7 +3418,82 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Vec<Action>> {
+    let key = state.editing_shared?;
+    let (owner, id) = key;
+    let current_entry = state
+        .shared_queues
+        .get(&owner)
+        .and_then(|entries| entries.iter().find(|entry| entry.id == id))
+        .cloned();
+    if cx.active != Some(owner) || current_entry.is_none() {
+        state.editing_shared = None;
+        return None;
+    }
+    let current_entry = current_entry.expect("editing entry existence was checked");
+    let notice = |text: &str| {
+        Some(vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: text.into(),
+        })])
+    };
+    let mut text = input.trim().to_owned();
+    if text.is_empty() {
+        return notice("Edited queued prompts cannot be empty; Ctrl+C cancels the edit.");
+    }
+    let original = state
+        .shared_payloads
+        .get(&key)
+        .or_else(|| state.pending_shared_payloads.get(&key));
+    if original.is_none() && current_entry.attachment_count > 0 && !state.attachments.is_empty() {
+        return notice(
+            "This client does not have the original attachments, so it cannot change them in place.",
+        );
+    }
+    let attachments = if original.is_some() || current_entry.attachment_count == 0 {
+        Some(state.attachments.clone())
+    } else {
+        None
+    };
+    if !state.suppress_input_shortcuts && state.attachments.is_empty() {
+        if text.starts_with('!') {
+            return notice(
+                "Shell follow-ups cannot join the shared queue; remove and requeue this prompt instead.",
+            );
+        }
+        if let Some(expanded) = expand_project_prompt(&text, cx, owner) {
+            text = expanded;
+        } else if resolve_slash_command(&text, cx, Some(owner), Some(owner)).is_some() {
+            return notice(
+                "Slash-command follow-ups cannot join the shared queue; remove and requeue this prompt instead.",
+            );
+        }
+    }
+    if let Some(entries) = state.shared_queues.get_mut(&owner)
+        && let Some(entry) = entries.iter_mut().find(|entry| entry.id == id)
+    {
+        entry.text = text.as_str().into();
+        if let Some(attachments) = &attachments {
+            entry.attachment_count = attachments.len();
+        }
+    }
+    state.editing_shared = None;
+    reset_input(state);
+    state.attachments.clear();
+    Some(vec![Action::Effect(Effect::Engine(
+        EngineCommand::EditQueuedPrompt {
+            session: owner,
+            id,
+            text,
+            attachments,
+        },
+    ))])
+}
+
 fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
+    if let Some(actions) = submit_shared_edit(state, cx, input) {
+        return actions;
+    }
     let text = input.trim();
     if !state.suppress_input_shortcuts
         && state.attachments.is_empty()
@@ -3455,6 +3638,7 @@ fn insert_template(state: &mut State, index: usize, background: Option<SessionId
             attachments: Vec::new(),
             history: None,
             suppress_input_shortcuts: false,
+            editing_shared: None,
         });
         draft.input.insert_str(text);
         return Vec::new();
@@ -4465,11 +4649,20 @@ fn footer_queue_status(state: &State, active: Option<SessionId>) -> String {
     };
     let count = queued(state, session);
     let shared = state.shared_queues.get(&session).map_or(0, Vec::len);
-    match (count, shared) {
+    let status = match (count, shared) {
         (0, _) => String::new(),
         (count, shared) if shared == count => format!("{count} queued · shared"),
         (count, 0) => format!("{count} queued · this client"),
         (count, shared) => format!("{count} queued · {shared} shared"),
+    };
+    if !status.is_empty()
+        && state
+            .editing_shared
+            .is_some_and(|(owner, _)| owner == session)
+    {
+        format!("editing queue · {status}")
+    } else {
+        status
     }
 }
 
@@ -6112,16 +6305,15 @@ mod tests {
         let effects = press(&mut state, "enter");
 
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::Engine(EngineCommand::RemoveQueuedPrompt {
-                    session: queued_session,
-                    ..
-                })] if *queued_session == session
-            ),
-            "expected one queue removal effect: {effects:?}"
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::RemoveQueuedPrompt { .. })
+            )),
+            "picker edits must keep the shared prompt queued: {effects:?}"
         );
         assert_eq!(state.composer.input.lines().join("\n"), "shared follow-up");
+        let entry = state.composer.shared_queues.get(&session).unwrap()[0].id;
+        assert_eq!(state.composer.editing_shared, Some((session, entry)));
     }
 
     #[test]
@@ -6950,7 +7142,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_edit_restores_the_selected_shared_prompt() {
+    fn queue_edit_loads_the_selected_shared_prompt_in_place() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
         let session = state.model.active.unwrap();
@@ -6967,19 +7159,21 @@ mod tests {
         let effects = press(&mut state, "enter");
 
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::Engine(EngineCommand::RemoveQueuedPrompt {
-                    session: queued_session,
-                    id,
-                })] if *queued_session == session && *id == entries[0].id
-            ),
-            "expected the first shared queued prompt to be removed: {effects:?}"
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::RemoveQueuedPrompt { .. })
+            )),
+            "shared in-place edits must not remove the queued prompt: {effects:?}"
         );
         assert_eq!(state.composer.input.lines().join("\n"), "first follow-up");
+        assert!(render(&state).contains("editing queue · 2 queued · shared"));
+        assert_eq!(
+            state.composer.editing_shared,
+            Some((session, entries[0].id))
+        );
         let remaining = state.composer.shared_queues.get(&session).unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, entries[1].id);
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, entries[0].id);
     }
 
     #[test]
@@ -6998,6 +7192,185 @@ mod tests {
         press(&mut state, "enter");
 
         assert_eq!(state.composer.input.lines().join("\n"), "newest follow-up");
+        assert_eq!(super::queued(&state.composer, session), 2);
+        let newest = state.composer.shared_queues.get(&session).unwrap()[1].id;
+        assert_eq!(state.composer.editing_shared, Some((session, newest)));
+    }
+
+    #[test]
+    fn queue_edit_submit_updates_the_shared_prompt_in_place() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue first follow-up");
+        press(&mut state, "enter");
+        let entry = state.composer.shared_queues.get(&session).unwrap()[0].clone();
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Composer(Msg::SetText("edited follow-up".into())),
+        );
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::EditQueuedPrompt {
+                    session: queued_session,
+                    id,
+                    text,
+                    ..
+                })] if *queued_session == session && *id == entry.id && text == "edited follow-up"
+            ),
+            "expected one in-place edit command: {effects:?}"
+        );
+        assert!(state.composer.input.is_empty());
+        assert_eq!(state.composer.editing_shared, None);
+        let entries = state.composer.shared_queues.get(&session).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, entry.id);
+        assert_eq!(&*entries[0].text, "edited follow-up");
+    }
+
+    #[test]
+    fn queue_edit_rejects_shell_text_without_leaving_edit_mode() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue natural follow-up");
+        press(&mut state, "enter");
+        let entry = state.composer.shared_queues.get(&session).unwrap()[0].clone();
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Composer(Msg::SetText("!echo hi".into())),
+        );
+        let effects = press(&mut state, "enter");
+
+        assert!(effects.is_empty());
+        assert_eq!(state.composer.editing_shared, Some((session, entry.id)));
+        assert_eq!(state.composer.input.lines().join("\n"), "!echo hi");
+        assert_eq!(
+            &*state.composer.shared_queues.get(&session).unwrap()[0].text,
+            "natural follow-up"
+        );
+    }
+
+    #[test]
+    fn queue_edit_submit_replaces_attachments_when_the_payload_is_known() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(91),
+            kind: TurnQueueKind::Prompt,
+            text: "attached follow-up".into(),
+            attachment_count: 1,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.shared_payloads.insert(
+            (session, entry.id),
+            super::SharedPromptPayload {
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+                expand_shortcuts: true,
+            },
+        );
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        state
+            .composer
+            .attachments
+            .push(Attachment::File(PathBuf::from("notes.txt")));
+        let effects = press(&mut state, "enter");
+
+        let [
+            Effect::Engine(EngineCommand::EditQueuedPrompt {
+                attachments: Some(attachments),
+                ..
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("expected replacement attachments in the edit command: {effects:?}");
+        };
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            2
+        );
+    }
+
+    #[test]
+    fn queue_edit_submit_preserves_unknown_remote_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(92),
+            kind: TurnQueueKind::Prompt,
+            text: "remote attached follow-up".into(),
+            attachment_count: 1,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Composer(Msg::SetText("edited remote follow-up".into())),
+        );
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::EditQueuedPrompt {
+                    attachments: None,
+                    ..
+                })]
+            ),
+            "unknown remote attachments must be preserved: {effects:?}"
+        );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            1
+        );
+    }
+
+    #[test]
+    fn queue_edit_ctrl_c_cancels_the_in_place_edit() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue cancel edit");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        assert!(state.composer.editing_shared.is_some());
+        press(&mut state, "ctrl+c");
+
+        assert_eq!(state.composer.editing_shared, None);
+        assert!(state.composer.input.is_empty());
         assert_eq!(super::queued(&state.composer, session), 1);
     }
 

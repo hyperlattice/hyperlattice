@@ -246,6 +246,12 @@ pub enum EngineCommand {
         session: SessionId,
         id: TurnQueueId,
     },
+    EditQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachments: Option<Vec<Attachment>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +560,15 @@ mod tests {
             22
         );
         assert_eq!(variant_index(&EngineCommand::Shutdown), 50);
+        assert_eq!(
+            variant_index(&EngineCommand::EditQueuedPrompt {
+                session: SessionId::from_u128(1),
+                id: TurnQueueId::from_u128(1),
+                text: String::new(),
+                attachments: None,
+            }),
+            55
+        );
         assert_eq!(variant_index(&EngineEvent::TokenSpendComplete), 27);
         assert_eq!(
             variant_index(&EngineEvent::PeerNode {
