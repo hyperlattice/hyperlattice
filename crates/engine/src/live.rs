@@ -890,14 +890,17 @@ impl Live {
     fn steer_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
         let work = {
             let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue(session);
                 return;
             };
             if queue.front().is_none_or(|work| {
                 work.id != id || !matches!(work.control, SessionControl::Prompt { .. })
             }) {
+                self.emit_turn_queue(session);
                 return;
             }
             let Some(work) = queue.pop_front() else {
+                self.emit_turn_queue(session);
                 return;
             };
             if queue.is_empty() {
@@ -4594,6 +4597,49 @@ mod tests {
         assert_eq!(queues.len(), 1);
         assert!(queues[0].is_empty());
         assert!(!live.turn_queues.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn steering_a_non_front_shared_prompt_replays_the_authoritative_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 84);
+        live.active_turns.insert(session);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        live.agents.insert(session, control_tx);
+        let first = TurnQueueId::from_u128(8401);
+        let second = TurnQueueId::from_u128(8402);
+        for (id, text) in [(first, "first"), (second, "second")] {
+            live.handle(EngineCommand::QueuePrompt {
+                session,
+                id,
+                text: text.into(),
+                attachments: Vec::new(),
+            });
+        }
+        while events.try_recv().is_ok() {}
+
+        live.handle(EngineCommand::SteerQueuedPrompt {
+            session,
+            id: second,
+        });
+
+        assert!(control_rx.try_recv().is_err());
+        let mut full = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::TurnQueue { entries, .. } => full = Some(entries),
+                EngineEvent::TurnQueueChanges { .. } => {
+                    panic!("failed queued steering must not emit incremental changes")
+                }
+                _ => {}
+            }
+        }
+        let entries = full.expect("failed queued steering replays the full queue");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, first);
+        assert_eq!(entries[1].id, second);
+        assert_eq!(live.turn_queues[&session].len(), 2);
     }
 
     #[test]

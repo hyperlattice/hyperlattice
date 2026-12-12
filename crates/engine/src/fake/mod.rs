@@ -375,6 +375,15 @@ impl World {
         }
     }
 
+    fn emit_turn_queue(&self, session: SessionId) {
+        let entries = self
+            .turn_queues
+            .get(&session)
+            .map(|queue| queue.iter().map(Self::queue_entry).collect())
+            .unwrap_or_default();
+        self.emit(EngineEvent::TurnQueue { session, entries });
+    }
+
     fn emit_turn_queue_change(&self, session: SessionId, change: TurnQueueChange) {
         self.emit(EngineEvent::TurnQueueChanges {
             session,
@@ -1025,11 +1034,13 @@ impl World {
             EngineCommand::SteerQueuedPrompt { session, id } => {
                 let text = {
                     let Some(queue) = self.turn_queues.get_mut(&session) else {
+                        self.emit_turn_queue(session);
                         return;
                     };
                     if queue.front().is_none_or(|work| {
                         work.id() != id || !matches!(work, FakeQueuedWork::Prompt { .. })
                     }) {
+                        self.emit_turn_queue(session);
                         return;
                     }
                     let text = queue.pop_front().and_then(|work| match work {

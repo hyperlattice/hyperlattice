@@ -15,6 +15,37 @@ use tokio::sync::mpsc;
 static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
 #[derive(Serialize)]
+enum ServerEventFrameRef<'a> {
+    #[allow(dead_code)]
+    HelloOk,
+    Event {
+        seq: u64,
+        event: &'a EngineEvent,
+    },
+}
+
+// Mirrors the private remote frame encoder so byte measurements include the same per-frame
+// compression decisions and four-byte frame header as real client traffic.
+fn encoded_event_frame_len(event: &EngineEvent) -> usize {
+    const FRAME_COMPRESSED_ZSTD_THRESHOLD: usize = 4096;
+    const FRAME_COMPRESSED_LZ4_THRESHOLD: usize = 256;
+    let payload = bincode::serialize(&ServerEventFrameRef::Event { seq: 0, event }).unwrap();
+    let compressed_len = if payload.len() >= FRAME_COMPRESSED_ZSTD_THRESHOLD {
+        zstd::bulk::compress(&payload, 1)
+            .ok()
+            .and_then(|compressed| {
+                (compressed.len() + 4 < payload.len() * 9 / 10).then_some(4 + compressed.len())
+            })
+    } else if payload.len() >= FRAME_COMPRESSED_LZ4_THRESHOLD {
+        let compressed = lz4_flex::block::compress_prepend_size(&payload);
+        (compressed.len() < payload.len() * 9 / 10).then_some(compressed.len())
+    } else {
+        None
+    };
+    4 + compressed_len.unwrap_or(payload.len())
+}
+
+#[derive(Serialize)]
 struct NaiveTurnQueueEntry {
     id: TurnQueueId,
     kind: TurnQueueKind,
@@ -138,12 +169,14 @@ async fn collect_round(
     events: &mut mpsc::UnboundedReceiver<EngineEvent>,
     session: SessionId,
     final_marker: &str,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let mut count = 0;
     let mut bytes = 0;
+    let mut wire_bytes = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = events.recv().await {
             bytes += bincode::serialized_size(&event).unwrap() as usize;
+            wire_bytes += encoded_event_frame_len(&event);
             match event {
                 EngineEvent::TurnQueue {
                     session: queued_session,
@@ -154,7 +187,7 @@ async fn collect_round(
                     }
                     count += 1;
                     if entries.iter().any(|entry| &*entry.text == final_marker) {
-                        return (count, bytes);
+                        return (count, bytes, wire_bytes);
                     }
                 }
                 EngineEvent::TurnQueueChanges {
@@ -172,7 +205,7 @@ async fn collect_round(
                                 if &*entry.text == final_marker
                         )
                     }) {
-                        return (count, bytes);
+                        return (count, bytes, wire_bytes);
                     }
                 }
                 _ => {}
@@ -231,18 +264,23 @@ async fn remote_propagation(
         entries: queue_state.clone(),
     };
     let setup_bytes = bincode::serialize(&initial_full).unwrap().len();
+    let setup_wire_bytes = encoded_event_frame_len(&initial_full);
     engine_outbox.send(initial_full).unwrap();
     let mut next_entry = queue_len as u128 + 1;
     let mut latencies = Vec::new();
     let mut live_counts = Vec::new();
     let mut live_byte_ratios = Vec::new();
     let mut live_bytes = Vec::new();
+    let mut live_wire_bytes = Vec::new();
+    let mut live_wire_ratios = Vec::new();
     let mut naive_replay_bytes = setup_bytes;
+    let mut naive_replay_wire_bytes = setup_wire_bytes;
     let mut naive_replay_events = 1usize;
     for round in 0..rounds {
         let final_marker = format!("round-{round}-mutation-{mutations}");
         let mut final_sent = None;
         let mut naive_round_bytes = 0;
+        let mut naive_round_wire_bytes = 0;
         for mutation in 0..mutations {
             let final_mutation = mutation + 1 == mutations;
             let entry = TurnQueueEntry {
@@ -305,7 +343,9 @@ async fn remote_propagation(
             };
             let naive_len = bincode::serialize(&naive_full).unwrap().len();
             naive_round_bytes += naive_len;
+            naive_round_wire_bytes += encoded_event_frame_len(&naive_full);
             naive_replay_bytes += naive_len;
+            naive_replay_wire_bytes += encoded_event_frame_len(&naive_full);
             naive_replay_events += 1;
 
             if final_mutation {
@@ -321,37 +361,52 @@ async fn remote_propagation(
         let start = final_sent.expect("every round sends a final mutation");
         let mut counts = Vec::new();
         let mut bytes_seen = Vec::new();
+        let mut wire_bytes_seen = Vec::new();
         for client in &mut clients {
-            let (count, bytes) = collect_round(&mut client.events, session, &final_marker).await;
-            let (count, bytes) = if round == 0 {
-                (count.saturating_sub(1), bytes.saturating_sub(setup_bytes))
+            let (count, bytes, wire_bytes) =
+                collect_round(&mut client.events, session, &final_marker).await;
+            let (count, bytes, wire_bytes) = if round == 0 {
+                (
+                    count.saturating_sub(1),
+                    bytes.saturating_sub(setup_bytes),
+                    wire_bytes.saturating_sub(setup_wire_bytes),
+                )
             } else {
-                (count, bytes)
+                (count, bytes, wire_bytes)
             };
             counts.push(count);
             bytes_seen.push(bytes);
+            wire_bytes_seen.push(wire_bytes);
         }
         latencies.push(start.elapsed().as_secs_f64() * 1000.0);
         live_counts.push(counts.iter().sum::<usize>() as f64 / counts.len() as f64);
         let median_round_bytes = bytes_seen.iter().sum::<usize>() as f64 / bytes_seen.len() as f64;
         live_bytes.push(median_round_bytes);
         live_byte_ratios.push(naive_round_bytes as f64 / median_round_bytes.max(1.0));
+        let median_round_wire_bytes =
+            wire_bytes_seen.iter().sum::<usize>() as f64 / wire_bytes_seen.len() as f64;
+        live_wire_bytes.push(median_round_wire_bytes);
+        live_wire_ratios.push(naive_round_wire_bytes as f64 / median_round_wire_bytes.max(1.0));
     }
     latencies.sort_by(f64::total_cmp);
     live_counts.sort_by(f64::total_cmp);
     live_byte_ratios.sort_by(f64::total_cmp);
     live_bytes.sort_by(f64::total_cmp);
+    live_wire_bytes.sort_by(f64::total_cmp);
+    live_wire_ratios.sort_by(f64::total_cmp);
     let median_latency = latencies[latencies.len() / 2];
     let median_live = live_counts[live_counts.len() / 2];
     let median_live_bytes = live_bytes[live_bytes.len() / 2];
     let median_byte_reduction = live_byte_ratios[live_byte_ratios.len() / 2];
+    let median_live_wire_bytes = live_wire_bytes[live_wire_bytes.len() / 2];
+    let median_wire_reduction = live_wire_ratios[live_wire_ratios.len() / 2];
 
     let mut late = connect_remote(RemoteClientOptions {
         endpoint,
         token: "bench-token".into(),
         client: "late-client".into(),
     });
-    let (late_events, late_bytes) = collect_round(
+    let (late_events, late_bytes, late_wire_bytes) = collect_round(
         &mut late.events,
         session,
         &format!("round-{}-mutation-{mutations}", rounds - 1),
@@ -359,7 +414,7 @@ async fn remote_propagation(
     .await;
     let naive_live_events = mutations;
     println!(
-        "remote workload={} clients={client_count} queue_entries={queue_len} mutations_per_round={mutations} median_final_propagation_ms={median_latency:.3} median_live_events_per_client={median_live:.1} median_live_event_bytes_per_round={median_live_bytes:.0} naive_live_events={naive_live_events} live_event_reduction={:.1}x event_byte_reduction={median_byte_reduction:.1}x late_replay_queue_events={late_events} late_replay_bytes={late_bytes} naive_replay_events={naive_replay_events} naive_replay_bytes={naive_replay_bytes} replay_event_reduction={:.1}x replay_byte_reduction={:.1}x",
+        "remote workload={} clients={client_count} queue_entries={queue_len} mutations_per_round={mutations} median_final_propagation_ms={median_latency:.3} median_live_events_per_client={median_live:.1} median_live_event_bytes_per_round={median_live_bytes:.0} median_live_wire_bytes_per_round={median_live_wire_bytes:.0} naive_live_events={naive_live_events} live_event_reduction={:.1}x event_byte_reduction={median_byte_reduction:.1}x wire_byte_reduction={median_wire_reduction:.1}x late_replay_queue_events={late_events} late_replay_bytes={late_bytes} late_replay_wire_bytes={late_wire_bytes} naive_replay_events={naive_replay_events} naive_replay_bytes={naive_replay_bytes} naive_replay_wire_bytes={naive_replay_wire_bytes} replay_event_reduction={:.1}x replay_byte_reduction={:.1}x replay_wire_reduction={:.1}x",
         format_args!(
             "{}-{}",
             if paced { "paced" } else { "burst" },
@@ -368,6 +423,7 @@ async fn remote_propagation(
         naive_live_events as f64 / median_live,
         naive_replay_events as f64 / late_events as f64,
         naive_replay_bytes as f64 / late_bytes.max(1) as f64,
+        naive_replay_wire_bytes as f64 / late_wire_bytes.max(1) as f64,
     );
     server.abort();
 }
