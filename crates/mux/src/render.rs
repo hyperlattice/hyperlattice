@@ -768,6 +768,11 @@ fn finish_capture_vt(mut out: Vec<u8>, screen: &vt100::Screen, include_cursor: b
     if out.ends_with(b"\r\n") {
         out.truncate(out.len() - 2);
     }
+    let (rows, _) = screen.size();
+    let (scroll_top, scroll_bottom) = screen.scroll_region();
+    if include_cursor && (scroll_top != 0 || scroll_bottom + 1 != rows) {
+        out.extend_from_slice(format!("\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1).as_bytes());
+    }
     if include_cursor {
         out.extend_from_slice(&screen.cursor_state_formatted());
         out.extend_from_slice(&screen.attributes_formatted());
@@ -1371,6 +1376,7 @@ mod tests {
         assert_eq!(left.newline_mode(), right.newline_mode());
         assert_eq!(left.origin_mode(), right.origin_mode());
         assert_eq!(left.autowrap(), right.autowrap());
+        assert_eq!(left.scroll_region(), right.scroll_region());
         assert_eq!(left.alternate_screen(), right.alternate_screen());
         assert_eq!(
             left.alternate_screen_saves_cursor(),
@@ -1453,8 +1459,10 @@ mod tests {
         let mut parser = vt100::Parser::new(3, 12, 10);
         parser.process(b"primary one\r\nprimary two");
         parser.process(b"\x1b[1;33m");
+        parser.process(b"\x1b[2;3r");
         parser.process(b"\x1b[?1049h");
-        parser.process(b"\x1b[0malt\r\n    here");
+        parser.process(b"\x1b[0m\x1b[1;2r");
+        parser.process(b"alt\r\n    here");
         parser.process(b"\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l");
         let capture = capture_vt(parser.screen(), false, false);
         assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
@@ -1471,6 +1479,10 @@ mod tests {
         );
         assert_eq!(parser.screen().fgcolor(), replay.screen().fgcolor());
         assert_eq!(parser.screen().bold(), replay.screen().bold());
+        assert_eq!(
+            parser.screen().scroll_region(),
+            replay.screen().scroll_region()
+        );
         assert!(replay.screen().contents().contains("primary one"));
         assert!(!replay.screen().contents().contains("here"));
     }

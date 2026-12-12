@@ -882,6 +882,13 @@ impl Screen {
         self.mode(MODE_ALTERNATE_SCREEN)
     }
 
+    /// Returns the active screen's scrolling region as zero-based
+    /// `(top, bottom)` row bounds.
+    #[must_use]
+    pub fn scroll_region(&self) -> (u16, u16) {
+        (self.grid().scroll_top(), self.grid().scroll_bottom())
+    }
+
     /// Returns whether the active alternate screen was entered through the
     /// cursor-saving private mode 1049 rather than mode 47.
     #[must_use]
