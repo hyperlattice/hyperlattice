@@ -355,6 +355,36 @@ enum SubmittedResolution {
     Question(hl_core::QuestionAnswers),
 }
 
+fn compact_resolution_text(text: &str, limit: usize) -> String {
+    let line = clipboard::single_line(text);
+    let mut chars = line.chars();
+    let compact: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{compact}…")
+    } else {
+        compact
+    }
+}
+
+fn permission_race_detail(option: &str) -> String {
+    compact_resolution_text(option, 48)
+}
+
+fn question_race_detail(answers: &hl_core::QuestionAnswers) -> String {
+    let detail = answers
+        .iter()
+        .map(|(header, answer)| {
+            format!(
+                "{}: {}",
+                compact_resolution_text(header, 24),
+                compact_resolution_text(answer, 48)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    compact_resolution_text(&detail, 96)
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -2149,8 +2179,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         follow_ups.push(notice(
                             NoticeLevel::Info,
                             format!(
-                                "Another client resolved a request in {} first; your response was not applied.",
-                                title(*session)
+                                "Another client resolved a request in {} first with `{}`; your response was not applied.",
+                                title(*session),
+                                permission_race_detail(option)
                             ),
                         ));
                     }
@@ -2167,8 +2198,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         follow_ups.push(notice(
                             NoticeLevel::Info,
                             format!(
-                                "Another client resolved a request in {} first; your response was not applied.",
-                                title(*session)
+                                "Another client resolved a request in {} first with `{}`; your response was not applied.",
+                                title(*session),
+                                question_race_detail(answers)
                             ),
                         ));
                     }
@@ -6307,7 +6339,7 @@ mod tests {
         );
 
         assert!(
-            render(&state).contains("your response was not applied"),
+            render(&state).contains("`reject-once`"),
             "{}",
             render(&state)
         );
@@ -6453,7 +6485,7 @@ mod tests {
         );
 
         assert!(
-            render(&state).contains("your response was not applied"),
+            render(&state).contains("`Retry: Exponential`"),
             "{}",
             render(&state)
         );
