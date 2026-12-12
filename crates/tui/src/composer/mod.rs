@@ -52,7 +52,7 @@ enum QueueSelection {
 }
 
 fn migrate_queue_payload_keys(
-    payloads: &mut HashMap<QueuePayloadKey, Prompt>,
+    payloads: &mut HashMap<QueuePayloadKey, SharedPromptPayload>,
     old: SessionId,
     new: SessionId,
 ) {
@@ -86,8 +86,8 @@ pub struct State {
     attachments: Vec<Attachment>,
     queues: HashMap<SessionId, VecDeque<Prompt>>,
     shared_queues: HashMap<SessionId, Vec<TurnQueueEntry>>,
-    shared_payloads: HashMap<QueuePayloadKey, Prompt>,
-    pending_shared_payloads: HashMap<QueuePayloadKey, Prompt>,
+    shared_payloads: HashMap<QueuePayloadKey, SharedPromptPayload>,
+    pending_shared_payloads: HashMap<QueuePayloadKey, SharedPromptPayload>,
     owned_shared: HashSet<QueuePayloadKey>,
     queue_action: Option<(SessionId, QueueSelection)>,
     host_drain_pending: HashSet<SessionId>,
@@ -157,6 +157,29 @@ struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
     expand_shortcuts: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SharedPromptPayload {
+    attachments: Vec<Attachment>,
+    expand_shortcuts: bool,
+}
+
+impl SharedPromptPayload {
+    fn new(prompt: &Prompt) -> Self {
+        Self {
+            attachments: prompt.attachments.clone(),
+            expand_shortcuts: prompt.expand_shortcuts,
+        }
+    }
+
+    fn into_prompt(self, text: String) -> Prompt {
+        Prompt {
+            text,
+            attachments: self.attachments,
+            expand_shortcuts: self.expand_shortcuts,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -457,7 +480,7 @@ fn enqueue_prompt(
             let id = TurnQueueId::random();
             state
                 .pending_shared_payloads
-                .insert((session, id), prompt.clone());
+                .insert((session, id), SharedPromptPayload::new(&prompt));
             state.owned_shared.insert((session, id));
             state
                 .shared_queues
@@ -937,16 +960,12 @@ fn restore_shared_prompt(
             text: "Only queued prompts can be restored to the editor.".into(),
         })];
     }
-    let prompt = state
+    let payload = state
         .shared_payloads
-        .get(&(session, entry.id))
-        .cloned()
-        .or_else(|| {
-            state
-                .pending_shared_payloads
-                .get(&(session, entry.id))
-                .cloned()
-        })
+        .remove(&(session, entry.id))
+        .or_else(|| state.pending_shared_payloads.remove(&(session, entry.id)));
+    let prompt = payload
+        .map(|payload| payload.into_prompt(entry.text.to_string()))
         .unwrap_or_else(|| Prompt {
             text: entry.text.to_string(),
             attachments: Vec::new(),
@@ -2895,11 +2914,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::TurnQueueCancelled { session, entries } => {
             let mut prompts = Vec::new();
             for entry in &entries {
-                if let Some(prompt) = state.pending_shared_payloads.remove(&(session, entry.id)) {
-                    state.shared_payloads.insert((session, entry.id), prompt);
-                }
-                if let Some(prompt) = state.shared_payloads.get(&(session, entry.id)) {
-                    prompts.push(prompt.clone());
+                let payload = state
+                    .pending_shared_payloads
+                    .remove(&(session, entry.id))
+                    .or_else(|| state.shared_payloads.remove(&(session, entry.id)));
+                if let Some(payload) = payload {
+                    prompts.push(payload.into_prompt(entry.text.to_string()));
                 } else if entry.kind == TurnQueueKind::Prompt {
                     prompts.push(Prompt {
                         text: entry.text.to_string(),
@@ -2907,7 +2927,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         expand_shortcuts: false,
                     });
                 }
-                state.shared_payloads.remove(&(session, entry.id));
                 state.owned_shared.remove(&(session, entry.id));
             }
             if !prompts.is_empty() {
@@ -2934,13 +2953,13 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(entries) = state.shared_queues.remove(&session)
             {
                 for entry in entries {
-                    if let Some(prompt) = state.pending_shared_payloads.remove(&(session, entry.id))
-                    {
-                        state.shared_payloads.insert((session, entry.id), prompt);
-                    }
+                    let payload = state
+                        .pending_shared_payloads
+                        .remove(&(session, entry.id))
+                        .or_else(|| state.shared_payloads.remove(&(session, entry.id)));
                     state.owned_shared.remove(&(session, entry.id));
-                    if let Some(prompt) = state.shared_payloads.remove(&(session, entry.id)) {
-                        cancelled.push(prompt);
+                    if let Some(payload) = payload {
+                        cancelled.push(payload.into_prompt(entry.text.to_string()));
                     } else if entry.kind == TurnQueueKind::Prompt {
                         cancelled.push(Prompt {
                             text: entry.text.to_string(),
@@ -5897,8 +5916,7 @@ mod tests {
             .insert(session, vec![first.clone(), second.clone(), direct.clone()]);
         state.composer.pending_shared_payloads.insert(
             (session, direct.id),
-            super::Prompt {
-                text: direct.text.to_string(),
+            super::SharedPromptPayload {
                 attachments: Vec::new(),
                 expand_shortcuts: true,
             },
@@ -5945,8 +5963,7 @@ mod tests {
             .insert(session, vec![entry.clone()]);
         state.composer.pending_shared_payloads.insert(
             (session, entry.id),
-            super::Prompt {
-                text: entry.text.to_string(),
+            super::SharedPromptPayload {
                 attachments: vec![Attachment::Image {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
@@ -6779,16 +6796,14 @@ mod tests {
         let pending_id = TurnQueueId::from_u128(902);
         state.composer.shared_payloads.insert(
             (old, shared_id),
-            super::Prompt {
-                text: "shared payload".into(),
+            super::SharedPromptPayload {
                 attachments: Vec::new(),
                 expand_shortcuts: true,
             },
         );
         state.composer.pending_shared_payloads.insert(
             (old, pending_id),
-            super::Prompt {
-                text: "pending payload".into(),
+            super::SharedPromptPayload {
                 attachments: Vec::new(),
                 expand_shortcuts: true,
             },
