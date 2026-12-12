@@ -2964,9 +2964,15 @@ fn mouse_button_bits(button: MouseButton) -> u8 {
     }
 }
 
-fn push_mouse_encoding_value(bytes: &mut Vec<u8>, value: u16) {
+fn push_mouse_encoding_value(
+    bytes: &mut Vec<u8>,
+    value: u16,
+    encoding: vt100::MouseProtocolEncoding,
+) {
     let value = u32::from(value) + 32;
-    if let Some(ch) = char::from_u32(value) {
+    if encoding == vt100::MouseProtocolEncoding::Default {
+        bytes.push(value as u8);
+    } else if let Some(ch) = char::from_u32(value) {
         let mut encoded = [0; 4];
         bytes.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
     }
@@ -3047,9 +3053,9 @@ fn encode_mouse_event(
         return None;
     }
     let mut bytes = b"\x1b[M".to_vec();
-    push_mouse_encoding_value(&mut bytes, u16::from(code));
-    push_mouse_encoding_value(&mut bytes, column);
-    push_mouse_encoding_value(&mut bytes, row);
+    push_mouse_encoding_value(&mut bytes, u16::from(code), encoding);
+    push_mouse_encoding_value(&mut bytes, column, encoding);
+    push_mouse_encoding_value(&mut bytes, row, encoding);
     Some(bytes)
 }
 
@@ -4426,6 +4432,36 @@ mod tests {
                 vt100::MouseProtocolEncoding::Default,
             ),
             Some(b"\x1b[MC$%".to_vec())
+        );
+    }
+
+    #[test]
+    fn default_mouse_encoding_uses_single_bytes_above_the_ascii_boundary() {
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            encode_mouse_event(
+                mouse,
+                100,
+                5,
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            Some(b"\x1b[M \x84%".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                mouse,
+                100,
+                5,
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Utf8,
+            ),
+            Some(b"\x1b[M \xc2\x84%".to_vec())
         );
     }
 
