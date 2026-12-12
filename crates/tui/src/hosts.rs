@@ -538,11 +538,11 @@ impl NodeTarget {
 }
 
 const NODE_PROBE_POOL_CAPACITY: usize = 32;
-static NODE_PROBE_POOL_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const NODE_PROBE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PooledMuxConnection {
     client: Arc<MuxClient>,
-    last_used: u64,
+    last_used: Instant,
 }
 
 fn node_probe_connection_pool()
@@ -552,8 +552,14 @@ fn node_probe_connection_pool()
     POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn node_probe_pool_tick() -> u64 {
-    NODE_PROBE_POOL_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+fn prune_node_probe_connection_pool(
+    pool: &mut std::collections::HashMap<u64, PooledMuxConnection>,
+    idle_timeout: Duration,
+) {
+    let now = Instant::now();
+    pool.retain(|_, entry| {
+        entry.client.is_connected() && now.saturating_duration_since(entry.last_used) < idle_timeout
+    });
 }
 
 fn node_probe_connection_key(root: &std::path::Path, target: &NodeTarget) -> u64 {
@@ -573,15 +579,21 @@ async fn connect_node_target(
     root: &std::path::Path,
     target: &NodeTarget,
 ) -> Result<(Arc<MuxClient>, u64), String> {
+    connect_node_target_with_idle_timeout(root, target, NODE_PROBE_POOL_IDLE_TIMEOUT).await
+}
+
+async fn connect_node_target_with_idle_timeout(
+    root: &std::path::Path,
+    target: &NodeTarget,
+    idle_timeout: Duration,
+) -> Result<(Arc<MuxClient>, u64), String> {
     let key = node_probe_connection_key(root, target);
     {
         let mut pool = node_probe_connection_pool().lock().await;
+        prune_node_probe_connection_pool(&mut pool, idle_timeout);
         if let Some(entry) = pool.get_mut(&key) {
-            if entry.client.is_connected() {
-                entry.last_used = node_probe_pool_tick();
-                return Ok((entry.client.clone(), key));
-            }
-            pool.remove(&key);
+            entry.last_used = Instant::now();
+            return Ok((entry.client.clone(), key));
         }
     }
 
@@ -595,6 +607,7 @@ async fn connect_node_target(
     };
     let client = Arc::new(client);
     let mut pool = node_probe_connection_pool().lock().await;
+    prune_node_probe_connection_pool(&mut pool, idle_timeout);
     if pool.len() >= NODE_PROBE_POOL_CAPACITY
         && !pool.contains_key(&key)
         && let Some(oldest) = pool
@@ -608,7 +621,7 @@ async fn connect_node_target(
         key,
         PooledMuxConnection {
             client: client.clone(),
-            last_used: node_probe_pool_tick(),
+            last_used: Instant::now(),
         },
     );
     Ok((client, key))
@@ -3979,6 +3992,52 @@ cache_seconds = 30
         write_host_session_cache(&paths, &cached).unwrap();
         assert!(!legacy_host_session_cache_file(&paths).exists());
         assert!(host_session_cache_file(&paths).exists());
+    }
+
+    #[tokio::test]
+    async fn node_probe_pool_expires_idle_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(hl_mux::server::run_server(root.clone(), 4096));
+        loop {
+            if MuxClient::connect_root(&root, false).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let target = NodeTarget {
+            index: 0,
+            name: "pool-test".into(),
+            aliases: Vec::new(),
+            host: None,
+            autostart: false,
+            source: NodeSource::Local,
+            auth_method: NodeAuthMethod::Local,
+            declared: None,
+            probe_timeout: None,
+            pre_error: None,
+            speculative: false,
+        };
+
+        let idle_timeout = Duration::from_millis(100);
+        let (first, key) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        let (reused, _) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+
+        tokio::time::sleep(idle_timeout + Duration::from_millis(50)).await;
+        let (replacement, _) = connect_node_target_with_idle_timeout(&root, &target, idle_timeout)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+
+        let _ = replacement.request(Request::ServerStop).await;
+        let mut pool = node_probe_connection_pool().lock().await;
+        pool.remove(&key);
     }
 
     #[tokio::test]
