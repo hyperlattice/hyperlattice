@@ -58,6 +58,7 @@ enum FakeQueuedWork {
         id: TurnQueueId,
         text: String,
         attachment_count: usize,
+        attachment_revision: u32,
     },
     Compact {
         id: TurnQueueId,
@@ -347,12 +348,19 @@ impl World {
     }
 
     fn queue_entry(work: &FakeQueuedWork) -> TurnQueueEntry {
-        let (id, kind, text, attachment_count) = match work {
+        let (id, kind, text, attachment_count, attachment_revision) = match work {
             FakeQueuedWork::Prompt {
                 id,
                 text,
                 attachment_count,
-            } => (*id, TurnQueueKind::Prompt, text.clone(), *attachment_count),
+                attachment_revision,
+            } => (
+                *id,
+                TurnQueueKind::Prompt,
+                text.clone(),
+                *attachment_count,
+                *attachment_revision,
+            ),
             FakeQueuedWork::Compact { id, instructions } => (
                 *id,
                 TurnQueueKind::Compact,
@@ -362,6 +370,7 @@ impl World {
                     .map(str::to_owned)
                     .unwrap_or_else(|| "Compact the conversation".into()),
                 0,
+                0,
             ),
             FakeQueuedWork::Review { id, target } => {
                 let text = match target {
@@ -370,7 +379,7 @@ impl World {
                     ReviewTarget::Commit(commit) => format!("Review commit {commit}"),
                     ReviewTarget::Custom(instructions) => instructions.clone(),
                 };
-                (*id, TurnQueueKind::Review, text, 0)
+                (*id, TurnQueueKind::Review, text, 0, 0)
             }
         };
         TurnQueueEntry {
@@ -378,6 +387,7 @@ impl World {
             kind,
             text: text.into(),
             attachment_count,
+            attachment_revision,
         }
     }
 
@@ -423,6 +433,7 @@ impl World {
                 id,
                 text,
                 attachment_count,
+                attachment_revision: 0,
             },
         );
     }
@@ -1079,6 +1090,7 @@ impl World {
                     let FakeQueuedWork::Prompt {
                         text: control,
                         attachment_count,
+                        attachment_revision,
                         ..
                     } = work
                     else {
@@ -1094,6 +1106,7 @@ impl World {
                     *control = text;
                     if let Some(attachments) = attachments {
                         *attachment_count = attachments.len();
+                        *attachment_revision = attachment_revision.wrapping_add(1);
                     }
                     Self::queue_entry(work)
                 };
@@ -1126,6 +1139,7 @@ impl World {
                     let FakeQueuedWork::Prompt {
                         text: control,
                         attachment_count,
+                        attachment_revision,
                         ..
                     } = work
                     else {
@@ -1144,6 +1158,9 @@ impl World {
                         *control = text;
                     }
                     *attachment_count = *attachment_count - remove + insert.len();
+                    if remove > 0 || !insert.is_empty() {
+                        *attachment_revision = attachment_revision.wrapping_add(1);
+                    }
                     Self::queue_entry(work)
                 };
                 self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });

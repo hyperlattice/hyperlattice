@@ -137,6 +137,7 @@ struct Entry {
 struct QueuedWork {
     id: TurnQueueId,
     control: SessionControl,
+    attachment_revision: u32,
 }
 
 struct HandoffState {
@@ -796,6 +797,7 @@ impl Live {
             kind,
             text: text.into(),
             attachment_count,
+            attachment_revision: work.attachment_revision,
         }
     }
 
@@ -825,7 +827,11 @@ impl Live {
             if let Some(work) = queue.iter().find(|work| work.id == id) {
                 Self::queue_entry(work)
             } else {
-                queue.push_back(QueuedWork { id, control });
+                queue.push_back(QueuedWork {
+                    id,
+                    control,
+                    attachment_revision: 0,
+                });
                 Self::queue_entry(queue.back().expect("a queued work item was just pushed"))
             }
         };
@@ -942,6 +948,9 @@ impl Live {
             *control_text = text;
             if let Some(attachments) = attachments {
                 *control_attachments = attachments;
+                if !attachments_unchanged {
+                    work.attachment_revision = work.attachment_revision.wrapping_add(1);
+                }
             }
             Self::queue_entry(work)
         };
@@ -1017,6 +1026,9 @@ impl Live {
                 *control_text = text;
             }
             drop(control_attachments.splice(start..end, insert));
+            if !splice_unchanged {
+                work.attachment_revision = work.attachment_revision.wrapping_add(1);
+            }
             Self::queue_entry(work)
         };
         self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
@@ -1044,6 +1056,7 @@ impl Live {
             work
         };
         let id = work.id;
+        let attachment_revision = work.attachment_revision;
         let SessionControl::Prompt { text, attachments } = work.control else {
             return;
         };
@@ -1059,7 +1072,11 @@ impl Live {
             };
             {
                 let queue = self.turn_queues.entry(session).or_default();
-                queue.push_front(QueuedWork { id, control });
+                queue.push_front(QueuedWork {
+                    id,
+                    control,
+                    attachment_revision,
+                });
             }
             self.emit_turn_queue(session);
         }
@@ -1087,6 +1104,7 @@ impl Live {
                 queue.push_front(QueuedWork {
                     id: work.id,
                     control,
+                    attachment_revision: work.attachment_revision,
                 });
             }
             self.emit_turn_queue(session);
@@ -4784,6 +4802,7 @@ mod tests {
         let entries = queues.last().expect("splice emits a queue update");
         assert_eq!(&*entries[0].text, "attached follow-up edited");
         assert_eq!(entries[0].attachment_count, 2);
+        assert_eq!(entries[0].attachment_revision, 1);
         let work = live
             .turn_queues
             .get(&session)
@@ -4814,6 +4833,7 @@ mod tests {
         let queues = queue_events(&mut events, &mut queue_state);
         let entries = queues.last().expect("removal emits a queue update");
         assert_eq!(entries[0].attachment_count, 1);
+        assert_eq!(entries[0].attachment_revision, 2);
         let work = live
             .turn_queues
             .get(&session)
@@ -4853,6 +4873,7 @@ mod tests {
             "invalid splices restore the authoritative queue"
         );
         assert_eq!(queues[0][0].attachment_count, 1);
+        assert_eq!(queues[0][0].attachment_revision, 2);
         let work = live
             .turn_queues
             .get(&session)
@@ -5080,6 +5101,7 @@ mod tests {
                     text: "queued across replacement".into(),
                     attachments: Vec::new(),
                 },
+                attachment_revision: 0,
             }]),
         );
         live.handoffs.insert(
