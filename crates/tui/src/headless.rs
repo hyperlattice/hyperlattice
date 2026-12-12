@@ -2,8 +2,8 @@ use crate::prefs::Prefs;
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, AgentEvent, Attachment, Capabilities, EngineCommand, EngineEvent, Notice,
-    NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
-    TokenUsage, UsageState,
+    NoticeLevel, PermissionKind, ProjectId, ProviderId, SessionId, SessionSetting, SessionStatus,
+    StopReason, TokenUsage, UsageState, compare_quota_headroom,
 };
 use hl_engine::{EngineHandle, history, orchestrator};
 use serde::Serialize;
@@ -626,6 +626,21 @@ async fn wait_for_session(
     bail!("session creation timed out")
 }
 
+fn best_usage_account<'a>(
+    entries: impl IntoIterator<Item = (AccountId, Option<&'a UsageState>)>,
+) -> Option<AccountId> {
+    let mut best: Option<(AccountId, Option<f32>)> = None;
+    for (account, state) in entries {
+        let headroom = state.and_then(UsageState::quota_headroom_pct);
+        if best.is_none_or(|(_, best_headroom)| {
+            compare_quota_headroom(headroom, best_headroom) == std::cmp::Ordering::Greater
+        }) {
+            best = Some((account, headroom));
+        }
+    }
+    best.map(|(account, _)| account)
+}
+
 async fn select_account(
     engine: &mut EngineHandle,
     snapshot: &hl_core::Snapshot,
@@ -634,24 +649,38 @@ async fn select_account(
     permission: Permission,
 ) -> Result<AccountId> {
     let accounts = &snapshot.accounts;
+    let mut requested_provider = None;
     let requested = if let Some(requested) = requested {
         let wanted = requested.trim().to_ascii_lowercase();
-        let wanted_id = wanted.parse::<AccountId>().ok();
-        Some(
-            accounts
-                .iter()
-                .find(|account| {
-                    wanted_id == Some(account.id)
-                        || account.slug() == wanted
-                        || account.display_name().eq_ignore_ascii_case(&wanted)
-                        || account.provider.slug() == wanted
-                })
-                .map(|account| account.id)
-                .ok_or_else(|| eyre::eyre!("no account matches {requested}"))?,
-        )
+        if let Some(provider) = ProviderId::parse(&wanted) {
+            requested_provider = Some(provider);
+            None
+        } else {
+            let wanted_id = wanted.parse::<AccountId>().ok();
+            Some(
+                accounts
+                    .iter()
+                    .find(|account| {
+                        wanted_id == Some(account.id)
+                            || account.slug() == wanted
+                            || account.display_name().eq_ignore_ascii_case(&wanted)
+                    })
+                    .map(|account| account.id)
+                    .ok_or_else(|| eyre::eyre!("no account matches {requested}"))?,
+            )
+        }
     } else {
         None
     };
+    let candidates = accounts
+        .iter()
+        .filter(|account| requested_provider.is_none_or(|provider| account.provider == provider))
+        .collect::<Vec<_>>();
+    if let Some(provider) = requested_provider
+        && candidates.is_empty()
+    {
+        bail!("no account matches {}", provider.slug());
+    }
     let mut usage: std::collections::HashMap<AccountId, UsageState> =
         snapshot.usage.iter().cloned().collect();
     let checking = |state: &UsageState| matches!(state, UsageState::Unavailable(text) if text == "Checking usage…");
@@ -670,20 +699,20 @@ async fn select_account(
         .is_some()
     };
     let fallback = |usage: &std::collections::HashMap<AccountId, UsageState>| {
-        accounts
-            .iter()
-            .filter(|account| {
-                supports(account.id)
-                    && !matches!(usage.get(&account.id), Some(UsageState::SignedOut))
-            })
-            .map(|account| account.id)
-            .next()
+        best_usage_account(candidates.iter().filter_map(|account| {
+            (supports(account.id) && !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
+                .then_some((account.id, usage.get(&account.id)))
+        }))
     };
     let mut preferred = requested
-        .or(default_account)
-        .filter(|account| accounts.iter().any(|candidate| candidate.id == *account));
-    if preferred.is_none() && accounts.len() == 1 {
-        return Ok(accounts[0].id);
+        .or_else(|| {
+            (requested_provider.is_none())
+                .then_some(default_account)
+                .flatten()
+        })
+        .filter(|account| candidates.iter().any(|candidate| candidate.id == *account));
+    if preferred.is_none() && candidates.len() == 1 {
+        return Ok(candidates[0].id);
     }
     let started = Instant::now();
     loop {
@@ -696,11 +725,10 @@ async fn select_account(
             } else if usable(&usage, account) {
                 return Ok(account);
             }
-        } else if let Some(account) = accounts
-            .iter()
-            .map(|account| account.id)
-            .find(|account| supports(*account) && usable(&usage, *account))
-        {
+        } else if let Some(account) = best_usage_account(candidates.iter().filter_map(|account| {
+            (supports(account.id) && usable(&usage, account.id))
+                .then_some((account.id, usage.get(&account.id)))
+        })) {
             return Ok(account);
         }
         if started.elapsed() >= Duration::from_secs(5) {
@@ -752,7 +780,7 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{account_matches, image_mime, load_attachments};
+    use super::{account_matches, best_usage_account, image_mime, load_attachments};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -820,6 +848,149 @@ mod tests {
         assert!(
             !error.to_string().contains("startup"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn best_usage_account_prefers_observed_headroom_then_unknown() {
+        let exhausted = hl_core::AccountId::from_u128(1);
+        let unknown = hl_core::AccountId::from_u128(2);
+        let low = hl_core::AccountId::from_u128(3);
+        let high = hl_core::AccountId::from_u128(4);
+        let window = |used_pct| {
+            hl_core::UsageState::Fresh(vec![hl_core::UsageWindow {
+                label: "5h".into(),
+                used_pct,
+                resets_at: None,
+            }])
+        };
+        let exhausted_usage = window(100.0);
+        let low_usage = window(80.0);
+        let high_usage = window(20.0);
+        assert_eq!(
+            best_usage_account([
+                (exhausted, Some(&exhausted_usage)),
+                (unknown, None),
+                (low, Some(&low_usage)),
+                (high, Some(&high_usage)),
+            ]),
+            Some(high)
+        );
+        assert_eq!(
+            best_usage_account([(exhausted, Some(&exhausted_usage)), (unknown, None)]),
+            Some(unknown)
+        );
+        assert_eq!(
+            best_usage_account([(unknown, None), (low, Some(&low_usage))]),
+            Some(low)
+        );
+    }
+
+    fn selection_account(id: hl_core::AccountId, label: &str) -> hl_core::Account {
+        hl_core::Account {
+            id,
+            provider: hl_core::ProviderId::Codex,
+            label: label.into(),
+            identity: None,
+            profile: hl_core::Profile::Adopted,
+            login: Vec::new(),
+            removable: false,
+        }
+    }
+
+    fn usage_with_headroom(headroom: f32) -> hl_core::UsageState {
+        hl_core::UsageState::Fresh(vec![hl_core::UsageWindow {
+            label: "5h".into(),
+            used_pct: 100.0 - headroom,
+            resets_at: None,
+        }])
+    }
+
+    async fn selected_account(
+        snapshot: &hl_core::Snapshot,
+        requested: Option<&str>,
+        default_account: Option<hl_core::AccountId>,
+    ) -> hl_core::AccountId {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (_events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        super::select_account(
+            &mut hl_engine::EngineHandle { commands, events },
+            snapshot,
+            requested,
+            default_account,
+            super::Permission::Auto,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn provider_selection_uses_the_best_quota_instead_of_the_default() {
+        let main = hl_core::AccountSlot::CodexMain.id();
+        let alt = hl_core::AccountSlot::CodexAlt.id();
+        let snapshot = hl_core::Snapshot {
+            accounts: vec![
+                selection_account(main, "Main"),
+                selection_account(alt, "Alt"),
+            ],
+            usage: vec![
+                (main, usage_with_headroom(5.0)),
+                (alt, usage_with_headroom(80.0)),
+            ],
+            ..hl_core::Snapshot::default()
+        };
+        assert_eq!(
+            selected_account(&snapshot, Some("codex"), Some(main)).await,
+            alt
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_selection_skips_signed_out_accounts() {
+        let main = hl_core::AccountSlot::CodexMain.id();
+        let alt = hl_core::AccountSlot::CodexAlt.id();
+        let snapshot = hl_core::Snapshot {
+            accounts: vec![
+                selection_account(main, "Main"),
+                selection_account(alt, "Alt"),
+            ],
+            usage: vec![(main, hl_core::UsageState::SignedOut)],
+            ..hl_core::Snapshot::default()
+        };
+        assert_eq!(
+            selected_account(&snapshot, Some("codex"), Some(main)).await,
+            alt
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_account_selection_still_honors_the_requested_account() {
+        let main = hl_core::AccountSlot::CodexMain.id();
+        let alt = hl_core::AccountSlot::CodexAlt.id();
+        let snapshot = hl_core::Snapshot {
+            accounts: vec![
+                selection_account(main, "Main"),
+                selection_account(alt, "Alt"),
+            ],
+            usage: vec![
+                (main, usage_with_headroom(5.0)),
+                (alt, usage_with_headroom(80.0)),
+            ],
+            ..hl_core::Snapshot::default()
+        };
+        assert_eq!(
+            selected_account(&snapshot, Some("codex-main"), None).await,
+            main
+        );
+    }
+
+    #[test]
+    fn best_usage_account_keeps_first_account_on_ties() {
+        let first = hl_core::AccountId::from_u128(1);
+        let second = hl_core::AccountId::from_u128(2);
+        assert_eq!(
+            best_usage_account([(first, None), (second, None)]),
+            Some(first)
         );
     }
 

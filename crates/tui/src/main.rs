@@ -13,6 +13,7 @@ use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::daemon::{self, DaemonCommand};
+use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
@@ -132,6 +133,8 @@ struct NodeProbeArgs {
     strict: bool,
     #[arg(long, help = "Continuously refresh the live node table")]
     watch: bool,
+    #[arg(long, help = "Include unreachable speculative Tailscale candidates")]
+    all: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -152,6 +155,11 @@ enum CliCommand {
     Hosts {
         #[command(subcommand)]
         command: hosts::HostsCommand,
+    },
+    #[command(about = "Create, transfer, inspect, and restore session handoff packages")]
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffCommand,
     },
     #[command(about = "Probe the local and named remote mux nodes")]
     Nodes {
@@ -862,6 +870,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hosts::run(&paths, command).await;
         }
+        Some(CliCommand::Handoff { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::handoff_cli::run(&paths, command);
+        }
         Some(CliCommand::Nodes { command, probe }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             if let Some(command) = command {
@@ -873,18 +885,23 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
+                let _ =
+                    hosts::nodes(&paths, false, timeout, probe.jobs, false, true, probe.all).await;
                 loop {
-                    print!("\x1b[2J\x1b[H");
-                    let reports = hosts::nodes(
+                    let reports = hosts::refresh_nodes_cache(
                         &paths,
-                        false,
                         timeout,
                         probe.jobs,
                         !probe.no_autostart,
-                        false,
                     )
                     .await?;
-                    if probe.strict && reports.iter().any(|report| !report.online) {
+                    print!("\x1b[2J\x1b[H");
+                    hosts::print_nodes(&reports, false, probe.all)?;
+                    if probe.strict
+                        && reports
+                            .iter()
+                            .any(|report| !report.online && (probe.all || !report.speculative))
+                    {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -897,9 +914,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 probe.jobs,
                 !probe.no_autostart,
                 probe.cached,
+                probe.all,
             )
             .await?;
-            if probe.strict && reports.iter().any(|report| !report.online) {
+            if probe.strict
+                && reports
+                    .iter()
+                    .any(|report| !report.online && (probe.all || !report.speculative))
+            {
                 bail!("one or more mux nodes are offline");
             }
             return Ok(());
@@ -2636,7 +2658,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
             output_last_message,
             json,
             node,
-            placement,
+            mut placement,
             image,
             file,
         }) => {
@@ -2698,6 +2720,16 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 Err(report) => return Err(report),
             };
             let scan_history = !sessions.is_empty() || last || fork.is_some();
+            if matches!(node.as_deref(), Some("auto"))
+                || (node.is_none() && !placement.is_default())
+            {
+                daemon::infer_account_placement(
+                    paths.data.clone(),
+                    adopt_defaults,
+                    &mut placement,
+                    account.as_deref(),
+                )?;
+            }
             let engine_server = match node.as_deref() {
                 Some(_) if args.engine_server.is_some() => {
                     bail!("--node cannot be used with --engine-server")

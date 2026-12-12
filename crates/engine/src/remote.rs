@@ -1075,22 +1075,6 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
     }
 }
 
-fn usage_headroom(state: &UsageState) -> Option<f32> {
-    let windows = state.windows();
-    if windows.is_empty() {
-        return match state {
-            UsageState::SignedOut => Some(0.0),
-            _ => None,
-        };
-    }
-    Some(
-        windows
-            .iter()
-            .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
-            .fold(100.0, f32::min),
-    )
-}
-
 fn delta_event(event: &EngineEvent) -> Option<(SessionId, bool, &str)> {
     match event {
         EngineEvent::Agent {
@@ -1671,7 +1655,9 @@ impl Hub {
         let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
-            let headroom = usage.get(&account.id).and_then(usage_headroom);
+            let headroom = usage
+                .get(&account.id)
+                .and_then(UsageState::quota_headroom_pct);
             account_statuses.push(hl_core::NodeAccountStatus {
                 slug: account.slug(),
                 provider: provider.clone(),
@@ -1984,7 +1970,7 @@ async fn serve_remote_engine_inner(
                             CONNECT_TIMEOUT,
                             read_multiplexed_first_frame(&mut stream),
                         )
-                        .await??;
+                        .await?.map_err(eyre::Error::msg)?;
                         if first.kind == MUX_FRAME_HELLO
                             && let Some(mux_endpoint) = mux_proxy
                         {
@@ -2308,6 +2294,104 @@ async fn select_auto_handoff_peer(
         .ok_or_else(|| eyre!("selected federated node is no longer available"))
 }
 
+struct WorkspaceHandoffTransfer {
+    worktree: PathBuf,
+    package_bytes: u64,
+}
+
+fn handoff_receive_command() -> &'static str {
+    "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
+}
+
+async fn transfer_workspace_handoff(
+    meta: &SessionMeta,
+    events: &[AgentEvent],
+    endpoint: &str,
+    provider: &str,
+) -> Result<Option<WorkspaceHandoffTransfer>> {
+    if !endpoint.starts_with("ssh://") {
+        return Ok(None);
+    }
+    let git_probe = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&meta.cwd)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await?;
+    if !git_probe.success() {
+        return Ok(None);
+    }
+    let temp = tempfile::tempdir()?;
+    let transcript_path = temp.path().join("transcript.jsonl");
+    {
+        let file = std::fs::File::create(&transcript_path)?;
+        crate::handoff::write_transcript_events(file, &meta.title, &meta.cwd, events)?;
+    }
+    let package = temp.path().join("workspace.hlhandoff");
+    let cwd = meta.cwd.clone();
+    let title = meta.title.clone();
+    let provider = provider.to_owned();
+    let create_result = tokio::task::spawn_blocking(move || {
+        let mut transcript = std::fs::File::open(&transcript_path)
+            .map_err(|error| format!("could not open the handoff transcript: {error}"))?;
+        crate::handoff::create(
+            &cwd,
+            &package,
+            crate::handoff::CreateOptions {
+                full_history: false,
+                include_ignored: false,
+                transcript: Some(crate::handoff::TranscriptInput {
+                    title,
+                    provider: (!provider.is_empty()).then_some(provider),
+                    reader: &mut transcript,
+                }),
+            },
+        )
+    })
+    .await?
+    .map_err(eyre::Error::msg)?;
+    let package_path = create_result.output.clone();
+    let package_bytes = create_result.package_bytes;
+    let _keep_temp = temp;
+    let mut command = ssh_command(endpoint, "127.0.0.1:7412")?;
+    command
+        .arg(handoff_receive_command())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| eyre!("ssh stdin was not piped"))?;
+    let mut input = tokio::fs::File::open(&package_path).await?;
+    tokio::io::copy(&mut input, &mut stdin).await?;
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output())
+        .await
+        .map_err(|_| eyre!("timed out transferring the workspace handoff"))??;
+    if !output.status.success() {
+        bail!(
+            "remote workspace handoff failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| eyre!("remote workspace handoff returned invalid JSON: {error}"))?;
+    let worktree = value
+        .get("worktree")
+        .and_then(|worktree| worktree.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| eyre!("remote workspace handoff did not return a worktree"))?;
+    Ok(Some(WorkspaceHandoffTransfer {
+        worktree,
+        package_bytes,
+    }))
+}
+
 async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Result<()> {
     let Some(meta) = hub.session_meta.read().unwrap().get(&session).cloned() else {
         bail!("session is not available on this daemon");
@@ -2385,7 +2469,18 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
     let before_sessions = target_state.sessions.clone();
     let (target_account, target_project) =
         select_handoff_target(&target_state, &source_account, &source_project)?;
-    let target_cwd = mapped_handoff_cwd(&meta, &source_project, &target_project);
+    let workspace_transfer = transfer_workspace_handoff(
+        &meta,
+        &events,
+        &peer.endpoint,
+        source_account.provider.slug(),
+    )
+    .await
+    .map_err(|error| eyre!("could not transfer the workspace state: {error}"))?;
+    let target_cwd = workspace_transfer
+        .as_ref()
+        .map(|transfer| transfer.worktree.clone())
+        .unwrap_or_else(|| mapped_handoff_cwd(&meta, &source_project, &target_project));
     let continuation = native_id.is_some();
     let import = EngineCommand::ImportSession {
         account: target_account.id,
@@ -2451,14 +2546,31 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
                 .into(),
         );
     }
+    let workspace_detail = workspace_transfer.as_ref().map_or_else(
+        || {
+            if peer.endpoint.starts_with("ssh://") {
+                "; workspace state was not transferred".to_owned()
+            } else {
+                "; workspace transfer requires an ssh node, so only conversation state moved"
+                    .to_owned()
+            }
+        },
+        |transfer| {
+            format!(
+                "; workspace state restored at {} ({} bytes transferred)",
+                transfer.worktree.display(),
+                transfer.package_bytes
+            )
+        },
+    );
     let summary = if continuation {
         format!(
-            "Handoff {session} succeeded: handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback. The source chat was archived.",
+            "Handoff {session} succeeded: handed off {:?} to {}; provider-native resume will be attempted, with compact transcript context as a fallback{workspace_detail}. The source chat was archived.",
             meta.title, peer.name
         )
     } else {
         format!(
-            "Handoff {session} succeeded: handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint. The source chat was archived.",
+            "Handoff {session} succeeded: handed off {:?} to {} as a transcript copy; future prompts carry compact transcript context but no provider-native checkpoint{workspace_detail}. The source chat was archived.",
             meta.title, peer.name
         )
     };
@@ -3887,8 +3999,8 @@ mod tests {
                 resets_at: None,
             },
         ]);
-        assert_eq!(usage_headroom(&usage), Some(30.0));
-        assert_eq!(usage_headroom(&UsageState::SignedOut), Some(0.0));
+        assert_eq!(usage.quota_headroom_pct(), Some(30.0));
+        assert_eq!(UsageState::SignedOut.quota_headroom_pct(), Some(0.0));
     }
 
     #[test]

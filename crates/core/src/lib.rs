@@ -82,4 +82,4 @@ pub use protocol::{
     TurnQueueKind, apply_turn_queue_changes,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
-pub use usage::{TokenSpend, UsageState, UsageWindow};
+pub use usage::{TokenSpend, UsageState, UsageWindow, compare_quota_headroom};
