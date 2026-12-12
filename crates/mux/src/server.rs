@@ -7933,18 +7933,6 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
-fn compress_capture_zstd_with(
-    compressor: &mut zstd::bulk::Compressor<'static>,
-    payload: &[u8],
-) -> Option<Vec<u8>> {
-    let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
-    compressor
-        .compress_to_buffer(payload, &mut compressed)
-        .ok()?;
-    compressed.shrink_to_fit();
-    Some(compressed)
-}
-
 fn compress_stream_capture_bytes(
     bytes: Vec<u8>,
     compress: bool,
@@ -7969,7 +7957,9 @@ fn compress_stream_capture_bytes(
 }
 
 fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
-    compress_capture_zstd_with(&mut snapshot_zstd_compressor()?, payload)
+    with_compressed_zstd_block(payload, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
+        compressed.to_vec()
+    })
 }
 
 struct CaptureOptions {

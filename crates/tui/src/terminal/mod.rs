@@ -76,6 +76,8 @@ pub enum RestoredSplitAxis {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoredSplit {
+    // Leaf indexes use the order restore recreates shells in: original pane order
+    // with each tab's active shell moved last.
     Leaf(usize),
     Pair {
         axis: RestoredSplitAxis,
@@ -190,6 +192,8 @@ struct Pane {
     latency_ms: Option<u32>,
     scrollback: usize,
     parser: Option<vt100::Parser<Replies>>,
+    // Temporarily suppresses spawning/resizing while a persisted split tree is
+    // waiting to replace the provisional grid layout.
     defer_layout: bool,
     ended: bool,
     pending_input: Vec<String>,

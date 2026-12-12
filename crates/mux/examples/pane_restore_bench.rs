@@ -17,14 +17,25 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 const SESSION_LABEL: &str = "hyperlattice-shell-local";
 
-fn spawn_request(index: usize, target: bool) -> SpawnRequest {
+struct TargetWorkload {
+    scrollback: usize,
+    command: &'static str,
+}
+
+const PRIMARY_WORKLOAD: TargetWorkload = TargetWorkload {
+    scrollback: 200,
+    command: "i=0; while [ $i -lt 80 ]; do echo \"restore benchmark line $i $RANDOM $RANDOM $((i*i))\"; i=$((i+1)); done; exec sleep 30",
+};
+
+const HOLDOUT_WORKLOAD: TargetWorkload = TargetWorkload {
+    scrollback: 97,
+    command: "i=0; while [ $i -lt 47 ]; do printf '\\033[1;31mholdout %s\\033[0m unicode café λ %s plain-tail\\n' \"$i\" \"$((i*i+i))\"; i=$((i+1)); done; exec sleep 30",
+};
+
+fn spawn_request(index: usize, target: bool, workload: &TargetWorkload) -> SpawnRequest {
     SpawnRequest {
         argv: if target {
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "i=0; while [ $i -lt 80 ]; do echo \"restore benchmark line $i $RANDOM $RANDOM $((i*i))\"; i=$((i+1)); done; exec sleep 30".into(),
-            ]
+            vec!["/bin/sh".into(), "-c".into(), workload.command.into()]
         } else {
             vec!["sleep".into(), "30".into()]
         },
@@ -40,7 +51,7 @@ fn spawn_request(index: usize, target: bool) -> SpawnRequest {
         } else {
             format!("tui-shell:/tmp/other-{index}")
         }),
-        scrollback: Some(200),
+        scrollback: Some(workload.scrollback),
         rows: None,
         cols: None,
         stream_output: false,
@@ -51,6 +62,7 @@ async fn create_sessions(
     client: &MuxClient,
     count: usize,
     target_index: usize,
+    workload: &TargetWorkload,
 ) -> (String, String) {
     let mut target = None;
     for index in 0..count {
@@ -58,7 +70,7 @@ async fn create_sessions(
             .request(Request::NewSession {
                 label: Some(SESSION_LABEL.into()),
                 window_label: None,
-                spawn: spawn_request(index, index == target_index),
+                spawn: spawn_request(index, index == target_index, workload),
             })
             .await
             .unwrap()
@@ -189,7 +201,13 @@ async fn measure_exact(root: &std::path::Path, session: &str, pane: &str) -> (u1
     (elapsed, allocated)
 }
 
-async fn bench_size(count: usize, position: usize, rounds: usize) {
+async fn bench_size(
+    count: usize,
+    position: usize,
+    rounds: usize,
+    workload_name: &str,
+    workload: &TargetWorkload,
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     tokio::spawn(run_server(root.clone(), 1024));
@@ -199,7 +217,7 @@ async fn bench_size(count: usize, position: usize, rounds: usize) {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    let (session, pane) = create_sessions(&client, count, position.min(count - 1)).await;
+    let (session, pane) = create_sessions(&client, count, position.min(count - 1), workload).await;
     scan_restore(&client).await;
     let _ = client.detach().await;
     drop(client);
@@ -235,7 +253,7 @@ async fn bench_size(count: usize, position: usize, rounds: usize) {
     let scan_alloc = median(scan_allocs);
     let exact_alloc = median(exact_allocs);
     println!(
-        "sessions={count} position={position} scan_ns={scan_ns} exact_ns={exact_ns} speedup={:.2}x scan_allocated_bytes={scan_alloc} exact_allocated_bytes={exact_alloc} allocation_reduction={:.2}x",
+        "workload={workload_name} sessions={count} position={position} scan_ns={scan_ns} exact_ns={exact_ns} speedup={:.2}x scan_allocated_bytes={scan_alloc} exact_allocated_bytes={exact_alloc} allocation_reduction={:.2}x",
         scan_ns as f64 / exact_ns.max(1) as f64,
         scan_alloc as f64 / exact_alloc.max(1) as f64,
     );
@@ -251,7 +269,14 @@ async fn main() {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(9)
         .max(3);
-    for (count, position) in [(1, 0), (10, 4), (100, 49), (200, 100), (450, 224)] {
-        bench_size(count, position, rounds).await;
+    let holdout = std::env::args().nth(2).as_deref() == Some("holdout");
+    if holdout {
+        for (count, position) in [(25, 3), (300, 177)] {
+            bench_size(count, position, rounds, "holdout", &HOLDOUT_WORKLOAD).await;
+        }
+    } else {
+        for (count, position) in [(1, 0), (10, 4), (100, 49), (200, 100), (450, 224)] {
+            bench_size(count, position, rounds, "primary", &PRIMARY_WORKLOAD).await;
+        }
     }
 }
