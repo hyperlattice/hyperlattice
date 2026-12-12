@@ -2,7 +2,10 @@ use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{AgentQuestion, PlanDecision, PlanProposal, PlanStatus, RequestId, SessionId};
+use hl_core::{
+    AgentQuestion, Notice, NoticeLevel, PlanDecision, PlanProposal, PlanStatus, RequestId,
+    SessionId,
+};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -146,14 +149,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             Vec::new()
         }
         Msg::QuestionResolved { session, request } => {
-            if matches!(
-                &state.open,
-                Some(Dialog::Question(dialog))
-                    if dialog.session == session && dialog.request == request
-            ) {
+            let mut actions = Vec::new();
+            if let Some(Dialog::Question(dialog)) = &state.open
+                && dialog.session == session
+                && dialog.request == request
+            {
+                let draft = unfinished_question_draft(dialog);
+                if let Some(draft) = &draft {
+                    actions.push(Action::InsertComposerText(draft.clone()));
+                }
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: if draft.is_some() {
+                        "Question resolved by another client; unfinished answer preserved in the composer"
+                            .into()
+                    } else {
+                        "Question resolved by another client".into()
+                    },
+                }));
                 state.open = None;
             }
-            Vec::new()
+            actions
         }
         Msg::OpenPlan { session, proposal } => {
             state.open = Some(Dialog::Plan(PlanDialog {
@@ -304,6 +320,53 @@ fn update_question_key(dialog: &mut QuestionDialog, key: KeyEvent) -> Option<Vec
     None
 }
 
+fn selected_answer_parts(
+    question: &AgentQuestion,
+    chosen: &HashSet<usize>,
+    custom: &str,
+) -> Vec<String> {
+    let other_index = question.options.len();
+    let mut parts: Vec<String> = question
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(opt_idx, _)| chosen.contains(opt_idx))
+        .map(|(_, option)| option.label.clone())
+        .collect();
+    if chosen.contains(&other_index) && !custom.trim().is_empty() {
+        parts.push(custom.trim().to_owned());
+    }
+    parts
+}
+
+fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
+    let multiple = dialog.questions.len() > 1;
+    let lines: Vec<_> = dialog
+        .questions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, question)| {
+            let chosen = &dialog.selected[index];
+            let custom = dialog.custom[index].trim();
+            let mut parts = selected_answer_parts(question, chosen, custom);
+            if !custom.is_empty() && !chosen.contains(&question.options.len()) {
+                parts.push(custom.to_owned());
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                let answer = parts.join(", ");
+                Some(if multiple {
+                    format!("{}: {answer}", question.header)
+                } else {
+                    answer
+                })
+            }
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>> {
     if dialog.step + 1 < dialog.questions.len() {
         dialog.step += 1;
@@ -315,18 +378,8 @@ fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>
         .iter()
         .enumerate()
         .map(|(index, question)| {
-            let other_index = question.options.len();
             let chosen = &dialog.selected[index];
-            let mut parts: Vec<String> = question
-                .options
-                .iter()
-                .enumerate()
-                .filter(|(opt_idx, _)| chosen.contains(opt_idx))
-                .map(|(_, option)| option.label.clone())
-                .collect();
-            if chosen.contains(&other_index) && !dialog.custom[index].trim().is_empty() {
-                parts.push(dialog.custom[index].trim().to_owned());
-            }
+            let parts = selected_answer_parts(question, chosen, &dialog.custom[index]);
             let value = if parts.is_empty() {
                 question
                     .options
@@ -705,6 +758,52 @@ mod tests {
         );
         assert!(!super::captures_input(&state.dialog));
         assert!(render(&state).contains("Retry: Exponential"));
+    }
+
+    #[test]
+    fn remote_question_resolution_preserves_an_unfinished_answer_in_the_composer() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-draft-q1");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        press(&mut state, "2");
+        type_text(&mut state, "use jittered exponential backoff");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())],
+                },
+            }),
+        );
+
+        assert!(!super::captures_input(&state.dialog));
+        assert_eq!(
+            crate::composer::draft_text(&state.composer).as_deref(),
+            Some("use jittered exponential backoff")
+        );
+        assert!(render(&state).contains("unfinished answer preserved"));
     }
 
     #[test]

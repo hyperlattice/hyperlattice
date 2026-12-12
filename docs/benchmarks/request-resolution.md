@@ -19,10 +19,10 @@ The pre-feature daemon had no question-resolution broadcast at all, so there is 
 | --- | ---: | ---: | ---: |
 | live bytes per pending permission | 363.47 | 198.47 | 1.83x lower |
 | live bytes per pending question | 348.47 | 180.47 | 1.93x lower |
-| permission track latency | 193.3 ns | 95.0 ns | 2.03x faster |
-| question track latency | 154.0 ns | 85.0 ns | 1.81x faster |
-| permission accept latency | 205.9 ns | 116.5 ns | 1.77x faster |
-| question accept latency | 199.2 ns | 126.1 ns | 1.58x faster |
+| permission track latency | 193.3 ns | 95.6 ns | 2.02x faster |
+| question track latency | 154.0 ns | 90.5 ns | 1.70x faster |
+| permission accept latency | 205.9 ns | 115.4 ns | 1.78x faster |
+| question accept latency | 199.2 ns | 130.4 ns | 1.53x faster |
 | permission track allocation traffic | 170.79 B/op | 69.78 B/op | 2.45x lower |
 | question track allocation traffic | 155.79 B/op | 51.78 B/op | 3.01x lower |
 
@@ -34,13 +34,15 @@ Median-of-three release runs, with per-run round counts above:
 
 | workload | 2 clients p50 | 8 clients p50 |
 | --- | ---: | ---: |
-| permission race | 72.31 µs | 93.21 µs |
-| question race | 69.89 µs | 97.30 µs |
+| permission race | 65.22 µs | 88.83 µs |
+| question race | 70.81 µs | 103.70 µs |
 
-Across the three runs, two-client p50 stayed within 67.70-74.92 µs and eight-client p50 stayed within 89.09-105.88 µs. p95 values ranged from 221-508 µs because this in-process multi-threaded loopback benchmark includes Tokio scheduling tail latency; remote-network deployments will be dominated by the network rather than this floor.
+Across the three runs, two-client p50 stayed within 63.50-72.03 µs and eight-client p50 stayed within 88.81-110.44 µs. p95 values ranged from 94.83-380.54 µs because this in-process multi-threaded loopback benchmark includes Tokio scheduling tail latency; remote-network deployments will be dominated by the network rather than this floor.
 
 Every benchmark round also verifies that exactly one response reaches the engine and that all clients receive the same winning resolution. Raw output is in `request-resolution-rounds.txt`.
 
+Event appends are ordered by a daemon-wide sequencer lock before entering the journal, so client-generated resolution events cannot overtake concurrently produced engine events or make the sequence-indexed journal unsorted.
+
 ## Remaining bottleneck
 
-The resolver itself now costs roughly 0.1 µs per operation, while client-visible loopback resolution is roughly 70-100 µs. The remaining latency is almost entirely asynchronous command ingress, event journaling, TCP fan-out, and task scheduling—not the arbitration data structure. Further reducing resolver nanoseconds would be benchmark overfitting without user-visible benefit. A meaningful next optimization would batch or coalesce outbound daemon frames across clients, but that should be benchmarked against a multi-machine deployment rather than only loopback.
+The resolver itself now costs roughly 0.1 µs per operation, while client-visible loopback resolution is roughly 65-104 µs. The remaining latency is almost entirely asynchronous command ingress, event journaling, TCP fan-out, and task scheduling—not the arbitration data structure. Further reducing resolver nanoseconds would be benchmark overfitting without user-visible benefit. A meaningful next optimization would batch or coalesce outbound daemon frames across clients, but that should be benchmarked against a multi-machine deployment rather than only loopback.
