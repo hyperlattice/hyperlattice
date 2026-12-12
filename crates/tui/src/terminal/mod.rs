@@ -50,6 +50,7 @@ pub struct ShellTask {
     pub active_in_tab: bool,
     pub active_tab: bool,
     pub tab_zoomed: bool,
+    pub scrollback_offset: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct RestoredShell {
     pub active_in_tab: bool,
     pub active_tab: bool,
     pub tab_zoomed: bool,
+    pub scrollback_offset: usize,
     pub defer_layout: bool,
 }
 
@@ -188,6 +190,7 @@ struct Pane {
     requirements: Vec<String>,
     mux_session: Option<String>,
     mux_pane: Option<String>,
+    restore_scrollback_offset: Option<usize>,
     connection: PaneConnection,
     latency_ms: Option<u32>,
     scrollback: usize,
@@ -263,6 +266,7 @@ impl State {
             requirements: Vec::new(),
             mux_session: None,
             mux_pane: None,
+            restore_scrollback_offset: None,
             connection: PaneConnection::Local,
             latency_ms: None,
             scrollback: SCROLLBACK,
@@ -502,6 +506,11 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             active_in_tab: pane_index == tab.active,
             active_tab: tab_index == state.tab,
             tab_zoomed: tab.zoomed,
+            scrollback_offset: pane
+                .parser
+                .as_ref()
+                .map(|parser| parser.screen().scrollback())
+                .unwrap_or(0),
         })
         .collect()
 }
@@ -2290,6 +2299,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(pane) = state.active() {
                 pane.manual_label = restored.manual_label;
                 pane.defer_layout = restored.defer_layout;
+                pane.restore_scrollback_offset =
+                    (restored.scrollback_offset > 0).then_some(restored.scrollback_offset);
                 if let Some(cwd) = restored.cwd {
                     pane.cwd = Some(cwd);
                 }
@@ -2407,7 +2418,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
-                if !matches!(connection, PaneConnection::Live) {
+                if matches!(connection, PaneConnection::Live) {
+                    if let Some(offset) = pane.restore_scrollback_offset.take()
+                        && let Some(parser) = pane.parser.as_mut()
+                    {
+                        parser.screen_mut().set_scrollback(offset);
+                    }
+                } else {
+                    if matches!(
+                        connection,
+                        PaneConnection::Reconnecting | PaneConnection::Syncing
+                    ) && pane.restore_scrollback_offset.is_none()
+                    {
+                        pane.restore_scrollback_offset = pane
+                            .parser
+                            .as_ref()
+                            .map(|parser| parser.screen().scrollback())
+                            .filter(|offset| *offset > 0);
+                    }
                     pane.latency_ms = None;
                 }
             }
@@ -3068,6 +3096,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             })),
         );
@@ -3114,6 +3143,72 @@ mod tests {
     }
 
     #[test]
+    fn restored_shell_recovers_scrollback_viewport_when_live() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 5,
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        let bytes = (0..100)
+            .map(|line| format!("scrollback line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref());
+        assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Reconnecting,
+            }),
+        );
+        let bytes = (0..100)
+            .map(|line| format!("reconnected line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref());
+        assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+    }
+
+    #[test]
     fn restored_shells_reconstruct_tab_grouping() {
         let mut state = booted(100, 30);
         let restored = |tab, new_tab, tab_zoomed| {
@@ -3129,6 +3224,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3159,6 +3255,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3237,6 +3334,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: true,
             }))
         };
@@ -3290,6 +3388,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: true,
             }))
         };
@@ -3338,6 +3437,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3402,6 +3502,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3454,6 +3555,7 @@ mod tests {
                 active_in_tab,
                 active_tab,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -5100,6 +5202,7 @@ old-two
                 requirements: Vec::new(),
                 mux_session: None,
                 mux_pane: None,
+                restore_scrollback_offset: None,
                 connection: PaneConnection::Local,
                 latency_ms: None,
                 scrollback: 0,

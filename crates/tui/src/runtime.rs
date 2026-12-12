@@ -1242,6 +1242,7 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             active_in_tab: task.active_in_tab,
             active_tab: task.active_tab,
             tab_zoomed: task.tab_zoomed,
+            scrollback_offset: task.scrollback_offset,
             defer_layout: false,
         })
         .collect()
@@ -1288,6 +1289,7 @@ fn encode_shell_layout(
                 "active_in_tab": shell.active_in_tab,
                 "active_tab": shell.active_tab,
                 "tab_zoomed": shell.tab_zoomed,
+                "scrollback_offset": shell.scrollback_offset,
             })
         })
         .collect::<Vec<_>>();
@@ -1485,6 +1487,7 @@ fn decode_shell_layout(
                             active_in_tab: false,
                             active_tab: false,
                             tab_zoomed: false,
+                            scrollback_offset: 0,
                             defer_layout: false,
                         };
                     }
@@ -1505,6 +1508,10 @@ fn decode_shell_layout(
                         active_in_tab: entry["active_in_tab"].as_bool().unwrap_or(false),
                         active_tab: entry["active_tab"].as_bool().unwrap_or(false),
                         tab_zoomed: entry["tab_zoomed"].as_bool().unwrap_or(false),
+                        scrollback_offset: entry["scrollback_offset"]
+                            .as_u64()
+                            .and_then(|offset| usize::try_from(offset).ok())
+                            .unwrap_or(0),
                         defer_layout: false,
                     }
                 })
@@ -3721,6 +3728,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let marked = mark_restore_tab_boundaries(vec![
@@ -3749,6 +3757,7 @@ mod tests {
             active_in_tab,
             active_tab,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let (ordered, active_tab) = order_restored_shells(vec![
@@ -3786,6 +3795,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let restored = vec![shell(3, true), shell(3, false), shell(7, true)];
@@ -3815,6 +3825,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
         };
         let restored = restorable_shells(vec![
             task(1, None, false),
@@ -3845,6 +3856,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 7,
             defer_layout: false,
         };
         let split = shell::RestoredSplit::Pair {
@@ -3872,6 +3884,7 @@ mod tests {
             Some(std::path::Path::new("/tmp/one"))
         );
         assert_eq!(decoded[0].host, None);
+        assert_eq!(decoded[0].scrollback_offset, 0);
         assert_eq!(decoded[1].cwd, None);
 
         let malformed =
