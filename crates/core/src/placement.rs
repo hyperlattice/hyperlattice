@@ -746,6 +746,7 @@ impl NodeIndex {
         let mut providers = HashMap::<u32, CandidateSet>::new();
         let mut account_provider_sets = HashMap::<u64, CandidateSet>::new();
         let mut provider_accounts = HashMap::<u32, HashSet<u32>>::new();
+        let mut account_providers = HashMap::<u32, HashSet<u32>>::new();
 
         let mut names = HashSet::with_capacity(len);
         for (index, node) in advertisements.iter().enumerate() {
@@ -797,6 +798,10 @@ impl NodeIndex {
                         .entry(provider)
                         .or_insert_with(HashSet::new)
                         .insert(slug);
+                    account_providers
+                        .entry(slug)
+                        .or_insert_with(HashSet::new)
+                        .insert(provider);
                 }
                 account_data.push(CompactAccount::new(
                     slug,
@@ -845,9 +850,12 @@ impl NodeIndex {
             .map(|(key, set)| {
                 let account = (key >> 32) as u32;
                 let provider = *key as u32;
+                let single_provider = account_providers
+                    .get(&account)
+                    .is_some_and(|providers| providers.len() == 1);
                 let order = account_orders
                     .get(&account)
-                    .filter(|order| order.len() == set.len())
+                    .filter(|order| single_provider && order.len() == set.len())
                     .cloned()
                     .unwrap_or_else(|| {
                         Arc::new(ordered_candidates(
@@ -1491,6 +1499,21 @@ mod tests {
         let index = NodeIndex::build(&nodes).unwrap();
         let mut request = PlacementRequest::default();
         request.parse_requirement("tag:batch").unwrap();
+        request.parse_requirement("account:main").unwrap();
+        request.parse_requirement("provider:codex").unwrap();
+        assert_eq!(index.select(&request), Some(1));
+    }
+
+    #[test]
+    fn exact_priority_orders_do_not_use_other_provider_quota() {
+        let mut wrong = node("wrong");
+        wrong.accounts.push(account("main", "codex", 90.0));
+        wrong.accounts.push(account("main", "claude", 0.0));
+        let mut right = node("right");
+        right.accounts.push(account("main", "codex", 80.0));
+        right.accounts.push(account("main", "claude", 100.0));
+        let index = NodeIndex::build(&[wrong, right]).unwrap();
+        let mut request = PlacementRequest::default();
         request.parse_requirement("account:main").unwrap();
         request.parse_requirement("provider:codex").unwrap();
         assert_eq!(index.select(&request), Some(1));
