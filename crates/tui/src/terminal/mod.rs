@@ -2499,15 +2499,33 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return actions;
         }
         Msg::Output { pane, bytes, len } => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .is_some_and(|active| active.id == pane);
+            let window_focused = state.window_focused;
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                let was_focus_reporting = parser.screen().focus_reporting();
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
+                let focus_reporting = parser.screen().focus_reporting();
                 let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
                         bytes: replies,
+                    }));
+                }
+                if !was_focus_reporting && focus_reporting {
+                    actions.push(effect(Operation::Write {
+                        pane,
+                        bytes: if active && window_focused {
+                            b"\x1b[I".to_vec()
+                        } else {
+                            b"\x1b[O".to_vec()
+                        },
                     }));
                 }
                 return actions;
@@ -4491,6 +4509,36 @@ mod tests {
             panic!("reconnect did not restore unfocused shell state: {effects:?}");
         };
         assert_eq!(bytes, b"\x1b[O");
+    }
+
+    #[test]
+    fn enabling_focus_reporting_synchronizes_current_pane_focus() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first split shell did not spawn");
+        let second = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("second split shell did not spawn");
+        let enable = |pane| {
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 8,
+                bytes: b"\x1b[?1004h".as_slice().into(),
+            })
+        };
+        let effects = update(&mut state, enable(first));
+        assert_eq!(writes(&effects), vec![(first, b"\x1b[O".to_vec())]);
+        let effects = update(&mut state, enable(second));
+        assert_eq!(writes(&effects), vec![(second, b"\x1b[I".to_vec())]);
     }
 
     #[test]
