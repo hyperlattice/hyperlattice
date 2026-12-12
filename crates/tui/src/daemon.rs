@@ -132,6 +132,7 @@ pub struct PlacementChoice {
     pub name: String,
     pub endpoint: String,
     pub score: PlacementScore,
+    pub quota_account: Option<String>,
     pub local: bool,
 }
 
@@ -625,6 +626,7 @@ pub async fn choose_node_endpoint(
         .find(|node| node.node == decision.node)
         .ok_or_else(|| eyre::eyre!("selected daemon node is no longer available"))?;
     let score = decision.score;
+    let quota_account = decision.quota_account;
     let (configured_name, endpoint, local) = endpoints
         .get(&selected.node)
         .cloned()
@@ -638,6 +640,7 @@ pub async fn choose_node_endpoint(
         },
         endpoint,
         score,
+        quota_account,
         local,
     })
 }
@@ -1359,12 +1362,13 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                         "name": choice.name,
                         "endpoint": choice.endpoint,
                         "score": choice.score,
+                        "quota_account": choice.quota_account,
                         "local": choice.local,
                     }))?
                 );
             } else {
                 println!(
-                    "{}\t{}\t{}\tquota={}\tconcurrency={:.2}\tcpu={:.0}%\tmemory={:.0}%",
+                    "{}\t{}\t{}\tquota={}\tquota-account={}\tconcurrency={:.2}\tcpu={:.0}%\tmemory={:.0}%",
                     choice.name,
                     choice.endpoint,
                     if choice.local { "local" } else { "peer" },
@@ -1373,6 +1377,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                         .quota_headroom_pct
                         .map(|quota| format!("{quota:.0}%"))
                         .unwrap_or_else(|| "-".into()),
+                    choice.quota_account.as_deref().unwrap_or("-"),
                     choice.score.concurrency_ratio,
                     choice.score.cpu_load * 100.0,
                     choice.score.memory_load * 100.0,

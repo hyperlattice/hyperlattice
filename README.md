@@ -101,7 +101,7 @@ hyperlattice daemon place --constraint tag:linux,repo:hyperlattice,quota:20
 hyperlattice exec "Build the workspace" --account codex-alt --node auto
 ```
 
-Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Provider-wide selections use the signed-in remote account with the most observed quota headroom. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Provider-wide selections use the signed-in remote account with the most observed quota headroom, and `daemon place` reports that account in its score explanation. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
 ## Terminal multiplexor
 
