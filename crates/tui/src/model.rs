@@ -98,6 +98,11 @@ impl StatusMap {
         self.values.insert(session, status)
     }
 
+    pub fn remove(&mut self, session: &SessionId) -> Option<SessionStatus> {
+        self.waiting_or_failed.remove(session);
+        self.values.remove(session)
+    }
+
     pub fn get(&self, session: &SessionId) -> Option<&SessionStatus> {
         self.values.get(session)
     }
@@ -697,6 +702,33 @@ impl Model {
                 }
                 if let Some(entries) = self.turn_queues.remove(&old) {
                     self.turn_queues.insert(id, entries);
+                }
+                if let Some(status) = self.status.remove(&old) {
+                    self.status.insert(id, status);
+                }
+                if self.unread.remove(&old) {
+                    self.unread.insert(id);
+                }
+                if self.attention_pending.remove(&old) {
+                    self.attention_pending.insert(id);
+                }
+                if self.acknowledged_failures.remove(&old) {
+                    self.acknowledged_failures.insert(id);
+                }
+                if let Some(config) = self.configs.remove(&old) {
+                    self.configs.insert(id, config);
+                }
+                if let Some(goal) = self.goals.remove(&old) {
+                    self.goals.insert(id, goal);
+                }
+                if let Some(transcript) = self.transcripts.remove(&old) {
+                    self.transcripts.insert(id, transcript);
+                }
+                if let Some(commands) = self.prompt_commands.remove(&old) {
+                    self.prompt_commands.insert(id, commands);
+                }
+                if let Some(usage) = self.token_usage.remove(&old) {
+                    self.token_usage.insert(id, usage);
                 }
                 for thought in [false, true] {
                     if let Some(tail) = self.journaled_text_tails.remove(&(old, thought)) {
@@ -3503,6 +3535,68 @@ mod tests {
         model.attention_pending.insert(unread.id);
 
         assert_eq!(model.attention_count(), 2);
+    }
+
+    #[test]
+    fn session_replaced_migrates_live_session_state() {
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![first.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+        }));
+        model.status.insert(first.id, SessionStatus::Running);
+        model.unread.insert(first.id);
+        model.attention_pending.insert(first.id);
+        model.acknowledged_failures.insert(first.id);
+        model.configs.insert(
+            first.id,
+            SessionConfig {
+                model: Some("model".into()),
+                ..SessionConfig::default()
+            },
+        );
+        model.goals.insert(
+            first.id,
+            hl_core::SessionGoal {
+                objective: "finish the migration".into(),
+                paused: false,
+            },
+        );
+        model.transcripts.insert(first.id, Transcript::default());
+        model.prompt_commands.insert(first.id, Vec::new());
+        model.token_usage.insert(
+            first.id,
+            hl_core::TokenUsage {
+                input_tokens: 42,
+                ..hl_core::TokenUsage::default()
+            },
+        );
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+
+        assert_eq!(
+            model.status.get(&replaced.id),
+            Some(&SessionStatus::Running)
+        );
+        assert!(model.status.get(&first.id).is_none());
+        assert!(model.unread.contains(&replaced.id));
+        assert!(model.attention_pending.contains(&replaced.id));
+        assert!(model.acknowledged_failures.contains(&replaced.id));
+        assert_eq!(model.configs[&replaced.id].model.as_deref(), Some("model"));
+        assert_eq!(model.goals[&replaced.id].objective, "finish the migration");
+        assert!(model.transcripts.contains_key(&replaced.id));
+        assert!(model.prompt_commands.contains_key(&replaced.id));
+        assert_eq!(model.token_usage[&replaced.id].input_tokens, 42);
     }
 
     #[test]
