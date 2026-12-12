@@ -2308,7 +2308,55 @@ fn fanout_input(
     Some(actions)
 }
 
+fn focus_capable_active_pane(state: &State) -> Option<PaneId> {
+    if !state.open {
+        return None;
+    }
+    let tab = state.tabs.get(state.tab)?;
+    tab.panes.get(tab.active).map(|pane| pane.id)
+}
+
+fn focus_transition_actions(
+    state: &mut State,
+    before: Option<PaneId>,
+    after: Option<PaneId>,
+) -> Vec<Action> {
+    if before == after || !state.window_focused {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    for (pane_id, focused) in [(before, false), (after, true)] {
+        let Some(pane_id) = pane_id else {
+            continue;
+        };
+        if let Some(pane) = state.by_id(pane_id)
+            && pane
+                .parser
+                .as_ref()
+                .is_some_and(|parser| parser.screen().focus_reporting())
+        {
+            actions.push(effect(Operation::Write {
+                pane: pane.id,
+                bytes: if focused {
+                    b"\x1b[I".to_vec()
+                } else {
+                    b"\x1b[O".to_vec()
+                },
+            }));
+        }
+    }
+    actions
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    let before = focus_capable_active_pane(state);
+    let mut actions = update_inner(state, msg, cx);
+    let after = focus_capable_active_pane(state);
+    actions.extend(focus_transition_actions(state, before, after));
+    actions
+}
+
+fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(cmd) => return command(state, &cmd, cx),
         Msg::Layout(area) => {
@@ -4443,6 +4491,41 @@ mod tests {
             panic!("reconnect did not restore unfocused shell state: {effects:?}");
         };
         assert_eq!(bytes, b"\x1b[O");
+    }
+
+    #[test]
+    fn shell_focus_reporting_follows_pane_focus_transitions() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first split shell did not spawn");
+        let second = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("second split shell did not spawn");
+        for pane in [first, second] {
+            update(
+                &mut state,
+                Action::Terminal(Msg::Resync {
+                    pane,
+                    bytes: b"\x1b[?1004h".to_vec(),
+                    scrollback_complete: true,
+                }),
+            );
+        }
+
+        let effects = update(&mut state, Action::Terminal(Msg::Activate(first)));
+        assert_eq!(
+            writes(&effects),
+            vec![(second, b"\x1b[O".to_vec()), (first, b"\x1b[I".to_vec())]
+        );
     }
 
     #[test]
