@@ -50,6 +50,10 @@ pub enum AgentEvent {
     StatusNote(String),
     TurnEnded(StopReason),
     Error(ProviderError),
+    QuestionResolved {
+        id: RequestId,
+        answers: Vec<(String, String)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +503,12 @@ pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
             }
         }
         AgentEvent::PermissionResolved { option, .. } => push_search_text(out, option),
+        AgentEvent::QuestionResolved { answers, .. } => {
+            for (header, answer) in answers {
+                push_search_text(out, header);
+                push_search_text(out, answer);
+            }
+        }
         AgentEvent::QuestionRequest {
             title, questions, ..
         } => {

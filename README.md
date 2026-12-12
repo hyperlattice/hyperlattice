@@ -81,7 +81,7 @@ hyperlattice orchestrate read schema --tail 20
 
 ## Distributed engine daemon
 
-Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
 
 ```sh
 hyperlattice daemon start
@@ -109,6 +109,16 @@ Register an SSH host once and use its name in mux commands or with `/spawn --nod
 hyperlattice hosts add builder ssh://builder@example.com/127.0.0.1:7411
 hyperlattice mux --host builder ls
 ```
+
+For a Tailscale mesh, discover peers, register them for tokenless whois-authenticated access, and inspect their live mux status.
+
+```sh
+hyperlattice hosts discover
+hyperlattice hosts discover --add
+hyperlattice nodes
+```
+
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`.
 
 ## Settings
 

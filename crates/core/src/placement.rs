@@ -1,0 +1,1051 @@
+use crate::{NodeId, SharedText, UsageState};
+use chrono::{DateTime, Utc};
+use hashbrown::HashMap;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_concurrency() -> u32 {
+    1
+}
+
+fn is_normalized_atom(value: &str) -> bool {
+    value.trim() == value && !value.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+fn normalize(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
+/// A signed-in agent account advertised by a node, optionally with its latest
+/// quota state. CPU and memory load values throughout this module are normalized
+/// ratios in the range `0.0..=1.0`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeAccountCapability {
+    pub slug: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageState>,
+}
+
+/// Capability and load advertisement used for constraint-based placement.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeAdvertisement {
+    pub id: NodeId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_true")]
+    pub online: bool,
+    pub os: String,
+    pub arch: String,
+    #[serde(default)]
+    pub tags: BTreeSet<String>,
+    #[serde(default)]
+    pub repos: BTreeSet<String>,
+    #[serde(default)]
+    pub accounts: Vec<NodeAccountCapability>,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub active_turns: u32,
+    #[serde(default)]
+    pub cpu_load: f32,
+    #[serde(default)]
+    pub memory_load: f32,
+    #[serde(default = "Utc::now")]
+    pub observed_at: DateTime<Utc>,
+}
+
+impl NodeAdvertisement {
+    pub fn local(name: impl Into<String>) -> Self {
+        Self {
+            id: NodeId::random(),
+            name: name.into(),
+            endpoint: None,
+            online: true,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            tags: BTreeSet::new(),
+            repos: BTreeSet::new(),
+            accounts: Vec::new(),
+            max_concurrency: 1,
+            active_turns: 0,
+            cpu_load: 0.0,
+            memory_load: 0.0,
+            observed_at: Utc::now(),
+        }
+    }
+}
+
+/// Hard placement constraints. Values are matched case-insensitively after
+/// trimming whitespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementRequest {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_quota_headroom_pct: Option<f32>,
+    #[serde(default = "default_true")]
+    pub require_online: bool,
+}
+
+impl Default for PlacementRequest {
+    fn default() -> Self {
+        Self {
+            tags: Vec::new(),
+            repos: Vec::new(),
+            os: None,
+            arch: None,
+            account: None,
+            provider: None,
+            min_quota_headroom_pct: None,
+            require_online: true,
+        }
+    }
+}
+
+impl PlacementRequest {
+    /// Parses constraints in the operator-facing form `tag:value`,
+    /// `repo:value`, `os:value`, `arch:value`, `account:value`,
+    /// `provider:value`, or `quota:value`. A bare value is treated as a tag.
+    pub fn parse_requirement(&mut self, raw: &str) -> Result<(), String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("placement requirement cannot be empty".into());
+        }
+        let (kind, value) = raw
+            .split_once(':')
+            .map_or(("tag", raw), |(kind, value)| (kind.trim(), value.trim()));
+        if value.is_empty() {
+            return Err(format!("placement requirement {raw:?} has an empty value"));
+        }
+        let value = normalize(value);
+        match kind.to_ascii_lowercase().as_str() {
+            "tag" => self.tags.push(value),
+            "repo" | "repository" => self.repos.push(value),
+            "os" => self.os = Some(value),
+            "arch" | "architecture" => self.arch = Some(value),
+            "account" => self.account = Some(value),
+            "provider" => self.provider = Some(value),
+            "quota" | "min-quota" | "min_quota" => {
+                let quota = value
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid quota headroom in requirement {raw:?}"))?;
+                if !(0.0..=100.0).contains(&quota) {
+                    return Err(format!(
+                        "quota headroom in {raw:?} must be between 0 and 100"
+                    ));
+                }
+                self.min_quota_headroom_pct = Some(quota);
+            }
+            other => {
+                return Err(format!(
+                    "unknown placement requirement kind {other:?}; expected tag, repo, os, arch, account, provider, or quota"
+                ));
+            }
+        }
+        self.dedupe();
+        Ok(())
+    }
+
+    fn is_normalized(&self) -> bool {
+        self.tags.iter().all(|value| is_normalized_atom(value))
+            && self.repos.iter().all(|value| is_normalized_atom(value))
+            && self.os.as_deref().is_none_or(is_normalized_atom)
+            && self.arch.as_deref().is_none_or(is_normalized_atom)
+            && self.account.as_deref().is_none_or(is_normalized_atom)
+            && self.provider.as_deref().is_none_or(is_normalized_atom)
+    }
+
+    pub fn dedupe(&mut self) {
+        self.tags = self
+            .tags
+            .iter()
+            .map(|value| normalize(value))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.repos = self
+            .repos
+            .iter()
+            .map(|value| normalize(value))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.os = self.os.as_deref().map(normalize);
+        self.arch = self.arch.as_deref().map(normalize);
+        self.account = self.account.as_deref().map(normalize);
+        self.provider = self.provider.as_deref().map(normalize);
+    }
+
+    pub fn constraint_labels(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        labels.extend(self.tags.iter().map(|value| format!("tag:{value}")));
+        labels.extend(self.repos.iter().map(|value| format!("repo:{value}")));
+        if let Some(value) = &self.os {
+            labels.push(format!("os:{value}"));
+        }
+        if let Some(value) = &self.arch {
+            labels.push(format!("arch:{value}"));
+        }
+        if let Some(value) = &self.account {
+            labels.push(format!("account:{value}"));
+        }
+        if let Some(value) = &self.provider {
+            labels.push(format!("provider:{value}"));
+        }
+        if let Some(value) = self.min_quota_headroom_pct {
+            labels.push(format!("quota:{value:.0}"));
+        }
+        labels
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementScore {
+    pub quota_headroom_pct: Option<f32>,
+    pub concurrency_ratio: f32,
+    pub cpu_load: f32,
+    pub memory_load: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementDecision {
+    pub node: NodeId,
+    pub node_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub score: PlacementScore,
+    pub matched_constraints: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRejection {
+    pub node_name: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementOutcome {
+    pub decision: Option<PlacementDecision>,
+    pub nodes_total: usize,
+    pub nodes_rejected: usize,
+    pub rejections: Vec<NodeRejection>,
+}
+
+/// Persisted orchestration placement metadata. This records the scheduler's
+/// decision without embedding machine-local paths or credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerPlacement {
+    pub node: SharedText,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SharedText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<SharedText>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Bitset {
+    words: Vec<u64>,
+}
+
+impl Bitset {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0; bits.div_ceil(64)],
+        }
+    }
+
+    fn insert(&mut self, bit: usize) {
+        if let Some(word) = self.words.get_mut(bit / 64) {
+            *word |= 1_u64 << (bit % 64);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        self.words
+            .get(bit / 64)
+            .is_some_and(|word| word & (1_u64 << (bit % 64)) != 0)
+    }
+
+    fn len(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(|(word_index, word)| {
+                let mut remaining = *word;
+                std::iter::from_fn(move || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    Some(word_index * 64 + bit)
+                })
+            })
+    }
+}
+
+struct Interner {
+    values: HashMap<Arc<str>, ()>,
+}
+
+impl Interner {
+    fn intern(&mut self, value: &str) -> Arc<str> {
+        if let Some((existing, ())) = self.values.get_key_value(value) {
+            return Arc::clone(existing);
+        }
+        let value: Arc<str> = Arc::from(value);
+        self.values.insert(Arc::clone(&value), ());
+        value
+    }
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CompactAccount {
+    slug: Arc<str>,
+    provider: Arc<str>,
+    quota_headroom_pct: Option<f32>,
+    usable: bool,
+}
+
+struct CompactNode {
+    id: NodeId,
+    name: Arc<str>,
+    endpoint: Option<Arc<str>>,
+    online: bool,
+    os: Arc<str>,
+    arch: Arc<str>,
+    accounts: Vec<CompactAccount>,
+    max_concurrency: u32,
+    active_turns: u32,
+    cpu_load: f32,
+    memory_load: f32,
+}
+
+impl CompactNode {
+    fn concurrency_ratio(&self) -> f32 {
+        self.active_turns as f32 / self.max_concurrency.max(1) as f32
+    }
+
+    fn best_quota(&self, account: Option<&str>, provider: Option<&str>) -> Option<f32> {
+        self.accounts
+            .iter()
+            .filter(|entry| entry.usable)
+            .filter(|entry| account.is_none_or(|wanted| &*entry.slug == wanted))
+            .filter(|entry| provider.is_none_or(|wanted| &*entry.provider == wanted))
+            .filter_map(|entry| entry.quota_headroom_pct)
+            .max_by(f32::total_cmp)
+    }
+
+    fn has_account(&self, account: Option<&str>, provider: Option<&str>) -> bool {
+        self.accounts.iter().any(|entry| {
+            entry.usable
+                && account.is_none_or(|wanted| &*entry.slug == wanted)
+                && provider.is_none_or(|wanted| &*entry.provider == wanted)
+        })
+    }
+}
+
+fn usage_headroom(usage: Option<&UsageState>) -> Option<f32> {
+    let state = usage?;
+    let windows = state.windows();
+    if windows.is_empty() {
+        return match state {
+            UsageState::SignedOut => Some(0.0),
+            UsageState::Unavailable(_) | UsageState::Fresh(_) | UsageState::Stale { .. } => None,
+        };
+    }
+    Some(
+        windows
+            .iter()
+            .map(|window| (100.0 - window.used_pct).clamp(0.0, 100.0))
+            .min_by(f32::total_cmp)
+            .unwrap_or(0.0),
+    )
+}
+
+fn usage_usable(usage: Option<&UsageState>) -> bool {
+    !matches!(usage, Some(UsageState::SignedOut))
+}
+
+fn ordered_candidates(
+    nodes: &[CompactNode],
+    include: Option<&Bitset>,
+    account: Option<&str>,
+    provider: Option<&str>,
+) -> Vec<u32> {
+    let mut order = include.map_or_else(
+        || (0..nodes.len() as u32).collect::<Vec<_>>(),
+        |set| set.ones().map(|index| index as u32).collect::<Vec<_>>(),
+    );
+    order.sort_by(|left, right| {
+        let left_node = &nodes[*left as usize];
+        let right_node = &nodes[*right as usize];
+        let left_quota = left_node.best_quota(account, provider).unwrap_or(-1.0);
+        let right_quota = right_node.best_quota(account, provider).unwrap_or(-1.0);
+        right_quota
+            .total_cmp(&left_quota)
+            .then_with(|| {
+                left_node
+                    .concurrency_ratio()
+                    .total_cmp(&right_node.concurrency_ratio())
+            })
+            .then_with(|| left_node.cpu_load.total_cmp(&right_node.cpu_load))
+            .then_with(|| left_node.memory_load.total_cmp(&right_node.memory_load))
+            .then_with(|| left_node.name.cmp(&right_node.name))
+    });
+    order
+}
+
+/// Compact indexed placement scheduler. Construction interns repeated capability
+/// strings once, while the hot `select` path performs only bitset lookups and
+/// scans the most selective matching candidate set.
+pub struct NodeIndex {
+    nodes: Vec<CompactNode>,
+    all: Bitset,
+    tags: HashMap<Arc<str>, Bitset>,
+    repos: HashMap<Arc<str>, Bitset>,
+    os: HashMap<Arc<str>, Bitset>,
+    arch: HashMap<Arc<str>, Bitset>,
+    accounts: HashMap<Arc<str>, Bitset>,
+    providers: HashMap<Arc<str>, Bitset>,
+    base_order: Vec<u32>,
+    account_orders: HashMap<Arc<str>, Vec<u32>>,
+    provider_orders: HashMap<Arc<str>, Vec<u32>>,
+}
+
+impl NodeIndex {
+    pub fn build(advertisements: &[NodeAdvertisement]) -> Result<Self, String> {
+        let mut names = BTreeSet::new();
+        for node in advertisements {
+            if node.name.trim().is_empty() {
+                return Err("node name cannot be empty".into());
+            }
+            if !names.insert(normalize(&node.name)) {
+                return Err(format!("duplicate node name {:?}", node.name));
+            }
+            if node.max_concurrency == 0 {
+                return Err(format!("node {:?} has zero max_concurrency", node.name));
+            }
+        }
+
+        let len = advertisements.len();
+        let mut interner = Interner::default();
+        let mut nodes = Vec::with_capacity(len);
+        let mut all = Bitset::new(len);
+        let mut tags = HashMap::<Arc<str>, Bitset>::new();
+        let mut repos = HashMap::<Arc<str>, Bitset>::new();
+        let mut os = HashMap::<Arc<str>, Bitset>::new();
+        let mut arch = HashMap::<Arc<str>, Bitset>::new();
+        let mut accounts = HashMap::<Arc<str>, Bitset>::new();
+        let mut providers = HashMap::<Arc<str>, Bitset>::new();
+
+        for (index, node) in advertisements.iter().enumerate() {
+            all.insert(index);
+            let os_key = interner.intern(&normalize(&node.os));
+            let arch_key = interner.intern(&normalize(&node.arch));
+            os.entry(os_key.clone())
+                .or_insert_with(|| Bitset::new(len))
+                .insert(index);
+            arch.entry(arch_key.clone())
+                .or_insert_with(|| Bitset::new(len))
+                .insert(index);
+            for tag in &node.tags {
+                let key = interner.intern(&normalize(tag));
+                tags.entry(key)
+                    .or_insert_with(|| Bitset::new(len))
+                    .insert(index);
+            }
+            for repo in &node.repos {
+                let key = interner.intern(&normalize(repo));
+                repos
+                    .entry(key)
+                    .or_insert_with(|| Bitset::new(len))
+                    .insert(index);
+            }
+            let mut compact_accounts = Vec::with_capacity(node.accounts.len());
+            for account in &node.accounts {
+                let slug = interner.intern(&normalize(&account.slug));
+                let provider = interner.intern(&normalize(&account.provider));
+                let usable = usage_usable(account.usage.as_ref());
+                if usable {
+                    accounts
+                        .entry(slug.clone())
+                        .or_insert_with(|| Bitset::new(len))
+                        .insert(index);
+                    providers
+                        .entry(provider.clone())
+                        .or_insert_with(|| Bitset::new(len))
+                        .insert(index);
+                }
+                compact_accounts.push(CompactAccount {
+                    slug,
+                    provider,
+                    quota_headroom_pct: usage_headroom(account.usage.as_ref()),
+                    usable,
+                });
+            }
+            nodes.push(CompactNode {
+                id: node.id,
+                name: interner.intern(&normalize(&node.name)),
+                endpoint: node
+                    .endpoint
+                    .as_deref()
+                    .map(|endpoint| interner.intern(endpoint)),
+                online: node.online,
+                os: os_key,
+                arch: arch_key,
+                accounts: compact_accounts,
+                max_concurrency: node.max_concurrency,
+                active_turns: node.active_turns,
+                cpu_load: node.cpu_load.clamp(0.0, 1.0),
+                memory_load: node.memory_load.clamp(0.0, 1.0),
+            });
+        }
+
+        let base_order = ordered_candidates(&nodes, None, None, None);
+        let account_orders = accounts
+            .iter()
+            .map(|(account, set)| {
+                (
+                    account.clone(),
+                    ordered_candidates(&nodes, Some(set), Some(account), None),
+                )
+            })
+            .collect();
+        let provider_orders = providers
+            .iter()
+            .map(|(provider, set)| {
+                (
+                    provider.clone(),
+                    ordered_candidates(&nodes, Some(set), None, Some(provider)),
+                )
+            })
+            .collect();
+
+        Ok(Self {
+            nodes,
+            all,
+            tags,
+            repos,
+            os,
+            arch,
+            accounts,
+            providers,
+            base_order,
+            account_orders,
+            provider_orders,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Approximate bytes inspected by one indexed placement for `request`.
+    /// The model counts the selected bitset index, random-access bit words, and
+    /// compact candidate records rather than every advertised node.
+    pub fn scan_memory_estimate(&self, request: &PlacementRequest) -> usize {
+        let mut normalized;
+        let request = if request.is_normalized() {
+            request
+        } else {
+            normalized = request.clone();
+            normalized.dedupe();
+            &normalized
+        };
+        let Some(sets) = self.indexed_sets(request) else {
+            return 0;
+        };
+        let scan = sets
+            .iter()
+            .min_by_key(|set| set.len())
+            .copied()
+            .unwrap_or(&self.all);
+        let candidates = scan.len();
+        scan.words.len() * 8
+            + candidates * std::mem::size_of::<CompactNode>()
+            + candidates * sets.len() * 8
+    }
+
+    /// Approximate retained bytes in the compact index. This is intended for
+    /// capacity planning and benchmarks rather than exact allocator accounting.
+    pub fn memory_estimate(&self) -> usize {
+        fn map_estimate<K, V>(map: &HashMap<K, V>, key_bytes: impl Fn(&K) -> usize) -> usize {
+            map.len() * (std::mem::size_of::<K>() + std::mem::size_of::<V>() + 8)
+                + map.keys().map(key_bytes).sum::<usize>()
+        }
+        let nodes = self.nodes.len() * std::mem::size_of::<CompactNode>()
+            + self
+                .nodes
+                .iter()
+                .map(|node| {
+                    node.name.len()
+                        + node.endpoint.as_ref().map_or(0, |value| value.len())
+                        + node.os.len()
+                        + node.arch.len()
+                        + node.accounts.len() * std::mem::size_of::<CompactAccount>()
+                })
+                .sum::<usize>();
+        let bitsets = [
+            &self.tags,
+            &self.repos,
+            &self.os,
+            &self.arch,
+            &self.accounts,
+            &self.providers,
+        ]
+        .into_iter()
+        .map(|map| {
+            map_estimate(map, |key: &Arc<str>| key.len())
+                + map.values().map(|set| set.words.len() * 8).sum::<usize>()
+        })
+        .sum::<usize>();
+        let orders = self.base_order.len() * 4
+            + self
+                .account_orders
+                .values()
+                .map(|order| order.len() * 4)
+                .sum::<usize>()
+            + self
+                .provider_orders
+                .values()
+                .map(|order| order.len() * 4)
+                .sum::<usize>();
+        std::mem::size_of::<Self>() + nodes + bitsets + orders + self.all.words.len() * 8
+    }
+
+    fn indexed_sets<'a>(&'a self, request: &'a PlacementRequest) -> Option<Vec<&'a Bitset>> {
+        let mut sets = Vec::with_capacity(
+            request.tags.len()
+                + request.repos.len()
+                + usize::from(request.os.is_some())
+                + usize::from(request.arch.is_some())
+                + usize::from(request.account.is_some())
+                + usize::from(request.provider.is_some()),
+        );
+        for tag in &request.tags {
+            sets.push(self.tags.get(tag.as_str())?);
+        }
+        for repo in &request.repos {
+            sets.push(self.repos.get(repo.as_str())?);
+        }
+        if let Some(os) = &request.os {
+            sets.push(self.os.get(os.as_str())?);
+        }
+        if let Some(arch) = &request.arch {
+            sets.push(self.arch.get(arch.as_str())?);
+        }
+        if let Some(account) = &request.account {
+            sets.push(self.accounts.get(account.as_str())?);
+        }
+        if let Some(provider) = &request.provider {
+            sets.push(self.providers.get(provider.as_str())?);
+        }
+        Some(sets)
+    }
+
+    fn passes_dynamic_hard(&self, index: usize, request: &PlacementRequest) -> bool {
+        let node = &self.nodes[index];
+        if request.require_online && !node.online {
+            return false;
+        }
+        if node.active_turns >= node.max_concurrency {
+            return false;
+        }
+        if let Some(required) = request.min_quota_headroom_pct {
+            return node
+                .best_quota(request.account.as_deref(), request.provider.as_deref())
+                .is_some_and(|headroom| headroom >= required);
+        }
+        true
+    }
+
+    fn hard_rejections(&self, index: usize, request: &PlacementRequest) -> Vec<String> {
+        let node = &self.nodes[index];
+        let mut reasons = Vec::new();
+        if request.require_online && !node.online {
+            reasons.push("offline".into());
+        }
+        if node.active_turns >= node.max_concurrency {
+            reasons.push(format!(
+                "concurrency saturated ({}/{})",
+                node.active_turns, node.max_concurrency
+            ));
+        }
+        for tag in &request.tags {
+            if !self
+                .tags
+                .get(tag.as_str())
+                .is_some_and(|set| set.contains(index))
+            {
+                reasons.push(format!("missing tag:{tag}"));
+            }
+        }
+        for repo in &request.repos {
+            if !self
+                .repos
+                .get(repo.as_str())
+                .is_some_and(|set| set.contains(index))
+            {
+                reasons.push(format!("missing repo:{repo}"));
+            }
+        }
+        if let Some(os) = &request.os
+            && &*node.os != os
+        {
+            reasons.push(format!("wrong os ({} != {os})", node.os));
+        }
+        if let Some(arch) = &request.arch
+            && &*node.arch != arch
+        {
+            reasons.push(format!("wrong arch ({} != {arch})", node.arch));
+        }
+        if let Some(account) = &request.account
+            && !node.has_account(Some(account), None)
+        {
+            reasons.push(format!("missing account:{account}"));
+        }
+        if let Some(provider) = &request.provider
+            && !node.has_account(None, Some(provider))
+        {
+            reasons.push(format!("missing provider:{provider}"));
+        }
+        if let Some(required) = request.min_quota_headroom_pct {
+            match node.best_quota(request.account.as_deref(), request.provider.as_deref()) {
+                Some(headroom) if headroom >= required => {}
+                Some(headroom) => reasons.push(format!(
+                    "quota headroom too low ({headroom:.1}% < {required:.1}%)"
+                )),
+                None => reasons.push("quota headroom unknown".into()),
+            }
+        }
+        reasons
+    }
+
+    fn candidate_score(&self, index: usize, request: &PlacementRequest) -> PlacementScore {
+        let node = &self.nodes[index];
+        PlacementScore {
+            quota_headroom_pct: node
+                .best_quota(request.account.as_deref(), request.provider.as_deref()),
+            concurrency_ratio: node.concurrency_ratio(),
+            cpu_load: node.cpu_load,
+            memory_load: node.memory_load,
+        }
+    }
+
+    fn better(
+        &self,
+        best: Option<(usize, PlacementScore)>,
+        index: usize,
+        score: PlacementScore,
+    ) -> Option<(usize, PlacementScore)> {
+        let Some((best_index, best_score)) = best else {
+            return Some((index, score));
+        };
+        let quota = score.quota_headroom_pct.unwrap_or(-1.0);
+        let best_quota = best_score.quota_headroom_pct.unwrap_or(-1.0);
+        let ordering = quota
+            .total_cmp(&best_quota)
+            .then_with(|| {
+                score
+                    .concurrency_ratio
+                    .total_cmp(&best_score.concurrency_ratio)
+                    .reverse()
+            })
+            .then_with(|| score.cpu_load.total_cmp(&best_score.cpu_load).reverse())
+            .then_with(|| {
+                score
+                    .memory_load
+                    .total_cmp(&best_score.memory_load)
+                    .reverse()
+            })
+            .then_with(|| {
+                self.nodes[index]
+                    .name
+                    .cmp(&self.nodes[best_index].name)
+                    .reverse()
+            });
+        if ordering == std::cmp::Ordering::Greater {
+            Some((index, score))
+        } else {
+            Some((best_index, best_score))
+        }
+    }
+
+    /// Selects the best node without allocating an explanation. This is the hot
+    /// placement path used by launch automation.
+    pub fn select(&self, request: &PlacementRequest) -> Option<usize> {
+        let mut normalized;
+        let request = if request.is_normalized() {
+            request
+        } else {
+            normalized = request.clone();
+            normalized.dedupe();
+            &normalized
+        };
+        let sets = self.indexed_sets(request)?;
+        let scan = sets
+            .iter()
+            .min_by_key(|set| set.len())
+            .copied()
+            .unwrap_or(&self.all);
+        if scan.len() > 64 {
+            let order = if let Some(account) = &request.account {
+                self.account_orders.get(account.as_str())
+            } else if let Some(provider) = &request.provider {
+                self.provider_orders.get(provider.as_str())
+            } else {
+                Some(&self.base_order)
+            }?;
+            for index in order {
+                let index = usize::try_from(*index).ok()?;
+                if !sets.iter().all(|set| set.contains(index)) {
+                    continue;
+                }
+                if self.passes_dynamic_hard(index, request) {
+                    return Some(index);
+                }
+            }
+            return None;
+        }
+        let mut best = None;
+        for index in scan.ones() {
+            if index >= self.nodes.len()
+                || !sets
+                    .iter()
+                    .all(|set| std::ptr::eq(*set, scan) || set.contains(index))
+            {
+                continue;
+            }
+            if !self.passes_dynamic_hard(index, request) {
+                continue;
+            }
+            let score = self.candidate_score(index, request);
+            best = self.better(best, index, score);
+        }
+        best.map(|(index, _)| index)
+    }
+
+    /// Places a workload and returns an operator-facing explanation for both the
+    /// selected node and rejected alternatives.
+    pub fn place(&self, request: &PlacementRequest) -> PlacementOutcome {
+        let mut normalized = request.clone();
+        normalized.dedupe();
+        let selected = self.select(&normalized);
+        let mut rejections = Vec::new();
+        for index in 0..self.nodes.len() {
+            if Some(index) == selected {
+                continue;
+            }
+            let reasons = self.hard_rejections(index, &normalized);
+            if reasons.is_empty() {
+                let score = self.candidate_score(index, &normalized);
+                rejections.push(NodeRejection {
+                    node_name: self.nodes[index].name.to_string(),
+                    reasons: vec![format!(
+                        "lower placement score (quota={}, concurrency={:.2}, cpu={:.0}%, memory={:.0}%)",
+                        score
+                            .quota_headroom_pct
+                            .map(|value| format!("{value:.0}%"))
+                            .unwrap_or_else(|| "unknown".into()),
+                        score.concurrency_ratio,
+                        score.cpu_load * 100.0,
+                        score.memory_load * 100.0
+                    )],
+                });
+            } else {
+                rejections.push(NodeRejection {
+                    node_name: self.nodes[index].name.to_string(),
+                    reasons,
+                });
+            }
+        }
+        let decision = selected.map(|index| {
+            let node = &self.nodes[index];
+            PlacementDecision {
+                node: node.id,
+                node_name: node.name.to_string(),
+                endpoint: node.endpoint.as_ref().map(ToString::to_string),
+                score: self.candidate_score(index, &normalized),
+                matched_constraints: normalized.constraint_labels(),
+            }
+        });
+        PlacementOutcome {
+            decision,
+            nodes_total: self.nodes.len(),
+            nodes_rejected: rejections.len(),
+            rejections,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UsageWindow;
+
+    fn account(slug: &str, provider: &str, used_pct: f32) -> NodeAccountCapability {
+        NodeAccountCapability {
+            slug: slug.into(),
+            provider: provider.into(),
+            usage: Some(UsageState::Fresh(vec![UsageWindow {
+                label: "5h".into(),
+                used_pct,
+                resets_at: None,
+            }])),
+        }
+    }
+
+    fn node(name: &str) -> NodeAdvertisement {
+        NodeAdvertisement {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            max_concurrency: 4,
+            ..NodeAdvertisement::local(name)
+        }
+    }
+
+    #[test]
+    fn parses_operator_requirements() {
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("tag:linux").unwrap();
+        request.parse_requirement("repo:hyperlattice").unwrap();
+        request.parse_requirement("gpu").unwrap();
+        request.parse_requirement("quota:25%").unwrap();
+        assert_eq!(request.tags, vec!["gpu", "linux"]);
+        assert_eq!(request.repos, vec!["hyperlattice"]);
+        assert_eq!(request.min_quota_headroom_pct, Some(25.0));
+    }
+
+    #[test]
+    fn selects_the_highest_quota_least_loaded_matching_node() {
+        let mut first = node("first");
+        first.tags.insert("linux".into());
+        first.repos.insert("hyperlattice".into());
+        first.accounts.push(account("codex-main", "codex", 40.0));
+        first.active_turns = 2;
+        let mut second = node("second");
+        second.tags.insert("linux".into());
+        second.repos.insert("hyperlattice".into());
+        second.accounts.push(account("codex-main", "codex", 20.0));
+        second.active_turns = 1;
+        let index = NodeIndex::build(&[first, second]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("tag:linux").unwrap();
+        request.parse_requirement("repo:hyperlattice").unwrap();
+        request.parse_requirement("provider:codex").unwrap();
+        let outcome = index.place(&request);
+        assert_eq!(outcome.decision.unwrap().node_name, "second");
+    }
+
+    #[test]
+    fn rejects_hard_constraints_with_reasons() {
+        let mut offline = node("offline");
+        offline.online = false;
+        let mut saturated = node("saturated");
+        saturated.active_turns = 4;
+        let mut wrong_os = node("wrong-os");
+        wrong_os.os = "macos".into();
+        let index = NodeIndex::build(&[offline, saturated, wrong_os]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("os:linux").unwrap();
+        let outcome = index.place(&request);
+        assert!(outcome.decision.is_none());
+        assert_eq!(outcome.nodes_rejected, 3);
+        assert!(
+            outcome
+                .rejections
+                .iter()
+                .any(|rejection| rejection.reasons.iter().any(|reason| reason == "offline"))
+        );
+        assert!(outcome.rejections.iter().any(|rejection| {
+            rejection
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("concurrency saturated"))
+        }));
+        assert!(outcome.rejections.iter().any(|rejection| {
+            rejection
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("wrong os"))
+        }));
+    }
+
+    #[test]
+    fn quota_headroom_uses_the_most_constraining_window() {
+        let usage = UsageState::Fresh(vec![
+            UsageWindow {
+                label: "5h".into(),
+                used_pct: 20.0,
+                resets_at: None,
+            },
+            UsageWindow {
+                label: "7d".into(),
+                used_pct: 70.0,
+                resets_at: None,
+            },
+        ]);
+        assert_eq!(usage_headroom(Some(&usage)), Some(30.0));
+    }
+
+    #[test]
+    fn signed_out_accounts_do_not_match_provider_constraints() {
+        let mut node = node("node");
+        node.accounts.push(NodeAccountCapability {
+            slug: "codex-main".into(),
+            provider: "codex".into(),
+            usage: Some(UsageState::SignedOut),
+        });
+        let index = NodeIndex::build(&[node]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("provider:codex").unwrap();
+        assert!(index.select(&request).is_none());
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected_case_insensitively() {
+        assert!(NodeIndex::build(&[node("one"), node("ONE")]).is_err());
+    }
+}

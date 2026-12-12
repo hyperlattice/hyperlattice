@@ -1050,6 +1050,7 @@ fn attention_agent_event(event: &AgentEvent) -> bool {
         event,
         AgentEvent::TextItemStarted
             | AgentEvent::PermissionResolved { .. }
+            | AgentEvent::QuestionResolved { .. }
             | AgentEvent::TurnEnded(_)
     )
 }
@@ -1976,6 +1977,12 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         request: id.clone(),
                         title: title.clone(),
                         questions: questions.clone(),
+                    }));
+                }
+                AgentEvent::QuestionResolved { id, .. } if touches_active => {
+                    follow_ups.push(Action::Dialog(dialog::Msg::QuestionResolved {
+                        session: *session,
+                        request: id.clone(),
                     }));
                 }
                 AgentEvent::PlanProposal(proposal) if touches_active => {

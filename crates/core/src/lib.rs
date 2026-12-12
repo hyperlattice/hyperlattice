@@ -10,6 +10,7 @@ pub mod orchestration_context_codec;
 pub mod orchestration_entry_codec;
 pub mod orchestration_update_codec;
 pub mod paths;
+pub mod placement;
 pub mod protocol;
 pub mod session;
 pub mod usage;
@@ -69,6 +70,10 @@ pub use orchestration_update_codec::{
     decode_context_update_journal_lz4_with_limit, encode_context_update_journal,
     encode_context_update_journal_lz4, scan_context_update_journal,
     scan_context_update_journal_lz4,
+};
+pub use placement::{
+    NodeAccountCapability, NodeAdvertisement, NodeIndex, NodeRejection, PlacementDecision,
+    PlacementOutcome, PlacementRequest, PlacementScore, WorkerPlacement,
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistoryCursor, HistorySearchHit, NativeLaunch, Notice,

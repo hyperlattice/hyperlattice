@@ -22,6 +22,7 @@ pub struct RunSelector {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum OrchestrateCommand {
     #[command(about = "Create an orchestration run")]
     Init {
@@ -57,6 +58,16 @@ pub enum OrchestrateCommand {
         prompt: Option<String>,
         #[arg(long)]
         cwd: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Pin a worker node, or use auto for constraint-based placement"
+        )]
+        node: Option<String>,
+        #[arg(
+            long = "require",
+            help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable"
+        )]
+        requirements: Vec<String>,
         #[command(flatten)]
         selector: Box<RunSelector>,
         #[arg(long)]
@@ -164,11 +175,28 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             owns,
             prompt,
             cwd,
+            node,
+            requirements,
             selector,
             json,
         } => spawn::spawn_worker(
-            &context, label, driver, provider, account, model, effort, cmd, worktree, branch, owns,
-            prompt, cwd, *selector, json,
+            &context,
+            label,
+            driver,
+            provider,
+            account,
+            model,
+            effort,
+            cmd,
+            worktree,
+            branch,
+            owns,
+            prompt,
+            cwd,
+            node,
+            requirements,
+            *selector,
+            json,
         )?,
         OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
         OrchestrateCommand::Status {
