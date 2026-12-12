@@ -733,6 +733,68 @@ fn normalize_remote_url(root: &Path, url: &str) -> String {
         .unwrap_or(url.to_owned())
 }
 
+pub fn write_transcript_events<W: Write>(
+    mut writer: W,
+    title: &str,
+    cwd: &Path,
+    events: &[hl_core::AgentEvent],
+) -> io::Result<()> {
+    let header = serde_json::json!({
+        "cwd": cwd.to_string_lossy(),
+        "title": title,
+        "type": "session",
+    });
+    serde_json::to_writer(&mut writer, &header)?;
+    writer.write_all(b"\n")?;
+    for event in events {
+        let value = match event {
+            hl_core::AgentEvent::UserMessage(text) => {
+                serde_json::json!({ "role": "user", "text": text })
+            }
+            hl_core::AgentEvent::TextDelta(text) => {
+                serde_json::json!({ "role": "assistant", "text": text })
+            }
+            hl_core::AgentEvent::ThoughtDelta(text) => {
+                serde_json::json!({ "role": "thought", "text": text })
+            }
+            hl_core::AgentEvent::StatusNote(text) => {
+                serde_json::json!({ "role": "note", "text": text })
+            }
+            hl_core::AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                local_only,
+                verification,
+            } => serde_json::json!({
+                "command": command,
+                "exit_code": exit_code,
+                "local_only": local_only,
+                "output": output,
+                "role": "shell",
+                "verification": verification,
+            }),
+            hl_core::AgentEvent::Compacted {
+                summary,
+                before_tokens,
+                after_tokens,
+            } => serde_json::json!({
+                "after_tokens": after_tokens,
+                "before_tokens": before_tokens,
+                "role": "compacted",
+                "summary": summary,
+            }),
+            hl_core::AgentEvent::ReviewResult(review) => {
+                serde_json::json!({ "role": "review", "review": review })
+            }
+            _ => continue,
+        };
+        serde_json::to_writer(&mut writer, &value)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
+}
+
 fn copy_transcript_bounded(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
     const CHUNK_BYTES: usize = 16 * 1024;
     let mut tail = Vec::with_capacity(MAX_TRANSCRIPT_PACKAGE_BYTES * 2);
@@ -1797,10 +1859,12 @@ mod tests {
     fn incremental_handoff_uses_a_small_bundle_when_history_is_shared() {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        let upstream = format!("origin/{default_branch}");
         run(&root, &["checkout", "-qb", "feature"]);
         run(
             &root,
-            &["branch", "--set-upstream-to=origin/main", "feature"],
+            &["branch", "--set-upstream-to", &upstream, "feature"],
         );
         std::fs::write(root.join("feature.txt"), "feature\n").unwrap();
         run(&root, &["add", "feature.txt"]);
@@ -1825,10 +1889,12 @@ mod tests {
     fn incremental_handoff_restores_in_a_fresh_cache() {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        let upstream = format!("origin/{default_branch}");
         run(&root, &["checkout", "-qb", "feature"]);
         run(
             &root,
-            &["branch", "--set-upstream-to=origin/main", "feature"],
+            &["branch", "--set-upstream-to", &upstream, "feature"],
         );
         std::fs::write(root.join("feature.txt"), "feature\n").unwrap();
         run(&root, &["add", "feature.txt"]);
@@ -1968,6 +2034,34 @@ mod tests {
             restore_untracked_archive(&mut bytes.as_slice(), temp.path(), false, &mut warnings)
                 .unwrap_err();
         assert!(error.contains("escapes the worktree"));
+    }
+
+    #[test]
+    fn transcript_events_writer_round_trips_portable_roles() {
+        let events = vec![
+            hl_core::AgentEvent::UserMessage("question".into()),
+            hl_core::AgentEvent::TextDelta("answer".into()),
+            hl_core::AgentEvent::Compacted {
+                summary: "summary".into(),
+                before_tokens: Some(10),
+                after_tokens: Some(4),
+            },
+        ];
+        let mut bytes = Vec::new();
+        write_transcript_events(&mut bytes, "demo", Path::new("/tmp/demo"), &events).unwrap();
+        let parsed = parse_transcript_events_reader(bytes.as_slice()).unwrap();
+        assert!(parsed.iter().any(|event| matches!(
+            event,
+            hl_core::AgentEvent::UserMessage(text) if text == "question"
+        )));
+        assert!(parsed.iter().any(|event| matches!(
+            event,
+            hl_core::AgentEvent::TextDelta(text) if text == "answer"
+        )));
+        assert!(parsed.iter().any(|event| matches!(
+            event,
+            hl_core::AgentEvent::Compacted { summary, .. } if summary == "summary"
+        )));
     }
 
     #[test]

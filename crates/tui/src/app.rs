@@ -849,7 +849,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.pwd", "Session: show working directory"),
         ("session.cd", "Session: change working directory"),
         ("session.move", "Session: move to another project"),
-        ("session.handoff", "Session: hand off to a federated node"),
+        (
+            "session.handoff",
+            "Session: hand off workspace and context to a node",
+        ),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
@@ -860,10 +863,6 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.retry", "Session: retry the last prompt"),
         ("session.import", "Session: import a JSONL session"),
-        (
-            "session.handoff",
-            "Session: hand off workspace and context to a node",
-        ),
         (
             "session.info",
             "Session: show session information and statistics",

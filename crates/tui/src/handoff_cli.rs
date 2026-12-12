@@ -63,6 +63,12 @@ pub enum HandoffCommand {
         repo: Option<PathBuf>,
         #[arg(long, help = "Print machine-readable JSON")]
         json: bool,
+        #[arg(
+            long,
+            hide = true,
+            help = "Do not add the restored transcript to the session inbox"
+        )]
+        no_inbox: bool,
     },
     #[command(about = "Inspect a handoff package manifest and section sizes")]
     Inspect {
@@ -243,7 +249,12 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
             let summary = handoff::restore(&input, &options).map_err(eyre::Error::msg)?;
             print_restore(&summary, None, json)
         }
-        HandoffCommand::Receive { target, repo, json } => {
+        HandoffCommand::Receive {
+            target,
+            repo,
+            json,
+            no_inbox,
+        } => {
             let incoming = paths.data.join("handoffs/incoming");
             std::fs::create_dir_all(&incoming)?;
             let temporary = incoming.join(format!("{}.hlhandoff", uuid::Uuid::new_v4()));
@@ -264,7 +275,9 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
                 target.unwrap_or_else(|| paths.data.join("handoffs/worktrees").join(&manifest.id));
             let options = restore_options(paths, target, repo, false);
             let summary = handoff::restore(&package, &options).map_err(eyre::Error::msg)?;
-            if let (Some(session), Some(transcript)) = (&manifest.session, &summary.transcript) {
+            if !no_inbox
+                && let (Some(session), Some(transcript)) = (&manifest.session, &summary.transcript)
+            {
                 if manifest.id.len() > 128
                     || !manifest.id.chars().all(|character| {
                         character.is_ascii_alphanumeric() || matches!(character, '-' | '_')

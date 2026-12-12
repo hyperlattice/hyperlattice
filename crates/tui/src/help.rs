@@ -93,15 +93,14 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         literal("Alt+1..9", "Jump to a chat by number"),
         bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
         literal(
-            "/handoff <node|auto>",
-            "Hand off the chat to a federated node",
+            "/handoff [node|auto|local]",
+            "Move chat and workspace to a node",
         ),
         Line::Section("Split screen"),
         literal(
             "/spawn [--node host]",
             "Add a shell pane (host/auto, --require)",
         ),
-        literal("/handoff <node|local>", "Move chat and workspace to a node"),
         bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
         bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
         bound(

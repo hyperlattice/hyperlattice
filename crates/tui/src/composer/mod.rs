@@ -3902,7 +3902,6 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
-    ("handoff", "session.handoff"),
     ("copy", "transcript.copy"),
     ("copy-last", "transcript.copyLast"),
     ("verbose", "transcript.toggleVerbose"),
