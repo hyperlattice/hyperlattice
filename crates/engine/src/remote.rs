@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 14;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 15;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
