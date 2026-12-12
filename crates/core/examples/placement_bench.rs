@@ -380,10 +380,12 @@ fn node_count() -> usize {
         println!("Usage: placement_bench [node-count|--nodes=node-count] (default: 20000)");
         std::process::exit(0);
     }
-    let value = argument
+    let Some(value) = argument
         .as_deref()
         .map(|value| value.strip_prefix("--nodes=").unwrap_or(value))
-        .expect("usage: placement_bench [node-count|--nodes=node-count]");
+    else {
+        return 20_000;
+    };
     value
         .parse::<usize>()
         .unwrap_or_else(|_| panic!("invalid node count {value:?}"))
