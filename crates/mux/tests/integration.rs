@@ -58,6 +58,10 @@ async fn catchup_stream_output(
         panic!("unexpected catchup response");
     };
     assert!(catchup.output_delta, "catchup was not incremental");
+    assert!(
+        !catchup.scrollback_complete,
+        "incremental catchup must not be treated as a complete scrollback replay"
+    );
     let bytes = catchup.decode_bytes().unwrap();
     let end = catchup.output_offset.unwrap();
     assert_eq!(bytes.len() as u64, end - since);
@@ -6361,6 +6365,10 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
     assert!(
         !after_resize.output_delta,
         "catch-up crossed a terminal resize"
+    );
+    assert!(
+        after_resize.scrollback_complete,
+        "a full stream baseline should advertise complete scrollback replay"
     );
 }
 

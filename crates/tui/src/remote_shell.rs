@@ -878,6 +878,7 @@ async fn connect_remote(
     Option<Vec<u8>>,
     Option<u64>,
     bool,
+    bool,
     Option<i32>,
 )> {
     let RestoreTarget {
@@ -1013,6 +1014,7 @@ async fn connect_remote(
             Some(bytes),
             baseline.output_offset,
             baseline.output_delta,
+            baseline.scrollback_complete,
             status,
         ));
     }
@@ -1037,10 +1039,7 @@ async fn connect_remote(
                     ShellHost::Local => local_pane_label(cwd.map(|path| path.as_path())),
                     ShellHost::Remote(_) => host_label.clone(),
                 }),
-                scrollback: match host {
-                    ShellHost::Local => Some(scrollback),
-                    ShellHost::Remote(_) => Some(0),
-                },
+                scrollback: Some(scrollback),
                 rows: Some(rows),
                 cols: Some(cols),
                 stream_output: true,
@@ -1067,7 +1066,16 @@ async fn connect_remote(
         pane,
     };
     shared.mark_size_applied_if_current(rows, cols);
-    Ok((client, outputs, connection, None, Some(0), false, None))
+    Ok((
+        client,
+        outputs,
+        connection,
+        None,
+        Some(0),
+        false,
+        false,
+        None,
+    ))
 }
 
 struct ResyncedRemote {
@@ -1276,6 +1284,7 @@ async fn apply_remote_baseline(
     pane: shell::PaneId,
     bytes: Vec<u8>,
     output_delta: bool,
+    scrollback_complete: bool,
     actions: &ActionSender,
     flow: &Arc<ShellFlow>,
 ) -> bool {
@@ -1283,10 +1292,17 @@ async fn apply_remote_baseline(
         return send_chunked_output(pane, bytes, actions, flow).await;
     }
     if bytes.len() <= IO_CHUNK_BYTES {
-        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+            pane,
+            bytes,
+            scrollback_complete,
+        }));
         return true;
     }
-    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart(pane)));
+    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart {
+        pane,
+        scrollback_complete,
+    }));
     send_chunked_output(pane, bytes, actions, flow).await
 }
 
@@ -1348,7 +1364,16 @@ async fn resync_remote(
     };
     let bytes = baseline.decode_bytes()?;
     let mut output_offset = baseline.output_offset?;
-    if !apply_remote_baseline(pane, bytes, baseline.output_delta, actions, flow).await {
+    if !apply_remote_baseline(
+        pane,
+        bytes,
+        baseline.output_delta,
+        baseline.scrollback_complete,
+        actions,
+        flow,
+    )
+    .await
+    {
         return None;
     }
 
@@ -1476,6 +1501,7 @@ async fn remote_shell_task(
                 let _ = actions.send(Action::Terminal(shell::Msg::Resync {
                     pane,
                     bytes: text.into_bytes(),
+                    scrollback_complete: false,
                 }));
                 let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
                 let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
@@ -1521,81 +1547,89 @@ async fn remote_shell_task(
         )
         .await;
         drop(keep_auto_probe_warm);
-        let (client, outputs, connection, baseline, output_offset, baseline_delta, initial_status) =
-            match established {
-                Ok(established) => established,
-                Err(error) => {
-                    if shared.closed() {
-                        break;
-                    }
-                    if exact_restore_unverified
-                        && (exact_pane_watched(&error) || remote_target_missing(&error))
-                    {
-                        if exact_pane_watched(&error) {
-                            let _ = actions.send(Action::Notify(hl_core::Notice {
+        let (
+            client,
+            outputs,
+            connection,
+            baseline,
+            output_offset,
+            baseline_delta,
+            baseline_scrollback_complete,
+            initial_status,
+        ) = match established {
+            Ok(established) => established,
+            Err(error) => {
+                if shared.closed() {
+                    break;
+                }
+                if exact_restore_unverified
+                    && (exact_pane_watched(&error) || remote_target_missing(&error))
+                {
+                    if exact_pane_watched(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
                                 level: hl_core::NoticeLevel::Info,
                                 text: format!(
                                     "Shell on {} is already attached in another window; opened a new shell instead",
                                     host.describe()
                                 ),
                             }));
-                        }
-                        ids = None;
-                        resume_output_offset = None;
-                        exact_restore_unverified = false;
-                        continue;
                     }
-                    if ids.is_some() && remote_target_missing(&error) {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!(
-                                "Remote pane on {} no longer exists; the remote mux may have restarted",
-                                host.describe()
-                            ),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                        break;
-                    }
-                    if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!("Could not attach on {}: {error}", host.describe()),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                        break;
-                    }
-                    let fatal = ids.is_none() && fatal_remote_setup_error(&error);
-                    if ids.is_none() && !reported_error {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!("Could not open shell on {}: {error}", host.describe()),
-                        }));
-                        reported_error = true;
-                    }
-                    if fatal {
-                        let host = host.describe();
-                        let text = format!(
-                            "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
-                        );
-                        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
-                            pane,
-                            bytes: text.into_bytes(),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
-                        break;
-                    }
-                    if ids.is_none() {
-                        tokio::time::sleep(initial_connect_delay).await;
-                        initial_connect_delay =
-                            (initial_connect_delay * 2).min(Duration::from_secs(2));
-                    } else {
-                        tokio::time::sleep(reconnect_delay).await;
-                        reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
-                    }
+                    ids = None;
+                    resume_output_offset = None;
+                    exact_restore_unverified = false;
                     continue;
                 }
-            };
+                if ids.is_some() && remote_target_missing(&error) {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!(
+                            "Remote pane on {} no longer exists; the remote mux may have restarted",
+                            host.describe()
+                        ),
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    break;
+                }
+                if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!("Could not attach on {}: {error}", host.describe()),
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    break;
+                }
+                let fatal = ids.is_none() && fatal_remote_setup_error(&error);
+                if ids.is_none() && !reported_error {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!("Could not open shell on {}: {error}", host.describe()),
+                    }));
+                    reported_error = true;
+                }
+                if fatal {
+                    let host = host.describe();
+                    let text = format!(
+                        "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
+                    );
+                    let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                        pane,
+                        bytes: text.into_bytes(),
+                        scrollback_complete: false,
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                    break;
+                }
+                if ids.is_none() {
+                    tokio::time::sleep(initial_connect_delay).await;
+                    initial_connect_delay = (initial_connect_delay * 2).min(Duration::from_secs(2));
+                } else {
+                    tokio::time::sleep(reconnect_delay).await;
+                    reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
+                }
+                continue;
+            }
+        };
         if shared.closed() && shared.kill_requested() {
             claimed_local_panes()
                 .lock()
@@ -1622,7 +1656,15 @@ async fn remote_shell_task(
         }));
         shared.set_connection(connection.clone());
         if let Some(bytes) = baseline
-            && !apply_remote_baseline(pane, bytes, baseline_delta, &actions, &flow).await
+            && !apply_remote_baseline(
+                pane,
+                bytes,
+                baseline_delta,
+                baseline_scrollback_complete,
+                &actions,
+                &flow,
+            )
+            .await
         {
             break;
         }
@@ -2303,6 +2345,114 @@ mod tests {
             data: temp.path().to_path_buf(),
         };
         (client, paths)
+    }
+
+    #[tokio::test]
+    async fn remote_shell_spawn_retains_configured_scrollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server_with_node(
+            root.clone(),
+            4096,
+            Default::default(),
+            NodeOptions::default(),
+        ));
+        let server_file = root.join("server.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test mux did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let server: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&vec![crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: server["endpoint"].as_str().unwrap().into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some(server["token"].as_str().unwrap().into()),
+                tailscale: false,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let client = MuxClient::connect_root(&root, false).await.unwrap();
+
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let pane = shell::PaneId::from_number(1);
+        let mut remote = open_remote_shell(
+            pane,
+            ShellHost::Remote("builder".into()),
+            Vec::new(),
+            None,
+            None,
+            24,
+            80,
+            100,
+            actions,
+            paths,
+            8,
+            Arc::new(ShellFlow::new()),
+        );
+        let (session, mux_pane) = wait_for_mux_identity(&mut received, pane).await;
+        client
+            .request(Request::Input {
+                pane: mux_pane.clone(),
+                session: Some(session.clone()),
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"i=0; while [ $i -lt 80 ]; do echo REMOTE_SCROLLBACK_$i; i=$((i+1)); done\n",
+                ),
+            })
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some(mux_pane.clone()),
+                    session: Some(session.clone()),
+                    window: None,
+                    format: hl_mux::model::CaptureFormat::Text,
+                    trim: false,
+                    unwrap: false,
+                    since_revision: None,
+                    lines: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected capture response");
+            };
+            let bytes = capture.decode_bytes().unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("REMOTE_SCROLLBACK_79") {
+                assert!(
+                    text.contains("REMOTE_SCROLLBACK_0"),
+                    "remote shell spawn did not retain configured scrollback"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "remote shell output did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        remote.close();
     }
 
     #[tokio::test]

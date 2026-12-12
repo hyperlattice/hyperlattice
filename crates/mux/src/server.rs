@@ -8104,28 +8104,28 @@ fn stream_pane(
             .unwrap()
             .bytes_since(since, current_output_offset)
     });
-    let (bytes, encoding, output_delta) = if let Some(bytes) = resumed_bytes {
+    let (bytes, encoding, output_delta, scrollback_complete) = if let Some(bytes) = resumed_bytes {
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
-        (bytes, encoding, false)
+        (bytes, encoding, false, false)
     } else if let Some(bytes) = incremental {
         let (incremental_bytes, incremental_encoding) =
             compress_stream_capture_bytes(bytes, compress, zstd);
         if incremental_bytes.len() <= OUTPUT_INCREMENTAL_COMPARE_BYTES {
-            (incremental_bytes, incremental_encoding, true)
+            (incremental_bytes, incremental_encoding, true, false)
         } else {
             let full_bytes = capture_vt_limited(core.parser.screen(), false, false, None);
             let (full_bytes, full_encoding) =
                 compress_stream_capture_bytes(full_bytes, compress, zstd);
             if incremental_bytes.len() <= full_bytes.len() {
-                (incremental_bytes, incremental_encoding, true)
+                (incremental_bytes, incremental_encoding, true, false)
             } else {
-                (full_bytes, full_encoding, false)
+                (full_bytes, full_encoding, false, true)
             }
         }
     } else {
         let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
-        (bytes, encoding, false)
+        (bytes, encoding, false, true)
     };
     drop(core);
     // output_lock makes the ownership check and subscription atomic. Subscribing
@@ -8146,6 +8146,7 @@ fn stream_pane(
         output_delta,
         available_from: Some(available_from),
         resumed,
+        scrollback_complete,
     })
 }
 
@@ -8222,6 +8223,10 @@ fn capture(
         output_delta: false,
         available_from: None,
         resumed: false,
+        scrollback_complete: matches!(format, CaptureFormat::Vt)
+            && !trim
+            && lines.is_none()
+            && !unchanged,
     })
 }
 
