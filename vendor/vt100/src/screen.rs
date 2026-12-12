@@ -261,6 +261,26 @@ impl Screen {
         })
     }
 
+    /// Fold over visible row text while reusing one internal row buffer.
+    ///
+    /// The row text is identical to [`Self::rows`], but callers scanning every
+    /// row do not allocate a fresh string for each row.
+    pub fn fold_rows<T>(
+        &self,
+        start: u16,
+        width: u16,
+        mut acc: T,
+        mut f: impl FnMut(T, &str) -> T,
+    ) -> T {
+        let mut contents = String::new();
+        for row in self.grid().visible_rows() {
+            contents.clear();
+            row.write_contents(&mut contents, start, width, false);
+            acc = f(acc, &contents);
+        }
+        acc
+    }
+
     /// Returns the text contents and soft-wrap marker for each visible row.
     ///
     /// This is useful for terminal multiplexers that reconstruct scrollback
@@ -289,6 +309,27 @@ impl Screen {
             row.write_contents(&mut contents, start, width, false);
             (contents, row.wrapped())
         })
+    }
+
+    /// Fold over retained scrollback row text, oldest first, while reusing one
+    /// internal row buffer.
+    ///
+    /// The row text is identical to [`Self::scrollback_rows_detailed`], but
+    /// callers scanning every row do not allocate a fresh string for each row.
+    pub fn fold_scrollback_rows<T>(
+        &self,
+        start: u16,
+        width: u16,
+        mut acc: T,
+        mut f: impl FnMut(T, &str) -> T,
+    ) -> T {
+        let mut contents = String::new();
+        for row in self.grid().scrollback_row_iter() {
+            contents.clear();
+            row.write_contents(&mut contents, start, width, false);
+            acc = f(acc, &contents);
+        }
+        acc
     }
 
     /// Returns text contents and soft-wrap markers for retained scrollback rows,
