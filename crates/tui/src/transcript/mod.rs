@@ -31,10 +31,42 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PromptState {
+    open_counts: [u32; 3],
+}
+
+impl PromptState {
+    const PERMISSION: usize = 0;
+    const QUESTION: usize = 1;
+    const PLAN: usize = 2;
+
+    fn add(&mut self, kind: usize) {
+        self.open_counts[kind] = self.open_counts[kind].saturating_add(1);
+    }
+
+    fn open(&self, kind: usize) -> bool {
+        self.open_counts[kind] != 0
+    }
+
+    fn any_open(&self) -> bool {
+        self.open_counts.iter().any(|count| *count != 0)
+    }
+
+    fn close(&mut self, kind: usize) {
+        self.open_counts[kind] = self.open_counts[kind].saturating_sub(1);
+    }
+
+    fn clear(&mut self) {
+        self.open_counts = [0; 3];
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
     request_positions: HashMap<RequestId, usize>,
+    prompt_state: PromptState,
     verification_status: Option<bool>,
     generation: u64,
     revision: u64,
@@ -47,6 +79,7 @@ impl Default for Transcript {
         Self {
             items: Vec::new(),
             request_positions: HashMap::new(),
+            prompt_state: PromptState::default(),
             verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             revision: 0,
@@ -178,8 +211,57 @@ impl Transcript {
         (self.generation, self.revision)
     }
 
+    fn track_prompt_event(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::PermissionRequest { .. } => {
+                self.prompt_state.add(PromptState::PERMISSION);
+            }
+            AgentEvent::QuestionRequest { .. } => {
+                self.prompt_state.add(PromptState::QUESTION);
+            }
+            AgentEvent::PlanProposal(_) => {
+                self.prompt_state.add(PromptState::PLAN);
+            }
+            AgentEvent::UserMessage(_) | AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
+                self.prompt_state.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn track_prompt_item(state: &mut PromptState, item: &Item) {
+        match item {
+            Item::Permission(prompt) if prompt.answer.is_none() => {
+                state.add(PromptState::PERMISSION);
+            }
+            Item::Question(prompt) if prompt.answers.is_none() => {
+                state.add(PromptState::QUESTION);
+            }
+            Item::PlanProposal(proposal) if proposal.decision.is_none() => {
+                state.add(PromptState::PLAN);
+            }
+            Item::User(_) | Item::TurnEnd(_) | Item::Error(_) => {
+                state.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn rebuild_prompt_state(&mut self) {
+        self.prompt_state.clear();
+        for item in &self.items {
+            Self::track_prompt_item(&mut self.prompt_state, item);
+        }
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
-        self.revision += 1;
+        self.track_prompt_event(event);
+        if !matches!(
+            event,
+            AgentEvent::PermissionResolved { .. } | AgentEvent::QuestionResolved { .. }
+        ) {
+            self.revision += 1;
+        }
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
             AgentEvent::TextItemStarted => {}
@@ -301,6 +383,7 @@ impl Transcript {
     }
 
     pub fn apply_owned(&mut self, event: AgentEvent) {
+        self.track_prompt_event(&event);
         match event {
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
@@ -462,6 +545,7 @@ impl Transcript {
         self.items.extend(items);
         if self.items.len() != before {
             for index in before..self.items.len() {
+                Self::track_prompt_item(&mut self.prompt_state, &self.items[index]);
                 if let Some(id) = Self::prompt_request_id(&self.items[index]).cloned() {
                     self.request_positions.insert(id, index);
                 }
@@ -485,11 +569,13 @@ impl Transcript {
                 self.request_positions.insert(id, index);
             }
         }
+        self.rebuild_prompt_state();
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.revision = 0;
     }
 
     pub fn push_user(&mut self, text: &str) {
+        self.prompt_state.clear();
         self.revision += 1;
         self.items.push(Item::User(text.to_owned()));
     }
@@ -526,6 +612,7 @@ impl Transcript {
         }
         self.items.truncate(end);
         self.request_positions.retain(|_, position| *position < end);
+        self.rebuild_prompt_state();
         self.verification_status = self.items.iter().rev().find_map(|item| match item {
             Item::Shell {
                 exit_code,
@@ -977,6 +1064,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn pending_prompt(&self) -> Option<PendingPrompt> {
+        if !self.prompt_state.any_open() {
+            return None;
+        }
         for item in self.items.iter().rev() {
             match item {
                 Item::Permission(prompt) if prompt.answer.is_none() => {
@@ -988,12 +1078,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 Item::PlanProposal(proposal) if proposal.decision.is_none() => {
                     return Some(PendingPrompt::Input);
                 }
-                Item::Permission(_)
-                | Item::Question(_)
-                | Item::PlanProposal(_)
-                | Item::TurnEnd(_)
-                | Item::Error(_)
-                | Item::User(_) => {
+                Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
                     return None;
                 }
                 _ => {}
@@ -1003,10 +1088,13 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn pending_permission(&self) -> Option<&PermissionPrompt> {
+        if !self.prompt_state.open(PromptState::PERMISSION) {
+            return None;
+        }
         for item in self.items.iter().rev() {
             match item {
                 Item::Permission(prompt) if prompt.answer.is_none() => return Some(prompt),
-                Item::Permission(_) | Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
+                Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
                     return None;
                 }
                 _ => {}
@@ -1020,29 +1108,47 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     fn answer_permission_owned(&mut self, request: &RequestId, option: String) {
-        self.revision += 1;
         if let Some(index) = self.request_positions.get(request).copied()
             && let Some(Item::Permission(prompt)) = self.items.get_mut(index)
             && prompt.id == *request
         {
+            if prompt.answer.as_deref() == Some(option.as_str()) {
+                return;
+            }
+            let was_open = prompt.answer.is_none();
             prompt.answer = Some(option);
+            if was_open {
+                self.prompt_state.close(PromptState::PERMISSION);
+            }
+            self.revision += 1;
             return;
         }
         for item in self.items.iter_mut().rev() {
             if let Item::Permission(prompt) = item
                 && prompt.id == *request
             {
+                if prompt.answer.as_deref() == Some(option.as_str()) {
+                    return;
+                }
+                let was_open = prompt.answer.is_none();
                 prompt.answer = Some(option);
+                if was_open {
+                    self.prompt_state.close(PromptState::PERMISSION);
+                }
+                self.revision += 1;
                 return;
             }
         }
     }
 
     pub fn pending_question(&self) -> Option<&QuestionPrompt> {
+        if !self.prompt_state.open(PromptState::QUESTION) {
+            return None;
+        }
         for item in self.items.iter().rev() {
             match item {
                 Item::Question(prompt) if prompt.answers.is_none() => return Some(prompt),
-                Item::Question(_) | Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
+                Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
                     return None;
                 }
                 _ => {}
@@ -1052,31 +1158,49 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_question(&mut self, request: &RequestId, answers: QuestionAnswers) {
-        self.revision += 1;
         if let Some(index) = self.request_positions.get(request).copied()
             && let Some(Item::Question(prompt)) = self.items.get_mut(index)
             && prompt.id == *request
         {
+            if prompt.answers.as_ref() == Some(&answers) {
+                return;
+            }
+            let was_open = prompt.answers.is_none();
             prompt.answers = Some(answers);
+            if was_open {
+                self.prompt_state.close(PromptState::QUESTION);
+            }
+            self.revision += 1;
             return;
         }
         for item in self.items.iter_mut().rev() {
             if let Item::Question(prompt) = item
                 && prompt.id == *request
             {
+                if prompt.answers.as_ref() == Some(&answers) {
+                    return;
+                }
+                let was_open = prompt.answers.is_none();
                 prompt.answers = Some(answers);
+                if was_open {
+                    self.prompt_state.close(PromptState::QUESTION);
+                }
+                self.revision += 1;
                 return;
             }
         }
     }
 
     pub fn pending_plan(&self) -> Option<&PlanProposalItem> {
+        if !self.prompt_state.open(PromptState::PLAN) {
+            return None;
+        }
         for item in self.items.iter().rev() {
             match item {
                 Item::PlanProposal(proposal) if proposal.decision.is_none() => {
                     return Some(proposal);
                 }
-                Item::PlanProposal(_) | Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
+                Item::TurnEnd(_) | Item::Error(_) | Item::User(_) => {
                     return None;
                 }
                 _ => {}
@@ -1104,12 +1228,17 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
-        self.revision += 1;
-        for item in &mut self.items {
+        for item in self.items.iter_mut().rev() {
             if let Item::PlanProposal(proposal) = item
                 && proposal.proposal.id == *request
             {
-                proposal.decision = Some(decision.clone());
+                if proposal.decision.is_some() {
+                    return;
+                }
+                proposal.decision = Some(decision);
+                self.prompt_state.close(PromptState::PLAN);
+                self.revision += 1;
+                return;
             }
         }
     }
@@ -2934,6 +3063,24 @@ mod tests {
         }
     }
 
+    fn legacy_pending_prompt_scan(items: &[Item]) -> bool {
+        for item in items.iter().rev() {
+            match item {
+                Item::Permission(prompt) if prompt.answer.is_none() => return true,
+                Item::Question(prompt) if prompt.answers.is_none() => return true,
+                Item::PlanProposal(proposal) if proposal.decision.is_none() => return true,
+                Item::Permission(_)
+                | Item::Question(_)
+                | Item::PlanProposal(_)
+                | Item::TurnEnd(_)
+                | Item::Error(_)
+                | Item::User(_) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     #[test]
     #[ignore = "manual transcript performance benchmark"]
     fn benchmark_atomic_resolution_application() {
@@ -2953,10 +3100,38 @@ mod tests {
                 let mut transcript = benchmark_transcript(item_count, question_at);
                 let started = Instant::now();
                 for _ in 0..iterations {
+                    if let Some(index) = transcript.request_positions.get(&request).copied()
+                        && let Some(Item::Question(prompt)) = transcript.items.get_mut(index)
+                    {
+                        prompt.answers = None;
+                    }
                     transcript.answer_question(&request, answers.clone());
                 }
                 std::hint::black_box(&mut transcript);
                 let indexed_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let duplicate = AgentEvent::QuestionResolved {
+                    id: request.clone(),
+                    answers: answers.clone(),
+                };
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    if let Some(index) = transcript.request_positions.get(&request).copied()
+                        && let Some(Item::Question(prompt)) = transcript.items.get_mut(index)
+                    {
+                        prompt.answers = None;
+                    }
+                    std::hint::black_box(&mut transcript).apply(&duplicate);
+                }
+                std::hint::black_box(&mut transcript);
+                let indexed_apply_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    std::hint::black_box(&mut transcript).apply(&duplicate);
+                }
+                std::hint::black_box(&mut transcript);
+                let duplicate_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
 
                 let started = Instant::now();
                 for _ in 0..iterations {
@@ -2978,15 +3153,45 @@ mod tests {
                     "forward_scan_ns_per_resolution": forward_ns,
                     "reverse_scan_ns_per_resolution": reverse_ns,
                     "indexed_lookup_ns_per_resolution": indexed_ns,
+                    "indexed_apply_ns_per_resolution": indexed_apply_ns,
+                    "duplicate_resolution_ns": duplicate_ns,
                     "forward_to_indexed_speedup": forward_ns / indexed_ns,
                     "reverse_to_indexed_speedup": reverse_ns / indexed_ns,
                 }));
             }
         }
+        let mut pending_rows = Vec::new();
+        for item_count in [100, 1_000, 10_000, 50_000] {
+            let iterations = (20_000_000usize / item_count).clamp(20, 20_000);
+            let transcripts = (0..4)
+                .map(|_| benchmark_transcript(item_count, usize::MAX))
+                .collect::<Vec<_>>();
+            let started = Instant::now();
+            for index in 0..iterations {
+                let transcript = std::hint::black_box(&transcripts[index % transcripts.len()]);
+                std::hint::black_box(transcript.pending_prompt());
+            }
+            let counted_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+            let started = Instant::now();
+            for index in 0..iterations {
+                let items =
+                    std::hint::black_box(transcripts[index % transcripts.len()].items.as_slice());
+                std::hint::black_box(legacy_pending_prompt_scan(items));
+            }
+            let scan_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+            pending_rows.push(serde_json::json!({
+                "transcript_items": item_count,
+                "iterations": iterations,
+                "legacy_scan_ns_per_pending_lookup": scan_ns,
+                "prompt_state_ns_per_pending_lookup": counted_ns,
+                "scan_to_prompt_state_speedup": scan_ns / counted_ns,
+            }));
+        }
         let report = serde_json::json!({
             "workload": "apply a shared question-resolution event to a transcript",
-            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
+            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup uses the production indexed answer helper; indexed_apply conservatively includes reopening the prompt before each complete event application",
             "rows": rows,
+            "pending_lookup_rows": pending_rows,
         });
         let path = "/tmp/hyperlattice-atomic-resolution-transcript-benchmark.json";
         std::fs::write(
@@ -3088,6 +3293,80 @@ mod tests {
         let mut transcript = replay(&turn_events("add retry", 1));
         let request = transcript.pending_permission().expect("pending").id.clone();
         transcript.answer_permission(&request, "allow-once");
+        assert_eq!(transcript.pending_permission(), None);
+    }
+
+    fn permission_request(id: &str, title: &str) -> AgentEvent {
+        AgentEvent::PermissionRequest {
+            id: RequestId::new(id),
+            tool_call: None,
+            title: title.into(),
+            detail: None,
+            options: vec![PermissionOption {
+                id: "allow-once".into(),
+                label: "Allow once".into(),
+                kind: PermissionKind::AllowOnce,
+            }],
+        }
+    }
+
+    #[test]
+    fn duplicate_permission_resolution_is_a_noop() {
+        let request = RequestId::new("duplicate-permission");
+        let mut transcript = replay(&[permission_request("duplicate-permission", "Run?")]);
+        transcript.apply(&AgentEvent::PermissionResolved {
+            id: request.clone(),
+            option: "allow-once".into(),
+        });
+        let revision = transcript.revision;
+        transcript.apply(&AgentEvent::PermissionResolved {
+            id: request,
+            option: "allow-once".into(),
+        });
+        assert_eq!(transcript.revision, revision);
+    }
+
+    #[test]
+    fn a_conflicting_shared_resolution_replaces_the_optimistic_answer() {
+        let request = RequestId::new("conflicting-permission");
+        let mut transcript = replay(&[permission_request("conflicting-permission", "Run?")]);
+        transcript.answer_permission(&request, "reject-once");
+        transcript.apply(&AgentEvent::PermissionResolved {
+            id: request.clone(),
+            option: "allow-once".into(),
+        });
+        let Some(Item::Permission(prompt)) = transcript.items.last() else {
+            panic!("expected permission prompt");
+        };
+        assert_eq!(prompt.answer.as_deref(), Some("allow-once"));
+        let revision = transcript.revision;
+        transcript.apply(&AgentEvent::PermissionResolved {
+            id: request,
+            option: "allow-once".into(),
+        });
+        assert_eq!(transcript.revision, revision);
+    }
+
+    #[test]
+    fn an_older_permission_remains_pending_when_the_newer_one_resolves_first() {
+        let older = RequestId::new("older-permission");
+        let newer = RequestId::new("newer-permission");
+        let mut transcript = replay(&[
+            permission_request("older-permission", "Older?"),
+            permission_request("newer-permission", "Newer?"),
+        ]);
+        transcript.apply_owned(AgentEvent::PermissionResolved {
+            id: newer,
+            option: "allow-once".into(),
+        });
+        assert_eq!(
+            transcript.pending_permission().map(|prompt| &prompt.id),
+            Some(&older)
+        );
+        transcript.apply_owned(AgentEvent::PermissionResolved {
+            id: older,
+            option: "allow-once".into(),
+        });
         assert_eq!(transcript.pending_permission(), None);
     }
 
