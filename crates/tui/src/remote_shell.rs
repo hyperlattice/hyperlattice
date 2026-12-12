@@ -571,7 +571,9 @@ struct AutoHostScore {
     speculative: usize,
 }
 
-fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
+fn best_auto_host<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, AutoHostScore)>,
+) -> Option<&'a str> {
     candidates
         .into_iter()
         .min_by_key(|(_, score)| *score)
@@ -849,6 +851,12 @@ fn automatic_placement_failure(
             summarize_failure_list(misconfigured)
         ));
     }
+    if !details.is_empty() && !unreachable.is_empty() {
+        details.push(format!(
+            "unreachable: {}",
+            summarize_failure_list(unreachable)
+        ));
+    }
     if !details.is_empty() {
         let requirements = if requirements.is_empty() {
             "the automatic placement criteria".to_owned()
@@ -1102,49 +1110,57 @@ async fn select_auto_host(
         );
     }
     let mut probes = Vec::new();
-    let mut incompatible = Vec::new();
-    let mut at_capacity = Vec::new();
-    let mut misconfigured = Vec::new();
-    let mut unreachable = Vec::new();
+    let mut rejections = Vec::new();
     for outcome in batch.outcomes {
         match outcome {
             AutoProbeOutcome::Candidate(name, score, client) => {
                 probes.push((name, score, client));
             }
-            AutoProbeOutcome::Incompatible { name, os, arch } => {
-                incompatible.push(format!("{name}({os}/{arch})"));
-            }
-            AutoProbeOutcome::AtCapacity {
-                name,
-                active_panes,
-                max_concurrency,
-            } => {
-                at_capacity.push(format!("{name}({active_panes}/{max_concurrency})"));
-            }
-            AutoProbeOutcome::Misconfigured { name, error } => {
-                misconfigured.push(format!("{name}({error})"));
-            }
-            AutoProbeOutcome::Unreachable { name } => unreachable.push(name),
-            AutoProbeOutcome::TimedOut { name } => {
-                unreachable.push(format!("{name}(probe timeout)"));
-            }
+            outcome => rejections.push(outcome),
         }
     }
-    let selected = best_auto_host(
+    let Some(selected) = best_auto_host(
         probes
             .iter()
-            .map(|(name, score, _)| (name.clone(), *score))
-            .collect(),
+            .map(|(name, score, _)| (name.as_str(), *score)),
     )
-    .ok_or_else(|| {
-        eyre::eyre!(automatic_placement_failure(
+    .map(str::to_owned) else {
+        let mut incompatible = Vec::new();
+        let mut at_capacity = Vec::new();
+        let mut misconfigured = Vec::new();
+        let mut unreachable = Vec::new();
+        for outcome in rejections {
+            match outcome {
+                AutoProbeOutcome::Incompatible { name, os, arch } => {
+                    incompatible.push(format!("{name}({os}/{arch})"));
+                }
+                AutoProbeOutcome::AtCapacity {
+                    name,
+                    active_panes,
+                    max_concurrency,
+                } => {
+                    at_capacity.push(format!("{name}({active_panes}/{max_concurrency})"));
+                }
+                AutoProbeOutcome::Misconfigured { name, error } => {
+                    misconfigured.push(format!("{name}({error})"));
+                }
+                AutoProbeOutcome::Unreachable { name } => unreachable.push(name),
+                AutoProbeOutcome::TimedOut { name } => {
+                    unreachable.push(format!("{name}(probe timeout)"));
+                }
+                AutoProbeOutcome::Candidate(_, _, _) => {
+                    unreachable!("candidates are not placement rejections")
+                }
+            }
+        }
+        eyre::bail!(automatic_placement_failure(
             requirements,
             &incompatible,
             &at_capacity,
             &misconfigured,
             &unreachable,
-        ))
-    })?;
+        ));
+    };
     let (_, score, client) = probes
         .into_iter()
         .find(|(name, _, _)| name == &selected)
@@ -1180,16 +1196,11 @@ async fn automatic_placement_plan(
     requirements: &[String],
 ) -> eyre::Result<AutoPlacementPlan> {
     let batch = probe_auto_hosts(paths, requirements).await?;
-    let selected = best_auto_host(
-        batch
-            .outcomes
-            .iter()
-            .filter_map(|outcome| match outcome {
-                AutoProbeOutcome::Candidate(name, score, _) => Some((name.clone(), *score)),
-                _ => None,
-            })
-            .collect(),
-    );
+    let selected = best_auto_host(batch.outcomes.iter().filter_map(|outcome| match outcome {
+        AutoProbeOutcome::Candidate(name, score, _) => Some((name.as_str(), *score)),
+        _ => None,
+    }))
+    .map(str::to_owned);
     let AutoProbeBatch {
         statically_filtered,
         probed_hosts,
@@ -2529,7 +2540,7 @@ mod tests {
     fn auto_host_scoring_prefers_less_load_then_lower_latency() {
         let selected = best_auto_host(vec![
             (
-                "busy-fast".into(),
+                "busy-fast",
                 AutoHostScore {
                     active_panes: 4,
                     speculative: 0,
@@ -2537,7 +2548,7 @@ mod tests {
                 },
             ),
             (
-                "idle-slow".into(),
+                "idle-slow",
                 AutoHostScore {
                     active_panes: 1,
                     speculative: 0,
@@ -2545,7 +2556,7 @@ mod tests {
                 },
             ),
             (
-                "idle-fast".into(),
+                "idle-fast",
                 AutoHostScore {
                     active_panes: 1,
                     speculative: 0,
@@ -2553,14 +2564,14 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(selected.as_deref(), Some("idle-fast"));
+        assert_eq!(selected, Some("idle-fast"));
     }
 
     #[test]
     fn auto_host_scoring_prefers_configured_nodes_for_equal_load() {
         let selected = best_auto_host(vec![
             (
-                "discovered".into(),
+                "discovered",
                 AutoHostScore {
                     active_panes: 1,
                     latency_micros: 1_000,
@@ -2568,7 +2579,7 @@ mod tests {
                 },
             ),
             (
-                "configured".into(),
+                "configured",
                 AutoHostScore {
                     active_panes: 1,
                     latency_micros: 1_000,
@@ -2576,7 +2587,7 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(selected.as_deref(), Some("configured"));
+        assert_eq!(selected, Some("configured"));
     }
 
     #[test]
@@ -3160,16 +3171,20 @@ mod tests {
         let incompatible = vec!["builder(macos/aarch64)".to_owned()];
         let at_capacity = vec!["gpu-one(8/8)".to_owned()];
         let misconfigured = vec!["broken(missing token env)".to_owned()];
+        let unreachable = vec![
+            "lost(probe timeout)".to_owned(),
+            "offline-builder".to_owned(),
+        ];
         let error = automatic_placement_failure(
             &["tag:gpu".to_owned()],
             &incompatible,
             &at_capacity,
             &misconfigured,
-            &[],
+            &unreachable,
         );
         assert_eq!(
             error,
-            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan --require tag:gpu` for a placement breakdown)"
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env); unreachable: lost(probe timeout), offline-builder (run `hyperlattice nodes plan --require tag:gpu` for a placement breakdown)"
         );
     }
 
