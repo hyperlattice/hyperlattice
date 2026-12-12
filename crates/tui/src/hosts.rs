@@ -833,7 +833,7 @@ async fn probe_node_report(
         Ok(Ok((status, rtt_ms))) => {
             let mut node = status.node;
             if let Some(node) = &mut node {
-                merge_configured_tags(node, target.host.as_ref());
+                merge_configured_tags(Arc::make_mut(node), target.host.as_ref());
             }
             NodeReport {
                 name: target.name,
