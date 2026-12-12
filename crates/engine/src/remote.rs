@@ -1812,12 +1812,14 @@ impl Hub {
 
     fn refresh_capabilities(&self) {
         let installed: HashSet<_> = installed_providers().into_iter().collect();
+        let usage = self.usage.read().unwrap().clone();
         let mut providers: Vec<_> = self
             .accounts
             .read()
             .unwrap()
             .values()
             .filter(|account| installed.contains(account.provider.slug()))
+            .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
             .map(|account| account.provider.slug().to_owned())
             .collect();
         providers.sort();
@@ -1855,9 +1857,11 @@ impl Hub {
         let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
-            let headroom = usage
-                .get(&account.id)
-                .and_then(UsageState::quota_headroom_pct);
+            let account_usage = usage.get(&account.id);
+            if matches!(account_usage, Some(UsageState::SignedOut)) {
+                continue;
+            }
+            let headroom = account_usage.and_then(UsageState::quota_headroom_pct);
             account_statuses.push(hl_core::NodeAccountStatus {
                 slug: account.slug(),
                 provider: provider.clone(),
@@ -4190,6 +4194,45 @@ mod tests {
         assert!(!same_observed_load(&first, &second));
         second.accounts[0].quota_headroom_pct = None;
         assert!(!same_observed_load(&first, &second));
+    }
+
+    #[test]
+    fn observed_load_omits_signed_out_accounts_but_keeps_exhausted_accounts() {
+        let hub = test_hub();
+        let account = Account {
+            id: AccountId::from_u128(82),
+            provider: ProviderId::Codex,
+            label: "main".into(),
+            identity: None,
+            profile: hl_core::Profile::Adopted,
+            login: Vec::new(),
+            removable: false,
+        };
+        hub.accounts
+            .write()
+            .unwrap()
+            .insert(account.id, account.clone());
+        hub.usage
+            .write()
+            .unwrap()
+            .insert(account.id, UsageState::SignedOut);
+
+        let load = hub.load();
+        assert!(load.accounts.is_empty());
+        assert!(!load.provider_headroom.contains_key("codex"));
+
+        hub.usage.write().unwrap().insert(
+            account.id,
+            UsageState::Fresh(vec![hl_core::UsageWindow {
+                label: "5h".into(),
+                used_pct: 100.0,
+                resets_at: None,
+            }]),
+        );
+        let load = hub.load();
+        assert_eq!(load.accounts.len(), 1);
+        assert_eq!(load.accounts[0].quota_headroom_pct, Some(0.0));
+        assert_eq!(load.provider_headroom.get("codex"), Some(&0.0));
     }
 
     #[test]
