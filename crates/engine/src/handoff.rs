@@ -3144,11 +3144,16 @@ mod tests {
     fn incremental_handoff_at_the_upstream_omits_an_empty_bundle() {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
         run(&root, &["checkout", "-q", "-b", "feature/shared"]);
         run(&root, &["config", "branch.feature/shared.remote", "origin"]);
         run(
             &root,
-            &["config", "branch.feature/shared.merge", "refs/heads/main"],
+            &[
+                "config",
+                "branch.feature/shared.merge",
+                &format!("refs/heads/{default_branch}"),
+            ],
         );
         std::fs::write(root.join("tracked.txt"), "one\ndirty\n").unwrap();
         let package = temp.path().join("at-upstream.hlhandoff");
