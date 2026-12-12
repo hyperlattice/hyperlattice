@@ -5116,8 +5116,8 @@ fn remove_client_output_subscriptions(state: &Arc<ServerState>, client_id: &str)
         inner.panes.values().cloned().collect()
     };
     for pane in panes {
-        if pane.remove_output_client(client_id)
-            && state.resize_policy == ResizePolicy::Smallest
+        pane.remove_output_client(client_id);
+        if state.resize_policy == ResizePolicy::Smallest
             && let Some((rows, cols)) = pane.smallest_subscribed_size()
         {
             let _ = pane.resize(rows, cols);

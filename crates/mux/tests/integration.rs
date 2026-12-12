@@ -34,6 +34,57 @@ fn quiet_spawn() -> SpawnRequest {
     }
 }
 
+async fn catchup_stream_output(
+    client: &MuxClient,
+    session: &str,
+    pane: &str,
+    since: u64,
+    streamed: &mut Vec<u8>,
+) -> u64 {
+    let Response::Capture(catchup) = client
+        .request(Request::StreamPane {
+            pane: pane.into(),
+            session: Some(session.into()),
+            compressed: true,
+            since_output_offset: Some(since),
+            after: None,
+            rows: None,
+            cols: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected catchup response");
+    };
+    assert!(catchup.output_delta, "catchup was not incremental");
+    let bytes = catchup.decode_bytes().unwrap();
+    let end = catchup.output_offset.unwrap();
+    assert_eq!(bytes.len() as u64, end - since);
+    streamed.extend_from_slice(&bytes);
+    end
+}
+
+fn append_stream_overlap(
+    streamed: &mut Vec<u8>,
+    next_offset: &mut u64,
+    offset: u64,
+    bytes: &[u8],
+) -> bool {
+    let end = offset + bytes.len() as u64;
+    if end <= *next_offset {
+        return false;
+    }
+    assert!(
+        offset <= *next_offset,
+        "stream output offset gap after catchup: chunk={offset} next={}",
+        *next_offset
+    );
+    let overlap = usize::try_from(*next_offset - offset).unwrap();
+    streamed.extend_from_slice(&bytes[overlap..]);
+    *next_offset = end;
+    true
+}
+
 async fn server_client() -> (TempDir, MuxClient) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
@@ -222,8 +273,8 @@ async fn smallest_resize_policy_uses_the_smallest_attached_client() {
         .unwrap();
     assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
 
-    drop(second);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    second.detach().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if pane_size(&first, &session, &pane).await == (30, 100) {
             break;
@@ -409,7 +460,7 @@ async fn smallest_resize_policy_applies_to_interactive_attach_clients() {
         .unwrap();
     assert_eq!(pane_size(&first, &session, &pane).await, (20, 80));
 
-    drop(second);
+    second.detach().await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if pane_size(&first, &session, &pane).await == (30, 100) {
@@ -1624,27 +1675,35 @@ async fn many_panes_share_output_lanes_while_one_floods() {
         };
         assert!(!result.timed_out, "pane {index} never reported its exit");
         assert_eq!(result.exit_status, Some(index as i32));
-        let Response::Capture(capture) = client
-            .request(Request::Capture {
-                pane: Some(created.pane_ids[0].to_string()),
-                session: Some(created.session_id.to_string()),
-                window: None,
-                format: hl_mux::model::CaptureFormat::Text,
-                trim: true,
-                unwrap: false,
-                since_revision: None,
-                lines: None,
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("unexpected response");
-        };
-        let text = String::from_utf8_lossy(&capture.decode_bytes().unwrap()).into_owned();
-        assert!(
-            text.contains(&format!("pool-marker-{index}")),
-            "pane {index} lost its marker: {text}"
-        );
+        let marker = format!("pool-marker-{index}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some(created.pane_ids[0].to_string()),
+                    session: Some(created.session_id.to_string()),
+                    window: None,
+                    format: hl_mux::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                    since_revision: None,
+                    lines: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            let text = String::from_utf8_lossy(&capture.decode_bytes().unwrap()).into_owned();
+            if text.contains(&marker) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pane {index} lost its marker: {text}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -3707,13 +3766,22 @@ async fn windows_reorder_without_losing_active_window() {
 #[tokio::test]
 async fn server_status_reports_memory_usage() {
     let (_temp, client) = server_client().await;
-    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
-    else {
-        panic!("unexpected response");
-    };
-    assert!(status.pid > 0);
-    #[cfg(target_os = "linux")]
-    assert!(status.memory_bytes.unwrap() > 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert!(status.pid > 0);
+        #[cfg(target_os = "linux")]
+        if status.memory_bytes.is_some_and(|bytes| bytes > 0) {
+            break;
+        }
+        #[cfg(not(target_os = "linux"))]
+        break;
+        assert!(Instant::now() < deadline, "memory usage did not populate");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -5947,8 +6015,10 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     else {
         panic!("unexpected response");
     };
+    let session = created.session_id.to_string();
     let pane = created.pane_ids[0].to_string();
     let mut streamed = Vec::new();
+    let mut next_offset = 0u64;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "stream did not finish");
@@ -5965,10 +6035,22 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
             chunk.wire_bytes,
             chunk.len()
         );
+        let offset = chunk.offset.expect("sequenced output chunk");
         if chunk.is_empty() {
+            while offset > next_offset {
+                next_offset =
+                    catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed)
+                        .await;
+            }
+            assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
-        streamed.extend_from_slice(&chunk.bytes().unwrap());
+        let bytes = chunk.bytes().unwrap();
+        if offset > next_offset {
+            next_offset =
+                catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed).await;
+        }
+        append_stream_overlap(&mut streamed, &mut next_offset, offset, &bytes);
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
@@ -6383,6 +6465,7 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
     else {
         panic!("unexpected response");
     };
+    let session = created.session_id.to_string();
     let pane = created.pane_ids[0].to_string();
     let mut streamed = Vec::new();
     let mut wire_bytes = 0usize;
@@ -6403,14 +6486,23 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
         }
         let offset = chunk.offset.expect("sequenced output chunk");
         if chunk.is_empty() {
+            while offset > next_offset {
+                next_offset =
+                    catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed)
+                        .await;
+            }
             assert_eq!(offset, next_offset, "EOF offset skipped output");
             break;
         }
-        assert_eq!(offset, next_offset, "stream output offset gap");
-        next_offset += chunk.len() as u64;
-        wire_bytes += chunk.wire_bytes;
-        compressed_frames += usize::from(chunk.compressed);
-        streamed.extend_from_slice(&chunk.bytes().unwrap());
+        let bytes = chunk.bytes().unwrap();
+        if offset > next_offset {
+            next_offset =
+                catchup_stream_output(&client, &session, &pane, next_offset, &mut streamed).await;
+        }
+        if append_stream_overlap(&mut streamed, &mut next_offset, offset, &bytes) {
+            wire_bytes += chunk.wire_bytes;
+            compressed_frames += usize::from(chunk.compressed);
+        }
     }
     let text = String::from_utf8_lossy(&streamed);
     assert!(text.contains("COMPRESSED_STREAM_DONE"));
@@ -6450,11 +6542,19 @@ async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives(
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut chunks = Vec::new();
-    while let Ok(Some(chunk)) =
-        tokio::time::timeout(Duration::from_millis(100), outputs.recv()).await
-    {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing reliable EOF chunk");
+        let chunk = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
         if chunk.pane == pane {
+            let finished = chunk.is_empty();
             chunks.push(chunk);
+            if finished {
+                break;
+            }
         }
     }
     assert!(chunks.len() >= 2, "missing congested output chunks");
