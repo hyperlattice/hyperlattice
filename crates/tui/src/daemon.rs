@@ -458,6 +458,13 @@ pub async fn connect_endpoint(
     }
 }
 
+fn local_placement_in_startup_grace(
+    started: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    now < started + chrono::Duration::seconds(3)
+}
+
 fn local_placement_ready(
     constraints: &PlacementConstraints,
     capabilities: &NodeCapabilities,
@@ -624,7 +631,7 @@ async fn choose_node_endpoint_inner(
                 ..
             } if local_placement_ready(&constraints, capabilities, load)
         );
-        if ready {
+        if ready || !local_placement_in_startup_grace(file.started, chrono::Utc::now()) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2548,6 +2555,19 @@ pub async fn run_mux(paths: &Paths, command: MuxDaemonCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_placement_startup_grace_only_applies_to_new_daemons() {
+        let started = chrono::Utc::now();
+        assert!(local_placement_in_startup_grace(
+            started,
+            started + chrono::Duration::milliseconds(2999)
+        ));
+        assert!(!local_placement_in_startup_grace(
+            started,
+            started + chrono::Duration::seconds(3)
+        ));
+    }
 
     #[test]
     fn provider_only_readiness_does_not_require_known_quota_headroom() {
