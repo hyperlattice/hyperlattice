@@ -38,6 +38,9 @@ uuid.workspace = true
 xxhash-rust.workspace = true
 zstd.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 sha1.workspace = true
 unicode-normalization.workspace = true

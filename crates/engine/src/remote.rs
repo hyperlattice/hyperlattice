@@ -923,6 +923,21 @@ fn executable_in_path(binary: &str) -> bool {
     })
 }
 
+fn normalized_load_average(one_minute: f64, cpus: usize) -> Option<f32> {
+    if !one_minute.is_finite() || one_minute < 0.0 || cpus == 0 {
+        return None;
+    }
+    Some(((one_minute / cpus as f64) as f32).clamp(0.0, 1.0))
+}
+
+fn memory_sample(total: u64, available: u64) -> Option<(u64, f32)> {
+    if total == 0 {
+        return None;
+    }
+    let used = 1.0 - (available as f32 / total as f32);
+    Some((available, used.clamp(0.0, 1.0)))
+}
+
 fn installed_providers() -> Vec<String> {
     let mut providers: Vec<_> = ProviderId::ALL
         .into_iter()
@@ -960,13 +975,26 @@ fn local_capabilities() -> NodeCapabilities {
 fn system_cpu_load() -> Option<f32> {
     let load = std::fs::read_to_string("/proc/loadavg").ok()?;
     let one_minute = load.split_whitespace().next()?.parse::<f32>().ok()?;
-    let cpus = std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get() as f32)
-        .unwrap_or(1.0);
-    Some((one_minute / cpus).clamp(0.0, 1.0))
+    normalized_load_average(
+        f64::from(one_minute),
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1),
+    )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), target_family = "unix"))]
+fn system_cpu_load() -> Option<f32> {
+    let load = sysinfo::System::load_average();
+    normalized_load_average(
+        load.one,
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1),
+    )
+}
+
+#[cfg(not(target_family = "unix"))]
 fn system_cpu_load() -> Option<f32> {
     None
 }
@@ -985,12 +1013,7 @@ fn system_memory() -> Option<(u64, f32)> {
     };
     let total = value("MemTotal:")?;
     let available = value("MemAvailable:")?;
-    let used = if total == 0 {
-        0.0
-    } else {
-        1.0 - (available as f32 / total as f32)
-    };
-    Some((available.saturating_mul(1024), used.clamp(0.0, 1.0)))
+    memory_sample(total, available).map(|(available, used)| (available.saturating_mul(1024), used))
 }
 
 #[cfg(target_os = "linux")]
@@ -1004,13 +1027,22 @@ fn system_memory_load() -> Option<f32> {
 }
 
 #[cfg(not(target_os = "linux"))]
+fn system_memory() -> Option<(u64, f32)> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let total = system.total_memory();
+    let available = system.available_memory();
+    memory_sample(total, available)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn system_memory_available_bytes() -> Option<u64> {
-    None
+    system_memory().map(|(available, _)| available)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory_load() -> Option<f32> {
-    None
+    system_memory().map(|(_, load)| load)
 }
 
 /// Returns the repository path portion and whether it is namespaced on a git
@@ -5615,6 +5647,22 @@ mod tests {
             EngineServerFrame::HelloOk { latest_seq: 41, .. }
         ));
         server.abort();
+    }
+
+    #[test]
+    fn normalized_load_average_rejects_invalid_samples() {
+        assert_eq!(normalized_load_average(2.0, 4), Some(0.5));
+        assert_eq!(normalized_load_average(8.0, 4), Some(1.0));
+        assert_eq!(normalized_load_average(-1.0, 4), None);
+        assert_eq!(normalized_load_average(f64::NAN, 4), None);
+        assert_eq!(normalized_load_average(1.0, 0), None);
+    }
+
+    #[test]
+    fn memory_sample_clamps_platform_counters() {
+        assert_eq!(memory_sample(100, 25), Some((25, 0.75)));
+        assert_eq!(memory_sample(100, 125), Some((125, 0.0)));
+        assert_eq!(memory_sample(0, 25), None);
     }
 
     #[test]
