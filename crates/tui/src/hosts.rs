@@ -98,6 +98,8 @@ pub enum HostsCommand {
             help = "Register discovered peers for tokenless Tailscale-authenticated mux access"
         )]
         add: bool,
+        #[arg(long, help = "Print the last discovery without invoking tailscale")]
+        cached: bool,
     },
 }
 
@@ -372,7 +374,7 @@ fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
     Ok(reports)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailscalePeer {
     pub name: CompactString,
     pub registry_name: CompactString,
@@ -698,7 +700,13 @@ impl<'a> TailscaleStatusParser<'a> {
             .iter()
             .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
             .or(ips.first())
-            .map(|ip| compact_str::format_compact!("tcp://{ip}:7411"));
+            .map(|ip| {
+                if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+                    compact_str::format_compact!("tcp://[{ip}]:7411")
+                } else {
+                    compact_str::format_compact!("tcp://{ip}:7411")
+                }
+            });
         Ok(TailscalePeer {
             registry_name: registry_name(&name),
             name,
@@ -801,24 +809,62 @@ fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize,
     Ok((added, already_registered, skipped))
 }
 
-fn discover_tailscale(paths: &Paths, json: bool, online_only: bool, add: bool) -> Result<()> {
-    let binary = tailscale_binary();
-    let output = std::process::Command::new(&binary)
-        .args(["status", "--json"])
-        .output()
-        .map_err(|error| {
-            eyre!(
-                "could not run `{} status --json`: {error}. Install Tailscale or put tailscale in PATH",
-                binary.display()
-            )
-        })?;
-    if !output.status.success() {
-        bail!(
-            "tailscale status failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+fn tailscale_cache_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data.join("tailscale-discovery-cache.bin")
+}
+
+fn write_tailscale_cache(paths: &Paths, peers: &[TailscalePeer]) -> Result<()> {
+    std::fs::create_dir_all(&paths.data)?;
+    let tmp = paths.data.join("tailscale-discovery-cache.bin.tmp");
+    std::fs::write(&tmp, bincode::serialize(peers)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
-    let mut peers = parse_tailscale_status(&output.stdout)?;
+    std::fs::rename(tmp, tailscale_cache_file(paths))?;
+    Ok(())
+}
+
+fn read_tailscale_cache(paths: &Paths) -> Result<Vec<TailscalePeer>> {
+    let bytes = std::fs::read(tailscale_cache_file(paths)).map_err(|_| {
+        eyre!("no cached Tailscale discovery; run `hyperlattice hosts discover` first")
+    })?;
+    Ok(bincode::deserialize(&bytes)?)
+}
+
+fn discover_tailscale(
+    paths: &Paths,
+    json: bool,
+    online_only: bool,
+    add: bool,
+    cached: bool,
+) -> Result<()> {
+    let mut peers = if cached {
+        read_tailscale_cache(paths)?
+    } else {
+        let binary = tailscale_binary();
+        let output = std::process::Command::new(&binary)
+            .args(["status", "--json"])
+            .output()
+            .map_err(|error| {
+                eyre!(
+                    "could not run `{} status --json`: {error}. Install Tailscale or put tailscale in PATH",
+                    binary.display()
+                )
+            })?;
+        if !output.status.success() {
+            bail!(
+                "tailscale status failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let peers = parse_tailscale_status(&output.stdout)?;
+        if let Err(error) = write_tailscale_cache(paths, &peers) {
+            eprintln!("warning: could not write Tailscale discovery cache: {error}");
+        }
+        peers
+    };
     if online_only {
         peers.retain(|peer| peer.online);
     }
@@ -1563,8 +1609,13 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 host_sessions(paths, json, timeout, jobs, !no_autostart).await?;
             }
         }
-        HostsCommand::Discover { json, online, add } => {
-            discover_tailscale(paths, json, online, add)?;
+        HostsCommand::Discover {
+            json,
+            online,
+            add,
+            cached,
+        } => {
+            discover_tailscale(paths, json, online, add, cached)?;
         }
     }
     Ok(())
@@ -1796,7 +1847,7 @@ mod tests {
         assert_eq!(peers[0].ips, vec!["fd7a:115c:a1e0::2"]);
         assert_eq!(
             peers[0].suggested_endpoint.as_deref(),
-            Some("tcp://fd7a:115c:a1e0::2:7411")
+            Some("tcp://[fd7a:115c:a1e0::2]:7411")
         );
         assert!(peers[0].tags.is_empty());
     }
@@ -1853,6 +1904,39 @@ mod tests {
         assert_eq!(host.token, None);
         assert!(host.tailscale);
         assert!(resolve(&paths, "endpointless").is_err());
+    }
+
+    #[test]
+    fn tailscale_discovery_cache_round_trips_owner_only_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let peers = vec![TailscalePeer {
+            name: "Workbox 2".into(),
+            registry_name: "workbox-2".into(),
+            dns_name: Some("workbox-2.tailnet.ts.net".into()),
+            os: Some("macos".into()),
+            online: true,
+            ips: vec!["100.64.0.2".into()],
+            tags: vec!["tag:server".into()],
+            suggested_endpoint: Some("tcp://100.64.0.2:7411".into()),
+        }];
+        write_tailscale_cache(&paths, &peers).unwrap();
+        assert_eq!(read_tailscale_cache(&paths).unwrap(), peers);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(tailscale_cache_file(&paths))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
