@@ -2638,6 +2638,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn placement_targets_include_declared_static_capabilities() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r##"
+version = 1
+
+[discovery]
+tailscale = false
+
+[[nodes]]
+name = "builder"
+endpoint = "ssh://builder@example.com/127.0.0.1:7411"
+auth = "ssh"
+tags = ["gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 3
+"##,
+        )
+        .unwrap();
+
+        let targets = node_placement_targets(&paths).await.unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target.host.name == "builder")
+            .expect("static placement target");
+        assert_eq!(target.source, NodeSource::Static);
+        assert_eq!(
+            target.declared.as_ref().unwrap().repositories[0],
+            "hyperlattice/hyperlattice"
+        );
+        assert_eq!(target.declared.as_ref().unwrap().providers[0], "codex");
+        assert_eq!(target.declared.as_ref().unwrap().max_concurrency, Some(3));
+    }
+
     #[test]
     fn resolve_uses_fresh_discovered_cache_names() {
         let temp = tempfile::tempdir().unwrap();
