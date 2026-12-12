@@ -1658,43 +1658,8 @@ fn read_head_branch(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn git_config_branch_value(config: &str, branch: &str, key: &str) -> Option<String> {
-    let section = format!("[branch \"{branch}\"]");
-    let mut in_section = false;
-    for line in config.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_section = line == section;
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case(key) {
-            return Some(value.trim().trim_matches('"').to_owned());
-        }
-    }
-    None
-}
-
 fn read_upstream_head(root: &Path) -> Option<String> {
-    let branch = read_head_branch(root)?;
-    let git_dir = worktree_git_dir(root)?;
-    let common = common_git_dir(&git_dir);
-    let config = std::fs::read_to_string(common.join("config")).ok()?;
-    let remote = git_config_branch_value(&config, &branch, "remote")?;
-    let merge = git_config_branch_value(&config, &branch, "merge")?;
-    let reference = if remote == "." {
-        merge
-    } else {
-        format!(
-            "refs/remotes/{remote}/{}",
-            merge.strip_prefix("refs/heads/")?
-        )
-    };
-    read_reference(&common, &reference, 0)
+    git_stdout(root, &["rev-parse", "@{upstream}"]).filter(|commit| valid_commit_id(commit))
 }
 
 fn read_reference(commit_dir: &Path, reference: &str, depth: usize) -> Option<String> {
@@ -3169,6 +3134,64 @@ mod tests {
         .unwrap();
         assert_eq!(summary.manifest.workspace.bundle, BundleMode::None);
         assert!(summary.package_bytes > 0);
+    }
+
+    #[test]
+    fn incremental_handoff_honors_custom_upstream_refspecs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        run(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/custom/*",
+            ],
+        );
+        run(&root, &["fetch", "-q", "origin"]);
+        run(&root, &["checkout", "-q", "-b", "feature/custom-refspec"]);
+        run(
+            &root,
+            &["config", "branch.feature/custom-refspec.remote", "origin"],
+        );
+        run(
+            &root,
+            &[
+                "config",
+                "branch.feature/custom-refspec.merge",
+                &format!("refs/heads/{default_branch}"),
+            ],
+        );
+        std::fs::write(root.join("feature.txt"), "custom refspec\n").unwrap();
+        run(&root, &["add", "feature.txt"]);
+        commit(&root, "custom refspec feature");
+        let head = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
+        run(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{default_branch}"),
+                &head,
+            ],
+        );
+        std::fs::write(root.join("tracked.txt"), "one\ndirty\n").unwrap();
+        let package = temp.path().join("custom-refspec.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: false,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary.manifest.workspace.bundle,
+            BundleMode::Incremental,
+            "a stale standard tracking ref must not hide commits from the configured upstream"
+        );
     }
 
     #[test]
