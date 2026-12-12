@@ -298,6 +298,14 @@ fn time_selection(rounds: usize, mut select: impl FnMut() -> Option<usize>) -> (
     (start.elapsed() / rounds as u32, checksum)
 }
 
+fn time_operation<T>(rounds: usize, mut operation: impl FnMut() -> T) -> Duration {
+    let start = Instant::now();
+    for _ in 0..rounds {
+        black_box(operation());
+    }
+    start.elapsed() / rounds as u32
+}
+
 fn print_result(
     label: &str,
     indexed_time: Duration,
@@ -404,6 +412,33 @@ fn main() {
         nodes.len(),
         logical as f64 / compact as f64,
         build_time.as_nanos() as f64 / nodes.len() as f64,
+    );
+    let mut successful_request = request(&["tag:batch", "repo:hyperlattice", "provider:codex"]);
+    successful_request.tie_seed = Some(0x5eed);
+    let detailed_decision = index.place(&successful_request).decision;
+    let fast_decision = index.select_decision(&successful_request);
+    assert_eq!(detailed_decision, fast_decision);
+    let detailed_time = time_operation(100, || {
+        black_box(index.place(black_box(&successful_request)))
+    });
+    let fast_time = time_operation(100, || {
+        black_box(index.select_decision(black_box(&successful_request)))
+    });
+    println!(
+        "successful launch decision: detailed_outcome={detailed_time:?}/op fast_decision={fast_time:?}/op speedup={:.1}x",
+        detailed_time.as_secs_f64() / fast_time.as_secs_f64().max(1e-9),
+    );
+    let detailed_total = time_operation(10, || {
+        let index = NodeIndex::build(black_box(&nodes)).unwrap();
+        black_box(index.place(black_box(&successful_request)))
+    });
+    let fast_total = time_operation(10, || {
+        let index = NodeIndex::build(black_box(&nodes)).unwrap();
+        black_box(index.select_decision(black_box(&successful_request)))
+    });
+    println!(
+        "successful launch build+decision: detailed_outcome={detailed_total:?}/op fast_decision={fast_total:?}/op speedup={:.1}x",
+        detailed_total.as_secs_f64() / fast_total.as_secs_f64().max(1e-9),
     );
     let selective = &[
         "tag:pinpoint",
