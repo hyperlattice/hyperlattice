@@ -2567,7 +2567,7 @@ fn format_transfer_size(bytes: u64) -> String {
 }
 
 fn handoff_receive_command() -> &'static str {
-    "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
+    "if command -v hl-handoff >/dev/null 2>&1; then hl-handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hl-handoff\"; then \"$HOME/.local/bin/hl-handoff\" receive --json --no-inbox; elif test -x /opt/homebrew/bin/hl-handoff; then /opt/homebrew/bin/hl-handoff receive --json --no-inbox; elif command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
 }
 
 async fn transfer_workspace_handoff(

@@ -226,6 +226,15 @@ def included_file_hashes(root):
     return hashes
 
 
+def uses_direct_handoff_commands(binary):
+    probe = subprocess.run(
+        [str(binary), '--home', '/tmp', 'handoff', '--help'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return probe.returncode != 0
+
+
 def verify_restore(target, expected_hashes):
     feature = target / 'src/feature_handoff.rs'
     if 'handoff_benchmark_feature' not in feature.read_text():
@@ -322,7 +331,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True)
     parser.add_argument('--work', default='/tmp/hyperlattice-handoff-bench')
-    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--json-out', required=True)
     parser.add_argument('--markdown-out')
     parser.add_argument('--large', action='store_true', help='include a larger, slower workload')
@@ -358,6 +367,8 @@ def main():
         }
 
     binary = Path(args.binary).resolve()
+    direct_cli = uses_direct_handoff_commands(binary)
+    command_prefix = [] if direct_cli else ['handoff']
     work = Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -366,8 +377,9 @@ def main():
         fixture(repo, spec)
         transcript = work / f'{scenario}-repo-transcript.jsonl'
         workspace_bytes = repo_bytes(repo)
-        for mode in ['full', 'incremental']:
-            for repeat in range(args.repeats):
+        for repeat in range(args.repeats):
+            modes = ['full', 'incremental'] if repeat % 2 == 0 else ['incremental', 'full']
+            for mode in modes:
                 reset_dirty_state(repo, spec)
                 home = work / f'home-{scenario}-{mode}-{repeat}'
                 shutil.rmtree(home, ignore_errors=True)
@@ -375,7 +387,7 @@ def main():
                 package = work / f'{scenario}-{mode}-{repeat}.hlhandoff'
                 package.unlink(missing_ok=True)
                 create_command = [
-                    str(binary), '--home', str(home), 'handoff', 'create', str(repo), str(package),
+                    str(binary), '--home', str(home), *command_prefix, 'create', str(repo), str(package),
                     '--transcript', str(transcript), '--title', f'{scenario} benchmark', '--json', '--force',
                 ]
                 if mode == 'full':
@@ -389,14 +401,14 @@ def main():
                 cold_target = work / f'cold-{scenario}-{mode}-{repeat}'
                 shutil.rmtree(cold_target, ignore_errors=True)
                 cold = measure([
-                    str(binary), '--home', str(restore_home), 'handoff', 'restore', str(package), str(cold_target), '--json',
+                    str(binary), '--home', str(restore_home), *command_prefix, 'restore', str(package), str(cold_target), '--json',
                 ])
                 cold.pop('stdout')
                 verify_restore(cold_target, expected_hashes)
                 warm_target = work / f'warm-{scenario}-{mode}-{repeat}'
                 shutil.rmtree(warm_target, ignore_errors=True)
                 warm = measure([
-                    str(binary), '--home', str(restore_home), 'handoff', 'restore', str(package), str(warm_target), '--json',
+                    str(binary), '--home', str(restore_home), *command_prefix, 'restore', str(package), str(warm_target), '--json',
                 ])
                 warm.pop('stdout')
                 verify_restore(warm_target, expected_hashes)
@@ -425,8 +437,9 @@ def main():
         'platform': platform.platform(),
         'machine': platform.machine(),
         'binary': str(binary),
+        'handoff_cli': 'direct' if direct_cli else 'hyperlattice handoff',
         'baseline_version_max_rss_bytes': baseline_rss,
-        'method': 'median direct wall time; macOS maximum resident set size from wait4; content verified after every restore; binary path ordering and mutation shapes vary by workload',
+        'method': 'median direct wall time; macOS maximum resident set size from wait4; content verified after every restore; full and incremental ordering alternates; binary path ordering and mutation shapes vary by workload',
         'rows': rows,
         'summary': summarize(rows),
     }
