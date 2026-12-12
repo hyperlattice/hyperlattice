@@ -468,7 +468,7 @@ fn nodes_watch_restores_the_alternate_screen_on_sigint() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let cache = home.path().join("node-cache.json");
+    let cache = home.path().join("node-cache.bin");
     let deadline = Instant::now() + Duration::from_secs(3);
     while !cache.exists() {
         assert!(Instant::now() < deadline, "watch did not probe nodes");
