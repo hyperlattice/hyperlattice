@@ -1,0 +1,126 @@
+{
+  "workload": "apply a shared question-resolution event to a transcript",
+  "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
+  "rows": [
+    {
+      "transcript_items": 100,
+      "question_position": "start",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 55.47735,
+      "reverse_scan_ns_per_resolution": 40.47015,
+      "indexed_lookup_ns_per_resolution": 17.42405,
+      "forward_to_indexed_speedup": 3.183952640172635,
+      "reverse_to_indexed_speedup": 2.3226603459012107
+    },
+    {
+      "transcript_items": 100,
+      "question_position": "middle",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 55.50395,
+      "reverse_scan_ns_per_resolution": 19.70875,
+      "indexed_lookup_ns_per_resolution": 17.00875,
+      "forward_to_indexed_speedup": 3.2632586168883666,
+      "reverse_to_indexed_speedup": 1.158741824061145
+    },
+    {
+      "transcript_items": 100,
+      "question_position": "end",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 52.5504,
+      "reverse_scan_ns_per_resolution": 10.97205,
+      "indexed_lookup_ns_per_resolution": 17.0008,
+      "forward_to_indexed_speedup": 3.0910545386099475,
+      "reverse_to_indexed_speedup": 0.6453843348548303
+    },
+    {
+      "transcript_items": 1000,
+      "question_position": "start",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 374.7101,
+      "reverse_scan_ns_per_resolution": 350.1287,
+      "indexed_lookup_ns_per_resolution": 17.3095,
+      "forward_to_indexed_speedup": 21.64765591149369,
+      "reverse_to_indexed_speedup": 20.227545567462954
+    },
+    {
+      "transcript_items": 1000,
+      "question_position": "middle",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 453.1459,
+      "reverse_scan_ns_per_resolution": 144.57705,
+      "indexed_lookup_ns_per_resolution": 19.02965,
+      "forward_to_indexed_speedup": 23.81262398415105,
+      "reverse_to_indexed_speedup": 7.597462381073746
+    },
+    {
+      "transcript_items": 1000,
+      "question_position": "end",
+      "iterations": 20000,
+      "forward_scan_ns_per_resolution": 528.77795,
+      "reverse_scan_ns_per_resolution": 10.7553,
+      "indexed_lookup_ns_per_resolution": 17.00295,
+      "forward_to_indexed_speedup": 31.099188670201354,
+      "reverse_to_indexed_speedup": 0.6325549389958802
+    },
+    {
+      "transcript_items": 10000,
+      "question_position": "start",
+      "iterations": 2000,
+      "forward_scan_ns_per_resolution": 3975.4285,
+      "reverse_scan_ns_per_resolution": 3359.2735,
+      "indexed_lookup_ns_per_resolution": 17.227,
+      "forward_to_indexed_speedup": 230.76731293899113,
+      "reverse_to_indexed_speedup": 195.00049341150518
+    },
+    {
+      "transcript_items": 10000,
+      "question_position": "middle",
+      "iterations": 2000,
+      "forward_scan_ns_per_resolution": 4534.454,
+      "reverse_scan_ns_per_resolution": 1623.3975,
+      "indexed_lookup_ns_per_resolution": 17.0775,
+      "forward_to_indexed_speedup": 265.5221197482067,
+      "reverse_to_indexed_speedup": 95.06060606060606
+    },
+    {
+      "transcript_items": 10000,
+      "question_position": "end",
+      "iterations": 2000,
+      "forward_scan_ns_per_resolution": 4982.0855,
+      "reverse_scan_ns_per_resolution": 10.796,
+      "indexed_lookup_ns_per_resolution": 17.1065,
+      "forward_to_indexed_speedup": 291.2393242334785,
+      "reverse_to_indexed_speedup": 0.6311051354748195
+    },
+    {
+      "transcript_items": 50000,
+      "question_position": "start",
+      "iterations": 400,
+      "forward_scan_ns_per_resolution": 112587.9,
+      "reverse_scan_ns_per_resolution": 144464.2675,
+      "indexed_lookup_ns_per_resolution": 18.1475,
+      "forward_to_indexed_speedup": 6204.0446342471405,
+      "reverse_to_indexed_speedup": 7960.560270009642
+    },
+    {
+      "transcript_items": 50000,
+      "question_position": "middle",
+      "iterations": 400,
+      "forward_scan_ns_per_resolution": 112707.59,
+      "reverse_scan_ns_per_resolution": 20093.69,
+      "indexed_lookup_ns_per_resolution": 18.3875,
+      "forward_to_indexed_speedup": 6129.5766145479265,
+      "reverse_to_indexed_speedup": 1092.7907545887151
+    },
+    {
+      "transcript_items": 50000,
+      "question_position": "end",
+      "iterations": 400,
+      "forward_scan_ns_per_resolution": 113766.575,
+      "reverse_scan_ns_per_resolution": 11.0525,
+      "indexed_lookup_ns_per_resolution": 17.6225,
+      "forward_to_indexed_speedup": 6455.756844942545,
+      "reverse_to_indexed_speedup": 0.6271811604482906
+    }
+  ]
+}

@@ -9,8 +9,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
     McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
-    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
-    SubagentInfo, TokenUsage, ToolStatus, UsageState, event_matches_search,
+    QuestionAnswers, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
+    SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
+    event_matches_search,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,7 +48,7 @@ pub fn spawn(options: FakeOptions) -> EngineHandle {
 enum Control {
     Cancel,
     Permission(bool),
-    Question(Vec<(String, String)>),
+    Question(QuestionAnswers),
     Plan(PlanDecision),
     Steer(String),
 }
@@ -1631,7 +1632,7 @@ mod tests {
             .send(EngineCommand::RespondQuestion {
                 session: forked.id,
                 request: id,
-                answers: vec![("Strategy".into(), "Exponential backoff".into())],
+                answers: vec![("Strategy".into(), "Exponential backoff".into())].into(),
             })
             .unwrap();
         next_matching(&mut engine, |event| {

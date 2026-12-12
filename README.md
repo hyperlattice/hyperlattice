@@ -79,6 +79,16 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
+Workers can also be placed on the best federated daemon node. Constraints are repeatable or comma-separated (`--constraint` is an alias) and can match tags, repositories, OS/architecture, providers, exact accounts, and minimum quota headroom. Automatic placement includes an explicit structured worker `--provider` as a provider constraint and an explicit `--account` as an exact account constraint:
+
+```sh
+hyperlattice orchestrate spawn build \
+  --provider codex \
+  --node auto \
+  --constraint tag:linux,repo:hyperlattice,quota:20 \
+  --prompt "Build the workspace"
+```
+
 ## Distributed engine daemon
 
 Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
@@ -87,9 +97,11 @@ Run the engine as a daemon to keep chats going across clients and machines. Clie
 hyperlattice daemon start
 hyperlattice daemon connect --node builder
 hyperlattice daemon place --provider codex
+hyperlattice daemon place --constraint tag:linux,repo:hyperlattice,quota:20
+hyperlattice exec "Build the workspace" --account codex-alt --node auto
 ```
 
-Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
 Portable handoffs can also move the workspace state. In the TUI, `/handoff local` creates a fresh macOS worktree containing the current commit, dirty tracked files and untracked files, then imports the bounded transcript into a replacement chat. `/handoff <ssh-host>` sends the same package to a registered SSH node. The lower-level commands are:
 
@@ -111,6 +123,17 @@ hyperlattice mux attach build
 
 In the attach view, press `Ctrl+B` followed by `d` to detach, `c` to open a window, or `z` to zoom a pane. Use `hyperlattice mux --help` to see commands for windows, panes, and the server.
 
+If two terminals share a session, pin its layout size to stop attaches and window
+resizes from resizing the shared panes. If a viewer is too small, it shows the
+required size instead of clipping the display or sending unseen keystrokes. The setting survives mux server restarts.
+It does not prevent an explicit per-pane resize.
+
+```sh
+hyperlattice mux viewport build --cols 100 --rows 30
+hyperlattice mux viewport build --json
+hyperlattice mux viewport build --follow-client
+```
+
 Register an SSH host once and use its name in mux commands or with `/spawn --node builder`.
 
 ```sh
@@ -123,10 +146,33 @@ For a Tailscale mesh, discover peers, register them for tokenless whois-authenti
 ```sh
 hyperlattice hosts discover
 hyperlattice hosts discover --add
+hyperlattice hosts discover --cached
+hyperlattice hosts discover --cache-max-age 5m
 hyperlattice nodes
 ```
 
-Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`.
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale and reports its capture age; `--cache-max-age 5m` reuses the cache only while it is fresh and otherwise refreshes it.
+
+Static and mesh-wide node settings can be declared in `nodes.toml`. `hyperlattice nodes init` writes an annotated owner-only template, `nodes validate` checks the schema without contacting any machine, and `nodes ls` lists configured entries without probing them. Token values are never stored in the file; token-authenticated entries name an environment variable with `token_env` instead.
+
+```toml
+version = 1
+
+[discovery]
+tailscale = true
+port = 7411
+cache_seconds = 15
+probe_timeout_ms = 1000
+
+[[nodes]]
+name = "builder"
+endpoint = "tcp://100.64.0.20:7411"
+auth = "tailscale"
+tags = ["linux", "gpu"]
+repositories = ["hyperlattice/hyperlattice"]
+providers = ["codex"]
+max_concurrency = 8
+```
 
 ## Settings
 

@@ -13,8 +13,9 @@ use crate::{paths, ui};
 use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, EngineCommand, FileDiff, Notice, NoticeLevel, PermissionOption,
-    PlanDecision, PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus,
-    StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus, fold_search_text,
+    PlanDecision, PlanItem, PlanProposal, ProviderError, QuestionAnswers, RequestId, ReviewResult,
+    SessionStatus, StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -33,6 +34,7 @@ use std::sync::{Arc, Weak};
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    request_positions: HashMap<RequestId, usize>,
     verification_status: Option<bool>,
     generation: u64,
     revision: u64,
@@ -44,6 +46,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            request_positions: HashMap::new(),
             verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             revision: 0,
@@ -108,7 +111,7 @@ pub struct QuestionPrompt {
     pub id: RequestId,
     pub title: String,
     pub questions: Vec<AgentQuestion>,
-    pub answers: Option<Vec<(String, String)>>,
+    pub answers: Option<QuestionAnswers>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,7 +235,7 @@ impl Transcript {
                 title,
                 detail,
                 options,
-            } => self.items.push(Item::Permission(PermissionPrompt {
+            } => self.push_prompt_item(Item::Permission(PermissionPrompt {
                 id: id.clone(),
                 tool_call: tool_call.clone(),
                 title: title.clone(),
@@ -241,19 +244,19 @@ impl Transcript {
                 answer: None,
             })),
             AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
-            AgentEvent::QuestionResolved { id, answers } => {
-                self.answer_question(id, answers.clone());
-            }
             AgentEvent::QuestionRequest {
                 id,
                 title,
                 questions,
-            } => self.items.push(Item::Question(QuestionPrompt {
+            } => self.push_prompt_item(Item::Question(QuestionPrompt {
                 id: id.clone(),
                 title: title.clone(),
                 questions: questions.clone(),
                 answers: None,
             })),
+            AgentEvent::QuestionResolved { id, answers } => {
+                self.answer_question(id, answers.clone())
+            }
             AgentEvent::SubagentUpdate(info) => match self.subagent_mut(&info.id) {
                 Some(existing) => *existing = info.clone(),
                 None => self.items.push(Item::Subagent(info.clone())),
@@ -354,7 +357,7 @@ impl Transcript {
                 options,
             } => {
                 self.revision += 1;
-                self.items.push(Item::Permission(PermissionPrompt {
+                self.push_prompt_item(Item::Permission(PermissionPrompt {
                     id,
                     tool_call,
                     title,
@@ -363,19 +366,23 @@ impl Transcript {
                     answer: None,
                 }));
             }
+            AgentEvent::PermissionResolved { id, option } => {
+                self.answer_permission_owned(&id, option)
+            }
             AgentEvent::QuestionRequest {
                 id,
                 title,
                 questions,
             } => {
                 self.revision += 1;
-                self.items.push(Item::Question(QuestionPrompt {
+                self.push_prompt_item(Item::Question(QuestionPrompt {
                     id,
                     title,
                     questions,
                     answers: None,
                 }));
             }
+            AgentEvent::QuestionResolved { id, answers } => self.answer_question(&id, answers),
             AgentEvent::SubagentUpdate(info) => {
                 self.revision += 1;
                 match self.subagent_mut(&info.id) {
@@ -430,10 +437,35 @@ impl Transcript {
         }
     }
 
+    fn prompt_request_id(item: &Item) -> Option<&RequestId> {
+        match item {
+            Item::Permission(prompt) => Some(&prompt.id),
+            Item::Question(prompt) => Some(&prompt.id),
+            _ => None,
+        }
+    }
+
+    fn index_prompt(&mut self, index: usize, item: &Item) {
+        if let Some(id) = Self::prompt_request_id(item) {
+            self.request_positions.insert(id.clone(), index);
+        }
+    }
+
+    fn push_prompt_item(&mut self, item: Item) {
+        let index = self.items.len();
+        self.index_prompt(index, &item);
+        self.items.push(item);
+    }
+
     pub(crate) fn extend_items(&mut self, items: impl IntoIterator<Item = Item>) {
         let before = self.items.len();
         self.items.extend(items);
         if self.items.len() != before {
+            for index in before..self.items.len() {
+                if let Some(id) = Self::prompt_request_id(&self.items[index]).cloned() {
+                    self.request_positions.insert(id, index);
+                }
+            }
             self.revision += 1;
         }
     }
@@ -441,10 +473,20 @@ impl Transcript {
     pub(crate) fn prepend_items(&mut self, items: impl IntoIterator<Item = Item>) {
         let before = self.items.len();
         self.items.splice(0..0, items);
-        if self.items.len() != before {
-            self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-            self.revision = 0;
+        let added = self.items.len() - before;
+        if added == 0 {
+            return;
         }
+        for position in self.request_positions.values_mut() {
+            *position += added;
+        }
+        for index in 0..added {
+            if let Some(id) = Self::prompt_request_id(&self.items[index]).cloned() {
+                self.request_positions.insert(id, index);
+            }
+        }
+        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.revision = 0;
     }
 
     pub fn push_user(&mut self, text: &str) {
@@ -483,6 +525,7 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.request_positions.retain(|_, position| *position < end);
         self.verification_status = self.items.iter().rev().find_map(|item| match item {
             Item::Shell {
                 exit_code,
@@ -973,12 +1016,24 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_permission(&mut self, request: &RequestId, option: &str) {
+        self.answer_permission_owned(request, option.to_owned());
+    }
+
+    fn answer_permission_owned(&mut self, request: &RequestId, option: String) {
         self.revision += 1;
-        for item in &mut self.items {
+        if let Some(index) = self.request_positions.get(request).copied()
+            && let Some(Item::Permission(prompt)) = self.items.get_mut(index)
+            && prompt.id == *request
+        {
+            prompt.answer = Some(option);
+            return;
+        }
+        for item in self.items.iter_mut().rev() {
             if let Item::Permission(prompt) = item
                 && prompt.id == *request
             {
-                prompt.answer = Some(option.to_owned());
+                prompt.answer = Some(option);
+                return;
             }
         }
     }
@@ -996,13 +1051,21 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         None
     }
 
-    pub fn answer_question(&mut self, request: &RequestId, answers: Vec<(String, String)>) {
+    pub fn answer_question(&mut self, request: &RequestId, answers: QuestionAnswers) {
         self.revision += 1;
-        for item in &mut self.items {
+        if let Some(index) = self.request_positions.get(request).copied()
+            && let Some(Item::Question(prompt)) = self.items.get_mut(index)
+            && prompt.id == *request
+        {
+            prompt.answers = Some(answers);
+            return;
+        }
+        for item in self.items.iter_mut().rev() {
             if let Item::Question(prompt) = item
                 && prompt.id == *request
             {
-                prompt.answers = Some(answers.clone());
+                prompt.answers = Some(answers);
+                return;
             }
         }
     }
@@ -2821,6 +2884,191 @@ mod tests {
             owned.apply_owned(event);
         }
         assert_eq!(owned, borrowed);
+    }
+
+    fn benchmark_transcript(item_count: usize, question_at: usize) -> Transcript {
+        let mut transcript = Transcript::default();
+        for index in 0..item_count {
+            if index == question_at {
+                transcript.push_prompt_item(Item::Question(QuestionPrompt {
+                    id: RequestId::new("bench-question"),
+                    title: "Pick".into(),
+                    questions: Vec::new(),
+                    answers: None,
+                }));
+            } else {
+                transcript
+                    .items
+                    .push(Item::StatusNote(format!("filler {index}")));
+            }
+        }
+        transcript
+    }
+
+    fn answer_question_reverse_scan(
+        items: &mut [Item],
+        request: &RequestId,
+        answers: &QuestionAnswers,
+    ) {
+        for item in items.iter_mut().rev() {
+            if let Item::Question(prompt) = item
+                && prompt.id == *request
+            {
+                prompt.answers = Some(answers.clone());
+                return;
+            }
+        }
+    }
+
+    fn answer_question_forward_scan(
+        items: &mut [Item],
+        request: &RequestId,
+        answers: &QuestionAnswers,
+    ) {
+        for item in items {
+            if let Item::Question(prompt) = item
+                && prompt.id == *request
+            {
+                prompt.answers = Some(answers.clone());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual transcript performance benchmark"]
+    fn benchmark_atomic_resolution_application() {
+        use std::time::Instant;
+
+        let answers: QuestionAnswers =
+            vec![("Strategy".into(), "Exponential backoff".into())].into();
+        let request = RequestId::new("bench-question");
+        let mut rows = Vec::new();
+        for item_count in [100, 1_000, 10_000, 50_000] {
+            for (position, question_at) in [
+                ("start", 0),
+                ("middle", item_count / 2),
+                ("end", item_count - 1),
+            ] {
+                let iterations = (20_000_000usize / item_count).clamp(20, 20_000);
+                let mut transcript = benchmark_transcript(item_count, question_at);
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    transcript.answer_question(&request, answers.clone());
+                }
+                std::hint::black_box(&mut transcript);
+                let indexed_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    answer_question_reverse_scan(&mut transcript.items, &request, &answers);
+                }
+                std::hint::black_box(&mut transcript);
+                let reverse_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let started = Instant::now();
+                for _ in 0..iterations {
+                    answer_question_forward_scan(&mut transcript.items, &request, &answers);
+                }
+                std::hint::black_box(&mut transcript);
+                let forward_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+                rows.push(serde_json::json!({
+                    "transcript_items": item_count,
+                    "question_position": position,
+                    "iterations": iterations,
+                    "forward_scan_ns_per_resolution": forward_ns,
+                    "reverse_scan_ns_per_resolution": reverse_ns,
+                    "indexed_lookup_ns_per_resolution": indexed_ns,
+                    "forward_to_indexed_speedup": forward_ns / indexed_ns,
+                    "reverse_to_indexed_speedup": reverse_ns / indexed_ns,
+                }));
+            }
+        }
+        let report = serde_json::json!({
+            "workload": "apply a shared question-resolution event to a transcript",
+            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
+            "rows": rows,
+        });
+        let path = "/tmp/hyperlattice-atomic-resolution-transcript-benchmark.json";
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+        )
+        .unwrap();
+        println!(
+            "transcript benchmark written to {path}\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+    }
+
+    #[test]
+    fn prompt_resolution_lookup_survives_prepended_history() {
+        let mut transcript = replay(&[AgentEvent::QuestionRequest {
+            id: RequestId::new("q-indexed"),
+            title: "Pick".into(),
+            questions: Vec::new(),
+        }]);
+        transcript.prepend_items(vec![
+            Item::StatusNote("older one".into()),
+            Item::StatusNote("older two".into()),
+        ]);
+        let answers: QuestionAnswers = vec![("Strategy".into(), "Linear".into())].into();
+        transcript.answer_question(&RequestId::new("q-indexed"), answers.clone());
+        let Some(Item::Question(prompt)) = transcript.items.get(2) else {
+            panic!("missing question after prepending");
+        };
+        assert!(Arc::ptr_eq(prompt.answers.as_ref().unwrap(), &answers));
+    }
+
+    #[test]
+    fn truncating_a_turn_drops_stale_prompt_positions() {
+        let mut transcript = replay(&[
+            AgentEvent::UserMessage("first".into()),
+            AgentEvent::UserMessage("second".into()),
+            AgentEvent::QuestionRequest {
+                id: RequestId::new("q-truncated"),
+                title: "Pick".into(),
+                questions: Vec::new(),
+            },
+        ]);
+        assert!(
+            transcript
+                .request_positions
+                .contains_key(&RequestId::new("q-truncated"))
+        );
+        transcript.truncate_to_turn(1);
+        assert!(
+            !transcript
+                .request_positions
+                .contains_key(&RequestId::new("q-truncated"))
+        );
+    }
+
+    #[test]
+    fn question_resolution_application_shares_the_answer_allocation() {
+        let answers: QuestionAnswers = vec![("Strategy".into(), "Linear".into())].into();
+        let event = AgentEvent::QuestionResolved {
+            id: RequestId::new("q-shared"),
+            answers: answers.clone(),
+        };
+        let mut transcript = replay(&[AgentEvent::QuestionRequest {
+            id: RequestId::new("q-shared"),
+            title: "Pick".into(),
+            questions: vec![AgentQuestion {
+                header: "Strategy".into(),
+                question: "Which?".into(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
+        }]);
+        transcript.apply_owned(event);
+        let Some(Item::Question(prompt)) = transcript
+            .items
+            .iter()
+            .find(|item| matches!(item, Item::Question(_)))
+        else {
+            panic!("missing question");
+        };
+        assert!(Arc::ptr_eq(prompt.answers.as_ref().unwrap(), &answers));
     }
 
     #[test]

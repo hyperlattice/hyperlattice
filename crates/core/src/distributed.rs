@@ -1,4 +1,5 @@
 use crate::ids::{NodeId, NodeName, ProjectId, SessionId};
+use crate::placement::{NodeAdvertisement, NodeIndex, PlacementOutcome, PlacementRequest};
 use crate::session::SessionStatus;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -41,6 +42,14 @@ pub struct NodeSessionSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeAccountStatus {
+    pub slug: String,
+    pub provider: String,
+    #[serde(default)]
+    pub quota_headroom_pct: Option<f32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeLoad {
     #[serde(default)]
@@ -52,7 +61,11 @@ pub struct NodeLoad {
     #[serde(default)]
     pub memory_available_bytes: Option<u64>,
     #[serde(default)]
+    pub memory_load: Option<f32>,
+    #[serde(default)]
     pub provider_headroom: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub accounts: Vec<NodeAccountStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -75,7 +88,7 @@ pub enum PtyResizePolicy {
     Fixed,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlacementConstraints {
     #[serde(default)]
     pub tags: Vec<String>,
@@ -87,6 +100,72 @@ pub struct PlacementConstraints {
     pub repository: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub min_quota_headroom_pct: Option<f32>,
+}
+
+impl PlacementConstraints {
+    pub fn parse_requirement(&mut self, raw: &str) -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("placement requirement cannot be empty".into());
+        }
+        let (kind, value) = trimmed
+            .split_once(':')
+            .map(|(kind, value)| (kind.trim().to_ascii_lowercase(), value.trim()))
+            .unwrap_or_else(|| ("tag".into(), trimmed));
+        if value.is_empty() {
+            return Err(format!("placement requirement {raw:?} has an empty value"));
+        }
+        let value = value.to_ascii_lowercase();
+        match kind.as_str() {
+            "tag" => {
+                if !self.tags.iter().any(|tag| tag == &value) {
+                    self.tags.push(value);
+                }
+            }
+            "repo" | "repository" | "project" => {
+                self.repository = Some(value);
+            }
+            "os" => self.os = Some(value),
+            "arch" => self.arch = Some(value),
+            "provider" => self.provider = Some(value),
+            "account" => self.account = Some(value),
+            "quota" | "min-quota" | "min_quota" => {
+                let quota = value
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid quota headroom in requirement {raw:?}"))?;
+                if !(0.0..=100.0).contains(&quota) {
+                    return Err(format!(
+                        "quota headroom in {raw:?} must be between 0 and 100"
+                    ));
+                }
+                self.min_quota_headroom_pct = Some(quota);
+            }
+            other => {
+                return Err(format!(
+                    "unknown placement requirement kind {other:?}; expected tag, repo, os, arch, account, provider, or quota"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn placement_request(&self) -> PlacementRequest {
+        PlacementRequest {
+            tags: self.tags.clone(),
+            repos: self.repository.iter().cloned().collect(),
+            os: self.os.clone(),
+            arch: self.arch.clone(),
+            account: self.account.clone(),
+            provider: self.provider.clone(),
+            min_quota_headroom_pct: self.min_quota_headroom_pct,
+            require_online: true,
+        }
+    }
 }
 
 impl NodeCapabilities {
@@ -131,31 +210,22 @@ pub fn placement_score(status: &NodeStatus) -> Option<u64> {
     Some(concurrency.saturating_add(occupancy).saturating_add(cpu))
 }
 
+pub fn placement_outcome(
+    nodes: &[NodeStatus],
+    constraints: &PlacementConstraints,
+) -> Result<PlacementOutcome, String> {
+    let advertisements: Vec<NodeAdvertisement> = nodes.iter().map(Into::into).collect();
+    let index = NodeIndex::build(&advertisements)?;
+    Ok(index.place(&constraints.placement_request()))
+}
+
 pub fn place_node<'a>(
     nodes: &'a [NodeStatus],
     constraints: &PlacementConstraints,
 ) -> Option<&'a NodeStatus> {
-    nodes
-        .iter()
-        .filter(|node| node.capabilities.satisfies(constraints))
-        .filter_map(|node| {
-            let mut score = placement_score(node)?;
-            if let Some(provider) = constraints.provider.as_deref() {
-                let headroom = node
-                    .load
-                    .provider_headroom
-                    .get(provider)
-                    .copied()
-                    .unwrap_or(0.0);
-                if headroom <= 0.0 {
-                    return None;
-                }
-                score = score.saturating_add(((100.0 - headroom).clamp(0.0, 100.0) * 100.0) as u64);
-            }
-            Some((score, node))
-        })
-        .min_by_key(|(score, _)| *score)
-        .map(|(_, node)| node)
+    let outcome = placement_outcome(nodes, constraints).ok()?;
+    let selected = outcome.decision?;
+    nodes.iter().find(|node| node.node == selected.node)
 }
 
 #[cfg(test)]
@@ -179,7 +249,9 @@ mod tests {
                 sessions: 0,
                 cpu_load,
                 memory_available_bytes: None,
+                memory_load: None,
                 provider_headroom: std::collections::BTreeMap::from([("codex".into(), 100.0)]),
+                accounts: Vec::new(),
             },
             online: true,
         }
@@ -198,6 +270,8 @@ mod tests {
             arch: None,
             repository: Some("hyperlattice".into()),
             provider: Some("codex".into()),
+            account: None,
+            min_quota_headroom_pct: None,
         };
         let nodes = [busy, idle];
         let selected = place_node(&nodes, &constraints).unwrap();
@@ -228,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn placement_does_not_treat_unknown_system_load_as_idle() {
+        let mut unknown = node(0, 4, None);
+        unknown.name = NodeName::new("unknown-load");
+        let mut observed_idle = node(0, 4, Some(0.2));
+        observed_idle.node = NodeId::from_u128(2);
+        observed_idle.name = NodeName::new("observed-idle");
+        let nodes = [unknown, observed_idle];
+        let selected = place_node(&nodes, &PlacementConstraints::default()).unwrap();
+        assert_eq!(selected.name.0, "observed-idle");
+    }
+
+    #[test]
     fn placement_rejects_missing_constraints_and_full_nodes() {
         let mut missing = node(0, 4, None);
         missing.capabilities.tags.clear();
@@ -238,5 +324,101 @@ mod tests {
             ..PlacementConstraints::default()
         };
         assert!(place_node(&[missing, full], &constraints).is_none());
+    }
+
+    #[test]
+    fn placement_respects_exact_account_and_quota_constraints() {
+        let mut node = node(0, 4, None);
+        node.load.accounts = vec![
+            crate::NodeAccountStatus {
+                slug: "codex-main".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: Some(80.0),
+            },
+            crate::NodeAccountStatus {
+                slug: "codex-alt".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: Some(10.0),
+            },
+        ];
+        let constraints = PlacementConstraints {
+            account: Some("codex-alt".into()),
+            min_quota_headroom_pct: Some(5.0),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &constraints).is_some());
+        let constraints = PlacementConstraints {
+            min_quota_headroom_pct: Some(15.0),
+            ..constraints
+        };
+        assert!(place_node(&[node], &constraints).is_none());
+    }
+
+    #[test]
+    fn placement_distinguishes_unknown_usage_from_zero_headroom() {
+        let mut node = node(0, 4, None);
+        node.load.accounts = vec![
+            crate::NodeAccountStatus {
+                slug: "codex-exhausted".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: Some(0.0),
+            },
+            crate::NodeAccountStatus {
+                slug: "claude-unknown".into(),
+                provider: "claude".into(),
+                quota_headroom_pct: None,
+            },
+        ];
+
+        let exact_exhausted = PlacementConstraints {
+            account: Some("codex-exhausted".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &exact_exhausted).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..exact_exhausted
+        };
+        assert!(place_node(&[node.clone()], &positive_quota).is_none());
+
+        let unknown_provider = PlacementConstraints {
+            provider: Some("claude".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &unknown_provider).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..unknown_provider
+        };
+        assert!(place_node(&[node], &positive_quota).is_none());
+    }
+
+    #[test]
+    fn placement_preserves_zero_provider_headroom() {
+        let mut node = node(0, 4, None);
+        node.load.provider_headroom.insert("codex".into(), 0.0);
+        let provider = PlacementConstraints {
+            provider: Some("codex".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &provider).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..provider
+        };
+        assert!(place_node(&[node], &positive_quota).is_none());
+    }
+
+    #[test]
+    fn placement_requirement_parser_accepts_operator_constraints() {
+        let mut constraints = PlacementConstraints::default();
+        constraints.parse_requirement("tag:linux").unwrap();
+        constraints.parse_requirement("repo:hyperlattice").unwrap();
+        constraints.parse_requirement("account:codex-main").unwrap();
+        constraints.parse_requirement("quota:25%").unwrap();
+        assert_eq!(constraints.tags, ["linux"]);
+        assert_eq!(constraints.repository.as_deref(), Some("hyperlattice"));
+        assert_eq!(constraints.account.as_deref(), Some("codex-main"));
+        assert_eq!(constraints.min_quota_headroom_pct, Some(25.0));
     }
 }

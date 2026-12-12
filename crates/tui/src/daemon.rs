@@ -3,8 +3,10 @@ use crate::paths::Paths;
 use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
-    NodeId, NodeName, NodeStatus, PlacementConstraints, SessionId, place_node, placement_score,
+    NodeCapabilities, NodeId, NodeLoad, NodeName, NodeStatus, PlacementConstraints, PlacementScore,
+    ProviderId, SessionId, placement_outcome,
 };
+use hl_engine::accounts::Profiles;
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
 use hl_mux::client::MuxClient;
@@ -29,17 +31,32 @@ pub struct PlacementOptions {
     pub repository: Option<String>,
     #[arg(long)]
     pub provider: Option<String>,
+    #[arg(
+        long = "require",
+        visible_alias = "constraint",
+        value_delimiter = ',',
+        help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable or comma-separated"
+    )]
+    pub requirements: Vec<String>,
 }
 
 impl PlacementOptions {
-    fn constraints(&self) -> PlacementConstraints {
-        PlacementConstraints {
+    fn constraints(&self) -> Result<PlacementConstraints> {
+        let mut constraints = PlacementConstraints {
             tags: self.tags.clone(),
             os: self.os.clone(),
             arch: self.arch.clone(),
             repository: self.repository.clone(),
             provider: self.provider.clone(),
+            account: None,
+            min_quota_headroom_pct: None,
+        };
+        for requirement in &self.requirements {
+            constraints
+                .parse_requirement(requirement)
+                .map_err(|error| eyre!("{error}"))?;
         }
+        Ok(constraints)
     }
 
     pub fn is_default(&self) -> bool {
@@ -48,14 +65,73 @@ impl PlacementOptions {
             && self.arch.is_none()
             && self.repository.is_none()
             && self.provider.is_none()
+            && self.requirements.is_empty()
     }
+}
+
+/// Adds placement requirements implied by an explicit account selector.
+///
+/// Provider selectors stay provider-wide; exact account selectors constrain both
+/// the canonical account slug and its provider so a remote node cannot satisfy
+/// one half of the pair with a different account.
+pub fn infer_account_placement(
+    data: PathBuf,
+    adopt: bool,
+    placement: &mut PlacementOptions,
+    account: Option<&str>,
+) -> Result<()> {
+    let Some(selector) = account
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty())
+    else {
+        return Ok(());
+    };
+    let constraints = placement.constraints()?;
+    let mut inferred_provider = None;
+    let mut inferred_account = None;
+    if let Some(provider) = ProviderId::parse(selector) {
+        inferred_provider = Some(provider.slug().to_owned());
+    } else {
+        let profiles = Profiles::load(data, adopt);
+        let wanted = selector.to_ascii_lowercase();
+        let wanted_id = wanted.parse::<hl_core::AccountId>().ok();
+        if let Some(record) = profiles.accounts().iter().find(|record| {
+            wanted_id == Some(record.id)
+                || record.slug.eq_ignore_ascii_case(&wanted)
+                || format!("{} {}", record.provider.name(), record.label)
+                    .eq_ignore_ascii_case(selector)
+        }) {
+            inferred_account = Some(record.slug.clone());
+            inferred_provider = Some(record.provider.slug().to_owned());
+        }
+    }
+
+    if let Some(provider) = inferred_provider {
+        match constraints.provider.as_deref() {
+            Some(existing) if existing.eq_ignore_ascii_case(&provider) => {}
+            Some(existing) => bail!(
+                "account {selector:?} requires provider {provider}, conflicting with placement provider {existing:?}"
+            ),
+            None => placement.requirements.push(format!("provider:{provider}")),
+        }
+    }
+    if let Some(account) = inferred_account {
+        match constraints.account.as_deref() {
+            Some(existing) if existing.eq_ignore_ascii_case(&account) => {}
+            Some(existing) => bail!(
+                "account selector {selector:?} requires account {account}, conflicting with placement account {existing:?}"
+            ),
+            None => placement.requirements.push(format!("account:{account}")),
+        }
+    }
+    Ok(())
 }
 
 pub struct PlacementChoice {
     pub node: NodeId,
     pub name: String,
     pub endpoint: String,
-    pub score: u64,
+    pub score: PlacementScore,
     pub local: bool,
 }
 
@@ -330,6 +406,93 @@ pub fn remote_node_endpoint(paths: &Paths, node: &str) -> String {
     format!("ssh://{node}")
 }
 
+pub async fn connect_endpoint(
+    paths: &Paths,
+    adopt: bool,
+    node: Option<&str>,
+    placement: &PlacementOptions,
+) -> Result<String> {
+    if let Some(node) = node {
+        if node == "auto" {
+            return Ok(choose_node_endpoint(paths, adopt, placement)
+                .await?
+                .endpoint);
+        }
+        if placement.is_default() {
+            return Ok(remote_node_endpoint(paths, node));
+        }
+        bail!("placement constraints require --node auto");
+    }
+    if placement.is_default() {
+        connect_or_start(paths, adopt).await
+    } else {
+        Ok(choose_node_endpoint(paths, adopt, placement)
+            .await?
+            .endpoint)
+    }
+}
+
+fn local_placement_ready(
+    constraints: &PlacementConstraints,
+    capabilities: &NodeCapabilities,
+    load: &NodeLoad,
+) -> bool {
+    constraints
+        .provider
+        .as_ref()
+        .is_none_or(|provider| capabilities.providers.contains(provider))
+        && constraints
+            .repository
+            .as_ref()
+            .is_none_or(|repository| capabilities.repositories.contains(repository))
+        && constraints.account.as_ref().is_none_or(|account| {
+            load.accounts
+                .iter()
+                .any(|entry| entry.slug.eq_ignore_ascii_case(account))
+        })
+        && constraints.min_quota_headroom_pct.is_none_or(|required| {
+            load.accounts.iter().any(|entry| {
+                constraints
+                    .account
+                    .as_ref()
+                    .is_none_or(|account| entry.slug.eq_ignore_ascii_case(account))
+                    && constraints
+                        .provider
+                        .as_ref()
+                        .is_none_or(|provider| entry.provider.eq_ignore_ascii_case(provider))
+                    && entry
+                        .quota_headroom_pct
+                        .is_some_and(|headroom| headroom >= required)
+            }) || constraints.account.is_none()
+                && constraints.provider.as_ref().is_some_and(|provider| {
+                    load.provider_headroom
+                        .get(provider)
+                        .is_some_and(|headroom| *headroom >= required)
+                })
+        })
+}
+
+fn peer_placement_blocker(
+    peer: &DaemonPeer,
+    status: Option<&remote::DaemonPeerStatus>,
+) -> Option<String> {
+    let Some(status) = status else {
+        return Some(format!("{} has no reported status", peer.name));
+    };
+    if !status.connected {
+        let detail = status
+            .error
+            .as_deref()
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default();
+        return Some(format!("{} is disconnected{detail}", peer.name));
+    }
+    if status.node.is_none() || status.capabilities.is_none() || status.load.is_none() {
+        return Some(format!("{} has incomplete node status", peer.name));
+    }
+    None
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -337,7 +500,7 @@ pub async fn choose_node_endpoint(
 ) -> Result<PlacementChoice> {
     connect_or_start(paths, adopt).await?;
     let file = read_file(paths)?;
-    let constraints = placement.constraints();
+    let constraints = placement.constraints()?;
     let mut hello = remote::ping_remote(&file.endpoint, &file.token).await?;
     for _ in 0..30 {
         let ready = matches!(
@@ -346,12 +509,7 @@ pub async fn choose_node_endpoint(
                 capabilities,
                 load,
                 ..
-            } if constraints.provider.as_ref().is_none_or(|provider| {
-                capabilities.providers.contains(provider)
-                    && load.provider_headroom.contains_key(provider)
-            }) && constraints.repository.as_ref().is_none_or(|repository| {
-                capabilities.repositories.contains(repository)
-            })
+            } if local_placement_ready(&constraints, capabilities, load)
         );
         if ready {
             break;
@@ -393,20 +551,20 @@ pub async fn choose_node_endpoint(
             statuses = remote::read_daemon_peer_status(&daemon_root(paths));
         }
     }
+    let mut unavailable_peers = Vec::new();
     for peer in peers {
-        let Some(status) = statuses.iter().find(|status| status.name == peer.name) else {
-            continue;
-        };
-        let (Some(node), Some(capabilities), Some(load)) = (
-            status.node,
-            status.capabilities.clone(),
-            status.load.clone(),
-        ) else {
-            continue;
-        };
-        if !status.connected {
+        let status = statuses.iter().find(|status| status.name == peer.name);
+        if let Some(reason) = peer_placement_blocker(&peer, status) {
+            unavailable_peers.push(reason);
             continue;
         }
+        let status = status.expect("available peers have statuses");
+        let node = status.node.expect("available peers have node ids");
+        let capabilities = status
+            .capabilities
+            .clone()
+            .expect("available peers have capabilities");
+        let load = status.load.clone().expect("available peers have load");
         let name = status
             .node_name
             .clone()
@@ -421,18 +579,52 @@ pub async fn choose_node_endpoint(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
-    let selected = place_node(&nodes, &constraints)
-        .ok_or_else(|| eyre::eyre!("no online daemon node satisfies the placement constraints"))?;
-    let mut score = placement_score(selected).unwrap_or(0);
-    if let Some(provider) = constraints.provider.as_deref() {
-        let headroom = selected
-            .load
-            .provider_headroom
-            .get(provider)
-            .copied()
-            .unwrap_or(0.0);
-        score = score.saturating_add(((100.0 - headroom).clamp(0.0, 100.0) * 100.0) as u64);
-    }
+    let outcome = placement_outcome(&nodes, &constraints)
+        .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
+    let Some(decision) = outcome.decision else {
+        let reasons = outcome
+            .rejections
+            .iter()
+            .take(3)
+            .map(|rejection| format!("{}: {}", rejection.node_name, rejection.reasons.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut message = if reasons.is_empty() {
+            "no online daemon node satisfies the placement constraints".to_owned()
+        } else {
+            format!(
+                "no online daemon node satisfies the placement constraints ({reasons}{})",
+                if outcome.rejections.len() > 3 {
+                    "; …"
+                } else {
+                    ""
+                }
+            )
+        };
+        if !unavailable_peers.is_empty() {
+            message.push_str("; unavailable peers: ");
+            message.push_str(
+                &unavailable_peers
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            if unavailable_peers.len() > 3 {
+                message.push_str(", …");
+            }
+        }
+        message.push_str(
+            "; register a matching peer with `hyperlattice daemon discover --add` or relax the constraints",
+        );
+        bail!("{message}");
+    };
+    let selected = nodes
+        .iter()
+        .find(|node| node.node == decision.node)
+        .ok_or_else(|| eyre::eyre!("selected daemon node is no longer available"))?;
+    let score = decision.score;
     let (configured_name, endpoint, local) = endpoints
         .get(&selected.node)
         .cloned()
@@ -1172,10 +1364,18 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 );
             } else {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}\tquota={}\tconcurrency={:.2}\tcpu={:.0}%\tmemory={:.0}%",
                     choice.name,
                     choice.endpoint,
-                    if choice.local { "local" } else { "peer" }
+                    if choice.local { "local" } else { "peer" },
+                    choice
+                        .score
+                        .quota_headroom_pct
+                        .map(|quota| format!("{quota:.0}%"))
+                        .unwrap_or_else(|| "-".into()),
+                    choice.score.concurrency_ratio,
+                    choice.score.cpu_load * 100.0,
+                    choice.score.memory_load * 100.0,
                 );
             }
             Ok(())
@@ -1185,19 +1385,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             placement,
             session: _,
         } => {
-            let endpoint = if let Some(node) = node {
-                if node == "auto" {
-                    choose_node_endpoint(paths, adopt, &placement)
-                        .await?
-                        .endpoint
-                } else if placement.is_default() {
-                    remote_node_endpoint(paths, &node)
-                } else {
-                    bail!("placement constraints require --node auto");
-                }
-            } else {
-                connect_or_start(paths, adopt).await?
-            };
+            let endpoint = connect_endpoint(paths, adopt, node.as_deref(), &placement).await?;
             println!("{endpoint}");
             Ok(())
         }
@@ -2231,6 +2419,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_only_readiness_does_not_require_known_quota_headroom() {
+        let capabilities = NodeCapabilities {
+            providers: vec!["codex".into()],
+            ..NodeCapabilities::default()
+        };
+        let load = NodeLoad {
+            accounts: vec![hl_core::NodeAccountStatus {
+                slug: "main".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: None,
+            }],
+            ..NodeLoad::default()
+        };
+        let constraints = PlacementConstraints {
+            provider: Some("codex".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(local_placement_ready(&constraints, &capabilities, &load));
+
+        let quota_constraints = PlacementConstraints {
+            provider: Some("codex".into()),
+            min_quota_headroom_pct: Some(1.0),
+            ..PlacementConstraints::default()
+        };
+        assert!(!local_placement_ready(
+            &quota_constraints,
+            &capabilities,
+            &load
+        ));
+    }
+
+    #[test]
+    fn peer_placement_blockers_explain_missing_and_disconnected_peers() {
+        let peer = DaemonPeer {
+            name: "builder".into(),
+            endpoint: "ssh://builder".into(),
+            token: "token".into(),
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, None),
+            Some("builder has no reported status".into())
+        );
+        let disconnected = remote::DaemonPeerStatus {
+            name: "builder".into(),
+            endpoint: "ssh://builder".into(),
+            node: None,
+            node_name: None,
+            connected: false,
+            capabilities: None,
+            load: None,
+            sessions: Vec::new(),
+            checked: chrono::Utc::now(),
+            error: Some("connection refused".into()),
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, Some(&disconnected)),
+            Some("builder is disconnected (connection refused)".into())
+        );
+        let incomplete = remote::DaemonPeerStatus {
+            connected: true,
+            ..disconnected.clone()
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, Some(&incomplete)),
+            Some("builder has incomplete node status".into())
+        );
+    }
+
+    #[test]
     fn discovered_ssh_endpoints_preserve_advertised_ports() {
         assert_eq!(
             discovered_ssh_endpoint("ssh://builder", "tcp://127.0.0.1:9999"),
@@ -2448,6 +2705,70 @@ mod tests {
         assert_eq!(
             endpoint_ip("tcp://[fd7a:115c:a1e0::1]:7411"),
             Some(IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap()))
+        );
+    }
+
+    fn inferred_placement(selector: &str, requirements: &[&str]) -> Result<PlacementOptions> {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut placement = PlacementOptions {
+            requirements: requirements
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            ..PlacementOptions::default()
+        };
+        infer_account_placement(
+            temporary.path().to_path_buf(),
+            false,
+            &mut placement,
+            Some(selector),
+        )?;
+        Ok(placement)
+    }
+
+    #[test]
+    fn exec_provider_account_infers_provider_placement() {
+        let placement = inferred_placement("codex", &[]).unwrap();
+        assert_eq!(placement.requirements, vec!["provider:codex"]);
+    }
+
+    #[test]
+    fn exec_exact_account_infers_account_and_provider_placement() {
+        let placement = inferred_placement("codex-alt", &[]).unwrap();
+        assert_eq!(
+            placement.requirements,
+            vec!["provider:codex", "account:codex-alt"]
+        );
+        let display = inferred_placement("Codex Alt", &[]).unwrap();
+        assert_eq!(display.requirements, placement.requirements);
+    }
+
+    #[test]
+    fn exec_account_inference_preserves_matching_constraints() {
+        let placement = inferred_placement(
+            "codex-alt",
+            &["provider:codex", "account:codex-alt", "tag:linux"],
+        )
+        .unwrap();
+        assert_eq!(
+            placement.requirements,
+            vec!["provider:codex", "account:codex-alt", "tag:linux"]
+        );
+    }
+
+    #[test]
+    fn exec_account_inference_rejects_conflicting_constraints() {
+        assert!(
+            inferred_placement("codex-alt", &["provider:claude"])
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting with placement provider")
+        );
+        assert!(
+            inferred_placement("codex-alt", &["account:codex-main"])
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting with placement account")
         );
     }
 

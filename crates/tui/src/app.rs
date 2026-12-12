@@ -1272,6 +1272,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             request,
             answers,
         } => {
+            let answers: hl_core::QuestionAnswers = answers.into();
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_question(&request, answers.clone());
             }

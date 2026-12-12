@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const ROWS: u16 = 30;
-const COLS: u16 = 120;
+const COLS: u16 = 160;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Screen {
@@ -183,6 +183,70 @@ fn local_shells_reattach_after_restarting_the_tui() {
     assert_eq!(
         before, after,
         "reattaching created a new daemon session instead of reusing the old one"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+fn marker_position(screen: &vt100::Screen, marker: &str) -> Option<(usize, usize)> {
+    screen
+        .contents()
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| line.find(marker).map(|col| (row, col)))
+}
+
+#[test]
+fn nested_shell_splits_reattach_after_restarting_the_tui() {
+    let _serial = test_serialization_lock();
+    let home = std::env::temp_dir().join(format!("hl-pty-splits-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    let data = home.join("data");
+
+    let mut first = boot(&home);
+    first.screen.wait_for("Hyperlattice").unwrap();
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo L$((100+1))\r");
+    first.screen.wait_for("L101").unwrap();
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("● [2]").unwrap();
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo M$((200+2))\r");
+    first.screen.wait_for("M202").unwrap();
+    first.screen.send(b"\x1b[100;7u");
+    first.screen.wait_for("● [3]").unwrap();
+    first.screen.wait_for("HL_SHELL>").unwrap();
+    first.screen.send(b"echo R$((300+3))\r");
+    first.screen.wait_for("R303").unwrap();
+    quit(first);
+
+    let before = shell_sessions(&data);
+    assert_eq!(
+        before.len(),
+        3,
+        "the split shells did not survive quitting the TUI"
+    );
+
+    let mut second = boot(&home);
+    second.screen.wait_for("Hyperlattice").unwrap();
+    second.screen.wait_for("L101").unwrap();
+    second.screen.wait_for("M202").unwrap();
+    second.screen.wait_for("R303").unwrap();
+    let screen = second.screen.parser.screen();
+    let left = marker_position(screen, "L101").unwrap();
+    let middle = marker_position(screen, "M202").unwrap();
+    let right = marker_position(screen, "R303").unwrap();
+    assert!(
+        middle.1 > left.1 && right.1 > middle.1,
+        "nested shells did not restore in horizontal order: left={left:?} middle={middle:?} right={right:?}\n{}",
+        screen.contents()
+    );
+    quit(second);
+
+    let after = shell_sessions(&data);
+    assert_eq!(
+        before, after,
+        "reattaching split shells created replacement daemon sessions"
     );
     let _ = fs::remove_dir_all(&home);
 }

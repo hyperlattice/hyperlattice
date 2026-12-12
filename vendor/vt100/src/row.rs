@@ -274,6 +274,58 @@ impl<'a> Iterator for CellIter<'a> {
     }
 }
 
+fn write_default_attrs_escape(contents: &mut Vec<u8>, attrs: &crate::attrs::Attrs) {
+    if attrs == &crate::attrs::Attrs::default() {
+        return;
+    }
+    if attrs.hyperlink().is_some() {
+        contents.extend_from_slice(b"\x1b]8;;\x1b\\");
+    }
+    contents.extend_from_slice(b"\x1b[0m");
+}
+
+fn write_cells_iter_contents<'a>(
+    contents: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a crate::Cell>,
+    reset: bool,
+) {
+    let start_len = contents.len();
+    let mut end_len = start_len;
+    let mut end_attrs = crate::attrs::Attrs::default();
+    let mut attrs = crate::attrs::Attrs::default();
+    let mut prev_was_wide = false;
+    for cell in cells {
+        if prev_was_wide {
+            prev_was_wide = false;
+            continue;
+        }
+        prev_was_wide = cell.is_wide();
+        let cell_attrs = cell.attrs();
+        if cell_attrs != &attrs {
+            if cell_attrs == &crate::attrs::Attrs::default() {
+                write_default_attrs_escape(contents, &attrs);
+            } else {
+                cell_attrs.write_escape_code_diff(contents, &attrs);
+            }
+            attrs = *cell_attrs;
+        }
+        let bytes = cell.bytes();
+        if bytes.is_empty() {
+            contents.push(b' ');
+        } else {
+            contents.extend_from_slice(bytes);
+        }
+        if !bytes.is_empty() || cell_attrs != &crate::attrs::Attrs::default() {
+            end_len = contents.len();
+            end_attrs = *cell_attrs;
+        }
+    }
+    contents.truncate(end_len);
+    if reset {
+        write_default_attrs_escape(contents, &end_attrs);
+    }
+}
+
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
@@ -1277,6 +1329,26 @@ impl Row {
                     contents.push(if *byte == 0 { b' ' } else { *byte });
                 }
             }
+            RowStorage::StyledPlain { .. } | RowStorage::SpannedPlain { .. } => {
+                self.write_styled_plain_contents_impl(contents, width, false);
+            }
+            RowStorage::RepeatedPlain(byte, cols) => {
+                contents.resize(contents.len() + usize::from(*cols).min(width), *byte);
+            }
+            RowStorage::Cells(_) => {
+                self.write_cells_contents_impl(contents, width, false);
+            }
+        }
+    }
+
+    fn write_styled_plain_contents_impl(
+        &self,
+        contents: &mut Vec<u8>,
+        width: usize,
+        reset: bool,
+    ) -> bool {
+        let default_attrs = crate::attrs::Attrs::default();
+        match &self.storage {
             RowStorage::StyledPlain { bytes, cells } => {
                 let end = if self.dirty {
                     usize::from(self.fresh_len).min(bytes.len()).min(width)
@@ -1284,13 +1356,17 @@ impl Row {
                     bytes.len().min(width)
                 };
                 if end == 0 {
-                    return;
+                    return true;
                 }
                 let attrs = styled_attrs(cells);
-                attrs.write_escape_code_diff(contents, &crate::attrs::Attrs::default());
+                attrs.write_escape_code_diff(contents, &default_attrs);
                 for byte in &bytes[..end] {
                     contents.push(if *byte == 0 { b' ' } else { *byte });
                 }
+                if reset {
+                    write_default_attrs_escape(contents, &attrs);
+                }
+                true
             }
             RowStorage::SpannedPlain {
                 bytes,
@@ -1304,51 +1380,120 @@ impl Row {
                     limit -= 1;
                 }
                 if limit == 0 {
-                    return;
+                    return true;
                 }
                 let span_start = usize::from(*start).min(limit);
                 let span_end = span_end.min(limit);
                 let styled = styled_attrs(cells);
-                let default_attrs = crate::attrs::Attrs::default();
                 for (index, byte) in bytes.iter().enumerate().take(limit) {
                     if span_start < span_end && index == span_start {
                         styled.write_escape_code_diff(contents, &default_attrs);
                     } else if span_start < span_end && index == span_end {
-                        default_attrs.write_escape_code_diff(contents, &styled);
+                        write_default_attrs_escape(contents, &styled);
                     }
                     contents.push(if *byte == 0 { b' ' } else { *byte });
                 }
+                if reset && span_start < span_end && span_end == limit {
+                    write_default_attrs_escape(contents, &styled);
+                }
+                true
             }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn write_styled_plain_contents_bytes(
+        &self,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        self.write_styled_plain_contents_impl(contents, usize::from(width), true)
+    }
+
+    fn write_cells_contents_impl(
+        &self,
+        contents: &mut Vec<u8>,
+        width: usize,
+        reset: bool,
+    ) -> bool {
+        let RowStorage::Cells(cells) = &self.storage else {
+            return false;
+        };
+        let limit = width.min(cells.len());
+        let mut end = limit;
+        while end > 0 {
+            let index = end - 1;
+            let virtual_empty = self.dirty && index >= usize::from(self.fresh_len);
+            if !virtual_empty {
+                let cell = &cells[index];
+                if cell.has_contents() || cell.attrs() != &crate::attrs::Attrs::default() {
+                    break;
+                }
+            }
+            end -= 1;
+        }
+        if self.dirty {
+            let fresh_len = usize::from(self.fresh_len);
+            write_cells_iter_contents(
+                contents,
+                cells.iter().take(end).enumerate().map(|(index, cell)| {
+                    if index >= fresh_len { &EMPTY_CELL } else { cell }
+                }),
+                reset,
+            );
+        } else {
+            write_cells_iter_contents(contents, cells.iter().take(end), reset);
+        }
+        true
+    }
+
+    pub(crate) fn write_cells_contents_bytes(
+        &self,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        self.write_cells_contents_impl(contents, usize::from(width), true)
+    }
+
+    pub(crate) fn plain_contents_len(&self, width: u16) -> Option<usize> {
+        match &self.storage {
+            RowStorage::Fresh(_) => Some(0),
+            RowStorage::RepeatedPlain(_, cols) => Some(usize::from(width.min(*cols))),
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let len = usize::from(width).min(logical_len);
+                let range = &bytes[..len];
+                Some(range.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn write_plain_contents_bytes(
+        &self,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        match &self.storage {
+            RowStorage::Fresh(_) => true,
             RowStorage::RepeatedPlain(byte, cols) => {
-                contents.resize(contents.len() + usize::from(*cols).min(width), *byte);
+                let len = usize::from(width.min(*cols));
+                contents.resize(contents.len() + len, *byte);
+                true
             }
-            RowStorage::Cells(_) => {
-                let mut end = 0;
-                for (index, cell) in self.cells().take(width).enumerate() {
-                    if cell.has_contents() || cell.attrs() != &crate::attrs::Attrs::default() {
-                        end = index + 1;
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let len = usize::from(width).min(logical_len);
+                let range = &bytes[..len];
+                if let Some(last) = range.iter().rposition(|byte| *byte != 0) {
+                    contents.reserve(last + 1);
+                    for byte in &range[..=last] {
+                        contents.push(if *byte == 0 { b' ' } else { *byte });
                     }
                 }
-                let mut attrs = crate::attrs::Attrs::default();
-                let mut prev_was_wide = false;
-                for cell in self.cells().take(end) {
-                    if prev_was_wide {
-                        prev_was_wide = false;
-                        continue;
-                    }
-                    prev_was_wide = cell.is_wide();
-                    let cell_attrs = cell.attrs();
-                    if cell_attrs != &attrs {
-                        cell_attrs.write_escape_code_diff(contents, &attrs);
-                        attrs = *cell_attrs;
-                    }
-                    if cell.has_contents() {
-                        contents.extend_from_slice(cell.contents().as_bytes());
-                    } else {
-                        contents.push(b' ');
-                    }
-                }
+                true
             }
+            _ => false,
         }
     }
 
@@ -1721,7 +1866,6 @@ impl Row {
         (prev_pos, prev_attrs)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

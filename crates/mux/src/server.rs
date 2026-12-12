@@ -176,7 +176,18 @@ impl StoredPane {
 
 struct StoredSessionFile {
     record: StoredSession,
+    fixed_viewport: bool,
     modified: std::time::SystemTime,
+}
+
+fn decode_session_store(bytes: &[u8]) -> Option<(StoredSession, bool)> {
+    let mut remaining = bytes;
+    let record = bincode::deserialize_from(&mut remaining).ok()?;
+    match remaining {
+        [] => Some((record, false)),
+        [1] => Some((record, true)),
+        _ => None,
+    }
 }
 
 fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
@@ -193,9 +204,9 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
     for path in paths {
         let loaded = std::fs::read(&path)
             .ok()
-            .and_then(|bytes| bincode::deserialize::<StoredSession>(&bytes).ok());
+            .and_then(|bytes| decode_session_store(&bytes));
         match loaded {
-            Some(session)
+            Some((session, fixed_viewport))
                 if session.magic == SESSION_STORE_MAGIC
                     && session.version == SESSION_STORE_VERSION =>
             {
@@ -205,6 +216,7 @@ fn load_session_records(root: &Path) -> Vec<StoredSessionFile> {
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 sessions.push(StoredSessionFile {
                     record: session,
+                    fixed_viewport,
                     modified,
                 });
             }
@@ -802,6 +814,8 @@ struct Session {
     revision: u64,
     rows: u16,
     cols: u16,
+    fixed_viewport: bool,
+    viewport_update: Arc<Mutex<()>>,
 }
 
 impl Session {
@@ -1365,6 +1379,16 @@ fn decode_program_status_text(encoded: &[u8], max_bytes: usize) -> Option<String
     )
 }
 impl Window {
+    fn visit_visible_rects<'a>(&'a self, area: Rect, mut visit: impl FnMut(&'a PaneId, Rect)) {
+        if let Some(zoomed) = &self.zoomed {
+            // A tiny unzoomed split can omit its second pane entirely.
+            // Zoom projects the selected pane directly into the full area.
+            visit(zoomed, area);
+        } else {
+            crate::model::visit_layout_rects(&self.layout, area, visit);
+        }
+    }
+
     fn focus_pane(&mut self, pane: &PaneId) {
         if self.focused == *pane {
             return;
@@ -2646,16 +2670,37 @@ impl PaneHandle {
         rows: u16,
         cols: u16,
     ) -> Result<()> {
+        let target = self.client_resize_target(policy, client, rows, cols);
+        self.resize(target.0, target.1)
+    }
+
+    fn resize_for_client_locked(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<()> {
+        let target = self.client_resize_target(policy, client, rows, cols);
+        self.resize_locked(target.0, target.1)
+    }
+
+    fn client_resize_target(
+        &self,
+        policy: ResizePolicy,
+        client: &str,
+        rows: u16,
+        cols: u16,
+    ) -> (u16, u16) {
         let smallest = self.note_client_size(client, rows, cols);
-        let target = match policy {
+        match policy {
             ResizePolicy::ActiveClient => (rows, cols),
             ResizePolicy::Smallest => smallest,
             ResizePolicy::Fixed => {
                 let core = self.core.lock().unwrap();
                 (core.rows, core.cols)
             }
-        };
-        self.resize(target.0, target.1)
+        }
     }
 
     /// Sends terminal output to subscribers. Callers must hold `output_lock` so
@@ -2817,10 +2862,16 @@ impl PaneHandle {
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        let output_guard = self.output_lock.lock().unwrap();
+        let result = self.resize_locked(rows, cols);
+        drop(output_guard);
+        result
+    }
+
+    fn resize_locked(&self, rows: u16, cols: u16) -> Result<()> {
         if rows == 0 || cols == 0 {
             return Ok(());
         }
-        let output_guard = self.output_lock.lock().unwrap();
         {
             let mut core = self.core.lock().unwrap();
             if core.rows == rows && core.cols == cols {
@@ -2843,7 +2894,6 @@ impl PaneHandle {
                 .map_err(|err| eyre!(err.to_string()))?;
         }
         self.mark_dirty();
-        drop(output_guard);
         Ok(())
     }
 
@@ -3126,8 +3176,52 @@ impl Inner {
     }
 }
 
-type TailscaleIdentityCache =
-    Mutex<HashMap<std::net::IpAddr, (std::time::Instant, std::result::Result<String, String>)>>;
+type TailscaleIdentityEntry =
+    Arc<tokio::sync::Mutex<Option<(std::time::Instant, std::result::Result<String, String>)>>>;
+
+#[derive(Default)]
+struct TailscaleIdentityCache {
+    entries: Mutex<HashMap<std::net::IpAddr, TailscaleIdentityEntry>>,
+}
+
+impl TailscaleIdentityCache {
+    fn entry(&self, ip: std::net::IpAddr) -> TailscaleIdentityEntry {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&ip) {
+            return Arc::clone(entry);
+        }
+        if entries.len() >= 256 {
+            entries.clear();
+        }
+        let entry = TailscaleIdentityEntry::default();
+        entries.insert(ip, Arc::clone(&entry));
+        entry
+    }
+
+    async fn get_or_resolve(
+        &self,
+        ip: std::net::IpAddr,
+        resolve: impl Future<Output = Result<String>>,
+    ) -> Result<String> {
+        const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let entry = self.entry(ip);
+        let mut cached_entry = entry.lock().await;
+        if let Some((at, cached)) = cached_entry.as_ref() {
+            let ttl = if cached.is_ok() {
+                POSITIVE_TTL
+            } else {
+                NEGATIVE_TTL
+            };
+            if at.elapsed() < ttl {
+                return cached.clone().map_err(|error| eyre!(error));
+            }
+        }
+        let result = resolve.await.map_err(|error| error.to_string());
+        *cached_entry = Some((std::time::Instant::now(), result.clone()));
+        result.map_err(|error| eyre!(error))
+    }
+}
 
 struct AttachmentSize {
     session: SessionId,
@@ -3993,7 +4087,7 @@ impl ServerState {
             output_queue: spawn_pane_output_workers(),
             memory_cache: Arc::new(Mutex::new(None)),
             memory_refreshing: Arc::new(AtomicBool::new(false)),
-            tailscale_identities: Mutex::new(HashMap::new()),
+            tailscale_identities: TailscaleIdentityCache::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -4381,7 +4475,9 @@ impl ServerState {
             "event_sync".into(),
             wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
             wire::CAPABILITY_STREAM_ATTACH.into(),
+            wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
             "conditional_session_inspection".into(),
+            "session_viewport".into(),
             "conditional_clipboard".into(),
             "conditional_automation_lists".into(),
             "conditional_pane_inspection".into(),
@@ -4496,7 +4592,11 @@ fn encode_session_record(inner: &Inner, session: &Session) -> Option<Vec<u8>> {
         windows,
         panes,
     };
-    bincode::serialize(&record).ok()
+    let mut bytes = bincode::serialize(&record).ok()?;
+    if session.fixed_viewport {
+        bytes.push(1);
+    }
+    Some(bytes)
 }
 
 fn write_session_store_file(root: &Path, id: &SessionId, bytes: &[u8]) -> std::io::Result<()> {
@@ -4574,7 +4674,7 @@ fn restore_sessions(state: &Arc<ServerState>) {
     retain_newest_duplicate_pane_owners(&mut files);
     for file in files {
         let id = file.record.id.clone();
-        if let Err(error) = restore_session_record(state, file.record) {
+        if let Err(error) = restore_session_record(state, file.record, file.fixed_viewport) {
             tracingless_eprintln(format_args!(
                 "could not restore mux session {id}: {error}\n"
             ));
@@ -4582,7 +4682,11 @@ fn restore_sessions(state: &Arc<ServerState>) {
     }
 }
 
-fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Result<()> {
+fn restore_session_record(
+    state: &Arc<ServerState>,
+    record: StoredSession,
+    fixed_viewport: bool,
+) -> Result<()> {
     if record.windows.is_empty() {
         bail!("stored session has no windows");
     }
@@ -4708,6 +4812,8 @@ fn restore_session_record(state: &Arc<ServerState>, record: StoredSession) -> Re
         revision: record.revision,
         rows: record.rows.max(1),
         cols: record.cols.max(1),
+        fixed_viewport,
+        viewport_update: Arc::default(),
     };
     session.rebuild_window_target_index();
     {
@@ -4934,25 +5040,10 @@ async fn tailscale_whois(ip: std::net::IpAddr) -> Result<String> {
 }
 
 async fn tailscale_identity(state: &ServerState, ip: std::net::IpAddr) -> Result<String> {
-    const POSITIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-    if let Some((at, cached)) = state.tailscale_identities.lock().unwrap().get(&ip).cloned() {
-        let ttl = if cached.is_ok() {
-            POSITIVE_TTL
-        } else {
-            NEGATIVE_TTL
-        };
-        if at.elapsed() < ttl {
-            return cached.map_err(|error| eyre!(error));
-        }
-    }
-    let result = tailscale_whois(ip).await.map_err(|error| error.to_string());
-    let mut cache = state.tailscale_identities.lock().unwrap();
-    if cache.len() >= 256 {
-        cache.clear();
-    }
-    cache.insert(ip, (std::time::Instant::now(), result.clone()));
-    result.map_err(|error| eyre!(error))
+    state
+        .tailscale_identities
+        .get_or_resolve(ip, tailscale_whois(ip))
+        .await
 }
 
 async fn handle_connection<T>(
@@ -5027,6 +5118,7 @@ where
         wire::CAPABILITY_STREAM_BINARY.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
         wire::CAPABILITY_STREAM_ATTACH.into(),
+        wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
     ];
     if tailscale_auth {
         server_capabilities.push(wire::CAPABILITY_TAILSCALE_AUTH.into());
@@ -5214,8 +5306,7 @@ fn request_updates_session_store(op: &Request) -> bool {
             | Request::Focus { .. }
             | Request::Zoom { .. }
             | Request::ApplyLayout { .. }
-            | Request::Attach { .. }
-            | Request::AttachResize { .. }
+            | Request::SetSessionViewport { .. }
             | Request::Rename { .. }
     )
 }
@@ -5322,6 +5413,20 @@ async fn handle_request_inner(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::GetSessionViewport { session } => {
+            if session.trim().is_empty() {
+                bail!("name a mux session");
+            }
+            let id = resolve_session(&state, Some(&session))?;
+            session_viewport(&state, &id).map(Response::SessionViewport)
+        }
+        Request::SetSessionViewport { session, mode } => {
+            if session.trim().is_empty() {
+                bail!("name a mux session");
+            }
+            let id = resolve_session(&state, Some(&session))?;
+            set_session_viewport(&state, &id, mode).map(Response::SessionViewport)
+        }
         Request::ServerStop => {
             state.persist_sessions()?;
             let shutdown = &state.shutdown;
@@ -5624,6 +5729,7 @@ async fn handle_request_inner(
             compressed,
             since_output_offset,
             after,
+            require_unwatched,
         } => stream_pane(
             &state,
             &pane,
@@ -5633,6 +5739,7 @@ async fn handle_request_inner(
             capabilities.capture_zstd,
             since_output_offset,
             after,
+            require_unwatched,
         )
         .map(Response::Capture),
         Request::AutomationAdd {
@@ -6193,8 +6300,10 @@ fn new_session(
         pane_window_index: hashbrown::HashMap::default(),
         active_window: 0,
         revision: 1,
-        rows: DEFAULT_ROWS,
-        cols: DEFAULT_COLS,
+        rows: spawn.rows.unwrap_or(DEFAULT_ROWS),
+        cols: spawn.cols.unwrap_or(DEFAULT_COLS),
+        fixed_viewport: false,
+        viewport_update: Arc::default(),
     };
     session.rebuild_window_target_index();
     {
@@ -7824,18 +7933,6 @@ fn resolve_pane_with_window(
     Ok(pane)
 }
 
-fn compress_capture_zstd_with(
-    compressor: &mut zstd::bulk::Compressor<'static>,
-    payload: &[u8],
-) -> Option<Vec<u8>> {
-    let mut compressed = Vec::with_capacity(payload.len().saturating_sub(1));
-    compressor
-        .compress_to_buffer(payload, &mut compressed)
-        .ok()?;
-    compressed.shrink_to_fit();
-    Some(compressed)
-}
-
 fn compress_stream_capture_bytes(
     bytes: Vec<u8>,
     compress: bool,
@@ -7860,7 +7957,9 @@ fn compress_stream_capture_bytes(
 }
 
 fn compress_capture_zstd(payload: &[u8]) -> Option<Vec<u8>> {
-    compress_capture_zstd_with(&mut snapshot_zstd_compressor()?, payload)
+    with_compressed_zstd_block(payload, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
+        compressed.to_vec()
+    })
 }
 
 struct CaptureOptions {
@@ -7882,18 +7981,21 @@ fn stream_pane(
     zstd: bool,
     since_output_offset: Option<u64>,
     after: Option<u64>,
+    require_unwatched: bool,
 ) -> Result<wire::CaptureResult> {
     let resize = outgoing.rows.zip(outgoing.cols);
     let client_id = outgoing.id.clone();
     let pane_target = (!pane_target.is_empty()).then_some(pane_target);
     let session_target = session_target.filter(|target| !target.is_empty());
     let pane = resolve_pane(state, pane_target, session_target)?;
-    if let Some((rows, cols)) = resize {
-        pane.resize_for_client(state.resize_policy, &client_id, rows, cols)?;
-    }
     let mut output = pane.output_lock.lock().unwrap();
     pane.flush_output_batch_locked(&mut output);
-    pane.subscribe_output(outgoing);
+    if require_unwatched && pane.subscriber_count() > 0 {
+        bail!("pane already has output subscribers");
+    }
+    if let Some((rows, cols)) = resize {
+        pane.resize_for_client_locked(state.resize_policy, &client_id, rows, cols)?;
+    }
     let core = pane.core.lock().unwrap();
     let current_output_offset = core.output_bytes;
     let (available_from, resumed, resumed_bytes) = {
@@ -7944,6 +8046,10 @@ fn stream_pane(
         (bytes, encoding, false)
     };
     drop(core);
+    // output_lock makes the ownership check and subscription atomic. Subscribing
+    // after the baseline also keeps resize output already represented in that
+    // baseline out of the live stream.
+    pane.subscribe_output(outgoing);
     drop(output);
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
@@ -8121,6 +8227,27 @@ fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str)
 }
 
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
+    if let Some((session, window)) = update_focus(state, session_target, target)? {
+        resize_window_panes(state, &session, &window);
+    }
+    Ok(())
+}
+
+fn focus_named_pane(
+    session: &SessionId,
+    window: &mut Window,
+    pane: &PaneId,
+) -> Option<(SessionId, WindowId)> {
+    let zoomed = window.zoomed.is_some();
+    window.focus_pane(pane);
+    (zoomed && window.zoomed.is_none()).then(|| (session.clone(), window.id.clone()))
+}
+
+fn update_focus(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    target: &str,
+) -> Result<Option<(SessionId, WindowId)>> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
     let Inner {
@@ -8146,25 +8273,25 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         if let Some(pane) = directional_pane(&window.layout, &window.focused, area, direction)
             && window.focused != pane
         {
-            window.focus_pane(&pane);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &pane));
         }
-        return Ok(());
+        return Ok(None);
     }
     if target == "last-pane" {
         let window = &mut session.windows[session.active_window];
         let Some(previous) = window.previous_focused.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         if !window.layout.contains(&previous) {
             window.previous_focused = None;
-            return Ok(());
+            return Ok(None);
         }
         if window.focused != previous {
-            window.focus_pane(&previous);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &previous));
         }
-        return Ok(());
+        return Ok(None);
     }
     if target == "next" || target == "prev" {
         if session.windows.is_empty() {
@@ -8182,17 +8309,17 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             } else {
                 (index + panes.len() - 1) % panes.len()
             };
-            window.focus_pane(&panes[next]);
             session.revision += 1;
+            return Ok(focus_named_pane(&session_id, window, &panes[next]));
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Ok(index) = target.parse::<usize>()
         && (1..=session.windows.len()).contains(&index)
     {
         session.active_window = index - 1;
         session.revision += 1;
-        return Ok(());
+        return Ok(None);
     }
     if target.len() == 6 {
         let window_matches = indexed_window_matches(session, target).unwrap_or_default();
@@ -8235,14 +8362,17 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
                 .find(|id| pane_matches.contains(id));
             if let Some(pane) = pane {
                 session.active_window = window_index;
-                session.windows[window_index].focus_pane(&pane);
                 session.revision += 1;
-                return Ok(());
+                return Ok(focus_named_pane(
+                    &session_id,
+                    &mut session.windows[window_index],
+                    &pane,
+                ));
             }
         } else if let Some(window_index) = best_window {
             session.active_window = window_index;
             session.revision += 1;
-            return Ok(());
+            return Ok(None);
         }
     } else {
         for (window_index, window) in session.windows.iter().enumerate() {
@@ -8252,27 +8382,37 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             {
                 session.active_window = window_index;
                 session.revision += 1;
-                return Ok(());
+                return Ok(None);
             }
             let panes = window.layout.pane_ids();
             if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
                 session.active_window = window_index;
-                session.windows[window_index].focus_pane(pane);
                 session.revision += 1;
-                return Ok(());
+                return Ok(focus_named_pane(
+                    &session_id,
+                    &mut session.windows[window_index],
+                    pane,
+                ));
             }
         }
     }
     drop(inner);
     let pane = resolve_pane(state, Some(target), session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
-    let session = inner.sessions.get_mut(&pane.session_id()).unwrap();
+    let pane_session = pane.session_id();
+    let session = inner
+        .sessions
+        .get_mut(&pane_session)
+        .ok_or_else(|| eyre!("session not found"))?;
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
             session.active_window = window_index;
-            session.windows[window_index].focus_pane(&pane.id);
             session.revision += 1;
-            return Ok(());
+            return Ok(focus_named_pane(
+                &pane_session,
+                &mut session.windows[window_index],
+                &pane.id,
+            ));
         }
     }
     bail!("pane is not placed in a window")
@@ -8355,6 +8495,12 @@ fn apply_layout(
 }
 
 fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_id: &WindowId) {
+    // Do not let a split/layout update apply stale dimensions after a pin.
+    let Ok(update) = viewport_update_lock(state, session_id) else {
+        return;
+    };
+    let _guard = update.lock().unwrap();
+
     let sizes = {
         let inner = state.inner.read().unwrap();
         let Some(session) = inner.sessions.get(session_id) else {
@@ -8373,25 +8519,16 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
             cols: session.cols,
             rows: session.rows,
         };
-        layout_rects(&window.layout, area)
-            .into_iter()
-            .filter_map(|(pane, mut rect)| {
-                if let Some(zoomed) = &window.zoomed {
-                    if zoomed == &pane {
-                        rect = area;
-                    } else {
-                        return None;
-                    }
-                }
-                Some((pane, rect.rows.max(1), rect.cols.max(1)))
-            })
-            .collect::<Vec<_>>()
+        let mut panes = Vec::new();
+        window.visit_visible_rects(area, |pane, rect| {
+            if let Some(handle) = inner.panes.get(pane) {
+                panes.push((Arc::clone(handle), rect.rows.max(1), rect.cols.max(1)));
+            }
+        });
+        panes
     };
-    for (pane, rows, cols) in sizes {
-        let handle = state.inner.read().unwrap().panes.get(&pane).cloned();
-        if let Some(handle) = handle {
-            let _ = handle.resize(rows, cols);
-        }
+    for (handle, rows, cols) in sizes {
+        let _ = handle.resize(rows, cols);
     }
 }
 
@@ -8522,7 +8659,95 @@ fn attach(
     ))
 }
 
+fn session_viewport(state: &ServerState, id: &SessionId) -> Result<wire::SessionViewport> {
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    Ok(wire::SessionViewport {
+        rows: session.rows,
+        cols: session.cols,
+        fixed: session.fixed_viewport,
+    })
+}
+
+fn viewport_update_lock(state: &ServerState, id: &SessionId) -> Result<Arc<Mutex<()>>> {
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    Ok(Arc::clone(&session.viewport_update))
+}
+
+fn set_session_viewport(
+    state: &Arc<ServerState>,
+    id: &SessionId,
+    mode: wire::SessionViewportMode,
+) -> Result<wire::SessionViewport> {
+    let update = viewport_update_lock(state, id)?;
+    let _guard = update.lock().unwrap();
+    let fixed = match mode {
+        wire::SessionViewportMode::Fixed { rows, cols } => {
+            // An explicit pin is sticky and may resize every pane. Keep its
+            // allocation bounded even when requested via the wire protocol.
+            const MAX_PIN_DIMENSION: u16 = 512;
+            if !(1..=MAX_PIN_DIMENSION).contains(&rows) || !(1..=MAX_PIN_DIMENSION).contains(&cols)
+            {
+                bail!("fixed viewport rows and columns must each be 1–512");
+            }
+            let viewport = session_viewport(state, id)?;
+            if !viewport.fixed || (viewport.rows, viewport.cols) != (rows, cols) {
+                resize_session_panes(state, id, rows, cols)?;
+            }
+            true
+        }
+        wire::SessionViewportMode::FollowClient => false,
+    };
+    let mut inner = state.inner.write().unwrap();
+    let session = inner
+        .sessions
+        .get_mut(id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    if session.fixed_viewport != fixed {
+        session.fixed_viewport = fixed;
+        session.revision += 1;
+    }
+    Ok(wire::SessionViewport {
+        rows: session.rows,
+        cols: session.cols,
+        fixed,
+    })
+}
+
 fn apply_window_size(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    rows: u16,
+    cols: u16,
+) -> Result<()> {
+    let update = {
+        let inner = state.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        if rows == 0 || cols == 0 || session.fixed_viewport {
+            return Ok(());
+        }
+        Arc::clone(&session.viewport_update)
+    };
+    let _guard = update.lock().unwrap();
+    if session_viewport(state, session_id)?.fixed {
+        return Ok(());
+    }
+    resize_session_panes(state, session_id, rows, cols)?;
+    state.note_persistent_mutation();
+    Ok(())
+}
+
+fn resize_session_panes(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     rows: u16,
@@ -8539,29 +8764,21 @@ fn apply_window_size(
             cols,
             rows,
         };
-        let mut sizes = HashMap::new();
+        let mut sizes = HashMap::with_capacity(session.pane_window_index.len());
         for window in &session.windows {
-            for (pane, mut rect) in layout_rects(&window.layout, area) {
-                if let Some(zoomed) = &window.zoomed {
-                    if zoomed == &pane {
-                        rect = area;
-                    } else {
-                        continue;
-                    }
+            window.visit_visible_rects(area, |pane, rect| {
+                if let Some(handle) = inner.panes.get(pane) {
+                    sizes.insert(
+                        pane,
+                        (Arc::clone(handle), rect.rows.max(1), rect.cols.max(1)),
+                    );
                 }
-                sizes.insert(pane, (rect.rows.max(1), rect.cols.max(1)));
-            }
+            });
         }
-        sizes
+        sizes.into_values().collect::<Vec<_>>()
     };
-    for (pane, (rows, cols)) in panes {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane).cloned()
-        };
-        if let Some(handle) = handle {
-            handle.resize(rows, cols)?;
-        }
+    for (handle, rows, cols) in panes {
+        handle.resize(rows, cols)?;
     }
     if let Some(session) = state.inner.write().unwrap().sessions.get_mut(session_id) {
         session.rows = rows;
@@ -9617,7 +9834,7 @@ fn build_snapshot(
     session_id: &SessionId,
     unchanged_key: Option<&SnapshotCacheKey>,
 ) -> Option<(SnapshotCacheKey, SnapshotBuild)> {
-    let (revision, window_id, session_label, window_label, focused, zoomed, area, pane_handles) = {
+    let (revision, window_id, session_label, window_label, focused, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
@@ -9627,7 +9844,11 @@ fn build_snapshot(
             cols: session.cols,
             rows: session.rows,
         };
-        let pane_rects = layout_rects(&window.layout, area);
+        let pane_rects = if let Some(zoomed) = &window.zoomed {
+            vec![(zoomed.clone(), area)]
+        } else {
+            layout_rects(&window.layout, area)
+        };
         let mut pane_handles = Vec::with_capacity(pane_rects.len());
         for (pane_id, rect) in pane_rects {
             let handle = inner.panes.get(&pane_id).cloned()?;
@@ -9645,8 +9866,7 @@ fn build_snapshot(
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.focused.clone(),
-            window.zoomed.clone(),
+            window.zoomed.as_ref().unwrap_or(&window.focused).clone(),
             area,
             pane_handles,
         )
@@ -9667,17 +9887,7 @@ fn build_snapshot(
     }
     let handles = pane_handles;
     let mut panes = Vec::with_capacity(handles.len());
-    for (pane_id, mut rect, handle, pane_dirty) in handles {
-        if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
-            rect = Rect::default();
-        } else if zoomed.as_ref() == Some(&pane_id) {
-            rect = Rect {
-                x: 0,
-                y: 0,
-                cols: area.cols,
-                rows: area.rows,
-            };
-        }
+    for (pane_id, rect, handle, pane_dirty) in handles {
         let mut core = handle.core.lock().unwrap();
         let rows = match &core.formatted_rows {
             Some(cache)
@@ -10609,6 +10819,7 @@ mod tests {
                 windows: Vec::new(),
                 panes,
             },
+            fixed_viewport: false,
             modified,
         };
         let start = std::time::SystemTime::UNIX_EPOCH;
@@ -10689,6 +10900,8 @@ mod tests {
                 revision: 0,
                 rows: 24,
                 cols: 80,
+                fixed_viewport: false,
+                viewport_update: Arc::default(),
             };
             session_state.rebuild_window_target_index();
             state
@@ -10904,5 +11117,59 @@ mod tests {
         assert!(!tailscale_admits(&owner, "guest@example.com"));
         assert!(!tailscale_admits(&owner, "tagged-devices"));
         assert!(parse_tailscale_owner(br#"{"Self":{"UserID":9},"User":{}}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn tailscale_identity_cache_deduplicates_in_flight_lookups() {
+        async fn resolve(calls: Arc<AtomicUsize>) -> Result<String> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            Ok("builder@example.com".into())
+        }
+
+        let cache = Arc::new(TailscaleIdentityCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ip = "100.64.0.2".parse().unwrap();
+        let first = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            async move { cache.get_or_resolve(ip, resolve(calls)).await }
+        });
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut rest = Vec::new();
+        for _ in 0..7 {
+            rest.push(tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                async move { cache.get_or_resolve(ip, resolve(calls)).await }
+            }));
+        }
+        assert_eq!(
+            first.await.unwrap().unwrap().as_str(),
+            "builder@example.com"
+        );
+        for task in rest {
+            assert_eq!(task.await.unwrap().unwrap().as_str(), "builder@example.com");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tailscale_identity_cache_reuses_negative_results_briefly() {
+        let cache = TailscaleIdentityCache::default();
+        let calls = AtomicUsize::new(0);
+        let ip = "100.64.0.2".parse().unwrap();
+        for _ in 0..2 {
+            let result = cache
+                .get_or_resolve(ip, async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    bail!("no identity")
+                })
+                .await;
+            assert!(result.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
