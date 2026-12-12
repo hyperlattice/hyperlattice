@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(5);
+const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(1);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
@@ -1122,16 +1122,17 @@ impl Live {
                 continue;
             }
             let provider = record.provider.as_deref().and_then(ProviderId::parse);
-            let Some(account) = self
+            let Some(account_record) = self
                 .profiles
                 .accounts()
                 .iter()
                 .find(|candidate| Some(candidate.provider) == provider)
                 .or_else(|| self.profiles.accounts().first())
-                .map(|candidate| candidate.id)
             else {
                 continue;
             };
+            let account = account_record.id;
+            let account_slug = account_record.slug.clone();
             let new_project = !self
                 .projects
                 .contains_key(&history::project_id(&record.worktree));
@@ -1167,7 +1168,7 @@ impl Live {
                 Entry {
                     meta: meta.clone(),
                     account,
-                    native: None,
+                    native: record.native_id.clone(),
                     source: None,
                     fork: None,
                     history_cutoff: None,
@@ -1184,6 +1185,13 @@ impl Live {
                 },
             );
             self.emit(EngineEvent::SessionUpserted(meta));
+            if let Some(native_id) = record.native_id.clone() {
+                self.emit(EngineEvent::SessionBound {
+                    session,
+                    resume_session: history::session_id(&account_slug, &native_id),
+                    native_id,
+                });
+            }
             self.notice(
                 NoticeLevel::Success,
                 format!("Received handoff \"{}\" in a fresh worktree", record.title),
@@ -4870,6 +4878,7 @@ mod tests {
                 id: "incoming-1".into(),
                 title: "Migrated chat".into(),
                 provider: Some("claude".into()),
+                native_id: Some("native-1".into()),
                 worktree: worktree.clone(),
                 transcript: transcript.clone(),
                 received_at: Utc::now(),
@@ -4886,6 +4895,7 @@ mod tests {
         assert_eq!(entry.meta.title, "Migrated chat");
         assert_eq!(entry.meta.cwd, worktree);
         assert_eq!(entry.account, AccountSlot::ClaudeMain.id());
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
         assert_eq!(live.handoffs[&session].transcript, transcript);
         assert!(
             live.handoffs[&session]

@@ -2943,6 +2943,7 @@ struct Tombstone {
     kind: String,
     status: Option<i32>,
     sequence: u64,
+    label: Option<String>,
 }
 
 type PaneTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[PaneId; 1]>>;
@@ -3151,7 +3152,13 @@ impl Inner {
         Self::remove_indexed(&mut self.tombstone_target_index, &prefix, &id.to_owned());
     }
 
-    fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
+    fn insert_tombstone(
+        &mut self,
+        id: String,
+        kind: String,
+        status: Option<i32>,
+        label: Option<String>,
+    ) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
         let is_new = !self.tombstones.contains_key(&id);
@@ -3161,6 +3168,7 @@ impl Inner {
                 kind,
                 status,
                 sequence,
+                label,
             },
         );
         if is_new {
@@ -7893,6 +7901,8 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session_id();
         let mut window_id = None;
+        let mut window_label = None;
+        let mut session_label = None;
         let mut close_session = false;
         let mut window_closed = false;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
@@ -7920,6 +7930,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             }
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
+                window_label = window.label.clone();
                 window_id = Some(window.id.clone());
                 window_closed = true;
                 if session.active_window >= session.windows.len() {
@@ -7930,6 +7941,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             session.revision += 1;
             close_session = session.windows.is_empty();
             if close_session {
+                session_label = session.label.clone();
                 inner.remove_session(&session_id);
                 state.remove_snapshot_frame(&session_id);
             }
@@ -7937,22 +7949,30 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
             inner.unindex_pane(&removed);
+            removed.deactivate();
             let status = removed.core.lock().unwrap().status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
             exit_status = code;
-            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
+            let label = removed.label.lock().unwrap().clone();
+            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code, label);
         }
         if window_closed && let Some(window_id) = window_id.as_ref() {
-            inner.insert_tombstone(window_id.as_str().to_owned(), "window".into(), exit_status);
+            inner.insert_tombstone(
+                window_id.as_str().to_owned(),
+                "window".into(),
+                exit_status,
+                window_label,
+            );
         }
         if close_session {
             inner.insert_tombstone(
                 session_id.as_str().to_owned(),
                 "session".into(),
                 exit_status,
+                session_label,
             );
             state.event_for(
                 "session_destroyed",
@@ -9188,6 +9208,22 @@ async fn wait_target(
     }
 }
 
+fn tombstone_target_state(
+    inner: &Inner,
+    target: &str,
+) -> Option<(String, Option<i32>, bool, String)> {
+    let mut newest: Option<(&String, &Tombstone)> = None;
+    for (id, tombstone) in &inner.tombstones {
+        if !(matches_id(id, target) || tombstone.label.as_deref() == Some(target)) {
+            continue;
+        }
+        if newest.is_none_or(|(_, current)| tombstone.sequence > current.sequence) {
+            newest = Some((id, tombstone));
+        }
+    }
+    newest.map(|(id, tombstone)| (tombstone.kind.clone(), tombstone.status, true, id.clone()))
+}
+
 fn target_state(
     state: &Arc<ServerState>,
     target: &str,
@@ -9287,7 +9323,7 @@ fn target_state(
                 }
             }
         }
-        return None;
+        return tombstone_target_state(&inner, target);
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
@@ -9310,12 +9346,7 @@ fn target_state(
             }
         }
     }
-    for (id, tombstone) in &inner.tombstones {
-        if matches_id(id, target) {
-            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
-        }
-    }
-    None
+    tombstone_target_state(&inner, target)
 }
 
 fn event_kind_matches(patterns: &[String], kind: &str) -> bool {
@@ -11124,7 +11155,7 @@ mod tests {
             next_tombstone: 0,
         };
         for index in 0..1_280 {
-            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0));
+            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0), None);
         }
         assert_eq!(inner.tombstones.len(), 1024);
         assert!(!inner.tombstones.contains_key("pane:255"));

@@ -831,6 +831,7 @@ async fn event_loop(
                     cwd,
                     title,
                     provider,
+                    native_id,
                 } => {
                     let transcript_dir = paths.data.join("handoffs/transcripts");
                     let transcript_path = transcript_dir.join(format!(
@@ -870,6 +871,7 @@ async fn event_loop(
                                 cwd,
                                 title,
                                 provider,
+                                native_id,
                                 transcript_path,
                                 paths,
                                 actions,
@@ -903,6 +905,7 @@ async fn event_loop(
                                     cwd,
                                     events,
                                     provider: None,
+                                    native_id: None,
                                     archive_source: None,
                                 });
                                 None
@@ -2579,6 +2582,7 @@ struct HandoffEffectRequest {
     cwd: PathBuf,
     title: String,
     provider: Option<String>,
+    native_id: Option<String>,
     transcript_path: PathBuf,
     paths: Paths,
     actions: ActionSender,
@@ -2591,6 +2595,7 @@ fn run_handoff_effect(request: HandoffEffectRequest) {
         cwd,
         title,
         provider,
+        native_id,
         transcript_path,
         paths,
         actions,
@@ -2600,6 +2605,7 @@ fn run_handoff_effect(request: HandoffEffectRequest) {
         &cwd,
         &title,
         provider.as_deref(),
+        native_id.as_deref(),
         &transcript_path,
         &paths,
     );
@@ -2611,6 +2617,7 @@ fn run_handoff_effect(request: HandoffEffectRequest) {
                     cwd,
                     events,
                     provider,
+                    native_id,
                     archive_source: Some(session),
                 });
             }
@@ -2633,6 +2640,7 @@ fn create_and_transfer_handoff(
     cwd: &Path,
     title: &str,
     provider: Option<&str>,
+    native_id: Option<&str>,
     transcript_path: &Path,
     paths: &Paths,
 ) -> Result<HandoffRunResult, String> {
@@ -2654,6 +2662,7 @@ fn create_and_transfer_handoff(
             transcript: Some(hl_engine::handoff::TranscriptInput {
                 title: title.to_owned(),
                 provider: provider.map(str::to_owned),
+                native_id: native_id.map(str::to_owned),
                 reader: &mut transcript,
             }),
         },
@@ -2689,15 +2698,22 @@ fn create_and_transfer_handoff(
                     target.clone(),
                     events,
                 )
-            });
+            })
+            .ok_or_else(|| {
+                format!(
+                    "handoff restored at {}, but its transcript could not be imported",
+                    target.display()
+                )
+            })?;
         return Ok(HandoffRunResult {
             message: format!(
-                "Handoff restored locally at {} ({} bytes transferred in {} ms).",
+                "Handoff restored locally at {} on branch {} ({} bytes transferred in {} ms).",
                 target.display(),
+                restored.branch,
                 summary.package_bytes,
                 started.elapsed().as_millis()
             ),
-            local_import,
+            local_import: Some(local_import),
         });
     }
 

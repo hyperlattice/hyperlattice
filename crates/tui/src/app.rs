@@ -141,6 +141,7 @@ pub enum Action {
         cwd: PathBuf,
         events: Vec<AgentEvent>,
         provider: Option<String>,
+        native_id: Option<String>,
         archive_source: Option<SessionId>,
     },
     Effect(Effect),
@@ -234,6 +235,7 @@ pub enum Effect {
         cwd: PathBuf,
         title: String,
         provider: Option<String>,
+        native_id: Option<String>,
     },
     ReloadConfig,
     SaveKeybinding {
@@ -1498,6 +1500,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             cwd,
             events,
             provider,
+            native_id,
             archive_source,
         } => {
             let source_meta = archive_source.and_then(|source| state.model.session(source));
@@ -1546,7 +1549,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 title,
                 cwd,
                 events,
-                native_id: None,
+                native_id,
                 resume_context: handoff_replacement,
             }));
             Vec::new()
@@ -2330,6 +2333,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .model
                 .account(meta.account)
                 .map(|account| account.provider.slug().to_owned()),
+            native_id: state.model.native_ids.get(&meta.id).cloned(),
         }));
     }
     if let Some((_session, error)) = pending_handoff_error {
@@ -2650,6 +2654,7 @@ fn portable_handoff_actions(
                 .model
                 .account(meta.account)
                 .map(|account| account.provider.slug().to_owned()),
+            native_id: state.model.native_ids.get(&meta.id).cloned(),
         })];
     }
     state.pending_handoff = Some(PendingHandoff {
@@ -6945,6 +6950,14 @@ mod tests {
     fn handoff_command_loads_history_then_prepares_workspace_transfer() {
         let mut state = booted(100, 30);
         let meta = state.model.active_session().unwrap().clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: meta.id,
+                native_id: "native-1".into(),
+                resume_session: SessionId::from_u128(0xABC),
+            }),
+        );
         state.model.transcripts.remove(&meta.id);
         let effects = update(
             &mut state,
@@ -6978,6 +6991,7 @@ mod tests {
                 cwd: meta.cwd,
                 title: meta.title,
                 provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
             }]
         );
     }
@@ -6995,15 +7009,17 @@ mod tests {
                 cwd: handoff_cwd.clone(),
                 events: Vec::new(),
                 provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
                 archive_source: Some(source),
             },
         );
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Engine(EngineCommand::ImportSession {
+                native_id: Some(native_id),
                 resume_context: true,
                 ..
-            })
+            }) if native_id == "native-1"
         )));
 
         let mut imported = source_meta.clone();

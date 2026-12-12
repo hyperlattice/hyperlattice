@@ -2143,6 +2143,8 @@ pub struct HostSessionsReport {
     pub speculative: bool,
     pub online: bool,
     pub node: Option<NodeInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub sessions: Vec<SessionInfo>,
     #[serde(default)]
@@ -2170,6 +2172,7 @@ fn offline_sessions_report(
         speculative: target.speculative,
         online: false,
         node: None,
+        active_panes: None,
         memory_bytes: None,
         sessions: Vec::new(),
         session_revision: 0,
@@ -2295,6 +2298,7 @@ async fn probe_host_sessions_inner(
         speculative: target.speculative,
         online: true,
         node,
+        active_panes: status.active_panes,
         memory_bytes: status.memory_bytes,
         sessions,
         session_revision,
@@ -2527,7 +2531,7 @@ fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
                 .map(|session| session.panes)
                 .sum::<usize>()
         }),
-        active_panes: None,
+        active_panes: report.active_panes,
         memory_bytes: report.memory_bytes,
         rtt_ms: report.rtt_ms,
         error: report.error.clone(),
@@ -3602,6 +3606,7 @@ cache_seconds = 30
             speculative: false,
             online,
             node: online.then(|| NodeInfo::new("builder")),
+            active_panes: online.then_some(1),
             memory_bytes: None,
             sessions: Vec::new(),
             session_revision: 0,
@@ -3618,6 +3623,8 @@ cache_seconds = 30
         assert!(!cached[0].online);
         assert_eq!(cached[0].error.as_deref(), Some("offline"));
         assert!(cached[0].node.is_some());
+        assert_eq!(cached[0].active_panes, Some(1));
+        assert_eq!(node_report_from_sessions(&cached[0]).active_panes, Some(1));
     }
 
     #[tokio::test]
