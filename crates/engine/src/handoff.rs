@@ -276,16 +276,6 @@ fn write_section(
     })
 }
 
-fn write_section_file(
-    path: &Path,
-    name: &str,
-    compress: bool,
-    write_data: &mut dyn FnMut(&mut dyn Write) -> Result<(), String>,
-) -> Result<SectionInfo, String> {
-    let mut file = File::create(path).map_err(err)?;
-    write_section(&mut file, name, compress, write_data)
-}
-
 fn scan_sections(file: &mut File) -> Result<Vec<SectionInfo>, String> {
     file.seek(SeekFrom::Start(0)).map_err(err)?;
     let mut magic = [0; 8];
@@ -421,6 +411,14 @@ fn valid_commit_id(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn valid_handoff_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
     if manifest.version != 1 {
         return Err(format!(
@@ -428,13 +426,7 @@ fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
             manifest.version
         ));
     }
-    if manifest.id.is_empty()
-        || manifest.id.len() > 128
-        || !manifest
-            .id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !valid_handoff_id(&manifest.id) {
         return Err("handoff manifest contains an unsafe session id".into());
     }
     if !valid_commit_id(&manifest.workspace.head) {
@@ -970,87 +962,54 @@ fn write_container(
     let mut file = File::create(output).map_err(err)?;
     file.write_all(CONTAINER_MAGIC).map_err(err)?;
     let mut sections = Vec::new();
+    let bundle_temp = tempfile::tempdir().map_err(err)?;
+    let bundle_path = bundle_temp.path().join("commits.bundle");
+    let excluded_output = std::fs::canonicalize(output)
+        .ok()
+        .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf));
     let (bundle_len, transcript_bytes, archive_stats) = std::thread::scope(|scope| {
-        let section_temp = tempfile::tempdir().map_err(err)?;
-        let bundle_path = section_temp.path().join("commits.bundle");
-        let patch_path = section_temp.path().join("tracked.section");
-        let untracked_path = section_temp.path().join("untracked.section");
-        let transcript_path = section_temp.path().join("transcript.section");
         let bundle_thread_path = bundle_path.clone();
         let bundle = scope
             .spawn(move || create_git_bundle(root, &bundle_thread_path, full_history, base, head));
-        let patch_thread_path = patch_path.clone();
-        let patch = scope.spawn(move || {
-            write_section_file(&patch_thread_path, SECTION_PATCH, true, &mut |writer| {
-                write_git_patch(root, writer)
-            })
-        });
-        let excluded_output = std::fs::canonicalize(output)
-            .ok()
-            .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf));
-        let untracked_thread_path = untracked_path.clone();
-        let untracked = scope.spawn(move || {
-            let mut archive_stats = ArchiveStats::default();
-            let section = write_section_file(
-                &untracked_thread_path,
-                SECTION_UNTRACKED,
+        sections.push(write_section(
+            &mut file,
+            SECTION_PATCH,
+            true,
+            &mut |writer| write_git_patch(root, writer),
+        )?);
+        let mut archive_stats = ArchiveStats::default();
+        sections.push(write_section(
+            &mut file,
+            SECTION_UNTRACKED,
+            true,
+            &mut |writer| {
+                archive_stats = write_untracked_archive(
+                    root,
+                    include_ignored,
+                    excluded_output.as_deref(),
+                    writer,
+                )?;
+                Ok(())
+            },
+        )?);
+        let transcript_bytes = if let Some(input) = transcript.as_mut() {
+            let before = sections.len();
+            sections.push(write_section(
+                &mut file,
+                SECTION_TRANSCRIPT,
                 true,
                 &mut |writer| {
-                    archive_stats = write_untracked_archive(
-                        root,
-                        include_ignored,
-                        excluded_output.as_deref(),
-                        writer,
-                    )?;
+                    copy_transcript_bounded(input.reader, writer).map_err(err)?;
                     Ok(())
                 },
-            )?;
-            Ok::<_, String>((section, archive_stats))
-        });
-        let transcript_section = transcript.as_mut().map(|input| {
-            let transcript_thread_path = transcript_path.clone();
-            scope.spawn(move || {
-                write_section_file(
-                    &transcript_thread_path,
-                    SECTION_TRANSCRIPT,
-                    true,
-                    &mut |writer| {
-                        copy_transcript_bounded(input.reader, writer).map_err(err)?;
-                        Ok(())
-                    },
-                )
-            })
-        });
-        let patch_section = patch
-            .join()
-            .map_err(|_| "git patch worker panicked".to_owned())??;
-        let (untracked_section, archive_stats) = untracked
-            .join()
-            .map_err(|_| "untracked archive worker panicked".to_owned())??;
-        let transcript_section = transcript_section
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| "transcript worker panicked".to_owned())?
-            })
-            .transpose()?;
+            )?);
+            sections[before].uncompressed_len
+        } else {
+            0
+        };
         let bundle_len = bundle
             .join()
             .map_err(|_| "git bundle worker panicked".to_owned())??;
-        let mut ordered = vec![
-            (patch_path, patch_section),
-            (untracked_path, untracked_section),
-        ];
-        let mut transcript_bytes = 0;
-        if let Some(section) = transcript_section {
-            transcript_bytes = section.uncompressed_len;
-            ordered.push((transcript_path, section));
-        }
-        for (path, section) in ordered {
-            let mut input = File::open(&path).map_err(err)?;
-            io::copy(&mut input, &mut file).map_err(err)?;
-            sections.push(section);
-        }
         if bundle_len.is_some() {
             sections.push(write_section(
                 &mut file,
@@ -1117,7 +1076,7 @@ pub fn create(
         .filter(|head| head.len() >= 40)
         .map(str::to_owned)
         .ok_or_else(|| "cannot hand off a repository without a HEAD commit".to_owned())?;
-    let (branch, upstream) = std::thread::scope(|scope| {
+    let (branch, upstream, config, base) = std::thread::scope(|scope| {
         let branch_root = root.clone();
         let branch = scope.spawn(move || {
             git_stdout(
@@ -1137,26 +1096,22 @@ pub fn create(
                 ],
             )
         });
-        (
-            branch.join().unwrap_or(None),
-            upstream.join().unwrap_or(None),
-        )
-    });
-    let (config, base) = std::thread::scope(|scope| {
         let config_root = root.clone();
         let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
         let base_root = root.clone();
-        let upstream = upstream.clone();
         let base = scope.spawn(move || {
             if options.full_history {
                 None
             } else {
-                upstream
-                    .as_deref()
-                    .and_then(|upstream| git_stdout(&base_root, &["merge-base", "HEAD", upstream]))
+                git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
             }
         });
-        (config.join().unwrap_or(None), base.join().unwrap_or(None))
+        (
+            branch.join().unwrap_or(None),
+            upstream.join().unwrap_or(None),
+            config.join().unwrap_or(None),
+            base.join().unwrap_or(None),
+        )
     });
     let config_value = |key: &str| {
         config.as_deref().and_then(|config| {
@@ -1298,24 +1253,19 @@ fn clone_local_repository(remote: &Path, repository: &Path) -> Result<(), String
     Ok(())
 }
 
-fn ensure_repository(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        std::fs::create_dir_all(path).map_err(err)?;
-        let output = git_command()
-            .current_dir(path)
-            .args(["init", "--quiet"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("could not initialize handoff repository: {error}"))?;
-        if !output.status.success() {
-            return Err(command_error(&output, "git init"));
-        }
+fn initialize_repository(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
     }
-    if !git_ok(path, &["rev-parse", "--git-dir"]) {
-        return Err(format!(
-            "handoff repository is not a git repository: {}",
-            path.display()
-        ));
+    std::fs::create_dir_all(path).map_err(err)?;
+    let output = git_command()
+        .current_dir(path)
+        .args(["init", "--quiet"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("could not initialize handoff repository: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(&output, "git init"));
     }
     Ok(())
 }
@@ -1442,13 +1392,8 @@ fn ensure_commit(
     }
 }
 
-fn choose_branch(repository: &Path, manifest: &HandoffManifest) -> String {
-    let suffix: String = manifest
-        .id
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(8)
-        .collect();
+fn choose_branch(manifest: &HandoffManifest) -> String {
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
     let source = manifest
         .workspace
         .branch
@@ -1457,21 +1402,7 @@ fn choose_branch(repository: &Path, manifest: &HandoffManifest) -> String {
         .filter(|branch| branch.len() <= 80)
         .map(|branch| format!("-{branch}"))
         .unwrap_or_default();
-    let base = format!("handoff/{suffix}{source}");
-    for index in 0..1000 {
-        let branch = if index == 0 {
-            base.clone()
-        } else {
-            format!("{base}-{index}")
-        };
-        if !git_ok(
-            repository,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-        ) {
-            return branch;
-        }
-    }
-    format!("{base}-{}", uuid::Uuid::new_v4().simple())
+    format!("handoff/{suffix}{source}")
 }
 
 fn fetch_bundle(repository: &Path, bundle: &Path) -> Result<(), String> {
@@ -1539,13 +1470,8 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         .repository
         .clone()
         .unwrap_or_else(|| options.cache_dir.join(repository_key(&manifest)));
-    let needs_remote_base = manifest.workspace.bundle == BundleMode::Incremental
-        && manifest
-            .workspace
-            .base
-            .as_deref()
-            .is_some_and(|base| !commit_exists(&repository, base));
-    if needs_remote_base
+    if manifest.workspace.bundle == BundleMode::Incremental
+        && manifest.workspace.base.is_some()
         && !repository.exists()
         && let Some(remote) = manifest
             .workspace
@@ -1555,11 +1481,34 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
     {
         clone_local_repository(&remote, &repository)?;
     }
-    ensure_repository(&repository)?;
+    initialize_repository(&repository)?;
+    let (repository_valid, base_exists, head_exists) = std::thread::scope(|scope| {
+        let valid = scope.spawn(|| git_ok(&repository, &["rev-parse", "--git-dir"]));
+        let base = scope.spawn(|| {
+            manifest
+                .workspace
+                .base
+                .as_deref()
+                .is_some_and(|base| commit_exists(&repository, base))
+        });
+        let head = scope.spawn(|| commit_exists(&repository, &manifest.workspace.head));
+        (
+            valid.join().unwrap_or(false),
+            base.join().unwrap_or(false),
+            head.join().unwrap_or(false),
+        )
+    });
+    if !repository_valid {
+        return Err(format!(
+            "handoff repository is not a git repository: {}",
+            repository.display()
+        ));
+    }
     let temp = tempfile::tempdir().map_err(err)?;
-    if !commit_exists(&repository, &manifest.workspace.head) {
+    if !head_exists {
         if let Some(base) = manifest.workspace.base.as_deref()
             && manifest.workspace.bundle == BundleMode::Incremental
+            && !base_exists
         {
             ensure_commit(&repository, &manifest, base)?;
         }
@@ -1592,7 +1541,7 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
     if let Some(parent) = options.target.parent() {
         std::fs::create_dir_all(parent).map_err(err)?;
     }
-    let branch = choose_branch(&repository, &manifest);
+    let branch = choose_branch(&manifest);
     crate::worktree::create_at_commit_and_snapshot_cache(
         &repository,
         &branch,
@@ -1698,6 +1647,9 @@ pub struct HandoffInboxRecord {
 }
 
 pub fn write_inbox_record(dir: &Path, record: &HandoffInboxRecord) -> Result<PathBuf, String> {
+    if !valid_handoff_id(&record.id) {
+        return Err("handoff inbox record contains an unsafe id".into());
+    }
     std::fs::create_dir_all(dir).map_err(err)?;
     let path = dir.join(format!("{}.json", record.id));
     let temporary = dir.join(format!(".{}.json.tmp", record.id));
@@ -1726,8 +1678,11 @@ pub fn read_inbox_records(dir: &Path) -> Vec<HandoffInboxRecord> {
                     }
                     let text = std::fs::read_to_string(path).ok()?;
                     let record: HandoffInboxRecord = serde_json::from_str(&text).ok()?;
-                    (record.version == 1 && record.worktree.is_dir() && record.transcript.is_file())
-                        .then_some(record)
+                    (record.version == 1
+                        && valid_handoff_id(&record.id)
+                        && record.worktree.is_dir()
+                        && record.transcript.is_file())
+                    .then_some(record)
                 })
                 .collect()
         })
@@ -1742,6 +1697,9 @@ pub fn update_inbox_record(
     archived: Option<bool>,
     deleted: Option<bool>,
 ) -> Result<(), String> {
+    if !valid_handoff_id(id) {
+        return Err("handoff inbox record contains an unsafe id".into());
+    }
     let path = dir.join(format!("{id}.json"));
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let mut record: HandoffInboxRecord = serde_json::from_str(&text)

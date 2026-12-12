@@ -116,21 +116,6 @@ enum CacheUse {
 }
 
 #[cfg(target_os = "macos")]
-fn post_index_hook_present(root: &Path) -> bool {
-    git_stdout(
-        root,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "hooks/post-index-change",
-        ],
-    )
-    .map(|hook| Path::new(&hook).exists())
-    .unwrap_or(true)
-}
-
-#[cfg(target_os = "macos")]
 fn git_version(root: &Path) -> Option<String> {
     static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     VERSION
@@ -1018,23 +1003,25 @@ fn recover_cached_creation(
 }
 
 #[cfg(target_os = "macos")]
-fn post_checkout_hook_present(root: &Path) -> bool {
-    git_stdout(
+fn checkout_hook_paths(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let output = git_stdout(
         root,
         &[
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
+            "hooks/post-index-change",
+            "--git-path",
             "hooks/post-checkout",
         ],
-    )
-    .map(|hook| Path::new(&hook).exists())
-    .unwrap_or(false)
+    )?;
+    let mut lines = output.lines();
+    Some((PathBuf::from(lines.next()?), PathBuf::from(lines.next()?)))
 }
 
 #[cfg(target_os = "macos")]
-fn run_post_checkout_hook(target: &Path) -> Result<(), String> {
-    if !post_checkout_hook_present(target) {
+fn run_post_checkout_hook(target: &Path, hook: &Path) -> Result<(), String> {
+    if !hook.exists() {
         return Ok(());
     }
     let Some(commit) = git_stdout(target, &["rev-parse", "HEAD"]) else {
@@ -1108,11 +1095,13 @@ fn create_cached(
     if moving && !move_checkout(target, &index, &base.tree, &context.tree) {
         return recover_cached_creation(root, branch, target, commit, context);
     }
-    if post_index_hook_present(target) {
+    let (post_index_hook, post_checkout_hook) = checkout_hook_paths(target)
+        .ok_or_else(|| "could not resolve worktree hook paths".to_owned())?;
+    if post_index_hook.exists() {
         discard_cache_entry(base);
         return recover_cached_creation(root, branch, target, commit, context);
     }
-    run_post_checkout_hook(target)?;
+    run_post_checkout_hook(target, &post_checkout_hook)?;
     if moving {
         schedule_cache_build(root, context);
     }
@@ -1357,29 +1346,38 @@ mod index {
     }
 
     fn restat(parsed: ParsedIndex, root: &Path, verify: bool) -> Option<Vec<u8>> {
+        use rayon::prelude::*;
+
         let mut bytes = parsed.bytes;
-        let mut files = HashSet::new();
-        for (entry_offset, entry_path) in parsed.entries {
-            let path = root.join(PathBuf::from(OsStr::from_bytes(&entry_path)));
-            let kind = index_kind(u32_at(&bytes, entry_offset + 24));
-            let Some(stat) = stat(&path) else {
-                if kind == Kind::Directory {
-                    continue;
+        let entries: Option<Vec<_>> = parsed
+            .entries
+            .into_par_iter()
+            .map(|(entry_offset, entry_path)| {
+                let path = root.join(PathBuf::from(OsStr::from_bytes(&entry_path)));
+                let kind = index_kind(u32_at(&bytes, entry_offset + 24));
+                let Some(stat) = stat(&path) else {
+                    return (kind == Kind::Directory).then_some((entry_offset, None, kind));
+                };
+                if stat.kind != kind {
+                    return None;
                 }
-                return None;
+                if verify
+                    && kind != Kind::Directory
+                    && (u32_at(&bytes, entry_offset + 8) != stat.mtime_seconds
+                        || u32_at(&bytes, entry_offset + 12) != stat.mtime_nanoseconds
+                        || u32_at(&bytes, entry_offset + 36) != stat.size)
+                {
+                    return None;
+                }
+                Some((entry_offset, Some(stat), kind))
+            })
+            .collect();
+        let mut files = HashSet::new();
+        for (entry_offset, stat, kind) in entries? {
+            let Some(stat) = stat else {
+                continue;
             };
-            if stat.kind != kind {
-                return None;
-            }
             if kind != Kind::Directory && !files.insert((stat.dev, stat.ino)) {
-                return None;
-            }
-            if verify
-                && kind != Kind::Directory
-                && (u32_at(&bytes, entry_offset + 8) != stat.mtime_seconds
-                    || u32_at(&bytes, entry_offset + 12) != stat.mtime_nanoseconds
-                    || u32_at(&bytes, entry_offset + 36) != stat.size)
-            {
                 return None;
             }
             write_u32(&mut bytes, entry_offset, stat.ctime_seconds);
