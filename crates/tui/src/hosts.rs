@@ -489,7 +489,7 @@ pub struct NodeReport {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    pub endpoint: String,
+    pub endpoint: std::sync::Arc<str>,
     #[serde(default)]
     pub source: NodeSource,
     #[serde(default)]
@@ -499,7 +499,7 @@ pub struct NodeReport {
     #[serde(default, skip_serializing_if = "is_false")]
     pub speculative: bool,
     pub online: bool,
-    pub node: Option<NodeInfo>,
+    pub node: Option<std::sync::Arc<NodeInfo>>,
     pub sessions: Option<usize>,
     pub panes: Option<usize>,
     pub memory_bytes: Option<u64>,
@@ -623,8 +623,8 @@ async fn invalidate_node_probe_connection(key: u64, client: &Arc<MuxClient>) {
 }
 
 struct LightweightNodeStatus {
-    node: Option<NodeInfo>,
-    endpoint: String,
+    node: Option<std::sync::Arc<NodeInfo>>,
+    endpoint: std::sync::Arc<str>,
     sessions: usize,
     panes: usize,
     memory_bytes: Option<u64>,
@@ -633,8 +633,8 @@ struct LightweightNodeStatus {
 impl From<ServerStatus> for LightweightNodeStatus {
     fn from(status: ServerStatus) -> Self {
         Self {
-            node: status.node,
-            endpoint: status.endpoint,
+            node: status.node.map(std::sync::Arc::new),
+            endpoint: status.endpoint.into(),
             sessions: status.sessions,
             panes: status.panes,
             memory_bytes: status.memory_bytes,
@@ -770,7 +770,7 @@ fn offline_node_report(target: &NodeTarget, endpoint: String, error: String) -> 
     NodeReport {
         name: target.name.clone(),
         aliases: target.aliases.clone(),
-        endpoint,
+        endpoint: endpoint.into(),
         source: target.source,
         auth_method: target.auth_method,
         declared: target.declared.clone(),
@@ -2318,13 +2318,13 @@ fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
     NodeReport {
         name: report.name.clone(),
         aliases: report.aliases.clone(),
-        endpoint: report.endpoint.clone(),
+        endpoint: report.endpoint.clone().into(),
         source: report.source,
         auth_method: report.auth_method,
         declared: report.declared.clone(),
         speculative: report.speculative,
         online: report.online,
-        node: report.node.clone(),
+        node: report.node.clone().map(std::sync::Arc::new),
         sessions: report.online.then_some(report.sessions.len()),
         panes: report.online.then(|| {
             report
@@ -3129,19 +3129,19 @@ cache_seconds = 30
         NodeReport {
             name: name.into(),
             aliases: Vec::new(),
-            endpoint: format!("tcp://{name}:7411"),
+            endpoint: format!("tcp://{name}:7411").into(),
             source: NodeSource::Registry,
             auth_method: NodeAuthMethod::Token,
             declared: None,
             speculative: false,
             online: true,
-            node: Some(hl_mux::model::NodeInfo {
+            node: Some(std::sync::Arc::new(hl_mux::model::NodeInfo {
                 id: hl_mux::model::NodeId::new(),
                 name: name.into(),
                 os: "macos".into(),
                 arch: "arm64".into(),
                 tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
-            }),
+            })),
             sessions: Some(1),
             panes: Some(panes),
             memory_bytes: Some(memory_bytes),
@@ -3368,13 +3368,13 @@ cache_seconds = 30
                     declared: None,
                     speculative: false,
                     online: true,
-                    node: Some(NodeInfo {
+                    node: Some(std::sync::Arc::new(NodeInfo {
                         id: hl_mux::model::NodeId::new(),
                         name: "gpu-only".into(),
                         os: "linux".into(),
                         arch: "x86_64".into(),
                         tags: vec!["gpu".into(), "linux".into()],
-                    }),
+                    })),
                     sessions: Some(0),
                     panes: Some(0),
                     memory_bytes: Some(1),
@@ -3392,13 +3392,13 @@ cache_seconds = 30
                     declared: None,
                     speculative: false,
                     online: true,
-                    node: Some(NodeInfo {
+                    node: Some(std::sync::Arc::new(NodeInfo {
                         id: hl_mux::model::NodeId::new(),
                         name: "gpu-heavy".into(),
                         os: "linux".into(),
                         arch: "x86_64".into(),
                         tags: vec!["gpu".into(), "heavy".into(), "linux".into()],
-                    }),
+                    })),
                     sessions: Some(0),
                     panes: Some(1),
                     memory_bytes: Some(1),
@@ -3443,7 +3443,8 @@ cache_seconds = 30
         std::fs::create_dir_all(&paths.data).unwrap();
         let local = cached_report("local", 4, 20_000_000, 5);
         let mut alias = cached_report("builder", 0, 10_000_000, 5);
-        alias.node.as_mut().unwrap().id = local.node.as_ref().unwrap().id.clone();
+        std::sync::Arc::make_mut(alias.node.as_mut().unwrap()).id =
+            local.node.as_ref().unwrap().id.clone();
         let reports = vec![local, alias];
         std::fs::write(
             paths.data.join("node-cache.json"),

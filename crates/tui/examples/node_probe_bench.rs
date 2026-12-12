@@ -81,9 +81,67 @@ fn shell_spawn() -> SpawnRequest {
     }
 }
 
+async fn add_sessions(
+    client: &MuxClient,
+    session_ids: &mut Vec<String>,
+    target_sessions: usize,
+    extra_panes: &mut usize,
+    target_extra_panes: usize,
+) {
+    while session_ids.len() < target_sessions {
+        let index = session_ids.len();
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(format!("bench-{index}")),
+                window_label: None,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected new-session response");
+        };
+        session_ids.push(created.session_id.to_string());
+    }
+
+    while *extra_panes < target_extra_panes {
+        let spread = session_ids.len().min(32);
+        let session = session_ids[*extra_panes % spread].clone();
+        let Response::CreatedPane(_) = client
+            .request(Request::CreatePane {
+                session: Some(session),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: false,
+                focus: false,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected create-pane response");
+        };
+        *extra_panes += 1;
+    }
+}
+
+fn session_counts(client: &MuxClient, runtime: &tokio::runtime::Runtime) -> (usize, usize) {
+    runtime.block_on(async {
+        match client.request(Request::ListSessions).await.unwrap() {
+            Response::Sessions(sessions) => (
+                sessions.len(),
+                sessions.iter().map(|session| session.panes).sum::<usize>(),
+            ),
+            _ => panic!("unexpected session-list response"),
+        }
+    })
+}
+
 fn main() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (_temp, client, session_ids) = runtime.block_on(async {
+    let (_temp, client) = runtime.block_on(async {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("mux");
         std::fs::create_dir_all(&root).unwrap();
@@ -94,93 +152,62 @@ fn main() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
-
-        let mut session_ids = Vec::new();
-        for index in 0..64 {
-            let Response::CreatedSession(created) = client
-                .request(Request::NewSession {
-                    label: Some(format!("bench-{index}")),
-                    window_label: None,
-                    spawn: shell_spawn(),
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("unexpected new-session response");
-            };
-            session_ids.push(created.session_id.to_string());
-        }
-        for session in session_ids.iter().take(16) {
-            for _ in 0..3 {
-                let Response::CreatedPane(_) = client
-                    .request(Request::CreatePane {
-                        session: Some(session.clone()),
-                        window: None,
-                        anchor: None,
-                        direction: None,
-                        ratio: 50,
-                        new_window: false,
-                        focus: false,
-                        spawn: shell_spawn(),
-                    })
-                    .await
-                    .unwrap()
-                else {
-                    panic!("unexpected create-pane response");
-                };
-            }
-        }
-        (temp, client, session_ids)
+        (temp, client)
     });
 
-    let session_count = runtime.block_on(async {
-        match client.request(Request::ListSessions).await.unwrap() {
-            Response::Sessions(sessions) => sessions.len(),
-            _ => panic!("unexpected session-list response"),
-        }
-    });
-    assert_eq!(session_count, 64);
-    let pane_count = runtime.block_on(async {
-        match client.request(Request::ListSessions).await.unwrap() {
-            Response::Sessions(sessions) => {
-                sessions.iter().map(|session| session.panes).sum::<usize>()
-            }
-            _ => panic!("unexpected session-list response"),
-        }
-    });
-    assert_eq!(pane_count, 112);
-
-    let iterations = 300;
-    let detailed = runtime.block_on(measure(iterations, || async {
-        tokio::join!(
-            client.request(Request::ServerStatus),
-            client.request(Request::ListSessionsConditional { since_revision: 0 })
-        )
-    }));
-    let status_only = runtime.block_on(measure(iterations, || client.request(Request::NodeStatus)));
-    let ping = runtime.block_on(measure(iterations, || client.request(Request::Ping)));
+    let scales = [
+        (8_usize, 2_usize, 300_usize),
+        (64, 48, 300),
+        (256, 64, 150),
+        (1024, 64, 75),
+    ];
+    let mut session_ids = Vec::new();
+    let mut extra_panes = 0;
     let root = _temp.path().join("mux");
-    let fresh_status = runtime.block_on(measure(iterations, || async {
-        let fresh = MuxClient::connect_root(&root, false).await.unwrap();
-        fresh.request(Request::NodeStatus).await.unwrap()
-    }));
-    println!(
-        "node_probe_node_status_vs_catalog: sessions=64 panes=112 iterations={iterations}x3 detailed_ns={:.0} status_ns={:.0} ping_ns={:.0} fresh_status_ns={:.0} status_speedup={:.1}x persistent_connection_speedup={:.1}x detailed_allocs={:.1} status_allocs={:.1} ping_allocs={:.1} allocation_count_reduction={:.1}x detailed_bytes={:.0} status_bytes={:.0} ping_bytes={:.0} allocation_byte_reduction={:.1}x",
-        detailed.nanoseconds,
-        status_only.nanoseconds,
-        ping.nanoseconds,
-        fresh_status.nanoseconds,
-        detailed.nanoseconds / status_only.nanoseconds,
-        fresh_status.nanoseconds / status_only.nanoseconds,
-        detailed.allocations,
-        status_only.allocations,
-        ping.allocations,
-        detailed.allocations / status_only.allocations.max(1.0),
-        detailed.bytes_allocated,
-        status_only.bytes_allocated,
-        ping.bytes_allocated,
-        detailed.bytes_allocated / status_only.bytes_allocated.max(1.0),
-    );
+
+    for (target_sessions, target_extra_panes, iterations) in scales {
+        runtime.block_on(add_sessions(
+            &client,
+            &mut session_ids,
+            target_sessions,
+            &mut extra_panes,
+            target_extra_panes,
+        ));
+        let (session_count, pane_count) = session_counts(&client, &runtime);
+        assert_eq!(session_count, target_sessions);
+        assert_eq!(pane_count, target_sessions + target_extra_panes);
+
+        let detailed = runtime.block_on(measure(iterations, || async {
+            tokio::join!(
+                client.request(Request::ServerStatus),
+                client.request(Request::ListSessionsConditional { since_revision: 0 })
+            )
+        }));
+        let status_only =
+            runtime.block_on(measure(iterations, || client.request(Request::NodeStatus)));
+        let ping = runtime.block_on(measure(iterations, || client.request(Request::Ping)));
+        let fresh_status = runtime.block_on(measure(iterations, || async {
+            let fresh = MuxClient::connect_root(&root, false).await.unwrap();
+            fresh.request(Request::NodeStatus).await.unwrap()
+        }));
+        println!(
+            "node_probe_scale: sessions={session_count} panes={pane_count} iterations={iterations}x3 status_mode=compact_after_first_full detailed_ns={:.0} status_ns={:.0} ping_ns={:.0} fresh_status_ns={:.0} status_speedup={:.1}x persistent_connection_speedup={:.1}x detailed_allocs={:.1} status_allocs={:.1} ping_allocs={:.1} allocation_count_reduction={:.1}x detailed_bytes={:.0} status_bytes={:.0} ping_bytes={:.0} allocation_byte_reduction={:.1}x",
+            detailed.nanoseconds,
+            status_only.nanoseconds,
+            ping.nanoseconds,
+            fresh_status.nanoseconds,
+            detailed.nanoseconds / status_only.nanoseconds,
+            fresh_status.nanoseconds / status_only.nanoseconds,
+            detailed.allocations,
+            status_only.allocations,
+            ping.allocations,
+            detailed.allocations / status_only.allocations.max(1.0),
+            detailed.bytes_allocated,
+            status_only.bytes_allocated,
+            ping.bytes_allocated,
+            detailed.bytes_allocated / status_only.bytes_allocated.max(1.0),
+        );
+    }
 
     runtime.block_on(async {
         let _ = client
