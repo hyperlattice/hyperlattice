@@ -118,23 +118,65 @@ fn measure_live<T>(build: impl FnOnce() -> T) -> isize {
 }
 
 fn edit_uplink() {
+    let image = |bytes| Attachment::Image {
+        mime: "image/png".into(),
+        data: vec![7; bytes].into(),
+    };
+    let edit_command = |attachments: Option<Vec<Attachment>>| EngineCommand::EditQueuedPrompt {
+        session: SessionId::from_u128(1),
+        id: TurnQueueId::from_u128(1),
+        text: "edited follow-up: inspect the distributed queue behavior".into(),
+        attachments,
+    };
     for attachment_bytes in [1_024, 65_536] {
-        let command = |attachments: Option<Vec<Attachment>>| EngineCommand::EditQueuedPrompt {
-            session: SessionId::from_u128(1),
-            id: TurnQueueId::from_u128(1),
-            text: "edited follow-up: inspect the distributed queue behavior".into(),
-            attachments,
-        };
-        let text_only = bincode::serialize(&command(None)).unwrap().len();
-        let replacement = bincode::serialize(&command(Some(vec![Attachment::Image {
-            mime: "image/png".into(),
-            data: vec![7; attachment_bytes].into(),
-        }])))
-        .unwrap()
-        .len();
+        let text_only = bincode::serialize(&edit_command(None)).unwrap().len();
+        let replacement = bincode::serialize(&edit_command(Some(vec![image(attachment_bytes)])))
+            .unwrap()
+            .len();
         println!(
             "edit_uplink attachment_bytes={attachment_bytes} text_only_command_bytes={text_only} replacement_command_bytes={replacement} retransmission_reduction={:.1}x",
             replacement as f64 / text_only as f64,
+        );
+    }
+    for (existing_bytes, added_bytes) in [(1_024, 1_024), (65_536, 1_024), (65_536, 65_536)] {
+        let existing = image(existing_bytes);
+        let added = image(added_bytes);
+        let replacement =
+            bincode::serialize(&edit_command(Some(vec![existing.clone(), added.clone()])))
+                .unwrap()
+                .len();
+        let splice_total = bincode::serialize(&EngineCommand::SpliceQueuedPromptAttachments {
+            session: SessionId::from_u128(1),
+            id: TurnQueueId::from_u128(1),
+            text: Some("edited follow-up: inspect the distributed queue behavior".into()),
+            start: 1,
+            remove: 0,
+            insert: vec![added],
+        })
+        .unwrap()
+        .len();
+        println!(
+            "splice_append_uplink existing_attachment_bytes={existing_bytes} added_attachment_bytes={added_bytes} replacement_command_bytes={replacement} splice_command_bytes={splice_total} retransmission_reduction={:.1}x",
+            replacement as f64 / splice_total as f64,
+        );
+    }
+    for (kept_bytes, removed_bytes) in [(1_024, 65_536), (65_536, 1_024)] {
+        let replacement = bincode::serialize(&edit_command(Some(vec![image(kept_bytes)])))
+            .unwrap()
+            .len();
+        let splice = bincode::serialize(&EngineCommand::SpliceQueuedPromptAttachments {
+            session: SessionId::from_u128(1),
+            id: TurnQueueId::from_u128(1),
+            text: Some("edited follow-up: inspect the distributed queue behavior".into()),
+            start: 1,
+            remove: 1,
+            insert: Vec::new(),
+        })
+        .unwrap()
+        .len();
+        println!(
+            "splice_remove_uplink kept_attachment_bytes={kept_bytes} removed_attachment_bytes={removed_bytes} replacement_command_bytes={replacement} splice_command_bytes={splice} retransmission_reduction={:.1}x",
+            replacement as f64 / splice as f64,
         );
     }
 }

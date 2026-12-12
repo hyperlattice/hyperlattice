@@ -1099,6 +1099,55 @@ impl World {
                 };
                 self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
             }
+            EngineCommand::SpliceQueuedPromptAttachments {
+                session,
+                id,
+                text,
+                start,
+                remove,
+                insert,
+            } => {
+                if text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+                    self.emit_turn_queue(session);
+                    return;
+                }
+                if remove == 0 && insert.is_empty() && text.is_none() {
+                    return;
+                }
+                let entry = {
+                    let Some(queue) = self.turn_queues.get_mut(&session) else {
+                        self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                        return;
+                    };
+                    let Some(work) = queue.iter_mut().find(|work| work.id() == id) else {
+                        self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                        return;
+                    };
+                    let FakeQueuedWork::Prompt {
+                        text: control,
+                        attachment_count,
+                        ..
+                    } = work
+                    else {
+                        self.emit_turn_queue(session);
+                        return;
+                    };
+                    if start > *attachment_count || remove > *attachment_count - start {
+                        self.emit_turn_queue(session);
+                        return;
+                    }
+                    let text_unchanged = text.as_ref().is_none_or(|text| *control == *text);
+                    if remove == 0 && insert.is_empty() && text_unchanged {
+                        return;
+                    }
+                    if let Some(text) = text {
+                        *control = text;
+                    }
+                    *attachment_count = *attachment_count - remove + insert.len();
+                    Self::queue_entry(work)
+                };
+                self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
+            }
             EngineCommand::SteerQueuedPrompt { session, id } => {
                 let text = {
                     let Some(queue) = self.turn_queues.get_mut(&session) else {

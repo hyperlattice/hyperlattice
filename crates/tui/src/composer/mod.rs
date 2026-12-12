@@ -199,6 +199,80 @@ impl SharedPromptPayload {
     }
 }
 
+enum QueuedAttachmentChange {
+    Unchanged,
+    Unsupported,
+    Splice {
+        start: usize,
+        remove: usize,
+        insert: Vec<Attachment>,
+        full: Option<Vec<Attachment>>,
+    },
+}
+
+fn attachment_splice(
+    original: &[Attachment],
+    current: &[Attachment],
+) -> (usize, usize, Vec<Attachment>) {
+    let start = original
+        .iter()
+        .zip(current)
+        .take_while(|(original, current)| original == current)
+        .count();
+    let mut suffix = 0;
+    while suffix < original.len() - start
+        && suffix < current.len() - start
+        && original[original.len() - suffix - 1] == current[current.len() - suffix - 1]
+    {
+        suffix += 1;
+    }
+    let remove = original.len() - start - suffix;
+    let insert = current[start..current.len() - suffix].to_vec();
+    (start, remove, insert)
+}
+
+fn queued_attachment_change(
+    original: Option<&SharedPromptPayload>,
+    existing_count: usize,
+    attachments: &[Attachment],
+) -> QueuedAttachmentChange {
+    if let Some(original) = original {
+        let original_attachments = original.attachments.as_slice();
+        if attachments == original_attachments {
+            return QueuedAttachmentChange::Unchanged;
+        }
+        if original_attachments.len() != existing_count {
+            if attachments.len() > original_attachments.len()
+                && attachments.get(..original_attachments.len()) == Some(original_attachments)
+            {
+                return QueuedAttachmentChange::Splice {
+                    start: existing_count,
+                    remove: 0,
+                    insert: attachments[original_attachments.len()..].to_vec(),
+                    full: None,
+                };
+            }
+            return QueuedAttachmentChange::Unsupported;
+        }
+        let (start, remove, insert) = attachment_splice(original_attachments, attachments);
+        return QueuedAttachmentChange::Splice {
+            start,
+            remove,
+            insert,
+            full: Some(attachments.to_vec()),
+        };
+    }
+    if attachments.is_empty() {
+        return QueuedAttachmentChange::Unchanged;
+    }
+    QueuedAttachmentChange::Splice {
+        start: existing_count,
+        remove: 0,
+        insert: attachments.to_vec(),
+        full: (existing_count == 0).then(|| attachments.to_vec()),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Msg {
     Command(Command),
@@ -1090,7 +1164,7 @@ fn edit_shared_prompt_in_place(
     restore_prompt_in_editor(state, prompt);
     state.editing_shared = Some(SharedEdit::new(key));
     let text = if preserves_hidden_attachments {
-        "Editing the queued prompt in place; hidden attachments will be preserved."
+        "Editing the queued prompt in place; hidden attachments are preserved and new ones are appended."
     } else {
         "Editing the queued prompt in place; Ctrl+C cancels the edit."
     };
@@ -3550,21 +3624,13 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
     if text.is_empty() {
         return notice("Edited queued prompts cannot be empty; Ctrl+C cancels the edit.");
     }
-    let original = state
-        .shared_payloads
-        .get(&key)
-        .or_else(|| state.pending_shared_payloads.get(&key));
-    if original.is_none() && current_entry.attachment_count > 0 && !state.attachments.is_empty() {
-        return notice(
-            "This client does not have the original attachments, so it cannot change them in place.",
-        );
-    }
-    let attachments_changed = if let Some(original) = original {
-        state.attachments != original.attachments
-    } else {
-        current_entry.attachment_count == 0 && !state.attachments.is_empty()
+    let attachment_change = {
+        let original = state
+            .shared_payloads
+            .get(&key)
+            .or_else(|| state.pending_shared_payloads.get(&key));
+        queued_attachment_change(original, current_entry.attachment_count, &state.attachments)
     };
-    let attachments = attachments_changed.then(|| state.attachments.clone());
     if !state.suppress_input_shortcuts && state.attachments.is_empty() {
         if text.starts_with('!') {
             return notice(
@@ -3579,7 +3645,13 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
             );
         }
     }
-    if text == *current_entry.text && !attachments_changed {
+    if matches!(attachment_change, QueuedAttachmentChange::Unsupported) {
+        return notice(
+            "Attachments changed elsewhere; this client cannot safely edit them in place.",
+        );
+    }
+    let text_changed = text != *current_entry.text;
+    if !text_changed && matches!(attachment_change, QueuedAttachmentChange::Unchanged) {
         state.editing_shared = None;
         reset_input(state);
         state.attachments.clear();
@@ -3589,18 +3661,28 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
         && let Some(entry) = entries.iter_mut().find(|entry| entry.id == id)
     {
         entry.text = text.as_str().into();
-        if let Some(attachments) = &attachments {
-            entry.attachment_count = attachments.len();
+        match &attachment_change {
+            QueuedAttachmentChange::Unchanged | QueuedAttachmentChange::Unsupported => {}
+            QueuedAttachmentChange::Splice { remove, insert, .. } => {
+                entry.attachment_count = entry.attachment_count + insert.len() - remove;
+            }
         }
     }
-    if let Some(attachments) = &attachments {
+    let full_attachments = match &attachment_change {
+        QueuedAttachmentChange::Splice {
+            full: Some(attachments),
+            ..
+        } => Some(attachments.clone()),
+        _ => None,
+    };
+    if let Some(attachments) = full_attachments {
         if let Some(payload) = state.shared_payloads.get_mut(&key) {
-            payload.attachments = attachments.clone();
+            payload.attachments = attachments;
         } else {
             state.shared_payloads.insert(
                 key,
                 SharedPromptPayload {
-                    attachments: attachments.clone(),
+                    attachments,
                     expand_shortcuts: true,
                 },
             );
@@ -3609,14 +3691,40 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
     state.editing_shared = None;
     reset_input(state);
     state.attachments.clear();
-    Some(vec![Action::Effect(Effect::Engine(
-        EngineCommand::EditQueuedPrompt {
+
+    let splice = match attachment_change {
+        QueuedAttachmentChange::Splice {
+            start,
+            remove,
+            insert,
+            ..
+        } => Some((start, remove, insert)),
+        QueuedAttachmentChange::Unchanged | QueuedAttachmentChange::Unsupported => None,
+    };
+    let mut commands = Vec::new();
+    if let Some((start, remove, insert)) = splice {
+        commands.push(EngineCommand::SpliceQueuedPromptAttachments {
+            session: owner,
+            id,
+            text: text_changed.then_some(text),
+            start,
+            remove,
+            insert,
+        });
+    } else if text_changed {
+        commands.push(EngineCommand::EditQueuedPrompt {
             session: owner,
             id,
             text,
-            attachments,
-        },
-    ))])
+            attachments: None,
+        });
+    }
+    Some(
+        commands
+            .into_iter()
+            .map(|command| Action::Effect(Effect::Engine(command)))
+            .collect(),
+    )
 }
 
 fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
@@ -7516,6 +7624,7 @@ mod tests {
 
         type_text(&mut state, "/queue-edit");
         press(&mut state, "enter");
+        state.composer.attachments.clear();
         state
             .composer
             .attachments
@@ -7523,32 +7632,90 @@ mod tests {
         let effects = press(&mut state, "enter");
 
         let [
-            Effect::Engine(EngineCommand::EditQueuedPrompt {
-                attachments: Some(attachments),
+            Effect::Engine(EngineCommand::SpliceQueuedPromptAttachments {
+                start,
+                remove,
+                insert,
                 ..
             }),
         ] = effects.as_slice()
         else {
-            panic!("expected replacement attachments in the edit command: {effects:?}");
+            panic!("expected replacement attachments in the splice command: {effects:?}");
         };
-        assert_eq!(attachments.len(), 2);
+        assert_eq!((*start, *remove, insert.len()), (0, 1, 1));
         assert_eq!(
             state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
-            2
+            1
         );
 
         type_text(&mut state, "/queue-edit");
         press(&mut state, "enter");
         assert_eq!(
             state.composer.attachments,
-            vec![
-                Attachment::Image {
-                    mime: "image/png".into(),
-                    data: vec![1, 2, 3].into(),
-                },
-                Attachment::File(PathBuf::from("notes.txt")),
-            ],
+            vec![Attachment::File(PathBuf::from("notes.txt"))],
             "reopening the edit must restore the replacement attachments"
+        );
+    }
+
+    #[test]
+    fn queue_edit_removing_a_suffix_attachment_sends_no_attachment_bytes() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(96),
+            kind: TurnQueueKind::Prompt,
+            text: "attached follow-up".into(),
+            attachment_count: 2,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.shared_payloads.insert(
+            (session, entry.id),
+            super::SharedPromptPayload {
+                attachments: vec![
+                    Attachment::Image {
+                        mime: "image/png".into(),
+                        data: vec![1, 2, 3].into(),
+                    },
+                    Attachment::File(PathBuf::from("remove.txt")),
+                ],
+                expand_shortcuts: true,
+            },
+        );
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        state.composer.attachments.pop();
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::SpliceQueuedPromptAttachments {
+                    text: None,
+                    start,
+                    remove,
+                    insert,
+                    ..
+                })] if (*start, *remove, insert.is_empty()) == (1, 1, true)
+            ),
+            "expected a byte-free suffix removal splice: {effects:?}"
+        );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            1
+        );
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        assert_eq!(
+            state.composer.attachments,
+            vec![Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }]
         );
     }
 
@@ -7628,12 +7795,14 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::Engine(EngineCommand::EditQueuedPrompt {
-                    attachments: Some(attachments),
+                [Effect::Engine(EngineCommand::SpliceQueuedPromptAttachments {
+                    start,
+                    remove,
+                    insert,
                     ..
-                })] if attachments.len() == 1
+                })] if (*start, *remove, insert.len()) == (0, 0, 1)
             ),
-            "expected the added attachment in the edit command: {effects:?}"
+            "expected only the added attachment in the splice command: {effects:?}"
         );
 
         type_text(&mut state, "/queue-edit");
@@ -7662,7 +7831,9 @@ mod tests {
 
         type_text(&mut state, "/queue-edit");
         press(&mut state, "enter");
-        assert!(render(&state).contains("hidden attachments will be preserved"));
+        assert!(
+            render(&state).contains("hidden attachments are preserved and new ones are appended")
+        );
         update(
             &mut state,
             Action::Composer(Msg::SetText("edited remote follow-up".into())),
@@ -7682,6 +7853,152 @@ mod tests {
         assert_eq!(
             state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
             1
+        );
+    }
+
+    #[test]
+    fn queue_edit_appends_new_attachments_without_copying_hidden_remote_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(95),
+            kind: TurnQueueKind::Prompt,
+            text: "remote attached follow-up".into(),
+            attachment_count: 1,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Composer(Msg::SetText("edited remote follow-up".into())),
+        );
+        state
+            .composer
+            .attachments
+            .push(Attachment::File(PathBuf::from("added.txt")));
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::SpliceQueuedPromptAttachments {
+                    text: Some(text),
+                    start,
+                    remove,
+                    insert,
+                    ..
+                })] if text == "edited remote follow-up" && (*start, *remove, insert.len()) == (1, 0, 1)
+            ),
+            "expected one atomic text-and-splice command: {effects:?}"
+        );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            2
+        );
+        assert!(
+            !state
+                .composer
+                .shared_payloads
+                .contains_key(&(session, entry.id)),
+            "the client still does not know the full hidden attachment list"
+        );
+    }
+
+    #[test]
+    fn queue_edit_with_incomplete_attachments_only_appends_without_hiding_remote_bytes() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(97),
+            kind: TurnQueueKind::Prompt,
+            text: "partially known follow-up".into(),
+            attachment_count: 2,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.shared_payloads.insert(
+            (session, entry.id),
+            super::SharedPromptPayload {
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+                expand_shortcuts: true,
+            },
+        );
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        state
+            .composer
+            .attachments
+            .push(Attachment::File(PathBuf::from("added.txt")));
+        let effects = press(&mut state, "enter");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::SpliceQueuedPromptAttachments {
+                    start,
+                    remove,
+                    insert,
+                    ..
+                })] if (*start, *remove, insert.len()) == (2, 0, 1)
+            ),
+            "incomplete attachment state must append at the authoritative end: {effects:?}"
+        );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            3
+        );
+    }
+
+    #[test]
+    fn queue_edit_with_incomplete_attachments_rejects_unsafe_reordering() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(98),
+            kind: TurnQueueKind::Prompt,
+            text: "partially known follow-up".into(),
+            attachment_count: 2,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.shared_payloads.insert(
+            (session, entry.id),
+            super::SharedPromptPayload {
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+                expand_shortcuts: true,
+            },
+        );
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+        state.composer.attachments.pop();
+        let effects = press(&mut state, "enter");
+        assert!(effects.is_empty(), "unsafe splice effects: {effects:?}");
+        assert_eq!(
+            state.composer.editing_shared,
+            Some(super::SharedEdit::new((session, entry.id)))
+        );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_count,
+            2
         );
     }
 

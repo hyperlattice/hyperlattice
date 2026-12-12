@@ -948,6 +948,80 @@ impl Live {
         self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
     }
 
+    fn splice_queued_work_attachments(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: Option<String>,
+        start: usize,
+        remove: usize,
+        insert: Vec<hl_core::Attachment>,
+    ) {
+        if text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+            self.emit_turn_queue(session);
+            self.notice(
+                NoticeLevel::Warning,
+                "Queued prompts cannot be edited to an empty message.",
+            );
+            return;
+        }
+        if remove == 0 && insert.is_empty() && text.is_none() {
+            return;
+        }
+        let entry = {
+            let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                self.notice(
+                    NoticeLevel::Warning,
+                    "That queued prompt already left the queue; the attachments were not changed.",
+                );
+                return;
+            };
+            let Some(work) = queue.iter_mut().find(|work| work.id == id) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                self.notice(
+                    NoticeLevel::Warning,
+                    "That queued prompt already left the queue; the attachments were not changed.",
+                );
+                return;
+            };
+            let SessionControl::Prompt {
+                text: control_text,
+                attachments: control_attachments,
+            } = &mut work.control
+            else {
+                self.emit_turn_queue(session);
+                self.notice(
+                    NoticeLevel::Warning,
+                    "Only queued prompts can receive attachment edits in place.",
+                );
+                return;
+            };
+            let len = control_attachments.len();
+            if start > len || remove > len - start {
+                self.emit_turn_queue(session);
+                self.notice(
+                    NoticeLevel::Warning,
+                    "That attachment edit no longer applies to the queued prompt.",
+                );
+                return;
+            }
+            let end = start + remove;
+            let text_unchanged = text.as_ref().is_none_or(|text| *control_text == *text);
+            let splice_unchanged =
+                insert.len() == remove && &control_attachments[start..end] == insert.as_slice();
+            if text_unchanged && splice_unchanged {
+                return;
+            }
+            if let Some(text) = text {
+                *control_text = text;
+            }
+            drop(control_attachments.splice(start..end, insert));
+            Self::queue_entry(work)
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
+    }
+
     fn steer_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
         let work = {
             let Some(queue) = self.turn_queues.get_mut(&session) else {
@@ -1886,6 +1960,16 @@ impl Live {
                 attachments,
             } => {
                 self.edit_queued_work(session, id, text, attachments);
+            }
+            EngineCommand::SpliceQueuedPromptAttachments {
+                session,
+                id,
+                text,
+                start,
+                remove,
+                insert,
+            } => {
+                self.splice_queued_work_attachments(session, id, text, start, remove, insert);
             }
             EngineCommand::OpenInCli { session } => {
                 self.close_agent(session);
@@ -4666,6 +4750,118 @@ mod tests {
         };
         assert_eq!(text, "attachments replaced");
         assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn splicing_shared_prompt_attachments_preserves_untouched_attachments() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 90);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(9001);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "attached follow-up".into(),
+            attachments: vec![hl_core::Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::SpliceQueuedPromptAttachments {
+            session,
+            id,
+            text: Some("attached follow-up edited".into()),
+            start: 1,
+            remove: 0,
+            insert: vec![hl_core::Attachment::File(PathBuf::from("notes.txt"))],
+        });
+
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("splice emits a queue update");
+        assert_eq!(&*entries[0].text, "attached follow-up edited");
+        assert_eq!(entries[0].attachment_count, 2);
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("spliced prompt remains queued");
+        let SessionControl::Prompt {
+            text, attachments, ..
+        } = &work.control
+        else {
+            panic!("spliced work must remain a prompt");
+        };
+        assert_eq!(text, "attached follow-up edited");
+        assert_eq!(attachments.len(), 2);
+        assert!(matches!(attachments[0], hl_core::Attachment::Image { .. }));
+        assert!(matches!(
+            attachments[1],
+            hl_core::Attachment::File(ref path) if path == &PathBuf::from("notes.txt")
+        ));
+
+        live.handle(EngineCommand::SpliceQueuedPromptAttachments {
+            session,
+            id,
+            text: None,
+            start: 1,
+            remove: 1,
+            insert: Vec::new(),
+        });
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("removal emits a queue update");
+        assert_eq!(entries[0].attachment_count, 1);
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("spliced prompt remains queued");
+        let SessionControl::Prompt { attachments, .. } = &work.control else {
+            panic!("spliced work must remain a prompt");
+        };
+        assert_eq!(attachments.len(), 1);
+        assert!(matches!(attachments[0], hl_core::Attachment::Image { .. }));
+
+        live.handle(EngineCommand::SpliceQueuedPromptAttachments {
+            session,
+            id,
+            text: None,
+            start: 1,
+            remove: 0,
+            insert: Vec::new(),
+        });
+        assert!(
+            queue_events(&mut events, &mut queue_state).is_empty(),
+            "empty splices should not broadcast redundant queue state"
+        );
+
+        live.handle(EngineCommand::SpliceQueuedPromptAttachments {
+            session,
+            id,
+            text: None,
+            start: 2,
+            remove: 1,
+            insert: Vec::new(),
+        });
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(
+            queues.len(),
+            1,
+            "invalid splices restore the authoritative queue"
+        );
+        assert_eq!(queues[0][0].attachment_count, 1);
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("invalid splices leave the prompt queued");
+        let SessionControl::Prompt { attachments, .. } = &work.control else {
+            panic!("spliced work must remain a prompt");
+        };
+        assert_eq!(attachments.len(), 1);
     }
 
     #[test]
