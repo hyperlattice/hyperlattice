@@ -425,6 +425,21 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     }) {
         return Ok(host.clone());
     }
+    let discovery = &nodes_file.discovery;
+    if discovery.tailscale
+        && fresh_tailscale_cache(&tailscale_cache_file(paths), discovery.cache_seconds)
+        && let Ok(peers) = read_tailscale_cache(paths)
+        && let Some((_, host)) = peers.iter().find_map(|peer| {
+            let matches = tailscale_target_name(peer).eq_ignore_ascii_case(name)
+                || peer.registry_name.eq_ignore_ascii_case(name)
+                || peer.name.eq_ignore_ascii_case(name);
+            matches
+                .then(|| discovered_remote_host(peer, discovery.port))
+                .flatten()
+        })
+    {
+        return Ok(host);
+    }
     Err(eyre!("remote host not found: {name}"))
 }
 
@@ -1745,6 +1760,28 @@ fn tailscale_target_name(peer: &TailscalePeer) -> String {
     candidate.unwrap_or(peer.registry_name.as_ref()).to_owned()
 }
 
+fn discovered_remote_host(peer: &TailscalePeer, port: u16) -> Option<(String, RemoteHost)> {
+    let endpoint = tailscale_endpoint_for_port(peer, port)?;
+    let name = tailscale_target_name(peer);
+    let tags = peer
+        .tags
+        .iter()
+        .map(|tag| tag.strip_prefix("tag:").unwrap_or(tag.as_ref()).to_owned())
+        .collect();
+    Some((
+        name.clone(),
+        RemoteHost {
+            name,
+            endpoint,
+            tags,
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: true,
+        },
+    ))
+}
+
 async fn node_target_plan(
     paths: &Paths,
     autostart: bool,
@@ -1827,21 +1864,15 @@ async fn node_target_plan(
             if discovery.online_only && !peer.online {
                 continue;
             }
-            let Some(endpoint) = tailscale_endpoint_for_port(&peer, discovery.port) else {
+            let Some((name, host)) = discovered_remote_host(&peer, discovery.port) else {
                 continue;
             };
-            let name = tailscale_target_name(&peer);
             if targets
                 .iter()
                 .any(|target| target.name.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            let tags = peer
-                .tags
-                .iter()
-                .map(|tag| tag.strip_prefix("tag:").unwrap_or(tag.as_ref()).to_owned())
-                .collect();
             push_probe_target(
                 &mut targets,
                 &mut endpoint_index,
@@ -1849,19 +1880,14 @@ async fn node_target_plan(
                     index: 0,
                     name: name.clone(),
                     aliases: Vec::new(),
-                    host: Some(RemoteHost {
-                        name,
-                        endpoint,
-                        tags,
-                        repos: Vec::new(),
-                        engine_endpoint: None,
-                        token: None,
-                        tailscale: true,
-                    }),
+                    host: Some(host),
                     autostart: false,
                     source: NodeSource::Discovered,
                     auth_method: NodeAuthMethod::Tailscale,
-                    declared: None,
+                    declared: peer.os.as_ref().map(|os| DeclaredNodeCapabilities {
+                        os: Some(os.to_string()),
+                        ..DeclaredNodeCapabilities::default()
+                    }),
                     probe_timeout: Some(Duration::from_millis(u64::from(
                         discovery.probe_timeout_ms,
                     ))),
@@ -1876,6 +1902,34 @@ async fn node_target_plan(
         target.index = index;
     }
     Ok(NodeTargetPlan { targets, warnings })
+}
+
+#[derive(Clone, Debug)]
+pub struct NodePlacementTarget {
+    pub host: RemoteHost,
+    pub aliases: Vec<String>,
+    pub source: NodeSource,
+    pub auth_method: NodeAuthMethod,
+    pub declared: Option<DeclaredNodeCapabilities>,
+    pub speculative: bool,
+}
+
+pub async fn node_placement_targets(paths: &Paths) -> Result<Vec<NodePlacementTarget>> {
+    let plan = node_target_plan(paths, false, None).await?;
+    Ok(plan
+        .targets
+        .into_iter()
+        .filter_map(|target| {
+            target.host.map(|host| NodePlacementTarget {
+                host,
+                aliases: target.aliases,
+                source: target.source,
+                auth_method: target.auth_method,
+                declared: target.declared,
+                speculative: target.speculative,
+            })
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
