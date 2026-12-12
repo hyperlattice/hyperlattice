@@ -36,7 +36,7 @@ fn create_at_commit_impl(
     branch: &str,
     target: &Path,
     commit: &str,
-    snapshot_cache: bool,
+    _snapshot_cache: bool,
 ) -> Result<(), String> {
     let resolved;
     let target = if target.is_absolute() {
@@ -54,7 +54,7 @@ fn create_at_commit_impl(
             }
             let created = create_direct(root, branch, target, commit);
             if created.is_ok() {
-                if snapshot_cache {
+                if _snapshot_cache {
                     snapshot_clean_checkout(root, &context, target);
                 } else {
                     schedule_cache_build(root, &context);
