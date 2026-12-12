@@ -624,15 +624,6 @@ fn static_requirement_matches(
     }
 }
 
-fn static_requirements_match(
-    target: &crate::hosts::NodePlacementTarget,
-    requirements: &[String],
-) -> bool {
-    requirements
-        .iter()
-        .all(|requirement| static_requirement_matches(target, requirement))
-}
-
 fn static_requirement_mismatches(
     target: &crate::hosts::NodePlacementTarget,
     requirements: &[String],
@@ -2313,12 +2304,15 @@ mod tests {
             speculative: false,
             pre_error: None,
         };
-        assert!(static_requirements_match(
-            &target,
-            &["tag:linux".into(), "repo:hyperlattice".into()]
-        ));
-        assert!(!static_requirements_match(&target, &["tag:macos".into()]));
-        assert!(!static_requirements_match(&target, &["repo:other".into()]));
+        assert!(
+            static_requirement_mismatches(
+                &target,
+                &["tag:linux".into(), "repo:hyperlattice".into()]
+            )
+            .is_empty()
+        );
+        assert!(!static_requirement_mismatches(&target, &["tag:macos".into()]).is_empty());
+        assert!(!static_requirement_mismatches(&target, &["repo:other".into()]).is_empty());
         assert_eq!(
             static_requirement_mismatches(
                 &target,
@@ -2405,7 +2399,7 @@ mod tests {
             format!("os:{}", std::env::consts::OS),
             format!("arch:{}", std::env::consts::ARCH),
         ];
-        assert!(static_requirements_match(&target, &requirements));
+        assert!(static_requirement_mismatches(&target, &requirements).is_empty());
         let outcome = probe_auto_host(target.clone(), requirements).await;
         let AutoProbeOutcome::Candidate(name, _, client) = outcome else {
             panic!("static builder was not an automatic-placement candidate");
