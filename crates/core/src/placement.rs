@@ -1338,7 +1338,10 @@ impl NodeIndex {
     /// are needed.
     pub fn select_decision(&self, request: &PlacementRequest) -> Option<PlacementDecision> {
         let mut normalized;
-        let request = if request.is_normalized() {
+        let request = if request.is_normalized()
+            && request.tags.is_sorted_by(|a, b| a < b)
+            && request.repos.is_sorted_by(|a, b| a < b)
+        {
             request
         } else {
             normalized = request.clone();
@@ -1417,6 +1420,23 @@ mod tests {
             max_concurrency: 4,
             ..NodeAdvertisement::local(name)
         }
+    }
+
+    #[test]
+    fn fast_decision_canonicalizes_unsorted_and_repeated_constraints() {
+        let mut host = node("builder");
+        host.tags.extend(["linux".into(), "gpu".into()]);
+        host.repos.insert("project".into());
+        let index = NodeIndex::build(&[host]).unwrap();
+        let request = PlacementRequest {
+            tags: vec!["linux".into(), "gpu".into()],
+            repos: vec!["project".into(), "project".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            index.select_decision(&request).unwrap(),
+            index.place(&request).decision.unwrap()
+        );
     }
 
     #[test]
