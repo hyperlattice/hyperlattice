@@ -4314,7 +4314,7 @@ mod tests {
         else {
             panic!("splitting with a shell did not spawn one");
         };
-        let modes = b"\x1b[?1000h\x1b[?1006h".to_vec();
+        let modes = b"\x1b[?1003h\x1b[?1006h".to_vec();
         update(
             &mut state,
             Action::Terminal(Msg::Resync {
@@ -4323,21 +4323,29 @@ mod tests {
                 scrollback_complete: true,
             }),
         );
-        let effects = update(
-            &mut state,
-            Action::Terminal(Msg::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
+        let mouse = |kind| {
+            Action::Mouse(MouseEvent {
+                kind,
                 column: 75,
                 row: 15,
                 modifiers: KeyModifiers::NONE,
-            })),
-        );
+            })
+        };
+        let effects = update(&mut state, mouse(MouseEventKind::ScrollUp));
         let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
             panic!("mouse scroll was not forwarded to the shell: {effects:?}");
         };
         assert!(
             bytes.starts_with(b"\x1b[<64;") && bytes.ends_with(b"M"),
             "unexpected mouse report: {bytes:?}"
+        );
+        let effects = update(&mut state, mouse(MouseEventKind::Moved));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("mouse motion was not forwarded to the shell: {effects:?}");
+        };
+        assert!(
+            bytes.starts_with(b"\x1b[<35;") && bytes.ends_with(b"M"),
+            "unexpected mouse motion report: {bytes:?}"
         );
     }
 

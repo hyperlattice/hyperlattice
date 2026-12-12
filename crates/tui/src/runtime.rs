@@ -26,8 +26,8 @@ use ratatui::Terminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -2363,9 +2363,7 @@ async fn pump_input(
                     };
                     let action = match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
-                        Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-                            Action::Mouse(mouse)
-                        }
+                        Event::Mouse(mouse) => Action::Mouse(mouse),
                         Event::Paste(text) => Action::Paste(text),
                         Event::Resize(width, height) => Action::Resize(width, height),
                         _ => continue,
