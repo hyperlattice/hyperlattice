@@ -271,6 +271,7 @@ async fn stream_baseline_round(
                 compressed,
                 since_output_offset: None,
                 after: None,
+                require_unwatched: false,
             })
             .await
             .unwrap()
@@ -315,6 +316,7 @@ async fn stream_baseline_round(
                 compressed: true,
                 since_output_offset: Some(output_offset - catchup_gap),
                 after: None,
+                require_unwatched: false,
             })
             .await
             .unwrap()

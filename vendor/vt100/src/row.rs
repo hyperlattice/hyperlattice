@@ -1352,6 +1352,35 @@ impl Row {
         }
     }
 
+
+    pub(crate) fn write_plain_contents_bytes(
+        &self,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        match &self.storage {
+            RowStorage::Fresh(_) => true,
+            RowStorage::RepeatedPlain(byte, cols) => {
+                let len = usize::from(width.min(*cols));
+                contents.resize(contents.len() + len, *byte);
+                true
+            }
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let len = usize::from(width).min(logical_len);
+                let range = &bytes[..len];
+                if let Some(last) = range.iter().rposition(|byte| *byte != 0) {
+                    contents.reserve(last + 1);
+                    for byte in &range[..=last] {
+                        contents.push(if *byte == 0 { b' ' } else { *byte });
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
             RowStorage::Plain(bytes) => {

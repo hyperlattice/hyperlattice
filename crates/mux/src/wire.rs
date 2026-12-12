@@ -52,6 +52,7 @@ pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
+pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
@@ -337,6 +338,8 @@ pub enum Request {
         since_output_offset: Option<u64>,
         #[serde(default)]
         after: Option<u64>,
+        #[serde(default)]
+        require_unwatched: bool,
     },
     SetClipboard {
         selection: String,
@@ -1334,6 +1337,21 @@ mod tests {
         let ack = encode_input_ack(7);
         assert_eq!(decode_input_ack(&ack), Some(7));
         assert!(decode_input_ack(&ack[..7]).is_none());
+    }
+
+    #[test]
+    fn stream_pane_require_unwatched_defaults_to_shared_streams() {
+        let request: Request = serde_json::from_str(
+            r#"{"StreamPane":{"pane":"pane:00000000-0000-0000-0000-000000000002","session":null,"rows":null,"cols":null,"compressed":false,"since_output_offset":null,"after":null}}"#,
+        )
+        .unwrap();
+        let Request::StreamPane {
+            require_unwatched, ..
+        } = request
+        else {
+            panic!("unexpected request variant");
+        };
+        assert!(!require_unwatched);
     }
 
     #[test]
