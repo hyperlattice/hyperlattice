@@ -46,7 +46,7 @@ impl PlacementOptions {
             tags: self.tags.clone(),
             os: self.os.clone(),
             arch: self.arch.clone(),
-            repository: self.repository.clone(),
+            repositories: self.repository.iter().cloned().collect(),
             provider: self.provider.clone(),
             account: None,
             min_quota_headroom_pct: None,
@@ -179,6 +179,11 @@ pub enum DaemonCommand {
         node_name: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        #[arg(
+            long,
+            help = "Override advertised scheduling concurrency slots (1-1024)"
+        )]
+        max_concurrency: Option<usize>,
         #[arg(long, help = "Mux endpoint proxied through this daemon's unified port")]
         mux_proxy: Option<String>,
         #[arg(long, hide = true)]
@@ -199,6 +204,11 @@ pub enum DaemonCommand {
         node_name: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        #[arg(
+            long,
+            help = "Override advertised scheduling concurrency slots (1-1024)"
+        )]
+        max_concurrency: Option<usize>,
         #[arg(long, help = "Mux endpoint proxied through this daemon's unified port")]
         mux_proxy: Option<String>,
     },
@@ -321,6 +331,15 @@ async fn wait_for_daemon(paths: &Paths, pid: u32) -> Result<DaemonFile> {
     )
 }
 
+fn validate_max_concurrency(max_concurrency: Option<usize>) -> Result<()> {
+    if let Some(max_concurrency) = max_concurrency
+        && !(1..=1024).contains(&max_concurrency)
+    {
+        bail!("--max-concurrency must be between 1 and 1024");
+    }
+    Ok(())
+}
+
 fn require_loopback_or_insecure(host: IpAddr, insecure_listen: bool) -> Result<()> {
     if !host.is_loopback() && !insecure_listen {
         bail!(
@@ -339,6 +358,7 @@ fn start_detached(
     port: u16,
     node_name: Option<&str>,
     tags: &[String],
+    max_concurrency: Option<usize>,
     mux_proxy: Option<&str>,
     adopt: bool,
 ) -> Result<u32> {
@@ -366,6 +386,11 @@ fn start_detached(
     }
     for tag in tags {
         command.arg("--tag").arg(tag);
+    }
+    if let Some(max_concurrency) = max_concurrency {
+        command
+            .arg("--max-concurrency")
+            .arg(max_concurrency.to_string());
     }
     if let Some(mux_proxy) = mux_proxy {
         command.arg("--mux-proxy").arg(mux_proxy);
@@ -442,10 +467,12 @@ fn local_placement_ready(
         .provider
         .as_ref()
         .is_none_or(|provider| capabilities.providers.contains(provider))
-        && constraints
-            .repository
-            .as_ref()
-            .is_none_or(|repository| capabilities.repositories.contains(repository))
+        && constraints.repositories.iter().all(|repository| {
+            capabilities
+                .repositories
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(repository))
+        })
         && constraints.account.as_ref().is_none_or(|account| {
             load.accounts
                 .iter()
@@ -660,6 +687,7 @@ pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
         remote::DEFAULT_REMOTE_ENGINE_PORT,
         None,
         &[],
+        None,
         None,
         adopt,
     )?;
@@ -1030,9 +1058,13 @@ async fn run_peer(paths: &Paths, command: PeerCommand) -> Result<()> {
                                 .cpu_load
                                 .map(|cpu| format!(" {:.0}%", cpu * 100.0))
                                 .unwrap_or_default();
+                            let slots = status
+                                .and_then(|status| status.capabilities.as_ref())
+                                .map(|capabilities| format!("/{}", capabilities.max_concurrency))
+                                .unwrap_or_default();
                             format!(
-                                "{} chats {} active{}",
-                                load.sessions, load.active_turns, cpu
+                                "{} chats {}{} active{}",
+                                load.sessions, load.active_turns, slots, cpu
                             )
                         })
                         .unwrap_or_else(|| "-".into());
@@ -1195,9 +1227,11 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             port,
             node_name,
             tags,
+            max_concurrency,
             mux_proxy,
             adopt: adopt_flag,
         } => {
+            validate_max_concurrency(max_concurrency)?;
             require_loopback_or_insecure(host, insecure_listen)?;
             println!(
                 "running Hyperlattice daemon on {} (data: {})",
@@ -1214,6 +1248,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 live_options(paths, adopt || adopt_flag),
                 node_name,
                 tags,
+                max_concurrency,
                 mux_proxy,
             )
             .await
@@ -1224,8 +1259,10 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
             port,
             node_name,
             tags,
+            max_concurrency,
             mux_proxy,
         } => {
+            validate_max_concurrency(max_concurrency)?;
             require_loopback_or_insecure(host, insecure_listen)?;
             if let Ok(file) = read_file(paths)
                 && remote::ping_remote(&file.endpoint, &file.token)
@@ -1245,6 +1282,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 port,
                 node_name.as_deref(),
                 &tags,
+                max_concurrency,
                 mux_proxy.as_deref(),
                 adopt,
             )?;
@@ -1296,12 +1334,13 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                             .map(|cpu| format!("{:.0}% cpu", cpu * 100.0))
                             .unwrap_or_else(|| "cpu unknown".into());
                         println!(
-                            "{}: online on {} ({} events, {} sessions, {} active, {}, {}/{} peers online, pid {}, hyperlattice {})",
+                            "{}: online on {} ({} events, {} sessions, {} active of {} slots, {}, {}/{} peers online, pid {}, hyperlattice {})",
                             node_name,
                             file.endpoint,
                             latest_seq,
                             load.sessions,
                             load.active_turns,
+                            capabilities.max_concurrency,
                             cpu,
                             peers_online,
                             peers_total,

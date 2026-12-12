@@ -81,7 +81,7 @@ fn prompt_stash_blob_digest_matches(relative: &Path, bytes: &[u8]) -> bool {
 }
 
 fn write_prompt_stash_blobs(
-    blobs: &HashMap<PathBuf, Vec<u8>>,
+    blobs: &HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
     data: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let mut persisted = Vec::new();
@@ -633,6 +633,7 @@ async fn event_loop(
         {
             let restored_shells = saved_layout.shells;
             let restored_splits = saved_layout.splits;
+            let terminal_focus = saved_layout.terminal_focus;
             let restore_tab_base = shell::tab_count(&state.terminal);
             let split_tabs = restored_splits
                 .iter()
@@ -660,6 +661,11 @@ async fn event_loop(
                     (restore_tab_base + active_tab + 1).to_string(),
                 )));
             }
+            let _ = actions.send(Action::Focus(if terminal_focus {
+                crate::app::Focus::Terminal
+            } else {
+                crate::app::Focus::Composer
+            }));
         }
         for effect in effects {
             let failure = match effect {
@@ -1054,7 +1060,7 @@ async fn event_loop(
                             match read_prompt_stash_image(&root, image) {
                                 Some(data) => images.push(hl_core::Attachment::Image {
                                     mime: image.mime.clone(),
-                                    data,
+                                    data: data.into(),
                                 }),
                                 None => missing += 1,
                             }
@@ -1236,6 +1242,7 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             active_in_tab: task.active_in_tab,
             active_tab: task.active_tab,
             tab_zoomed: task.tab_zoomed,
+            scrollback_offset: task.scrollback_offset,
             defer_layout: false,
         })
         .collect()
@@ -1266,6 +1273,7 @@ fn encode_restored_split(split: &shell::RestoredSplit) -> serde_json::Value {
 fn encode_shell_layout(
     shells: &[shell::RestoredShell],
     splits: &[(usize, shell::RestoredSplit)],
+    terminal_focus: bool,
 ) -> Option<Vec<u8>> {
     let shells = shells
         .iter()
@@ -1281,6 +1289,7 @@ fn encode_shell_layout(
                 "active_in_tab": shell.active_in_tab,
                 "active_tab": shell.active_tab,
                 "tab_zoomed": shell.tab_zoomed,
+                "scrollback_offset": shell.scrollback_offset,
             })
         })
         .collect::<Vec<_>>();
@@ -1293,7 +1302,7 @@ fn encode_shell_layout(
             })
         })
         .collect::<Vec<_>>();
-    let serialized = serde_json::json!({ "version": 2, "shells": shells, "splits": splits });
+    let serialized = serde_json::json!({ "version": 2, "shells": shells, "splits": splits, "terminal_focus": terminal_focus });
     serde_json::to_vec(&serialized).ok()
 }
 
@@ -1381,7 +1390,8 @@ fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>
     }
     let shells = restorable_shells(shell::shell_tasks(&state.terminal));
     let splits = shell::shell_split_layouts(&state.terminal);
-    let Some(bytes) = encode_shell_layout(&shells, &splits) else {
+    let terminal_focus = state.focus == crate::app::Focus::Terminal;
+    let Some(bytes) = encode_shell_layout(&shells, &splits, terminal_focus) else {
         return;
     };
     if last.as_deref() == Some(bytes.as_slice()) {
@@ -1453,9 +1463,10 @@ fn decode_shell_layout(
 ) -> (
     Vec<shell::RestoredShell>,
     Vec<(usize, shell::RestoredSplit)>,
+    bool,
 ) {
     let Ok(saved) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     };
     let shells = saved["shells"]
         .as_array()
@@ -1476,6 +1487,7 @@ fn decode_shell_layout(
                             active_in_tab: false,
                             active_tab: false,
                             tab_zoomed: false,
+                            scrollback_offset: 0,
                             defer_layout: false,
                         };
                     }
@@ -1496,6 +1508,10 @@ fn decode_shell_layout(
                         active_in_tab: entry["active_in_tab"].as_bool().unwrap_or(false),
                         active_tab: entry["active_tab"].as_bool().unwrap_or(false),
                         tab_zoomed: entry["tab_zoomed"].as_bool().unwrap_or(false),
+                        scrollback_offset: entry["scrollback_offset"]
+                            .as_u64()
+                            .and_then(|offset| usize::try_from(offset).ok())
+                            .unwrap_or(0),
                         defer_layout: false,
                     }
                 })
@@ -1520,22 +1536,25 @@ fn decode_shell_layout(
                 .collect()
         })
         .unwrap_or_default();
-    (shells, splits)
+    let terminal_focus = saved["terminal_focus"].as_bool().unwrap_or(true);
+    (shells, splits, terminal_focus)
 }
 
 struct SavedShellLayout {
     shells: Vec<shell::RestoredShell>,
     splits: Vec<(usize, shell::RestoredSplit)>,
+    terminal_focus: bool,
     bytes: Vec<u8>,
 }
 
 fn read_shell_layout(paths: &Paths) -> Option<SavedShellLayout> {
     let path = shell_layout_path(paths)?;
     let bytes = std::fs::read(&path).ok()?;
-    let (shells, splits) = decode_shell_layout(&bytes);
+    let (shells, splits, terminal_focus) = decode_shell_layout(&bytes);
     Some(SavedShellLayout {
         shells,
         splits,
+        terminal_focus,
         bytes,
     })
 }
@@ -3709,6 +3728,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let marked = mark_restore_tab_boundaries(vec![
@@ -3737,6 +3757,7 @@ mod tests {
             active_in_tab,
             active_tab,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let (ordered, active_tab) = order_restored_shells(vec![
@@ -3774,6 +3795,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
             defer_layout: false,
         };
         let restored = vec![shell(3, true), shell(3, false), shell(7, true)];
@@ -3803,6 +3825,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 0,
         };
         let restored = restorable_shells(vec![
             task(1, None, false),
@@ -3833,6 +3856,7 @@ mod tests {
             active_in_tab: false,
             active_tab: false,
             tab_zoomed: false,
+            scrollback_offset: 7,
             defer_layout: false,
         };
         let split = shell::RestoredSplit::Pair {
@@ -3843,25 +3867,29 @@ mod tests {
             second_weight: 1,
         };
         let bytes =
-            encode_shell_layout(std::slice::from_ref(&restored), &[(0, split.clone())]).unwrap();
-        let (decoded_shells, decoded_splits) = decode_shell_layout(&bytes);
+            encode_shell_layout(std::slice::from_ref(&restored), &[(0, split.clone())], true)
+                .unwrap();
+        let (decoded_shells, decoded_splits, terminal_focus) = decode_shell_layout(&bytes);
         assert_eq!(decoded_shells, vec![restored]);
         assert_eq!(decoded_splits, vec![(0, split)]);
+        assert!(terminal_focus);
 
         let legacy = br#"{"shells":["/tmp/one",null]}"#;
-        let (decoded, decoded_splits) = decode_shell_layout(legacy);
+        let (decoded, decoded_splits, terminal_focus) = decode_shell_layout(legacy);
         assert_eq!(decoded.len(), 2);
         assert!(decoded_splits.is_empty());
+        assert!(terminal_focus);
         assert_eq!(
             decoded[0].cwd.as_deref(),
             Some(std::path::Path::new("/tmp/one"))
         );
         assert_eq!(decoded[0].host, None);
+        assert_eq!(decoded[0].scrollback_offset, 0);
         assert_eq!(decoded[1].cwd, None);
 
         let malformed =
             br#"{"shells":[{"mux_session":"session:not-an-id","mux_pane":"pane:not-an-id"}]}"#;
-        let (decoded, _) = decode_shell_layout(malformed);
+        let (decoded, _, _) = decode_shell_layout(malformed);
         assert_eq!(decoded[0].mux_session, None);
         assert_eq!(decoded[0].mux_pane, None);
     }
@@ -4660,7 +4688,7 @@ mod prompt_stash_blob_tests {
         let relative = PathBuf::from("prompt-stash-images")
             .join(format!("{}.png", composer::hex_digest(&bytes)));
         let mut blobs = HashMap::new();
-        blobs.insert(relative.clone(), bytes);
+        blobs.insert(relative.clone(), bytes.into());
         let persisted = write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
         assert_eq!(persisted, vec![relative.clone()]);
         assert_eq!(
@@ -4683,7 +4711,7 @@ mod prompt_stash_blob_tests {
             "prompt-stash-images/nested/blob.png",
         ] {
             blobs.clear();
-            blobs.insert(PathBuf::from(path), vec![1]);
+            blobs.insert(PathBuf::from(path), vec![1].into());
             assert!(write_prompt_stash_blobs(&blobs, directory.path()).is_err());
         }
     }
@@ -4695,7 +4723,7 @@ mod prompt_stash_blob_tests {
         let relative = PathBuf::from("prompt-stash-images")
             .join(format!("{}.png", composer::hex_digest(&bytes)));
         let mut blobs = HashMap::new();
-        blobs.insert(relative.clone(), bytes.clone());
+        blobs.insert(relative.clone(), bytes.clone().into());
         write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
 
         std::fs::write(directory.path().join(&relative), [0, 0, 0]).unwrap();

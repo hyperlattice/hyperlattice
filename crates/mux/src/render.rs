@@ -762,11 +762,28 @@ fn capture_vt_line_ending_len(wrapped: bool) -> usize {
     if wrapped { 0 } else { 2 }
 }
 
-fn finish_capture_vt(mut out: Vec<u8>) -> Vec<u8> {
+fn finish_capture_vt(mut out: Vec<u8>, screen: &vt100::Screen, include_cursor: bool) -> Vec<u8> {
     // Row separators are terminal input, not text-file newlines. A separator
     // after the bottom row scrolls the replayed screen one row too far.
     if out.ends_with(b"\r\n") {
         out.truncate(out.len() - 2);
+    }
+    if include_cursor {
+        out.extend_from_slice(&screen.cursor_state_formatted());
+        out.extend_from_slice(&screen.attributes_formatted());
+        out.extend_from_slice(&screen.input_mode_formatted());
+        if screen.insert_mode() {
+            out.extend_from_slice(b"\x1b[4h");
+        }
+        if screen.newline_mode() {
+            out.extend_from_slice(b"\x1b[20h");
+        }
+        if screen.origin_mode() {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
+        if !screen.autowrap() {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
     }
     out
 }
@@ -793,9 +810,36 @@ fn full_capture_vt_capacity(screen: &vt100::Screen, rows: u16, cols: u16) -> usi
 pub fn capture_vt_limited(
     screen: &vt100::Screen,
     trim: bool,
-    _unwrap: bool,
+    unwrap: bool,
     lines: Option<usize>,
 ) -> Vec<u8> {
+    capture_vt_limited_inner(screen, trim, unwrap, lines, true)
+}
+
+fn capture_vt_limited_inner(
+    screen: &vt100::Screen,
+    trim: bool,
+    _unwrap: bool,
+    lines: Option<usize>,
+    compose_alternate: bool,
+) -> Vec<u8> {
+    if compose_alternate
+        && !trim
+        && lines.is_none()
+        && let Some(primary) = screen.primary_screen_state()
+    {
+        let mut out = capture_vt_limited_inner(&primary, trim, _unwrap, lines, false);
+        if screen.alternate_screen_saves_cursor() {
+            out.extend_from_slice(b"\x1b[?1049h");
+        } else {
+            out.extend_from_slice(b"\x1b[?47h");
+        }
+        out.extend_from_slice(b"\x1b[m\x1b[4l\x1b[20l\x1b[?6l\x1b[?7h");
+        out.extend_from_slice(&capture_vt_limited_inner(
+            screen, trim, _unwrap, lines, false,
+        ));
+        return out;
+    }
     let (rows, cols) = screen.size();
     if !trim {
         let mut out = if lines.is_none() {
@@ -842,7 +886,7 @@ pub fn capture_vt_limited(
                 append_capture_vt_row(&mut out, std::iter::empty(), cols, wrapped);
             }
         }
-        return finish_capture_vt(out);
+        return finish_capture_vt(out, screen, lines.is_none());
     }
     let mut rendered = Vec::new();
     let visible_skip = if let Some(lines) = lines {
@@ -880,7 +924,7 @@ pub fn capture_vt_limited(
             out.extend_from_slice(b"\r\n");
         }
     }
-    finish_capture_vt(out)
+    finish_capture_vt(out, screen, false)
 }
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
@@ -1302,11 +1346,36 @@ mod tests {
                 out.extend_from_slice(b"\r\n");
             }
         }
-        finish_capture_vt(out)
+        finish_capture_vt(out, screen, true)
     }
 
     fn assert_screens_equivalent(left: &vt100::Screen, right: &vt100::Screen, rows: u16) {
         assert_eq!(left.contents(), right.contents());
+        assert_eq!(left.cursor_position(), right.cursor_position());
+        assert_eq!(left.hide_cursor(), right.hide_cursor());
+        assert_eq!(left.application_keypad(), right.application_keypad());
+        assert_eq!(left.application_cursor(), right.application_cursor());
+        assert_eq!(left.bracketed_paste(), right.bracketed_paste());
+        assert_eq!(left.mouse_protocol_mode(), right.mouse_protocol_mode());
+        assert_eq!(
+            left.mouse_protocol_encoding(),
+            right.mouse_protocol_encoding()
+        );
+        assert_eq!(left.fgcolor(), right.fgcolor());
+        assert_eq!(left.bgcolor(), right.bgcolor());
+        assert_eq!(left.bold(), right.bold());
+        assert_eq!(left.italic(), right.italic());
+        assert_eq!(left.underline(), right.underline());
+        assert_eq!(left.inverse(), right.inverse());
+        assert_eq!(left.insert_mode(), right.insert_mode());
+        assert_eq!(left.newline_mode(), right.newline_mode());
+        assert_eq!(left.origin_mode(), right.origin_mode());
+        assert_eq!(left.autowrap(), right.autowrap());
+        assert_eq!(left.alternate_screen(), right.alternate_screen());
+        assert_eq!(
+            left.alternate_screen_saves_cursor(),
+            right.alternate_screen_saves_cursor()
+        );
         assert_eq!(left.scrollback_rows(), right.scrollback_rows());
         for (left_row, right_row) in left
             .scrollback_row_views()
@@ -1318,7 +1387,11 @@ mod tests {
         for row in 0..rows {
             assert_eq!(left.row_wrapped(row), right.row_wrapped(row));
             match (left.row_cells(row), right.row_cells(row)) {
-                (Some(left_cells), Some(right_cells)) => assert!(left_cells.eq(right_cells)),
+                (Some(left_cells), Some(right_cells)) => {
+                    let left_cells = left_cells.collect::<Vec<_>>();
+                    let right_cells = right_cells.collect::<Vec<_>>();
+                    assert_eq!(left_cells, right_cells, "row {row} differs");
+                }
                 (None, None) => {}
                 _ => panic!("one replay is missing row {row}"),
             }
@@ -1368,10 +1441,63 @@ mod tests {
     }
 
     #[test]
+    fn capture_vt_preserves_input_modes_and_active_attributes() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"\x1b[?1h\x1b[?2004h\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l\x1b[1;32m");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+    }
+
+    #[test]
+    fn capture_vt_preserves_alternate_screen_and_primary_contents() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"primary one\r\nprimary two");
+        parser.process(b"\x1b[1;33m");
+        parser.process(b"\x1b[?1049h");
+        parser.process(b"\x1b[0malt\r\n    here");
+        parser.process(b"\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+
+        let mut replay = vt100::Parser::new(3, 12, 10);
+        replay.process(&capture);
+        parser.process(b"\x1b[?1049l");
+        replay.process(b"\x1b[?1049l");
+        assert!(!replay.screen().alternate_screen());
+        assert_eq!(parser.screen().contents(), replay.screen().contents());
+        assert_eq!(
+            parser.screen().cursor_position(),
+            replay.screen().cursor_position()
+        );
+        assert_eq!(parser.screen().fgcolor(), replay.screen().fgcolor());
+        assert_eq!(parser.screen().bold(), replay.screen().bold());
+        assert!(replay.screen().contents().contains("primary one"));
+        assert!(!replay.screen().contents().contains("here"));
+    }
+
+    #[test]
+    fn capture_vt_preserves_non_saving_alternate_screen_semantics() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"\x1b[31mprimary");
+        parser.process(b"\x1b[?47h");
+        parser.process(b"\x1b[32malt");
+        let capture = capture_vt(parser.screen(), false, false);
+        assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
+
+        let mut replay = vt100::Parser::new(3, 12, 10);
+        replay.process(&capture);
+        parser.process(b"\x1b[?47l");
+        replay.process(b"\x1b[?47l");
+        assert_eq!(parser.screen().contents(), replay.screen().contents());
+        assert_eq!(parser.screen().fgcolor(), replay.screen().fgcolor());
+        assert_eq!(replay.screen().fgcolor(), vt100::Color::Idx(2));
+    }
+
+    #[test]
     fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"ab  cd");
-        assert_eq!(capture_vt(parser.screen(), false, false), b"ab  cd\r\n\r\n");
+        assert!(capture_vt(parser.screen(), false, false).starts_with(b"ab  cd\r\n\r\n"));
     }
 
     #[test]

@@ -11,12 +11,13 @@ use hl_core::AgentEvent;
 use hl_core::{
     AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
     HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
-    Notice, NoticeLevel, Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig,
-    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot,
-    TokenSpend, UsageState,
+    Notice, NoticeLevel, Project, ProjectId, PromptCommand, ProviderId, RevertScope, ReviewTarget,
+    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus,
+    SlashCommand, Snapshot, TokenSpend, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    TurnQueueKind, UsageState,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -133,6 +134,11 @@ struct Entry {
     history_cutoff: Option<usize>,
 }
 
+struct QueuedWork {
+    id: TurnQueueId,
+    control: SessionControl,
+}
+
 struct HandoffState {
     id: String,
     transcript: PathBuf,
@@ -234,6 +240,8 @@ struct Live {
     archived: BTreeSet<String>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
+    active_turns: HashSet<SessionId>,
+    turn_queues: HashMap<SessionId, VecDeque<QueuedWork>>,
     history_generation: HashMap<SessionId, u64>,
     cursor_warm_pending: HashMap<SessionId, u64>,
     cursor_warming: HashSet<SessionId>,
@@ -628,6 +636,8 @@ async fn run(
         archived: load_archived(&options.data),
         launches: HashMap::new(),
         agents: HashMap::new(),
+        active_turns: HashSet::new(),
+        turn_queues: HashMap::new(),
         history_generation: HashMap::new(),
         cursor_warm_pending: HashMap::new(),
         cursor_warming: HashSet::new(),
@@ -696,6 +706,11 @@ async fn run(
             .iter()
             .filter_map(|&id| live.capabilities.get(&id).map(|c| (id, c.clone())))
             .collect(),
+        turn_queues: live
+            .turn_queues
+            .iter()
+            .map(|(session, queue)| (*session, Live::queue_entries_for(queue)))
+            .collect(),
         workspace,
     }));
     if options.startup_usage {
@@ -747,6 +762,200 @@ async fn run(
 impl Live {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn queue_entry(work: &QueuedWork) -> TurnQueueEntry {
+        let (kind, text, attachment_count) = match &work.control {
+            SessionControl::Prompt { text, attachments } => {
+                (TurnQueueKind::Prompt, text.clone(), attachments.len())
+            }
+            SessionControl::Compact { instructions } => (
+                TurnQueueKind::Compact,
+                instructions
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Compact the conversation".into()),
+                0,
+            ),
+            SessionControl::Review(target) => {
+                let text = match target {
+                    ReviewTarget::Uncommitted => "Review uncommitted changes".into(),
+                    ReviewTarget::BaseBranch(branch) => format!("Review changes against {branch}"),
+                    ReviewTarget::Commit(commit) => format!("Review commit {commit}"),
+                    ReviewTarget::Custom(instructions) => instructions.clone(),
+                };
+                (TurnQueueKind::Review, text, 0)
+            }
+            _ => (TurnQueueKind::Prompt, String::new(), 0),
+        };
+        TurnQueueEntry {
+            id: work.id,
+            kind,
+            text: text.into(),
+            attachment_count,
+        }
+    }
+
+    fn queue_entries_for(queue: &VecDeque<QueuedWork>) -> Vec<TurnQueueEntry> {
+        queue.iter().map(Self::queue_entry).collect()
+    }
+
+    fn emit_turn_queue(&self, session: SessionId) {
+        let entries = self
+            .turn_queues
+            .get(&session)
+            .map(Self::queue_entries_for)
+            .unwrap_or_default();
+        self.emit(EngineEvent::TurnQueue { session, entries });
+    }
+
+    fn emit_turn_queue_change(&self, session: SessionId, change: TurnQueueChange) {
+        self.emit(EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![change],
+        });
+    }
+
+    fn enqueue_work(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
+        let entry = {
+            let queue = self.turn_queues.entry(session).or_default();
+            if let Some(work) = queue.iter().find(|work| work.id == id) {
+                Self::queue_entry(work)
+            } else {
+                queue.push_back(QueuedWork { id, control });
+                Self::queue_entry(queue.back().expect("a queued work item was just pushed"))
+            }
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Enqueued { entry });
+    }
+
+    fn clear_turn_queue(&mut self, session: SessionId) {
+        if self.turn_queues.remove(&session).is_some() {
+            self.emit_turn_queue(session);
+        }
+    }
+
+    fn cancel_turn_queue(&mut self, session: SessionId) {
+        if let Some(queue) = self.turn_queues.remove(&session) {
+            let entries = Self::queue_entries_for(&queue);
+            if entries.is_empty() {
+                self.emit_turn_queue(session);
+            } else {
+                self.emit(EngineEvent::TurnQueueCancelled { session, entries });
+            }
+        }
+    }
+
+    fn remove_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
+        let removed = if let Some(queue) = self.turn_queues.get_mut(&session)
+            && let Some(index) = queue.iter().position(|work| work.id == id)
+        {
+            queue.remove(index);
+            if queue.is_empty() {
+                self.turn_queues.remove(&session);
+            }
+            true
+        } else {
+            false
+        };
+        let change = if removed {
+            TurnQueueChange::Removed { id }
+        } else {
+            TurnQueueChange::Settled { id }
+        };
+        self.emit_turn_queue_change(session, change);
+    }
+
+    fn move_queued_work(&mut self, session: SessionId, id: TurnQueueId, position: usize) {
+        let change = {
+            let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                return;
+            };
+            let Some(index) = queue.iter().position(|work| work.id == id) else {
+                self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                return;
+            };
+            let Some(work) = queue.remove(index) else {
+                return;
+            };
+            let position = position.min(queue.len());
+            queue.insert(position, work);
+            TurnQueueChange::Moved { id, position }
+        };
+        self.emit_turn_queue_change(session, change);
+    }
+
+    fn steer_queued_work(&mut self, session: SessionId, id: TurnQueueId) {
+        let work = {
+            let Some(queue) = self.turn_queues.get_mut(&session) else {
+                self.emit_turn_queue(session);
+                return;
+            };
+            if queue.front().is_none_or(|work| {
+                work.id != id || !matches!(work.control, SessionControl::Prompt { .. })
+            }) {
+                self.emit_turn_queue(session);
+                return;
+            }
+            let Some(work) = queue.pop_front() else {
+                self.emit_turn_queue(session);
+                return;
+            };
+            if queue.is_empty() {
+                self.turn_queues.remove(&session);
+            }
+            work
+        };
+        let id = work.id;
+        let SessionControl::Prompt { text, attachments } = work.control else {
+            return;
+        };
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id });
+        if let Err(control) =
+            self.try_dispatch(session, SessionControl::Steer { text, attachments })
+        {
+            let control = match control {
+                SessionControl::Steer { text, attachments } => {
+                    SessionControl::Prompt { text, attachments }
+                }
+                control => control,
+            };
+            {
+                let queue = self.turn_queues.entry(session).or_default();
+                queue.push_front(QueuedWork { id, control });
+            }
+            self.emit_turn_queue(session);
+        }
+    }
+
+    fn start_next_queued(&mut self, session: SessionId) {
+        let Some(work) = self
+            .turn_queues
+            .get_mut(&session)
+            .and_then(VecDeque::pop_front)
+        else {
+            return;
+        };
+        if self
+            .turn_queues
+            .get(&session)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.turn_queues.remove(&session);
+        }
+        self.emit_turn_queue_change(session, TurnQueueChange::Removed { id: work.id });
+        if let Err(control) = self.try_dispatch(session, work.control) {
+            {
+                let queue = self.turn_queues.entry(session).or_default();
+                queue.push_front(QueuedWork {
+                    id: work.id,
+                    control,
+                });
+            }
+            self.emit_turn_queue(session);
+        }
     }
 
     fn notice(&self, level: NoticeLevel, text: impl Into<String>) {
@@ -1490,6 +1699,8 @@ impl Live {
                 self.close_agent(session);
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
+                self.active_turns.remove(&session);
+                self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
                         self.cleared_native.insert(native.clone());
@@ -1508,7 +1719,11 @@ impl Live {
                 session,
                 instructions,
             } => {
-                self.dispatch(session, SessionControl::Compact { instructions });
+                self.dispatch_or_queue(
+                    session,
+                    TurnQueueId::random(),
+                    SessionControl::Compact { instructions },
+                );
             }
             EngineCommand::SteerTurn {
                 session,
@@ -1518,7 +1733,11 @@ impl Live {
                 self.dispatch(session, SessionControl::Steer { text, attachments });
             }
             EngineCommand::StartReview { session, target } => {
-                self.dispatch(session, SessionControl::Review(target));
+                self.dispatch_or_queue(
+                    session,
+                    TurnQueueId::random(),
+                    SessionControl::Review(target),
+                );
             }
             EngineCommand::RenameSession { session, title } => {
                 self.update(session, |meta| meta.title = title);
@@ -1528,6 +1747,8 @@ impl Live {
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
                 self.reverting.remove(&session);
+                self.active_turns.remove(&session);
+                self.turn_queues.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     if let Some(handoff) = self.handoffs.remove(&session) {
                         let _ = crate::handoff::update_inbox_record(
@@ -1555,7 +1776,37 @@ impl Live {
                 text,
                 attachments,
             } => {
-                self.dispatch(session, SessionControl::Prompt { text, attachments });
+                self.dispatch_or_queue(
+                    session,
+                    TurnQueueId::random(),
+                    SessionControl::Prompt { text, attachments },
+                );
+            }
+            EngineCommand::QueuePrompt {
+                session,
+                id,
+                text,
+                attachments,
+            } => {
+                if self.active_turns.contains(&session) {
+                    self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
+                } else {
+                    self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
+                    self.dispatch(session, SessionControl::Prompt { text, attachments });
+                }
+            }
+            EngineCommand::RemoveQueuedPrompt { session, id } => {
+                self.remove_queued_work(session, id);
+            }
+            EngineCommand::MoveQueuedPrompt {
+                session,
+                id,
+                position,
+            } => {
+                self.move_queued_work(session, id, position);
+            }
+            EngineCommand::SteerQueuedPrompt { session, id } => {
+                self.steer_queued_work(session, id);
             }
             EngineCommand::OpenInCli { session } => {
                 self.close_agent(session);
@@ -1729,6 +1980,7 @@ impl Live {
                 }
             }
             EngineCommand::CancelTurn { session } => {
+                self.cancel_turn_queue(session);
                 self.forward(session, SessionControl::Cancel);
             }
             EngineCommand::RespondPermission {
@@ -2343,7 +2595,17 @@ impl Live {
         }
     }
 
-    fn dispatch(&mut self, session: SessionId, mut control: SessionControl) {
+    fn try_dispatch(
+        &mut self,
+        session: SessionId,
+        mut control: SessionControl,
+    ) -> Result<(), SessionControl> {
+        let user_message = match &control {
+            SessionControl::Prompt { text, .. } | SessionControl::Steer { text, .. } => {
+                Some(text.clone())
+            }
+            _ => None,
+        };
         let carries_prompt = matches!(
             control,
             SessionControl::Prompt { .. } | SessionControl::Steer { .. }
@@ -2366,11 +2628,18 @@ impl Live {
                 other => other,
             };
         }
+        let starts_turn = matches!(
+            control,
+            SessionControl::Prompt { .. }
+                | SessionControl::Steer { .. }
+                | SessionControl::Compact { .. }
+                | SessionControl::Review(_)
+        );
         let prompt = match &control {
             SessionControl::Prompt { text, attachments }
             | SessionControl::Steer { text, attachments } => {
                 if text.trim().is_empty() && attachments.is_empty() {
-                    return;
+                    return Err(control);
                 }
                 Some(text.as_str())
             }
@@ -2380,7 +2649,7 @@ impl Live {
             self.steered.insert(session);
         }
         let Some(entry) = self.sessions.get_mut(&session) else {
-            return;
+            return Err(control);
         };
         if entry.meta.title == DRAFT_TITLE
             && let Some(title) = prompt.and_then(first_line_title)
@@ -2414,15 +2683,60 @@ impl Live {
             Some(handle) => match handle.send(control) {
                 Ok(()) => {
                     self.agents.insert(session, handle);
-                    return;
+                    if starts_turn {
+                        self.active_turns.insert(session);
+                    }
+                    if let Some(text) = user_message {
+                        self.emit(EngineEvent::Agent {
+                            session,
+                            event: AgentEvent::UserMessage(text),
+                        });
+                    }
+                    return Ok(());
                 }
                 Err(error) => error.0,
             },
             None => control,
         };
         if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, fork, false) {
-            let _ = handle.send(control);
+            let sent = match handle.send(control) {
+                Ok(()) => true,
+                Err(error) => {
+                    let control = error.0;
+                    self.agents.insert(session, handle);
+                    return Err(control);
+                }
+            };
             self.agents.insert(session, handle);
+            if sent && starts_turn {
+                self.active_turns.insert(session);
+            }
+            if sent && let Some(text) = user_message {
+                self.emit(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage(text),
+                });
+            }
+            return Ok(());
+        }
+        Err(control)
+    }
+
+    fn dispatch(&mut self, session: SessionId, control: SessionControl) -> bool {
+        self.try_dispatch(session, control).is_ok()
+    }
+
+    fn dispatch_or_queue(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
+        let queueable = matches!(
+            control,
+            SessionControl::Prompt { .. }
+                | SessionControl::Compact { .. }
+                | SessionControl::Review(_)
+        );
+        if queueable && self.active_turns.contains(&session) {
+            self.enqueue_work(session, id, control);
+        } else {
+            self.dispatch(session, control);
         }
     }
 
@@ -2650,16 +2964,20 @@ impl Live {
     }
 
     fn notice_turn_finished(&mut self, session: SessionId, account: AccountId) {
+        self.active_turns.remove(&session);
         if let Some(entry) = self.sessions.get_mut(&session) {
             entry.meta.updated_at = Utc::now();
             let meta = entry.meta.clone();
             self.emit(EngineEvent::SessionUpserted(meta));
         }
+        self.start_next_queued(session);
         self.rescan(account, None);
         self.refresh(account);
     }
 
     fn notice_startup_cancelled(&mut self, session: SessionId) {
+        self.active_turns.remove(&session);
+        self.cancel_turn_queue(session);
         if self
             .agents
             .get(&session)
@@ -2671,6 +2989,8 @@ impl Live {
     }
 
     fn notice_disconnected(&mut self, session: SessionId) {
+        self.active_turns.remove(&session);
+        self.cancel_turn_queue(session);
         if self
             .agents
             .get(&session)
@@ -3820,6 +4140,7 @@ fn finish_swap(swap: &Swap) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::agent::testing::mock_connector;
+    use hl_core::apply_turn_queue_changes;
 
     #[test]
     fn handoff_context_is_compact_and_preserves_conversation_text() {
@@ -3889,6 +4210,8 @@ mod tests {
             archived: BTreeSet::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
+            active_turns: HashSet::new(),
+            turn_queues: HashMap::new(),
             history_generation: HashMap::new(),
             cursor_warm_pending: HashMap::new(),
             cursor_warming: HashSet::new(),
@@ -3910,6 +4233,413 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    fn insert_test_session(live: &mut Live, id: u128) -> (SessionId, AccountId) {
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::from_u128(id);
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::from_u128(id + 1000),
+                    title: "draft".into(),
+                    cwd: live.data.clone(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        (session, account)
+    }
+
+    fn queue_events(
+        events: &mut mpsc::UnboundedReceiver<EngineEvent>,
+        current: &mut Vec<TurnQueueEntry>,
+    ) -> Vec<Vec<TurnQueueEntry>> {
+        let mut queues = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::TurnQueue { entries, .. } => {
+                    *current = entries;
+                    queues.push(current.clone());
+                }
+                EngineEvent::TurnQueueChanges { changes, .. } => {
+                    apply_turn_queue_changes(current, &changes);
+                    queues.push(current.clone());
+                }
+                _ => {}
+            }
+        }
+        queues
+    }
+
+    #[test]
+    fn turn_queue_reorders_and_removes_host_entries() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 80);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        for text in ["first", "second"] {
+            live.handle(EngineCommand::Prompt {
+                session,
+                text: text.into(),
+                attachments: Vec::new(),
+            });
+        }
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(queues.len(), 2);
+        assert_eq!(queues[0].len(), 1);
+        assert_eq!(queues[1].len(), 2);
+        assert_eq!(&*queues[1][0].text, "first");
+        assert_eq!(&*queues[1][1].text, "second");
+        let first = queues[1][0].id;
+        let second = queues[1][1].id;
+
+        live.handle(EngineCommand::MoveQueuedPrompt {
+            session,
+            id: first,
+            position: 1,
+        });
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(queues.len(), 1);
+        assert_eq!(&*queues[0][0].text, "second");
+        assert_eq!(&*queues[0][1].text, "first");
+
+        live.handle(EngineCommand::RemoveQueuedPrompt {
+            session,
+            id: second,
+        });
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(queues.len(), 1);
+        assert_eq!(queues[0].len(), 1);
+        assert_eq!(queues[0][0].id, first);
+    }
+
+    #[tokio::test]
+    async fn finishing_a_turn_starts_the_next_shared_prompt_with_user_echo() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account) = insert_test_session(&mut live, 81);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "queued follow-up".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle_notice(SessionNotice::TurnFinished { session, account });
+
+        let mut saw_echo = false;
+        let mut saw_empty_queue = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::UserMessage(text),
+                    ..
+                } if text == "queued follow-up" => saw_echo = true,
+                EngineEvent::TurnQueue { entries, .. } if entries.is_empty() => {
+                    saw_empty_queue = true;
+                }
+                EngineEvent::TurnQueueChanges { changes, .. }
+                    if changes
+                        .iter()
+                        .any(|change| matches!(change, TurnQueueChange::Removed { .. })) =>
+                {
+                    saw_empty_queue = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_empty_queue);
+        assert!(saw_echo);
+        assert!(live.active_turns.contains(&session));
+    }
+
+    #[tokio::test]
+    async fn a_handoff_prompt_echoes_the_users_text_without_hidden_context() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 88);
+        live.handoffs.insert(
+            session,
+            HandoffState {
+                id: "handoff".into(),
+                transcript: live.data.join("transcript.jsonl"),
+                context: Some("prior conversation context".into()),
+            },
+        );
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "continue the migration".into(),
+            attachments: Vec::new(),
+        });
+
+        let mut saw_plain_echo = false;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::Agent {
+                event: AgentEvent::UserMessage(text),
+                ..
+            } = event
+            {
+                saw_plain_echo |= text == "continue the migration";
+                assert!(!text.contains("prior conversation context"));
+            }
+        }
+        assert!(saw_plain_echo);
+    }
+
+    #[tokio::test]
+    async fn a_queue_prompt_that_arrives_after_the_turn_ended_acknowledges_an_empty_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 84);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: TurnQueueId::from_u128(8401),
+            text: "too late to queue".into(),
+            attachments: Vec::new(),
+        });
+        let mut saw_settled = false;
+        let mut saw_full_queue = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::TurnQueueChanges { changes, .. } => {
+                    saw_settled |= changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            TurnQueueChange::Settled { id } if *id == TurnQueueId::from_u128(8401)
+                        )
+                    });
+                }
+                EngineEvent::TurnQueue { .. } => saw_full_queue = true,
+                _ => {}
+            }
+        }
+        assert!(saw_settled);
+        assert!(!saw_full_queue);
+    }
+
+    #[test]
+    fn duplicate_queue_ids_are_idempotent() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 85);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8501);
+        for _ in 0..2 {
+            live.handle(EngineCommand::QueuePrompt {
+                session,
+                id,
+                text: "same retried command".into(),
+                attachments: Vec::new(),
+            });
+        }
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(queues.len(), 2);
+        assert!(queues.iter().all(|entries| entries.len() == 1));
+    }
+
+    #[test]
+    fn a_failed_atomic_steer_requeues_the_original_prompt_control() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 87);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8701);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "preserve me".into(),
+            attachments: vec![hl_core::Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        });
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: TurnQueueId::from_u128(8702),
+            text: "remain behind me".into(),
+            attachments: Vec::new(),
+        });
+        live.sessions.remove(&session);
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::SteerQueuedPrompt { session, id });
+
+        let queues = queue_events(&mut events, &mut queue_state);
+        let entries = queues.last().expect("failed steer emits queue state");
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![id, TurnQueueId::from_u128(8702)],
+            "failed dispatches must restore the original front position"
+        );
+        let work = live
+            .turn_queues
+            .get(&session)
+            .and_then(|queue| queue.front())
+            .expect("failed steer is requeued");
+        assert_eq!(work.id, id);
+        assert!(
+            matches!(work.control, SessionControl::Prompt { .. }),
+            "failed steer must not remain a steer control"
+        );
+    }
+
+    #[test]
+    fn disconnecting_reports_shared_queue_entries_for_restoration() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 86);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id: TurnQueueId::from_u128(8601),
+            text: "restore after disconnect".into(),
+            attachments: Vec::new(),
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle_notice(SessionNotice::Disconnected { session });
+
+        let mut cancelled = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::TurnQueueCancelled { entries, .. } = event {
+                cancelled = Some(entries);
+            }
+        }
+        assert_eq!(
+            &*cancelled.expect("disconnect reports queued entries")[0].text,
+            "restore after disconnect"
+        );
+        assert!(!live.turn_queues.contains_key(&session));
+    }
+
+    #[test]
+    fn cancelling_a_turn_reports_the_shared_queue_entries() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 82);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let ids = [TurnQueueId::from_u128(8201), TurnQueueId::from_u128(8202)];
+        for (id, text) in ids.iter().zip(["first", "second"]) {
+            live.handle(EngineCommand::QueuePrompt {
+                session,
+                id: *id,
+                text: text.into(),
+                attachments: Vec::new(),
+            });
+        }
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::CancelTurn { session });
+
+        let mut cancelled = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::TurnQueueCancelled { entries, .. } = event {
+                cancelled = Some(entries);
+            }
+        }
+        let cancelled = cancelled.expect("cancel reports queued entries");
+        assert_eq!(cancelled.len(), 2);
+        assert_eq!(cancelled[0].id, ids[0]);
+        assert_eq!(cancelled[1].id, ids[1]);
+        assert!(!live.turn_queues.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn steering_the_front_shared_prompt_is_atomic_and_preserves_attachments() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 83);
+        let mut queue_state = Vec::new();
+        live.active_turns.insert(session);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        live.agents.insert(session, control_tx);
+        let id = TurnQueueId::from_u128(8301);
+        live.handle(EngineCommand::QueuePrompt {
+            session,
+            id,
+            text: "steer me".into(),
+            attachments: vec![hl_core::Attachment::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3].into(),
+            }],
+        });
+        let _ = queue_events(&mut events, &mut queue_state);
+
+        live.handle(EngineCommand::SteerQueuedPrompt { session, id });
+
+        let Some(SessionControl::Steer { text, attachments }) = control_rx.recv().await else {
+            panic!("front queued prompt did not become one steer control");
+        };
+        assert_eq!(text, "steer me");
+        assert_eq!(attachments.len(), 1);
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert_eq!(queues.len(), 1);
+        assert!(queues[0].is_empty());
+        assert!(!live.turn_queues.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn steering_a_non_front_shared_prompt_replays_the_authoritative_queue() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 84);
+        live.active_turns.insert(session);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        live.agents.insert(session, control_tx);
+        let first = TurnQueueId::from_u128(8401);
+        let second = TurnQueueId::from_u128(8402);
+        for (id, text) in [(first, "first"), (second, "second")] {
+            live.handle(EngineCommand::QueuePrompt {
+                session,
+                id,
+                text: text.into(),
+                attachments: Vec::new(),
+            });
+        }
+        while events.try_recv().is_ok() {}
+
+        live.handle(EngineCommand::SteerQueuedPrompt {
+            session,
+            id: second,
+        });
+
+        assert!(control_rx.try_recv().is_err());
+        let mut full = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::TurnQueue { entries, .. } => full = Some(entries),
+                EngineEvent::TurnQueueChanges { .. } => {
+                    panic!("failed queued steering must not emit incremental changes")
+                }
+                _ => {}
+            }
+        }
+        let entries = full.expect("failed queued steering replays the full queue");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, first);
+        assert_eq!(entries[1].id, second);
+        assert_eq!(live.turn_queues[&session].len(), 2);
     }
 
     #[test]

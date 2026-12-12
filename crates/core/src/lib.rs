@@ -32,7 +32,7 @@ pub use distributed::{
 };
 pub use ids::{
     AccountId, NodeId, NodeName, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId,
-    WorkerId,
+    TurnQueueId, WorkerId,
 };
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextEntrySummary, ContextScope, ContextUpdate,
@@ -78,7 +78,8 @@ pub use placement::{
 };
 pub use protocol::{
     Attachment, EngineCommand, EngineEvent, HistoryCursor, HistorySearchHit, NativeLaunch, Notice,
-    NoticeLevel, PromptCommand, SessionSetting, Snapshot,
+    NoticeLevel, PromptCommand, SessionSetting, Snapshot, TurnQueueChange, TurnQueueEntry,
+    TurnQueueKind, apply_turn_queue_changes,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow, compare_quota_headroom};

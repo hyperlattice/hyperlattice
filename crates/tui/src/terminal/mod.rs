@@ -50,6 +50,7 @@ pub struct ShellTask {
     pub active_in_tab: bool,
     pub active_tab: bool,
     pub tab_zoomed: bool,
+    pub scrollback_offset: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct RestoredShell {
     pub active_in_tab: bool,
     pub active_tab: bool,
     pub tab_zoomed: bool,
+    pub scrollback_offset: usize,
     pub defer_layout: bool,
 }
 
@@ -76,8 +78,8 @@ pub enum RestoredSplitAxis {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoredSplit {
-    // Leaf indexes use the order restore recreates shells in: original pane order
-    // with each tab's active shell moved last.
+    // Leaf indexes use the order restore recreates shells in: restorable shell
+    // order with each tab's active shell moved last.
     Leaf(usize),
     Pair {
         axis: RestoredSplitAxis,
@@ -188,6 +190,7 @@ struct Pane {
     requirements: Vec<String>,
     mux_session: Option<String>,
     mux_pane: Option<String>,
+    restore_scrollback_offset: Option<usize>,
     connection: PaneConnection,
     latency_ms: Option<u32>,
     scrollback: usize,
@@ -263,6 +266,7 @@ impl State {
             requirements: Vec::new(),
             mux_session: None,
             mux_pane: None,
+            restore_scrollback_offset: None,
             connection: PaneConnection::Local,
             latency_ms: None,
             scrollback: SCROLLBACK,
@@ -394,6 +398,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.newShell", "Terminal: new shell tab"),
         ("terminal.split", "Terminal: split the selected tab"),
         ("terminal.splitShell", "Terminal: split with a shell"),
+        (
+            "terminal.splitShellDown",
+            "Terminal: split below with a shell",
+        ),
         ("terminal.splitDown", "Terminal: split below"),
         ("terminal.zoom", "Terminal: toggle split zoom"),
         (
@@ -498,19 +506,25 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             active_in_tab: pane_index == tab.active,
             active_tab: tab_index == state.tab,
             tab_zoomed: tab.zoomed,
+            scrollback_offset: pane
+                .parser
+                .as_ref()
+                .map(|parser| parser.screen().scrollback())
+                .unwrap_or(0),
         })
         .collect()
 }
 
 fn restore_ordered_pane_indices(tab: &Tab) -> std::collections::HashMap<PaneId, usize> {
+    let restorable = |pane: &Pane| pane.kind == PaneKind::Shell && !pane.ended;
     let mut order: Vec<PaneId> = tab
         .panes
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != tab.active)
+        .filter(|(index, pane)| *index != tab.active && restorable(pane))
         .map(|(_, pane)| pane.id)
         .collect();
-    if let Some(active) = tab.panes.get(tab.active) {
+    if let Some(active) = tab.panes.get(tab.active).filter(|pane| restorable(pane)) {
         order.push(active.id);
     }
     order
@@ -532,16 +546,24 @@ fn encode_existing_split(
             second,
             first_weight,
             second_weight,
-        } => Some(RestoredSplit::Pair {
-            axis: match axis {
-                SplitAxis::Columns => RestoredSplitAxis::Columns,
-                SplitAxis::Rows => RestoredSplitAxis::Rows,
-            },
-            first: Box::new(encode_existing_split(first, indices)?),
-            second: Box::new(encode_existing_split(second, indices)?),
-            first_weight: *first_weight,
-            second_weight: *second_weight,
-        }),
+        } => {
+            let encoded_first = encode_existing_split(first, indices);
+            let encoded_second = encode_existing_split(second, indices);
+            match (encoded_first, encoded_second) {
+                (Some(first), Some(second)) => Some(RestoredSplit::Pair {
+                    axis: match axis {
+                        SplitAxis::Columns => RestoredSplitAxis::Columns,
+                        SplitAxis::Rows => RestoredSplitAxis::Rows,
+                    },
+                    first: Box::new(first),
+                    second: Box::new(second),
+                    first_weight: *first_weight,
+                    second_weight: *second_weight,
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
     }
 }
 
@@ -559,11 +581,11 @@ pub fn shell_split_layouts(state: &State) -> Vec<(usize, RestoredSplit)> {
         .iter()
         .enumerate()
         .filter(|(_, tab)| {
-            tab.panes.len() > 1
-                && tab
-                    .panes
-                    .iter()
-                    .all(|pane| pane.kind == PaneKind::Shell && !pane.ended)
+            tab.panes
+                .iter()
+                .filter(|pane| pane.kind == PaneKind::Shell && !pane.ended)
+                .count()
+                > 1
         })
         .filter_map(|(index, tab)| {
             let indices = restore_ordered_pane_indices(tab);
@@ -1786,17 +1808,22 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 },
             }));
         }
-        "terminal.split" | "terminal.splitDown" | "terminal.splitShell" => {
-            let axis = if command.id == "terminal.splitDown" {
-                SplitAxis::Rows
-            } else {
-                SplitAxis::Columns
-            };
-            let kind = if command.id == "terminal.splitShell" {
-                PaneKind::Shell
-            } else {
-                PaneKind::Chat
-            };
+        "terminal.split"
+        | "terminal.splitDown"
+        | "terminal.splitShell"
+        | "terminal.splitShellDown" => {
+            let axis =
+                if command.id == "terminal.splitDown" || command.id == "terminal.splitShellDown" {
+                    SplitAxis::Rows
+                } else {
+                    SplitAxis::Columns
+                };
+            let kind =
+                if command.id == "terminal.splitShell" || command.id == "terminal.splitShellDown" {
+                    PaneKind::Shell
+                } else {
+                    PaneKind::Chat
+                };
             let fits = |tab: &Tab| {
                 let Some(area) = cx.layout.terminal.filter(|_| state.open) else {
                     return !state.open;
@@ -2272,6 +2299,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(pane) = state.active() {
                 pane.manual_label = restored.manual_label;
                 pane.defer_layout = restored.defer_layout;
+                pane.restore_scrollback_offset =
+                    (restored.scrollback_offset > 0).then_some(restored.scrollback_offset);
                 if let Some(cwd) = restored.cwd {
                     pane.cwd = Some(cwd);
                 }
@@ -2389,7 +2418,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Connection { pane, connection } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.connection = connection;
-                if !matches!(connection, PaneConnection::Live) {
+                if matches!(connection, PaneConnection::Live) {
+                    if let Some(offset) = pane.restore_scrollback_offset.take()
+                        && let Some(parser) = pane.parser.as_mut()
+                    {
+                        parser.screen_mut().set_scrollback(offset);
+                    }
+                } else {
+                    if matches!(
+                        connection,
+                        PaneConnection::Reconnecting | PaneConnection::Syncing
+                    ) && pane.restore_scrollback_offset.is_none()
+                    {
+                        pane.restore_scrollback_offset = pane
+                            .parser
+                            .as_ref()
+                            .map(|parser| parser.screen().scrollback())
+                            .filter(|offset| *offset > 0);
+                    }
                     pane.latency_ms = None;
                 }
             }
@@ -3050,6 +3096,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             })),
         );
@@ -3096,6 +3143,72 @@ mod tests {
     }
 
     #[test]
+    fn restored_shell_recovers_scrollback_viewport_when_live() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 5,
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        let bytes = (0..100)
+            .map(|line| format!("scrollback line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref());
+        assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Reconnecting,
+            }),
+        );
+        let bytes = (0..100)
+            .map(|line| format!("reconnected line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref());
+        assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+    }
+
+    #[test]
     fn restored_shells_reconstruct_tab_grouping() {
         let mut state = booted(100, 30);
         let restored = |tab, new_tab, tab_zoomed| {
@@ -3111,6 +3224,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3141,6 +3255,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3219,6 +3334,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: true,
             }))
         };
@@ -3272,6 +3388,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: true,
             }))
         };
@@ -3320,6 +3437,7 @@ mod tests {
                 active_in_tab: false,
                 active_tab: false,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -3365,6 +3483,63 @@ mod tests {
     }
 
     #[test]
+    fn shell_split_layouts_collapse_chat_panes_without_dropping_shells() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let restored = |new_tab| {
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 0,
+                defer_layout: false,
+            }))
+        };
+        update(&mut state, restored(false));
+        update(&mut state, restored(false));
+        let ids = state.terminal.tabs[0]
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        state.terminal.tabs[0].splits = crate::layout::Splits::Pair {
+            axis: crate::layout::SplitAxis::Columns,
+            first: Box::new(crate::layout::Splits::Pane(ids[0])),
+            second: Box::new(crate::layout::Splits::Pair {
+                axis: crate::layout::SplitAxis::Rows,
+                first: Box::new(crate::layout::Splits::Pane(ids[1])),
+                second: Box::new(crate::layout::Splits::Pane(ids[2])),
+                first_weight: 3,
+                second_weight: 2,
+            }),
+            first_weight: 1,
+            second_weight: 1,
+        };
+
+        let layouts = shell_split_layouts(&state.terminal);
+        let expected = RestoredSplit::Pair {
+            axis: RestoredSplitAxis::Rows,
+            first: Box::new(RestoredSplit::Leaf(0)),
+            second: Box::new(RestoredSplit::Leaf(1)),
+            first_weight: 3,
+            second_weight: 2,
+        };
+        assert_eq!(layouts, vec![(0, expected)]);
+    }
+
+    #[test]
     fn restored_shells_keep_the_active_pane_in_the_selected_tab() {
         let mut state = booted(100, 30);
         let restored = |tab, new_tab, active_in_tab, active_tab| {
@@ -3380,6 +3555,7 @@ mod tests {
                 active_in_tab,
                 active_tab,
                 tab_zoomed: false,
+                scrollback_offset: 0,
                 defer_layout: false,
             }))
         };
@@ -5026,6 +5202,7 @@ old-two
                 requirements: Vec::new(),
                 mux_session: None,
                 mux_pane: None,
+                restore_scrollback_offset: None,
                 connection: PaneConnection::Local,
                 latency_ms: None,
                 scrollback: 0,

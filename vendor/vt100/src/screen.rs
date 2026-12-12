@@ -9,6 +9,7 @@ const MODE_BRACKETED_PASTE: u16 = 0b0001_0000;
 const MODE_NO_AUTOWRAP: u16 = 0b0100_0000;
 const MODE_INSERT: u16 = 0b1000_0000;
 const MODE_NEWLINE: u16 = 0b1_0000_0000;
+const MODE_ALTERNATE_SAVE_CURSOR: u16 = 0b10_0000_0000;
 
 const SGR_STACK_BOLD: u32 = 1 << 0;
 const SGR_STACK_FAINT: u32 = 1 << 1;
@@ -879,6 +880,46 @@ impl Screen {
     #[must_use]
     pub fn alternate_screen(&self) -> bool {
         self.mode(MODE_ALTERNATE_SCREEN)
+    }
+
+    /// Returns whether the active alternate screen was entered through the
+    /// cursor-saving private mode 1049 rather than mode 47.
+    #[must_use]
+    pub fn alternate_screen_saves_cursor(&self) -> bool {
+        self.mode(MODE_ALTERNATE_SAVE_CURSOR)
+    }
+
+    /// Returns a copy of the primary-screen state while the alternate screen
+    /// is active.
+    ///
+    /// The primary grid keeps its own contents and cursor while the alternate
+    /// screen is active. Drawing attributes are global terminal state rather
+    /// than grid contents; when the alternate screen was entered through the
+    /// common private mode 1049, the attributes to restore on exit are the
+    /// saved primary attributes.
+    #[must_use]
+    pub fn primary_screen_state(&self) -> Option<Self> {
+        if !self.alternate_screen() {
+            return None;
+        }
+        let mut primary = Self {
+            grid: self.grid.clone(),
+            alternate_grid: None,
+            attrs: self.attrs,
+            saved_attrs: self.saved_attrs,
+            alternate_saved_attrs: self.alternate_saved_attrs,
+            sgr_stack: self.sgr_stack.clone(),
+            modes: self.modes,
+            mouse_protocol_mode: self.mouse_protocol_mode,
+            mouse_protocol_encoding: self.mouse_protocol_encoding,
+        };
+        let saves_cursor = primary.alternate_screen_saves_cursor();
+        primary.exit_alternate_grid();
+        primary.clear_mode(MODE_ALTERNATE_SAVE_CURSOR);
+        if saves_cursor {
+            primary.attrs = primary.saved_attrs;
+        }
+        Some(primary)
     }
 
     /// Returns whether the terminal should be in application keypad mode.
@@ -1817,7 +1858,10 @@ impl Screen {
                 [7] => self.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
-                [47] => self.enter_alternate_grid(),
+                [47] => {
+                    self.clear_mode(MODE_ALTERNATE_SAVE_CURSOR);
+                    self.enter_alternate_grid();
+                }
                 [1000] => {
                     self.set_mouse_mode(MouseProtocolMode::PressRelease);
                 }
@@ -1832,6 +1876,7 @@ impl Screen {
                     self.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
                 [1049] => {
+                    self.set_mode(MODE_ALTERNATE_SAVE_CURSOR);
                     self.decsc();
                     self.alternate_grid_mut().clear();
                     self.enter_alternate_grid();
@@ -1857,6 +1902,7 @@ impl Screen {
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
                     self.exit_alternate_grid();
+                    self.clear_mode(MODE_ALTERNATE_SAVE_CURSOR);
                 }
                 [1000] => {
                     self.clear_mouse_mode(MouseProtocolMode::PressRelease);
@@ -1875,6 +1921,7 @@ impl Screen {
                 }
                 [1049] => {
                     self.exit_alternate_grid();
+                    self.clear_mode(MODE_ALTERNATE_SAVE_CURSOR);
                     self.decrc();
                 }
                 [2004] => self.clear_mode(MODE_BRACKETED_PASTE),

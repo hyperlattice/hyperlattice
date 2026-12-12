@@ -374,15 +374,34 @@ fn bench_rotating(nodes: &[NodeAdvertisement], index: &NodeIndex, scenarios: &[&
     );
 }
 
+fn node_count() -> usize {
+    let argument = std::env::args().nth(1);
+    if matches!(argument.as_deref(), Some("--help" | "-h")) {
+        println!("Usage: placement_bench [node-count|--nodes=node-count] (default: 20000)");
+        std::process::exit(0);
+    }
+    let Some(value) = argument
+        .as_deref()
+        .map(|value| value.strip_prefix("--nodes=").unwrap_or(value))
+    else {
+        return 20_000;
+    };
+    value
+        .parse::<usize>()
+        .unwrap_or_else(|_| panic!("invalid node count {value:?}"))
+}
+
 fn main() {
-    let nodes = generate_nodes(20_000, 0x5eed_d15e_5eed_d15e);
+    let node_count = node_count();
+    let nodes = generate_nodes(node_count, 0x5eed_d15e_5eed_d15e);
     let build_start = Instant::now();
     let index = NodeIndex::build(&nodes).unwrap();
     let build_time = build_start.elapsed();
     let logical = logical_advertisement_bytes(&nodes);
     let compact = index.memory_estimate();
     println!(
-        "nodes=20000 logical_advertisement_bytes={logical} compact_index_bytes={compact} retained_reduction={:.1}x build_time={build_time:?} build_ns_per_node={:.1}",
+        "nodes={} logical_advertisement_bytes={logical} compact_index_bytes={compact} retained_reduction={:.1}x build_time={build_time:?} build_ns_per_node={:.1}",
+        nodes.len(),
         logical as f64 / compact as f64,
         build_time.as_nanos() as f64 / nodes.len() as f64,
     );
