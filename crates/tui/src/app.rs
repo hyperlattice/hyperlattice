@@ -2041,10 +2041,15 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
     let pending_handoff_history = match &event {
-        EngineEvent::History { session, .. } => state
-            .pending_handoff
-            .as_ref()
-            .is_some_and(|pending| pending.session == *session),
+        EngineEvent::History {
+            session, complete, ..
+        } => {
+            *complete
+                && state
+                    .pending_handoff
+                    .as_ref()
+                    .is_some_and(|pending| pending.session == *session)
+        }
         _ => false,
     };
     let pending_handoff_error = match &event {
@@ -2496,7 +2501,7 @@ fn handoff_command_actions(state: &mut AppState, command: &Command) -> Option<Ve
             NoticeLevel::Info,
             format!("Loading chat history before handoff to {node}…"),
         ),
-        Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryComplete {
             session: meta.id,
         })),
     ])
@@ -6431,13 +6436,14 @@ mod tests {
     fn handoff_command_loads_history_then_prepares_workspace_transfer() {
         let mut state = booted(100, 30);
         let meta = state.model.active_session().unwrap().clone();
+        state.model.transcripts.remove(&meta.id);
         let effects = update(
             &mut state,
             Action::Command(Command::with_arg("session.handoff", "local")),
         );
         assert_eq!(
             effects,
-            vec![Effect::Engine(EngineCommand::LoadHistory {
+            vec![Effect::Engine(EngineCommand::LoadHistoryComplete {
                 session: meta.id
             })]
         );
@@ -6447,6 +6453,12 @@ mod tests {
                 session: meta.id,
                 events: vec![AgentEvent::UserMessage("hello".into())],
                 complete: true,
+                base_seq: 0,
+                next_seq: 0,
+                cursor_hash: 0,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
             }),
         );
         assert_eq!(
@@ -7802,6 +7814,17 @@ mod tests {
     fn handoff_dispatches_the_active_session_to_a_federated_node() {
         let mut state = booted(120, 30);
         let session = state.model.active.expect("active session");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PeerNode {
+                node: hl_core::NodeId::from_u128(89),
+                name: "mars".into(),
+                connected: true,
+                sessions: Vec::new(),
+                capabilities: None,
+                load: None,
+            }),
+        );
         type_text(&mut state, "/handoff mars");
         assert_eq!(
             press(&mut state, "enter"),

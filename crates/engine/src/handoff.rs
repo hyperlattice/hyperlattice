@@ -1142,7 +1142,6 @@ fn fetch_remote_objects(
         refs.push(branch.to_owned());
     }
     refs.push(manifest.workspace.head.clone());
-    refs.sort();
     refs.dedup();
     let mut errors = Vec::new();
     let mut shallow_refs = Vec::new();
