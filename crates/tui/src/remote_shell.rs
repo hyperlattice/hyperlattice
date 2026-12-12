@@ -878,6 +878,7 @@ async fn connect_remote(
     Option<Vec<u8>>,
     Option<u64>,
     bool,
+    bool,
     Option<i32>,
 )> {
     let RestoreTarget {
@@ -1013,6 +1014,7 @@ async fn connect_remote(
             Some(bytes),
             baseline.output_offset,
             baseline.output_delta,
+            baseline.scrollback_complete,
             status,
         ));
     }
@@ -1067,7 +1069,16 @@ async fn connect_remote(
         pane,
     };
     shared.mark_size_applied_if_current(rows, cols);
-    Ok((client, outputs, connection, None, Some(0), false, None))
+    Ok((
+        client,
+        outputs,
+        connection,
+        None,
+        Some(0),
+        false,
+        false,
+        None,
+    ))
 }
 
 struct ResyncedRemote {
@@ -1276,6 +1287,7 @@ async fn apply_remote_baseline(
     pane: shell::PaneId,
     bytes: Vec<u8>,
     output_delta: bool,
+    scrollback_complete: bool,
     actions: &ActionSender,
     flow: &Arc<ShellFlow>,
 ) -> bool {
@@ -1283,10 +1295,17 @@ async fn apply_remote_baseline(
         return send_chunked_output(pane, bytes, actions, flow).await;
     }
     if bytes.len() <= IO_CHUNK_BYTES {
-        let _ = actions.send(Action::Terminal(shell::Msg::Resync { pane, bytes }));
+        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+            pane,
+            bytes,
+            scrollback_complete,
+        }));
         return true;
     }
-    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart(pane)));
+    let _ = actions.send(Action::Terminal(shell::Msg::ResyncStart {
+        pane,
+        scrollback_complete,
+    }));
     send_chunked_output(pane, bytes, actions, flow).await
 }
 
@@ -1348,7 +1367,16 @@ async fn resync_remote(
     };
     let bytes = baseline.decode_bytes()?;
     let mut output_offset = baseline.output_offset?;
-    if !apply_remote_baseline(pane, bytes, baseline.output_delta, actions, flow).await {
+    if !apply_remote_baseline(
+        pane,
+        bytes,
+        baseline.output_delta,
+        baseline.scrollback_complete,
+        actions,
+        flow,
+    )
+    .await
+    {
         return None;
     }
 
@@ -1476,6 +1504,7 @@ async fn remote_shell_task(
                 let _ = actions.send(Action::Terminal(shell::Msg::Resync {
                     pane,
                     bytes: text.into_bytes(),
+                    scrollback_complete: false,
                 }));
                 let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
                 let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
@@ -1521,81 +1550,89 @@ async fn remote_shell_task(
         )
         .await;
         drop(keep_auto_probe_warm);
-        let (client, outputs, connection, baseline, output_offset, baseline_delta, initial_status) =
-            match established {
-                Ok(established) => established,
-                Err(error) => {
-                    if shared.closed() {
-                        break;
-                    }
-                    if exact_restore_unverified
-                        && (exact_pane_watched(&error) || remote_target_missing(&error))
-                    {
-                        if exact_pane_watched(&error) {
-                            let _ = actions.send(Action::Notify(hl_core::Notice {
+        let (
+            client,
+            outputs,
+            connection,
+            baseline,
+            output_offset,
+            baseline_delta,
+            baseline_scrollback_complete,
+            initial_status,
+        ) = match established {
+            Ok(established) => established,
+            Err(error) => {
+                if shared.closed() {
+                    break;
+                }
+                if exact_restore_unverified
+                    && (exact_pane_watched(&error) || remote_target_missing(&error))
+                {
+                    if exact_pane_watched(&error) {
+                        let _ = actions.send(Action::Notify(hl_core::Notice {
                                 level: hl_core::NoticeLevel::Info,
                                 text: format!(
                                     "Shell on {} is already attached in another window; opened a new shell instead",
                                     host.describe()
                                 ),
                             }));
-                        }
-                        ids = None;
-                        resume_output_offset = None;
-                        exact_restore_unverified = false;
-                        continue;
                     }
-                    if ids.is_some() && remote_target_missing(&error) {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!(
-                                "Remote pane on {} no longer exists; the remote mux may have restarted",
-                                host.describe()
-                            ),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                        break;
-                    }
-                    if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!("Could not attach on {}: {error}", host.describe()),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
-                        break;
-                    }
-                    let fatal = ids.is_none() && fatal_remote_setup_error(&error);
-                    if ids.is_none() && !reported_error {
-                        let _ = actions.send(Action::Notify(hl_core::Notice {
-                            level: hl_core::NoticeLevel::Warning,
-                            text: format!("Could not open shell on {}: {error}", host.describe()),
-                        }));
-                        reported_error = true;
-                    }
-                    if fatal {
-                        let host = host.describe();
-                        let text = format!(
-                            "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
-                        );
-                        let _ = actions.send(Action::Terminal(shell::Msg::Resync {
-                            pane,
-                            bytes: text.into_bytes(),
-                        }));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
-                        let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
-                        break;
-                    }
-                    if ids.is_none() {
-                        tokio::time::sleep(initial_connect_delay).await;
-                        initial_connect_delay =
-                            (initial_connect_delay * 2).min(Duration::from_secs(2));
-                    } else {
-                        tokio::time::sleep(reconnect_delay).await;
-                        reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
-                    }
+                    ids = None;
+                    resume_output_offset = None;
+                    exact_restore_unverified = false;
                     continue;
                 }
-            };
+                if ids.is_some() && remote_target_missing(&error) {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!(
+                            "Remote pane on {} no longer exists; the remote mux may have restarted",
+                            host.describe()
+                        ),
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    break;
+                }
+                if ids.is_none() && attach_mode && remote_attach_target_fatal(&error) {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!("Could not attach on {}: {error}", host.describe()),
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
+                    break;
+                }
+                let fatal = ids.is_none() && fatal_remote_setup_error(&error);
+                if ids.is_none() && !reported_error {
+                    let _ = actions.send(Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: format!("Could not open shell on {}: {error}", host.describe()),
+                    }));
+                    reported_error = true;
+                }
+                if fatal {
+                    let host = host.describe();
+                    let text = format!(
+                        "Remote host '{host}' could not be opened: {error}\r\nRun `hyperlattice hosts add {host} ssh://...` to configure it, or `hyperlattice hosts ls` to inspect existing hosts.\r\n"
+                    );
+                    let _ = actions.send(Action::Terminal(shell::Msg::Resync {
+                        pane,
+                        bytes: text.into_bytes(),
+                        scrollback_complete: false,
+                    }));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, Some(1))));
+                    let _ = actions.send(Action::Terminal(shell::Msg::Drained(pane)));
+                    break;
+                }
+                if ids.is_none() {
+                    tokio::time::sleep(initial_connect_delay).await;
+                    initial_connect_delay = (initial_connect_delay * 2).min(Duration::from_secs(2));
+                } else {
+                    tokio::time::sleep(reconnect_delay).await;
+                    reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(2));
+                }
+                continue;
+            }
+        };
         if shared.closed() && shared.kill_requested() {
             claimed_local_panes()
                 .lock()
@@ -1622,7 +1659,15 @@ async fn remote_shell_task(
         }));
         shared.set_connection(connection.clone());
         if let Some(bytes) = baseline
-            && !apply_remote_baseline(pane, bytes, baseline_delta, &actions, &flow).await
+            && !apply_remote_baseline(
+                pane,
+                bytes,
+                baseline_delta,
+                baseline_scrollback_complete,
+                &actions,
+                &flow,
+            )
+            .await
         {
             break;
         }

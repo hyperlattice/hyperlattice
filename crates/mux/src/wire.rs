@@ -468,6 +468,8 @@ pub struct CaptureResult {
     pub available_from: Option<u64>,
     #[serde(default)]
     pub resumed: bool,
+    #[serde(default)]
+    pub scrollback_complete: bool,
 }
 
 impl Serialize for CaptureResult {
@@ -485,7 +487,7 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 10 + usize::from(self.encoding.is_some());
+        let field_count = 11 + usize::from(self.encoding.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -500,6 +502,7 @@ impl Serialize for CaptureResult {
         state.serialize_field("output_delta", &self.output_delta)?;
         state.serialize_field("available_from", &self.available_from)?;
         state.serialize_field("resumed", &self.resumed)?;
+        state.serialize_field("scrollback_complete", &self.scrollback_complete)?;
         state.end()
     }
 }
@@ -590,7 +593,11 @@ pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option
     payload.extend_from_slice(&exit_code.to_le_bytes());
     payload.extend_from_slice(&end.to_le_bytes());
     payload.extend_from_slice(&available_from.to_le_bytes());
-    payload.push(u8::from(result.resumed) | (u8::from(result.output_delta) << 1));
+    payload.push(
+        u8::from(result.resumed)
+            | (u8::from(result.output_delta) << 1)
+            | (u8::from(result.scrollback_complete) << 2),
+    );
     payload.push(encoding);
     payload.extend_from_slice(&payload_len.to_le_bytes());
     payload.extend_from_slice(pane);
@@ -613,6 +620,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
     let available_from = u64::from_le_bytes(payload[23..31].try_into().ok()?);
     let resumed = payload[31] & 1 != 0;
     let output_delta = payload[31] & 2 != 0;
+    let scrollback_complete = payload[31] & 4 != 0;
     let encoding = match payload[32] {
         STREAM_ENCODING_IDENTITY => None,
         STREAM_ENCODING_ZSTD => Some("zstd".into()),
@@ -647,6 +655,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
             output_delta,
             available_from: Some(available_from),
             resumed,
+            scrollback_complete,
         },
     ))
 }

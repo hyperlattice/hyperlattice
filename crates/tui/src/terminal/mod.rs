@@ -193,6 +193,7 @@ struct Pane {
     mux_session: Option<String>,
     mux_pane: Option<String>,
     restore_scrollback_offset: Option<(usize, Option<usize>)>,
+    scrollback_replay_complete: bool,
     connection: PaneConnection,
     latency_ms: Option<u32>,
     scrollback: usize,
@@ -269,6 +270,7 @@ impl State {
             mux_session: None,
             mux_pane: None,
             restore_scrollback_offset: None,
+            scrollback_replay_complete: false,
             connection: PaneConnection::Local,
             latency_ms: None,
             scrollback: SCROLLBACK,
@@ -327,8 +329,12 @@ pub enum Msg {
     Resync {
         pane: PaneId,
         bytes: Vec<u8>,
+        scrollback_complete: bool,
     },
-    ResyncStart(PaneId),
+    ResyncStart {
+        pane: PaneId,
+        scrollback_complete: bool,
+    },
     Connection {
         pane: PaneId,
         connection: PaneConnection,
@@ -2392,36 +2398,63 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return actions;
             }
         }
-        Msg::Resync { pane, bytes } => {
+        Msg::Resync {
+            pane,
+            bytes,
+            scrollback_complete,
+        } => {
             if let Some(pane) = state.by_id(pane) {
                 let (rows, cols) = pane
                     .parser
                     .as_ref()
                     .map(|parser| parser.screen().size())
                     .unwrap_or((24, 80));
-                let mut parser = replacement_parser_preserving_scrollback(
-                    pane.parser.as_mut(),
-                    rows,
-                    cols,
-                    pane.scrollback,
-                );
+                let mut parser = if scrollback_complete {
+                    vt100::Parser::new_with_callbacks(
+                        rows,
+                        cols,
+                        pane.scrollback,
+                        Replies::default(),
+                    )
+                } else {
+                    replacement_parser_preserving_scrollback(
+                        pane.parser.as_mut(),
+                        rows,
+                        cols,
+                        pane.scrollback,
+                    )
+                };
                 parser.process(&bytes);
+                pane.scrollback_replay_complete = scrollback_complete;
                 pane.parser = Some(parser);
             }
         }
-        Msg::ResyncStart(pane) => {
+        Msg::ResyncStart {
+            pane,
+            scrollback_complete,
+        } => {
             if let Some(pane) = state.by_id(pane) {
                 let (rows, cols) = pane
                     .parser
                     .as_ref()
                     .map(|parser| parser.screen().size())
                     .unwrap_or((24, 80));
-                pane.parser = Some(replacement_parser_preserving_scrollback(
-                    pane.parser.as_mut(),
-                    rows,
-                    cols,
-                    pane.scrollback,
-                ));
+                pane.parser = Some(if scrollback_complete {
+                    vt100::Parser::new_with_callbacks(
+                        rows,
+                        cols,
+                        pane.scrollback,
+                        Replies::default(),
+                    )
+                } else {
+                    replacement_parser_preserving_scrollback(
+                        pane.parser.as_mut(),
+                        rows,
+                        cols,
+                        pane.scrollback,
+                    )
+                });
+                pane.scrollback_replay_complete = scrollback_complete;
             }
         }
         Msg::Connection { pane, connection } => {
@@ -2447,7 +2480,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         pane.restore_scrollback_offset = pane
                             .parser
                             .as_ref()
-                            .map(|parser| (parser.screen().scrollback(), None))
+                            .map(|parser| {
+                                (
+                                    parser.screen().scrollback(),
+                                    pane.scrollback_replay_complete
+                                        .then(|| parser.screen().scrollback_rows()),
+                                )
+                            })
                             .filter(|(offset, _)| *offset > 0);
                     }
                     pane.latency_ms = None;
@@ -3184,7 +3223,14 @@ mod tests {
             .map(|line| format!("scrollback line {line}\r\n"))
             .collect::<String>()
             .into_bytes();
-        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
         update(
             &mut state,
             Action::Terminal(Msg::Connection {
@@ -3197,6 +3243,9 @@ mod tests {
             .by_id(pane)
             .and_then(|pane| pane.parser.as_ref());
         assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+        let first_rows = parser
+            .map(|parser| parser.screen().scrollback_rows())
+            .unwrap();
 
         update(
             &mut state,
@@ -3205,11 +3254,18 @@ mod tests {
                 connection: PaneConnection::Reconnecting,
             }),
         );
-        let bytes = (0..100)
+        let bytes = (0..120)
             .map(|line| format!("reconnected line {line}\r\n"))
             .collect::<String>()
             .into_bytes();
-        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
         update(
             &mut state,
             Action::Terminal(Msg::Connection {
@@ -3221,7 +3277,14 @@ mod tests {
             .terminal
             .by_id(pane)
             .and_then(|pane| pane.parser.as_ref());
-        assert_eq!(parser.map(|parser| parser.screen().scrollback()), Some(5));
+        let second_rows = parser
+            .map(|parser| parser.screen().scrollback_rows())
+            .unwrap();
+        assert!(second_rows > first_rows);
+        assert_eq!(
+            parser.map(|parser| parser.screen().scrollback()),
+            Some(5 + second_rows - first_rows)
+        );
     }
 
     #[test]
@@ -3251,7 +3314,14 @@ mod tests {
             .map(|line| format!("baseline line {line}\r\n"))
             .collect::<String>()
             .into_bytes();
-        update(&mut state, Action::Terminal(Msg::Resync { pane, bytes }));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
         let baseline_rows = state
             .terminal
             .by_id(pane)
@@ -4225,7 +4295,7 @@ old-two
     }
 
     #[test]
-    fn full_resync_preserves_previous_terminal_text_as_scrollback() {
+    fn partial_resync_preserves_previous_terminal_text_as_scrollback() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
         else {
@@ -4248,6 +4318,7 @@ old-two
             Action::Terminal(Msg::Resync {
                 pane,
                 bytes: b"new-baseline\r\n".to_vec(),
+                scrollback_complete: false,
             }),
         );
         let effects = update(
@@ -4262,6 +4333,49 @@ old-two
             all.is_some_and(
                 |text| text.contains("oldest-resync-row") && text.contains("new-baseline")
             ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn complete_resync_replaces_previous_terminal_text() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("stale-resync-row\r\n");
+        for index in 0..60 {
+            output.push_str(&format!("stale-filler{index}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes().into(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"new-complete-baseline\r\n".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyAll")),
+        );
+        let all = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(
+            all.is_some_and(|text| {
+                text.contains("new-complete-baseline") && !text.contains("stale-resync-row")
+            }),
             "{effects:?}"
         );
     }
@@ -5302,6 +5416,7 @@ old-two
                 mux_session: None,
                 mux_pane: None,
                 restore_scrollback_offset: None,
+                scrollback_replay_complete: false,
                 connection: PaneConnection::Local,
                 latency_ms: None,
                 scrollback: 0,
