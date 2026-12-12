@@ -52,6 +52,7 @@ pub struct ShellTask {
     pub tab_zoomed: bool,
     pub scrollback_offset: usize,
     pub scrollback_rows: usize,
+    pub scrollback_anchor: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub struct RestoredShell {
     pub tab_zoomed: bool,
     pub scrollback_offset: usize,
     pub scrollback_rows: usize,
+    pub scrollback_anchor: Vec<u64>,
     pub defer_layout: bool,
 }
 
@@ -168,6 +170,7 @@ pub struct State {
     split_drag: Option<usize>,
     broadcast: bool,
     window_focused: bool,
+    surface_focused: bool,
     remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
@@ -185,7 +188,7 @@ struct Tab {
 struct ScrollbackViewportRestore {
     offset: usize,
     scrollback_rows: Option<usize>,
-    anchor: Vec<String>,
+    anchor: Vec<u64>,
 }
 
 struct Pane {
@@ -256,6 +259,7 @@ impl State {
             split_drag: None,
             broadcast: false,
             window_focused: true,
+            surface_focused: false,
             remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
@@ -322,6 +326,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Focus(bool),
+    SurfaceFocus(bool),
     Paste(String),
     Layout(Option<Rect>),
     Run {
@@ -533,6 +538,12 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
                 .as_ref()
                 .map(|parser| parser.screen().scrollback_rows())
                 .unwrap_or(0),
+            scrollback_anchor: pane
+                .parser
+                .as_ref()
+                .filter(|parser| parser.screen().scrollback() > 0)
+                .map(|parser| viewport_anchor(parser.screen()))
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -1365,7 +1376,13 @@ fn search_result_action(found: bool, repeated: bool) -> Action {
 
 const VIEWPORT_ANCHOR_ROWS: usize = 8;
 
-fn viewport_anchor(screen: &vt100::Screen) -> Vec<String> {
+// Row hashes let the persisted layout anchor a viewport without storing
+// terminal contents on disk.
+fn viewport_row_hash(row: &str) -> u64 {
+    xxhash_rust::xxh64::xxh64(row.trim_end().as_bytes(), 0)
+}
+
+fn viewport_anchor(screen: &vt100::Screen) -> Vec<u64> {
     let (rows, cols) = screen.size();
     let immutable_rows = usize::from(rows)
         .min(screen.scrollback())
@@ -1373,35 +1390,71 @@ fn viewport_anchor(screen: &vt100::Screen) -> Vec<String> {
     if immutable_rows < 3 {
         return Vec::new();
     }
-    let anchor: Vec<String> = screen.rows(0, cols).take(immutable_rows).collect();
-    if anchor.iter().all(|row| row.trim().is_empty()) {
+    let rows: Vec<String> = screen.rows(0, cols).take(immutable_rows).collect();
+    if rows.iter().all(|row| row.trim().is_empty()) {
         Vec::new()
     } else {
-        anchor
+        rows.iter().map(|row| viewport_row_hash(row)).collect()
     }
 }
 
-fn anchored_scrollback_offset(screen: &vt100::Screen, anchor: &[String]) -> Option<usize> {
+struct ViewportAnchorSearch<'a> {
+    anchor: &'a [u64],
+    window: std::collections::VecDeque<u64>,
+    rows_seen: usize,
+    first_match: Option<usize>,
+    ambiguous: bool,
+}
+
+impl<'a> ViewportAnchorSearch<'a> {
+    fn new(anchor: &'a [u64]) -> Self {
+        Self {
+            anchor,
+            window: std::collections::VecDeque::with_capacity(anchor.len()),
+            rows_seen: 0,
+            first_match: None,
+            ambiguous: false,
+        }
+    }
+
+    fn push(&mut self, row: u64) {
+        if self.window.len() == self.anchor.len() {
+            self.window.pop_front();
+        }
+        self.window.push_back(row);
+        self.rows_seen += 1;
+        if self.window.len() == self.anchor.len() && self.window.iter().eq(self.anchor.iter()) {
+            let index = self.rows_seen - self.anchor.len();
+            if self.first_match.is_some() {
+                self.ambiguous = true;
+            } else {
+                self.first_match = Some(index);
+            }
+        }
+    }
+
+    fn unique_match(self) -> Option<usize> {
+        if self.ambiguous {
+            None
+        } else {
+            self.first_match
+        }
+    }
+}
+
+fn anchored_scrollback_offset(screen: &vt100::Screen, anchor: &[u64]) -> Option<usize> {
     if anchor.len() < 3 || screen.scrollback() != 0 {
         return None;
     }
     let (_, cols) = screen.size();
-    let mut rows: Vec<String> = screen
-        .scrollback_rows_detailed(0, cols)
-        .map(|(row, _)| row)
-        .collect();
-    rows.extend(screen.rows(0, cols));
-    if rows.len() < anchor.len() {
-        return None;
-    }
-    let mut matches = rows
-        .windows(anchor.len())
-        .enumerate()
-        .filter_map(|(index, window)| (window == anchor).then_some(index));
-    let index = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
+    let mut search = ViewportAnchorSearch::new(anchor);
+    screen.fold_scrollback_rows(0, cols, (), |(), row| {
+        search.push(viewport_row_hash(row));
+    });
+    screen.fold_rows(0, cols, (), |(), row| {
+        search.push(viewport_row_hash(row));
+    });
+    let index = search.unique_match()?;
     screen.scrollback_rows().checked_sub(index)
 }
 
@@ -2316,12 +2369,16 @@ fn focus_capable_active_pane(state: &State) -> Option<PaneId> {
     tab.panes.get(tab.active).map(|pane| pane.id)
 }
 
+fn effective_terminal_focus(state: &State) -> bool {
+    state.window_focused && state.surface_focused
+}
+
 fn focus_transition_actions(
     state: &mut State,
     before: Option<PaneId>,
     after: Option<PaneId>,
 ) -> Vec<Action> {
-    if before == after || !state.window_focused {
+    if before == after || !effective_terminal_focus(state) {
         return Vec::new();
     }
     let mut actions = Vec::new();
@@ -2346,6 +2403,25 @@ fn focus_transition_actions(
         }
     }
     actions
+}
+
+fn focus_reporting_input_actions(state: &mut State, focused: bool) -> Vec<Action> {
+    let bytes = if focused {
+        b"\x1b[I".as_slice()
+    } else {
+        b"\x1b[O".as_slice()
+    };
+    if let Some(pane) = state.active()
+        && !pane.ended
+        && let Some(parser) = &mut pane.parser
+        && parser.screen().focus_reporting()
+    {
+        return vec![effect(Operation::Write {
+            pane: pane.id,
+            bytes: bytes.to_vec(),
+        })];
+    }
+    Vec::new()
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -2429,7 +2505,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         offset: restored.scrollback_offset,
                         scrollback_rows: (restored.scrollback_rows > 0)
                             .then_some(restored.scrollback_rows),
-                        anchor: Vec::new(),
+                        anchor: restored.scrollback_anchor.clone(),
                     });
                 if let Some(cwd) = restored.cwd {
                     pane.cwd = Some(cwd);
@@ -2521,7 +2597,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if !was_focus_reporting && focus_reporting {
                     actions.push(effect(Operation::Write {
                         pane,
-                        bytes: if active && window_focused {
+                        bytes: if active && window_focused && state.surface_focused {
                             b"\x1b[I".to_vec()
                         } else {
                             b"\x1b[O".to_vec()
@@ -2617,7 +2693,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if active && focus_reporting {
                         return vec![effect(Operation::Write {
                             pane: pane.id,
-                            bytes: if state.window_focused {
+                            bytes: if effective_terminal_focus(state) {
                                 b"\x1b[I".to_vec()
                             } else {
                                 b"\x1b[O".to_vec()
@@ -2755,28 +2831,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Focus(focused) => {
+            let before = effective_terminal_focus(state);
             state.window_focused = focused;
-            let bytes = if focused {
-                b"\x1b[I".as_slice()
-            } else {
-                b"\x1b[O".as_slice()
-            };
-            if let Some(actions) = fanout_input(
-                state,
-                |parser| parser.screen().focus_reporting().then(|| bytes.to_vec()),
-                false,
-            ) {
-                return actions;
+            let after = effective_terminal_focus(state);
+            if before != after {
+                return focus_reporting_input_actions(state, after);
             }
-            if let Some(pane) = state.active()
-                && !pane.ended
-                && let Some(parser) = &mut pane.parser
-                && parser.screen().focus_reporting()
-            {
-                return vec![effect(Operation::Write {
-                    pane: pane.id,
-                    bytes: bytes.to_vec(),
-                })];
+        }
+        Msg::SurfaceFocus(focused) => {
+            let before = effective_terminal_focus(state);
+            state.surface_focused = focused;
+            let after = effective_terminal_focus(state);
+            if before != after {
+                return focus_reporting_input_actions(state, after);
             }
         }
         Msg::Paste(text) => {
@@ -3103,16 +3170,22 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
 
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
-        PaneKind::Shell => pane.label.clone().unwrap_or_else(|| {
-            pane.parser
+        PaneKind::Shell => {
+            let parser_title = pane
+                .parser
                 .as_ref()
                 .and_then(|parser| parser.callbacks().title.as_deref())
                 .and_then(|title| {
                     let title = String::from_utf8_lossy(title).trim().to_owned();
                     (!title.is_empty()).then_some(title)
-                })
-                .unwrap_or_else(|| format!("Shell {}", pane.id.0))
-        }),
+                });
+            if pane.manual_label {
+                pane.label.clone()
+            } else {
+                parser_title.or_else(|| pane.label.clone())
+            }
+            .unwrap_or_else(|| format!("Shell {}", pane.id.0))
+        }
         PaneKind::Chat => {
             let session = pane.session.and_then(|id| cx.model.session(id));
             let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
@@ -3427,8 +3500,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{
         Msg, Operation, PaneConnection, PaneId, PaneKind, Replies, RestoredShell, RestoredSplit,
-        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, encode_mouse_event,
-        parse_attach_target, parse_spawn_target, search_scrollback, shell_split_layouts,
+        RestoredSplitAxis, RestoredTabSplit, ScrollbackViewportRestore, anchored_scrollback_offset,
+        encode_mouse_event, parse_attach_target, parse_spawn_target, search_scrollback,
+        shell_split_layouts, shell_tasks, viewport_anchor, viewport_row_hash,
     };
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
@@ -3462,6 +3536,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
         );
@@ -3526,6 +3601,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 5,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
         );
@@ -3617,6 +3693,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 5,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
         );
@@ -3686,6 +3763,132 @@ mod tests {
     }
 
     #[test]
+    fn shell_tasks_capture_viewport_anchor_hashes() {
+        let mut state = booted(100, 30);
+        let pane = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("split shell did not spawn");
+        let bytes = (0..80)
+            .map(|line| format!("captured anchor line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
+        let parser = state.terminal.by_id(pane).unwrap().parser.as_mut().unwrap();
+        parser.screen_mut().set_scrollback(5);
+        let expected = viewport_anchor(parser.screen());
+
+        let tasks = shell_tasks(&state.terminal);
+        let task = tasks.iter().find(|task| task.id == pane.number()).unwrap();
+        assert!(!task.scrollback_anchor.is_empty());
+        assert_eq!(task.scrollback_anchor, expected);
+    }
+
+    #[test]
+    fn persisted_viewport_anchor_restores_after_restart() {
+        let mut state = booted(100, 30);
+        let anchor = (10..13)
+            .map(|line| viewport_row_hash(&format!("saturated line {line}")))
+            .collect();
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 1,
+                scrollback_rows: 0,
+                scrollback_anchor: anchor,
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        state.terminal.by_id(pane).unwrap().scrollback = 60;
+        let bytes = (0..80)
+            .map(|line| format!("saturated line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .unwrap();
+        let first_row = parser.screen().rows(0, 100).next().unwrap();
+        assert!(
+            first_row.trim_start().starts_with("saturated line 10"),
+            "unexpected first row: {first_row:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_anchor_hashes_find_rows_after_scrollback_growth() {
+        let mut parser = vt100::Parser::new_with_callbacks(5, 20, 100, Replies::default());
+        let lines = |start: usize, end: usize| {
+            (start..end)
+                .map(|line| format!("anchor line {line}\r\n"))
+                .collect::<String>()
+        };
+        parser.process(lines(0, 20).as_bytes());
+        let rows: Vec<String> = parser
+            .screen()
+            .scrollback_rows_detailed(0, 20)
+            .map(|(row, _)| row)
+            .chain(parser.screen().rows(0, 20))
+            .collect();
+        let anchor = rows[7..10]
+            .iter()
+            .map(|row| viewport_row_hash(row))
+            .collect::<Vec<_>>();
+        let initial_rows = parser.screen().scrollback_rows();
+        assert_eq!(
+            anchored_scrollback_offset(parser.screen(), &anchor),
+            Some(initial_rows - 7)
+        );
+
+        parser.process(lines(20, 25).as_bytes());
+        let grown_rows = parser.screen().scrollback_rows();
+        assert!(grown_rows > initial_rows);
+        assert_eq!(
+            anchored_scrollback_offset(parser.screen(), &anchor),
+            Some(grown_rows - 7)
+        );
+    }
+
+    #[test]
     fn restored_shell_anchors_viewport_when_scrollback_evicts_rows() {
         let mut state = booted(100, 30);
         update(
@@ -3704,6 +3907,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 8,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
         );
@@ -3779,6 +3983,7 @@ mod tests {
                 tab_zoomed,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
         };
@@ -3811,6 +4016,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
         };
@@ -3891,6 +4097,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: true,
             }))
         };
@@ -3946,6 +4153,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: true,
             }))
         };
@@ -3996,6 +4204,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
         };
@@ -4062,6 +4271,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
         };
@@ -4116,6 +4326,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
         };
@@ -4527,7 +4738,11 @@ mod tests {
             panic!("reconnect did not synchronize shell focus: {effects:?}");
         };
         assert_eq!(bytes, b"\x1b[I");
-        for (focused, expected) in [(true, b"\x1b[I".as_slice()), (false, b"\x1b[O".as_slice())] {
+        for (focused, expected) in [
+            (false, b"\x1b[O".as_slice()),
+            (true, b"\x1b[I".as_slice()),
+            (false, b"\x1b[O".as_slice()),
+        ] {
             let effects = update(&mut state, Action::Terminal(Msg::Focus(focused)));
             let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
                 panic!("focus event was not forwarded to the shell: {effects:?}");
@@ -4610,6 +4825,54 @@ mod tests {
             writes(&effects),
             vec![(second, b"\x1b[O".to_vec()), (first, b"\x1b[I".to_vec())]
         );
+    }
+
+    #[test]
+    fn fresh_stream_titles_replace_stale_automatic_shell_labels() {
+        let mut state = booted(160, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        state.terminal.by_id(pane).unwrap().label = Some("stale title".into());
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b]0;current title\x07".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("current title"), "{screen}");
+        assert!(!screen.contains("stale title"), "{screen}");
+    }
+
+    #[test]
+    fn moving_hyperlattice_focus_away_reports_shell_focus_loss() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b[?1004h".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let effects = update(&mut state, Action::Focus(crate::app::Focus::Composer));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("leaving the terminal did not report shell focus loss: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[O");
+        let effects = update(&mut state, Action::Focus(crate::app::Focus::Terminal));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("returning to the terminal did not report shell focus: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[I");
     }
 
     #[test]
@@ -6110,6 +6373,7 @@ old-two
             split_drag: None,
             broadcast: false,
             window_focused: true,
+            surface_focused: false,
             remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,

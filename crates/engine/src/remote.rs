@@ -3684,7 +3684,7 @@ async fn write_wire_frames(
     while let Some(first) = frames.recv().await {
         let mut held = Vec::with_capacity(64);
         held.push(first);
-        while held.len() < 64 {
+        while held.len() < EVENT_BATCH_MAX_FRAMES {
             match frames.try_recv() {
                 Ok(frame) => held.push(frame),
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -3732,14 +3732,15 @@ fn queue_frame(sender: &FrameQueueSender, frame: &impl Serialize) -> Result<()> 
     queue_encoded_frame(sender, &Arc::new(encode_frame(frame)?))
 }
 
+const EVENT_BATCH_MAX_FRAMES: usize = 64;
 const EVENT_BATCH_MAX_FRAME_BYTES: usize = 16 * 1024;
 const EVENT_BATCH_MAX_BYTES: usize = 64 * 1024;
 type BatchableFrame = (Arc<Vec<u8>>, (u64, EngineEvent));
 
-fn encode_event_batch(events: &[(u64, EngineEvent)]) -> bincode::Result<Vec<u8>> {
-    let events = events
+fn encode_frame_batch(batch: &[BatchableFrame]) -> bincode::Result<Vec<u8>> {
+    let events = batch
         .iter()
-        .map(|(seq, event)| (*seq, event))
+        .map(|(_, (seq, event))| (*seq, event))
         .collect::<Vec<_>>();
     encode_frame(&EngineServerFrameRef::Events { events })
 }
@@ -3791,11 +3792,7 @@ fn batch_wire_frames(frames: &[QueuedFrame]) -> Vec<Arc<Vec<u8>>> {
         if batch.len() == 1 {
             out.push(Arc::clone(&batch[0].0));
         } else if batch.len() > 1 {
-            let events = batch
-                .iter()
-                .map(|(_, event)| event.clone())
-                .collect::<Vec<_>>();
-            if let Ok(frame) = encode_event_batch(&events) {
+            if let Ok(frame) = encode_frame_batch(batch) {
                 out.push(Arc::new(frame));
             } else {
                 out.extend(batch.iter().map(|(frame, _)| Arc::clone(frame)));
@@ -3878,7 +3875,7 @@ async fn write_client(
                     Ok(seq) => {
                         let mut end = seq;
                         let mut drained = 1;
-                        while drained < 64 {
+                        while drained < EVENT_BATCH_MAX_FRAMES {
                             match subscription.try_recv() {
                                 Ok(next) => {
                                     end = end.max(next);

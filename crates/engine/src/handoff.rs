@@ -1658,6 +1658,10 @@ fn read_head_branch(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn read_upstream_head(root: &Path) -> Option<String> {
+    git_stdout(root, &["rev-parse", "@{upstream}"]).filter(|commit| valid_commit_id(commit))
+}
+
 fn read_reference(commit_dir: &Path, reference: &str, depth: usize) -> Option<String> {
     if depth > 8 || reference.contains("..") || reference.starts_with('/') {
         return None;
@@ -1734,6 +1738,11 @@ fn write_container(
     let binary_path = bundle_temp.path().join("tracked.binary");
     let untracked_path = bundle_temp.path().join("untracked.files.zst");
     let transcript_path = bundle_temp.path().join("transcript.jsonl.zst");
+    let direct_upstream = if full_history {
+        None
+    } else {
+        read_upstream_head(root)
+    };
     let (
         bundle_len,
         transcript_encoded,
@@ -1755,21 +1764,24 @@ fn write_container(
         });
         let config_root = root.to_path_buf();
         let config = scope.spawn(move || git_stdout(&config_root, &["config", "--list"]));
+        let upstream_matches_head = direct_upstream.as_deref() == Some(head);
         let base_root = root.to_path_buf();
         let (base_sender, base_receiver) = std::sync::mpsc::channel();
-        let merge_base = scope.spawn(move || {
-            let base = if full_history {
-                None
-            } else {
-                git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"])
-            };
-            let _ = base_sender.send(base);
+        let merge_base = (!full_history && !upstream_matches_head).then(|| {
+            scope.spawn(move || {
+                let base = git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"]);
+                let _ = base_sender.send(base);
+            })
         });
         let bundle_thread_path = bundle_path.clone();
+        let upstream_at_head = direct_upstream.clone();
         let base_bundle = scope.spawn(move || {
             if full_history {
                 let bundle_len = create_git_bundle(root, &bundle_thread_path, true, None, head)?;
                 return Ok::<_, String>((None, bundle_len));
+            }
+            if upstream_at_head.as_deref() == Some(head) {
+                return Ok((upstream_at_head, None));
             }
             let direct = create_incremental_git_bundle(root, &bundle_thread_path);
             let base = base_receiver
@@ -1824,9 +1836,11 @@ fn write_container(
         let (base, bundle_len) = base_bundle
             .join()
             .map_err(|_| "git bundle worker panicked".to_owned())??;
-        merge_base
-            .join()
-            .map_err(|_| "git merge-base worker panicked".to_owned())?;
+        if let Some(merge_base) = merge_base {
+            merge_base
+                .join()
+                .map_err(|_| "git merge-base worker panicked".to_owned())?;
+        }
         let patch_encoded = patch
             .join()
             .map_err(|_| "tracked patch worker panicked".to_owned())??;
@@ -3089,6 +3103,95 @@ mod tests {
         )
         .unwrap();
         assert!(!target.join("self.hlhandoff").exists());
+    }
+
+    #[test]
+    fn incremental_handoff_at_the_upstream_omits_an_empty_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        run(&root, &["checkout", "-q", "-b", "feature/shared"]);
+        run(&root, &["config", "branch.feature/shared.remote", "origin"]);
+        run(
+            &root,
+            &[
+                "config",
+                "branch.feature/shared.merge",
+                &format!("refs/heads/{default_branch}"),
+            ],
+        );
+        std::fs::write(root.join("tracked.txt"), "one\ndirty\n").unwrap();
+        let package = temp.path().join("at-upstream.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: false,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.manifest.workspace.bundle, BundleMode::None);
+        assert!(summary.package_bytes > 0);
+    }
+
+    #[test]
+    fn incremental_handoff_honors_custom_upstream_refspecs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        let default_branch = git_stdout(&root, &["branch", "--show-current"]).unwrap();
+        run(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/custom/*",
+            ],
+        );
+        run(&root, &["fetch", "-q", "origin"]);
+        run(&root, &["checkout", "-q", "-b", "feature/custom-refspec"]);
+        run(
+            &root,
+            &["config", "branch.feature/custom-refspec.remote", "origin"],
+        );
+        run(
+            &root,
+            &[
+                "config",
+                "branch.feature/custom-refspec.merge",
+                &format!("refs/heads/{default_branch}"),
+            ],
+        );
+        std::fs::write(root.join("feature.txt"), "custom refspec\n").unwrap();
+        run(&root, &["add", "feature.txt"]);
+        commit(&root, "custom refspec feature");
+        let head = git_stdout(&root, &["rev-parse", "HEAD"]).unwrap();
+        run(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{default_branch}"),
+                &head,
+            ],
+        );
+        std::fs::write(root.join("tracked.txt"), "one\ndirty\n").unwrap();
+        let package = temp.path().join("custom-refspec.hlhandoff");
+        let summary = create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: false,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary.manifest.workspace.bundle,
+            BundleMode::Incremental,
+            "a stale standard tracking ref must not hide commits from the configured upstream"
+        );
     }
 
     #[test]
