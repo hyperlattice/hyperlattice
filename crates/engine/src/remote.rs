@@ -4073,6 +4073,56 @@ mod tests {
     }
 
     #[test]
+    fn session_replacement_moves_the_shared_queue_in_the_hub() {
+        let hub = test_hub();
+        let old = SessionId::from_u128(8101);
+        let new = SessionMeta {
+            id: SessionId::from_u128(8102),
+            account: AccountId::from_u128(8103),
+            project: ProjectId::from_u128(8104),
+            title: "replacement".into(),
+            cwd: "/tmp/replacement".into(),
+            branch: None,
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(8105),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued across replacement".into(),
+            attachment_count: 0,
+        };
+        hub.append_ordered_event(&EngineEvent::TurnQueue {
+            session: old,
+            entries: vec![entry.clone()],
+        })
+        .unwrap();
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old,
+            new: new.clone(),
+        })
+        .unwrap();
+
+        assert!(!hub.turn_queues.read().unwrap().contains_key(&old));
+        assert_eq!(
+            hub.turn_queues.read().unwrap().get(&new.id),
+            Some(&vec![entry.clone()])
+        );
+        let snapshot = hub.snapshot();
+        assert!(
+            snapshot
+                .turn_queues
+                .iter()
+                .any(|(session, entries)| *session == new.id
+                    && entries.len() == 1
+                    && entries[0] == entry)
+        );
+    }
+
+    #[test]
     fn concurrent_appends_keep_the_journal_ordered_and_searchable() {
         let hub = Arc::new(test_hub());
         const WORKERS: usize = 8;
