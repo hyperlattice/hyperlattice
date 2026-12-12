@@ -25,9 +25,9 @@ use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -182,7 +182,8 @@ fn enter_modes() -> io::Result<()> {
         SetTitle("Hyperlattice"),
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableFocusChange
     )?;
     // Push the enhancement flags unconditionally: terminals without
     // support ignore the sequence, and querying first blocks startup for
@@ -203,6 +204,7 @@ pub fn restore_terminal() {
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(stdout(), DisableFocusChange);
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
     let _ = execute!(stdout(), SetTitle("Hyperlattice"));
@@ -2364,6 +2366,8 @@ async fn pump_input(
                     let action = match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
                         Event::Mouse(mouse) => Action::Mouse(mouse),
+                        Event::FocusGained => Action::Terminal(shell::Msg::Focus(true)),
+                        Event::FocusLost => Action::Terminal(shell::Msg::Focus(false)),
                         Event::Paste(text) => Action::Paste(text),
                         Event::Resize(width, height) => Action::Resize(width, height),
                         _ => continue,

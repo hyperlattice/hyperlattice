@@ -1373,6 +1373,7 @@ mod tests {
         assert_eq!(left.underline(), right.underline());
         assert_eq!(left.inverse(), right.inverse());
         assert_eq!(left.insert_mode(), right.insert_mode());
+        assert_eq!(left.focus_reporting(), right.focus_reporting());
         assert_eq!(left.newline_mode(), right.newline_mode());
         assert_eq!(left.origin_mode(), right.origin_mode());
         assert_eq!(left.autowrap(), right.autowrap());
@@ -1449,7 +1450,7 @@ mod tests {
     #[test]
     fn capture_vt_preserves_input_modes_and_active_attributes() {
         let mut parser = vt100::Parser::new(3, 12, 10);
-        parser.process(b"\x1b[?1h\x1b[?2004h\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l\x1b[1;32m");
+        parser.process(b"\x1b[?1h\x1b[?1004h\x1b[?2004h\x1b[4h\x1b[20h\x1b[?6h\x1b[?7l\x1b[1;32m");
         let capture = capture_vt(parser.screen(), false, false);
         assert_capture_replays_screen(parser.screen(), &capture, 3, 12);
     }

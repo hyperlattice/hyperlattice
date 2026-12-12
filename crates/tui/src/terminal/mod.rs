@@ -319,6 +319,7 @@ pub enum Msg {
     Command(Command),
     Key(KeyEvent),
     Mouse(MouseEvent),
+    Focus(bool),
     Paste(String),
     Layout(Option<Rect>),
     Run {
@@ -2251,6 +2252,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
 fn fanout_input(
     state: &mut State,
     encode: impl Fn(&mut vt100::Parser<Replies>) -> Option<Vec<u8>>,
+    reset_scrollback: bool,
 ) -> Option<Vec<Action>> {
     let active = state
         .tabs
@@ -2281,7 +2283,9 @@ fn fanout_input(
                 continue;
             };
             if let Some(bytes) = encode(parser) {
-                parser.screen_mut().set_scrollback(0);
+                if reset_scrollback {
+                    parser.screen_mut().set_scrollback(0);
+                }
                 actions.push(effect(Operation::Write {
                     pane: pane.id,
                     bytes,
@@ -2644,9 +2648,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
-            if let Some(actions) = fanout_input(state, |parser| {
-                key_bytes(key, parser.screen().application_cursor())
-            }) {
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| key_bytes(key, parser.screen().application_cursor()),
+                true,
+            ) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -2661,15 +2667,43 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 })];
             }
         }
+        Msg::Focus(focused) => {
+            let bytes = if focused {
+                b"\x1b[I".as_slice()
+            } else {
+                b"\x1b[O".as_slice()
+            };
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| parser.screen().focus_reporting().then(|| bytes.to_vec()),
+                false,
+            ) {
+                return actions;
+            }
+            if let Some(pane) = state.active()
+                && !pane.ended
+                && let Some(parser) = &mut pane.parser
+                && parser.screen().focus_reporting()
+            {
+                return vec![effect(Operation::Write {
+                    pane: pane.id,
+                    bytes: bytes.to_vec(),
+                })];
+            }
+        }
         Msg::Paste(text) => {
             let text = text.as_str();
-            if let Some(actions) = fanout_input(state, |parser| {
-                Some(if parser.screen().bracketed_paste() {
-                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
-                } else {
-                    text.as_bytes().to_vec()
-                })
-            }) {
+            if let Some(actions) = fanout_input(
+                state,
+                |parser| {
+                    Some(if parser.screen().bracketed_paste() {
+                        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                    } else {
+                        text.as_bytes().to_vec()
+                    })
+                },
+                true,
+            ) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -4347,6 +4381,48 @@ mod tests {
             bytes.starts_with(b"\x1b[<35;") && bytes.ends_with(b"M"),
             "unexpected mouse motion report: {bytes:?}"
         );
+    }
+
+    #[test]
+    fn restored_focus_reporting_forwards_window_focus_to_the_shell() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b[?1004h".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        for (focused, expected) in [(true, b"\x1b[I".as_slice()), (false, b"\x1b[O".as_slice())] {
+            let effects = update(&mut state, Action::Terminal(Msg::Focus(focused)));
+            let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+                panic!("focus event was not forwarded to the shell: {effects:?}");
+            };
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn focus_events_are_not_forwarded_without_shell_focus_reporting() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: Vec::new(),
+                scrollback_complete: true,
+            }),
+        );
+        assert!(update(&mut state, Action::Terminal(Msg::Focus(true))).is_empty());
     }
 
     #[test]
