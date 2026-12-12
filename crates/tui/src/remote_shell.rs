@@ -556,8 +556,8 @@ enum AutoProbeOutcome {
 }
 
 struct AutoProbeStatus {
-    os: String,
-    arch: String,
+    os: std::sync::Arc<str>,
+    arch: std::sync::Arc<str>,
     panes: usize,
     active_panes: Option<usize>,
 }
@@ -565,8 +565,8 @@ struct AutoProbeStatus {
 impl From<hl_mux::wire::ServerStatus> for AutoProbeStatus {
     fn from(status: hl_mux::wire::ServerStatus) -> Self {
         Self {
-            os: status.os,
-            arch: status.arch,
+            os: status.os.into(),
+            arch: status.arch.into(),
             panes: status.panes,
             active_panes: status.active_panes,
         }
