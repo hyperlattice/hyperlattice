@@ -70,6 +70,10 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
             transcript.to_str().unwrap(),
             "--title",
             "round trip",
+            "--provider",
+            "claude",
+            "--native-id",
+            "native-1",
             "--json",
         ],
     );
@@ -91,6 +95,8 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
     );
     let inspected: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
     assert_eq!(inspected["manifest"]["session"]["title"], "round trip");
+    assert_eq!(inspected["manifest"]["session"]["provider"], "claude");
+    assert_eq!(inspected["manifest"]["session"]["native_id"], "native-1");
 
     let receiving_home = temp.path().join("receiving-home");
     let mut receive = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
@@ -131,5 +137,14 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
             .contains("continue the migration")
     );
     let inbox = receiving_home.join("handoffs/inbox");
-    assert!(std::fs::read_dir(&inbox).unwrap().next().is_some());
+    let record_path = std::fs::read_dir(&inbox)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record_path).unwrap()).unwrap();
+    assert_eq!(record["provider"], "claude");
+    assert_eq!(record["native_id"], "native-1");
 }

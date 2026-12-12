@@ -120,6 +120,30 @@ fn quit(mut boot: Boot) {
     drop(boot.master);
 }
 
+struct TestHome {
+    path: std::path::PathBuf,
+}
+
+impl TestHome {
+    fn new(prefix: &str) -> (std::path::PathBuf, Self) {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        let cleanup = Self { path: path.clone() };
+        (path, cleanup)
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .arg("--data-dir")
+            .arg(self.path.join("data"))
+            .args(["mux", "server", "stop"])
+            .output();
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn shell_sessions(data: &Path) -> Vec<String> {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--data-dir")
@@ -148,8 +172,7 @@ fn test_serialization_lock() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn local_shells_reattach_after_restarting_the_tui() {
     let _serial = test_serialization_lock();
-    let home = std::env::temp_dir().join(format!("hl-pty-persist-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&home).unwrap();
+    let (home, _cleanup) = TestHome::new("hl-pty-persist");
     let data = home.join("data");
 
     let mut first = boot(&home);
@@ -200,7 +223,6 @@ fn local_shells_reattach_after_restarting_the_tui() {
         before, after,
         "reattaching created a new daemon session instead of reusing the old one"
     );
-    let _ = fs::remove_dir_all(&home);
 }
 
 fn marker_position(screen: &vt100::Screen, marker: &str) -> Option<(usize, usize)> {
@@ -214,8 +236,7 @@ fn marker_position(screen: &vt100::Screen, marker: &str) -> Option<(usize, usize
 #[test]
 fn nested_shell_splits_reattach_after_restarting_the_tui() {
     let _serial = test_serialization_lock();
-    let home = std::env::temp_dir().join(format!("hl-pty-splits-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&home).unwrap();
+    let (home, _cleanup) = TestHome::new("hl-pty-splits");
     let data = home.join("data");
 
     let mut first = boot(&home);
@@ -271,14 +292,12 @@ fn nested_shell_splits_reattach_after_restarting_the_tui() {
         before, after,
         "reattaching split shells created replacement daemon sessions"
     );
-    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
 fn alternate_screen_contents_reattach_after_restarting_the_tui() {
     let _serial = test_serialization_lock();
-    let home = std::env::temp_dir().join(format!("hl-pty-alt-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&home).unwrap();
+    let (home, _cleanup) = TestHome::new("hl-pty-alt");
 
     let mut first = boot(&home);
     first.screen.wait_for("Hyperlattice").unwrap();
@@ -317,14 +336,12 @@ fn alternate_screen_contents_reattach_after_restarting_the_tui() {
         .wait_for("PRIMARY_72")
         .expect("leaving the alternate screen did not restore the primary shell contents");
     quit(second);
-    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
 fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
     let _serial = test_serialization_lock();
-    let home = std::env::temp_dir().join(format!("hl-pty-steal-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&home).unwrap();
+    let (home, _cleanup) = TestHome::new("hl-pty-steal");
     let data = home.join("data");
 
     let mut first = boot(&home);
@@ -363,5 +380,4 @@ fn a_second_tui_spawns_its_own_shell_instead_of_stealing() {
         2,
         "expected one daemon session per concurrent TUI, got {sessions:?}"
     );
-    let _ = fs::remove_dir_all(&home);
 }

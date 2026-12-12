@@ -141,6 +141,7 @@ pub enum Action {
         cwd: PathBuf,
         events: Vec<AgentEvent>,
         provider: Option<String>,
+        native_id: Option<String>,
         archive_source: Option<SessionId>,
     },
     Effect(Effect),
@@ -234,6 +235,7 @@ pub enum Effect {
         cwd: PathBuf,
         title: String,
         provider: Option<String>,
+        native_id: Option<String>,
     },
     ReloadConfig,
     SaveKeybinding {
@@ -1498,6 +1500,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             cwd,
             events,
             provider,
+            native_id,
             archive_source,
         } => {
             let source_meta = archive_source.and_then(|source| state.model.session(source));
@@ -1546,7 +1549,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 title,
                 cwd,
                 events,
-                native_id: None,
+                native_id,
                 resume_context: handoff_replacement,
             }));
             Vec::new()
@@ -1968,14 +1971,59 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if state.history_loading.remove(old) {
                 state.history_loading.insert(new.id);
             }
-            state
-                .submitted_resolutions
-                .retain(|(submitted_session, _), _| submitted_session != old);
+            if state.main_session == Some(*old) {
+                state.main_session = Some(new.id);
+            }
+            if state.restore_session == Some(*old) {
+                state.restore_session = Some(new.id);
+            }
+            if let Some(prompt) = state.last_prompts.remove(old) {
+                state.last_prompts.insert(new.id, prompt);
+            }
+            if let Some(echoes) = state.pending_prompt_echoes.remove(old) {
+                state.pending_prompt_echoes.insert(new.id, echoes);
+            }
+            if let Some(tier) = state.context_alerts.remove(old) {
+                state.context_alerts.insert(new.id, tier);
+            }
+            if let Some(hit) = state.recall_hits.remove(old) {
+                state.recall_hits.insert(new.id, hit);
+            }
+            if let Some(pending) = &mut state.pending_recall_load
+                && pending.session == *old
+            {
+                pending.session = new.id;
+            }
+            if let Some(pending) = &mut state.pending_handoff
+                && pending.session == *old
+            {
+                pending.session = new.id;
+            }
+            for pending in &mut state.pending_handoff_archives {
+                if pending.source == *old {
+                    pending.source = new.id;
+                }
+            }
+            let submitted = std::mem::take(&mut state.submitted_resolutions);
+            state.submitted_resolutions = submitted
+                .into_iter()
+                .map(|((session, request), resolution)| {
+                    (
+                        (if session == *old { new.id } else { session }, request),
+                        resolution,
+                    )
+                })
+                .collect();
+            terminal::replace_session(&mut state.terminal, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Composer(composer::Msg::SessionReplaced {
+                old: *old,
+                new: new.id,
+            }));
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -2285,6 +2333,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .model
                 .account(meta.account)
                 .map(|account| account.provider.slug().to_owned()),
+            native_id: state.model.native_ids.get(&meta.id).cloned(),
         }));
     }
     if let Some((_session, error)) = pending_handoff_error {
@@ -2605,6 +2654,7 @@ fn portable_handoff_actions(
                 .model
                 .account(meta.account)
                 .map(|account| account.provider.slug().to_owned()),
+            native_id: state.model.native_ids.get(&meta.id).cloned(),
         })];
     }
     state.pending_handoff = Some(PendingHandoff {
@@ -6900,6 +6950,14 @@ mod tests {
     fn handoff_command_loads_history_then_prepares_workspace_transfer() {
         let mut state = booted(100, 30);
         let meta = state.model.active_session().unwrap().clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: meta.id,
+                native_id: "native-1".into(),
+                resume_session: SessionId::from_u128(0xABC),
+            }),
+        );
         state.model.transcripts.remove(&meta.id);
         let effects = update(
             &mut state,
@@ -6933,6 +6991,7 @@ mod tests {
                 cwd: meta.cwd,
                 title: meta.title,
                 provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
             }]
         );
     }
@@ -6950,15 +7009,17 @@ mod tests {
                 cwd: handoff_cwd.clone(),
                 events: Vec::new(),
                 provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
                 archive_source: Some(source),
             },
         );
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Engine(EngineCommand::ImportSession {
+                native_id: Some(native_id),
                 resume_context: true,
                 ..
-            })
+            }) if native_id == "native-1"
         )));
 
         let mut imported = source_meta.clone();
@@ -9515,6 +9576,39 @@ mod tests {
     }
 
     #[test]
+    fn session_replaced_preserves_the_shared_queue() {
+        let mut state = booted(120, 30);
+        let old = state.model.active.unwrap();
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(999);
+        state.model.status.insert(old, SessionStatus::Running);
+        type_text(&mut state, "queued across replacement");
+        let effects = press(&mut state, "tab");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::QueuePrompt { session, .. })] if *session == old
+            ),
+            "expected a shared queue command: {effects:?}"
+        );
+        assert!(render(&state).contains("1 queued"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+
+        assert!(render(&state).contains("1 queued"));
+        type_text(&mut state, "/queue");
+        press(&mut state, "enter");
+        let picker = render(&state);
+        assert!(picker.contains("queued across replacement"), "{picker}");
+    }
+
+    #[test]
     fn session_replaced_persists_migrated_tags_across_reload() {
         let mut state = booted(120, 30);
         let old = state.model.active.unwrap();
@@ -9526,6 +9620,11 @@ mod tests {
 
         state.history_complete.insert(old);
         state.history_loading.insert(old);
+        state.main_session = Some(old);
+        state
+            .last_prompts
+            .insert(old, ("last prompt".into(), Vec::new()));
+        state.context_alerts.insert(old, 2);
         let effects = update(
             &mut state,
             Action::Engine(EngineEvent::SessionReplaced {
@@ -9536,6 +9635,12 @@ mod tests {
         assert!(effects.contains(&Effect::SavePrefs));
         assert!(state.history_complete.contains(&replacement.id));
         assert!(state.history_loading.contains(&replacement.id));
+        assert_eq!(state.main_session, Some(replacement.id));
+        assert_eq!(
+            state.last_prompts[&replacement.id].0.as_str(),
+            "last prompt"
+        );
+        assert_eq!(state.context_alerts[&replacement.id], 2);
         assert!(!state.history_complete.contains(&old));
         assert!(!state.history_loading.contains(&old));
         let saved = state.prefs();

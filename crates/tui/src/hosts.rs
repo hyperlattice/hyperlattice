@@ -502,6 +502,8 @@ pub struct NodeReport {
     pub node: Option<std::sync::Arc<NodeInfo>>,
     pub sessions: Option<usize>,
     pub panes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
@@ -627,6 +629,7 @@ struct LightweightNodeStatus {
     endpoint: std::sync::Arc<str>,
     sessions: usize,
     panes: usize,
+    active_panes: Option<usize>,
     memory_bytes: Option<u64>,
 }
 
@@ -637,6 +640,7 @@ impl From<ServerStatus> for LightweightNodeStatus {
             endpoint: status.endpoint.into(),
             sessions: status.sessions,
             panes: status.panes,
+            active_panes: status.active_panes,
             memory_bytes: status.memory_bytes,
         }
     }
@@ -649,6 +653,7 @@ impl From<NodeStatus> for LightweightNodeStatus {
             endpoint: status.endpoint,
             sessions: status.sessions,
             panes: status.panes,
+            active_panes: status.active_panes,
             memory_bytes: status.memory_bytes,
         }
     }
@@ -791,6 +796,7 @@ fn offline_node_report(target: &NodeTarget, endpoint: String, error: String) -> 
         node: None,
         sessions: None,
         panes: None,
+        active_panes: None,
         memory_bytes: None,
         rtt_ms: None,
         error: Some(error),
@@ -832,7 +838,16 @@ async fn probe_node_report(
     match tokio::time::timeout(timeout_duration, probe).await {
         Ok(Ok((status, rtt_ms))) => {
             let mut node = status.node;
-            if let Some(node) = &mut node {
+            if let Some(node) = &mut node
+                && target.host.as_ref().is_some_and(|host| {
+                    host.tags.iter().any(|tag| {
+                        !node
+                            .tags
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(tag))
+                    })
+                })
+            {
                 merge_configured_tags(Arc::make_mut(node), target.host.as_ref());
             }
             NodeReport {
@@ -847,6 +862,7 @@ async fn probe_node_report(
                 node,
                 sessions: Some(status.sessions),
                 panes: Some(status.panes),
+                active_panes: status.active_panes,
                 memory_bytes: status.memory_bytes,
                 rtt_ms: Some(rtt_ms),
                 error: None,
@@ -954,11 +970,30 @@ fn node_summary_text(reports: &[NodeReport], visible: usize, show_all: bool) -> 
         .filter(|report| report.online)
         .filter_map(|report| report.panes)
         .sum::<usize>();
+    let active_panes = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.active_panes)
+        .sum::<usize>();
+    let pane_reports = reports
+        .iter()
+        .filter(|report| report.online && report.panes.is_some())
+        .count();
+    let active_reports = reports
+        .iter()
+        .filter(|report| report.online && report.panes.is_some() && report.active_panes.is_some())
+        .count();
+    let has_complete_active_panes = pane_reports > 0 && active_reports == pane_reports;
     if sessions > 0 || panes > 0 {
+        let pane_summary = if has_complete_active_panes {
+            format!("{active_panes}/{panes} panes active")
+        } else {
+            plural(panes, "pane", "panes")
+        };
         summary.push_str(&format!(
             "; {}; {}",
             plural(sessions, "session", "sessions"),
-            plural(panes, "pane", "panes")
+            pane_summary
         ));
     }
     let memory_bytes = reports
@@ -1013,7 +1048,11 @@ fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
                 report
                     .sessions
                     .map_or_else(|| "-".into(), |n| n.to_string()),
-                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+                match (report.active_panes, report.panes) {
+                    (Some(active), Some(panes)) => format!("{active}/{panes}"),
+                    (_, Some(panes)) => panes.to_string(),
+                    _ => "-".into(),
+                },
                 memory_text(report.memory_bytes),
                 report
                     .rtt_ms
@@ -2104,6 +2143,8 @@ pub struct HostSessionsReport {
     pub speculative: bool,
     pub online: bool,
     pub node: Option<NodeInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_panes: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub sessions: Vec<SessionInfo>,
     #[serde(default)]
@@ -2131,6 +2172,7 @@ fn offline_sessions_report(
         speculative: target.speculative,
         online: false,
         node: None,
+        active_panes: None,
         memory_bytes: None,
         sessions: Vec::new(),
         session_revision: 0,
@@ -2256,6 +2298,7 @@ async fn probe_host_sessions_inner(
         speculative: target.speculative,
         online: true,
         node,
+        active_panes: status.active_panes,
         memory_bytes: status.memory_bytes,
         sessions,
         session_revision,
@@ -2488,6 +2531,7 @@ fn node_report_from_sessions(report: &HostSessionsReport) -> NodeReport {
                 .map(|session| session.panes)
                 .sum::<usize>()
         }),
+        active_panes: report.active_panes,
         memory_bytes: report.memory_bytes,
         rtt_ms: report.rtt_ms,
         error: report.error.clone(),
@@ -3443,6 +3487,7 @@ cache_seconds = 30
             })),
             sessions: Some(1),
             panes: Some(panes),
+            active_panes: None,
             memory_bytes: Some(memory_bytes),
             rtt_ms: Some(1.0),
             error: None,
@@ -3512,6 +3557,21 @@ cache_seconds = 30
     }
 
     #[test]
+    fn node_summary_and_table_prefer_active_pane_capacity() {
+        let mut report = cached_report("builder", 4, 1024 * 1024, 0);
+        report.sessions = Some(2);
+        report.active_panes = Some(1);
+        let reports = vec![report];
+
+        assert_eq!(
+            node_summary_text(&reports, 1, true),
+            "nodes: 1/1 online; 2 sessions; 1/4 panes active; 1.0MiB"
+        );
+        let lines = node_table_lines(&[&reports[0]]);
+        assert!(lines[1].split_whitespace().any(|cell| cell == "1/4"));
+    }
+
+    #[test]
     fn node_summary_counts_hidden_speculative_candidates() {
         let mut visible_report = cached_report("builder", 2, 1024, 0);
         visible_report.sessions = None;
@@ -3546,6 +3606,7 @@ cache_seconds = 30
             speculative: false,
             online,
             node: online.then(|| NodeInfo::new("builder")),
+            active_panes: online.then_some(1),
             memory_bytes: None,
             sessions: Vec::new(),
             session_revision: 0,
@@ -3562,6 +3623,8 @@ cache_seconds = 30
         assert!(!cached[0].online);
         assert_eq!(cached[0].error.as_deref(), Some("offline"));
         assert!(cached[0].node.is_some());
+        assert_eq!(cached[0].active_panes, Some(1));
+        assert_eq!(node_report_from_sessions(&cached[0]).active_panes, Some(1));
     }
 
     #[tokio::test]
@@ -3754,6 +3817,7 @@ cache_seconds = 30
                     })),
                     sessions: Some(0),
                     panes: Some(0),
+                    active_panes: Some(0),
                     memory_bytes: Some(1),
                     rtt_ms: Some(1.0),
                     error: None,
@@ -3778,6 +3842,7 @@ cache_seconds = 30
                     })),
                     sessions: Some(0),
                     panes: Some(1),
+                    active_panes: Some(1),
                     memory_bytes: Some(1),
                     rtt_ms: Some(1.0),
                     error: None,

@@ -98,6 +98,11 @@ impl StatusMap {
         self.values.insert(session, status)
     }
 
+    pub fn remove(&mut self, session: &SessionId) -> Option<SessionStatus> {
+        self.waiting_or_failed.remove(session);
+        self.values.remove(session)
+    }
+
     pub fn get(&self, session: &SessionId) -> Option<&SessionStatus> {
         self.values.get(session)
     }
@@ -209,6 +214,7 @@ pub struct Model {
     pub tags: HashMap<SessionId, Vec<String>>,
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    pub native_ids: HashMap<SessionId, String>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
     history_base_seqs: HashMap<SessionId, u64>,
     pending_history_events: HashMap<SessionId, VecDeque<PendingHistoryEvent>>,
@@ -505,6 +511,7 @@ impl Model {
             tags: HashMap::new(),
             notes: HashMap::new(),
             transcripts: HashMap::new(),
+            native_ids: HashMap::new(),
             history_cursors: HashMap::new(),
             history_base_seqs: HashMap::new(),
             pending_history_events: HashMap::new(),
@@ -617,6 +624,7 @@ impl Model {
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
+                self.native_ids.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
                 self.session_order_revision += 1;
@@ -677,6 +685,9 @@ impl Model {
                 if let Some(note) = self.notes.remove(&old) {
                     self.notes.entry(id).or_insert(note);
                 }
+                if let Some(native_id) = self.native_ids.remove(&old) {
+                    self.native_ids.insert(id, native_id);
+                }
                 if let Some(cursor) = self.history_cursors.remove(&old) {
                     self.history_cursors.insert(id, cursor);
                 }
@@ -694,6 +705,36 @@ impl Model {
                 }
                 if let Some(deferred) = self.deferred_history_events.remove(&old) {
                     self.deferred_history_events.insert(id, deferred);
+                }
+                if let Some(entries) = self.turn_queues.remove(&old) {
+                    self.turn_queues.insert(id, entries);
+                }
+                if let Some(status) = self.status.remove(&old) {
+                    self.status.insert(id, status);
+                }
+                if self.unread.remove(&old) {
+                    self.unread.insert(id);
+                }
+                if self.attention_pending.remove(&old) {
+                    self.attention_pending.insert(id);
+                }
+                if self.acknowledged_failures.remove(&old) {
+                    self.acknowledged_failures.insert(id);
+                }
+                if let Some(config) = self.configs.remove(&old) {
+                    self.configs.insert(id, config);
+                }
+                if let Some(goal) = self.goals.remove(&old) {
+                    self.goals.insert(id, goal);
+                }
+                if let Some(transcript) = self.transcripts.remove(&old) {
+                    self.transcripts.insert(id, transcript);
+                }
+                if let Some(commands) = self.prompt_commands.remove(&old) {
+                    self.prompt_commands.insert(id, commands);
+                }
+                if let Some(usage) = self.token_usage.remove(&old) {
+                    self.token_usage.insert(id, usage);
                 }
                 for thought in [false, true] {
                     if let Some(tail) = self.journaled_text_tails.remove(&(old, thought)) {
@@ -1142,10 +1183,14 @@ impl Model {
             EngineEvent::TokenSpend { account, spend } => {
                 self.spend.insert(account, spend);
             }
+            EngineEvent::SessionBound {
+                session, native_id, ..
+            } => {
+                self.native_ids.insert(session, native_id);
+            }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
-            | EngineEvent::SessionBound { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }
@@ -1162,6 +1207,7 @@ impl Model {
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
             .retain(|session, _| known.contains(session));
+        self.native_ids.retain(|session, _| known.contains(session));
         self.history_cursors
             .retain(|session, _| known.contains(session));
         self.history_base_seqs
@@ -3500,6 +3546,68 @@ mod tests {
         model.attention_pending.insert(unread.id);
 
         assert_eq!(model.attention_count(), 2);
+    }
+
+    #[test]
+    fn session_replaced_migrates_live_session_state() {
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![first.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+        }));
+        model.status.insert(first.id, SessionStatus::Running);
+        model.unread.insert(first.id);
+        model.attention_pending.insert(first.id);
+        model.acknowledged_failures.insert(first.id);
+        model.configs.insert(
+            first.id,
+            SessionConfig {
+                model: Some("model".into()),
+                ..SessionConfig::default()
+            },
+        );
+        model.goals.insert(
+            first.id,
+            hl_core::SessionGoal {
+                objective: "finish the migration".into(),
+                paused: false,
+            },
+        );
+        model.transcripts.insert(first.id, Transcript::default());
+        model.prompt_commands.insert(first.id, Vec::new());
+        model.token_usage.insert(
+            first.id,
+            hl_core::TokenUsage {
+                input_tokens: 42,
+                ..hl_core::TokenUsage::default()
+            },
+        );
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+
+        assert_eq!(
+            model.status.get(&replaced.id),
+            Some(&SessionStatus::Running)
+        );
+        assert!(model.status.get(&first.id).is_none());
+        assert!(model.unread.contains(&replaced.id));
+        assert!(model.attention_pending.contains(&replaced.id));
+        assert!(model.acknowledged_failures.contains(&replaced.id));
+        assert_eq!(model.configs[&replaced.id].model.as_deref(), Some("model"));
+        assert_eq!(model.goals[&replaced.id].objective, "finish the migration");
+        assert!(model.transcripts.contains_key(&replaced.id));
+        assert!(model.prompt_commands.contains_key(&replaced.id));
+        assert_eq!(model.token_usage[&replaced.id].input_tokens, 42);
     }
 
     #[test]

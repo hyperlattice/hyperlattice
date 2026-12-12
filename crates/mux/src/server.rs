@@ -2272,6 +2272,8 @@ struct PaneHandle {
     stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
+    active_panes: Arc<AtomicUsize>,
+    active_counted: AtomicBool,
 }
 
 const OUTPUT_COMPRESSION_MIN_BYTES: usize = 64;
@@ -2460,6 +2462,21 @@ fn compressed_output_seq_frame(
 impl PaneHandle {
     fn session_id(&self) -> SessionId {
         self.session.lock().unwrap().clone()
+    }
+
+    fn activate(&self) {
+        let core = self.core.lock().unwrap();
+        if matches!(core.status, PaneStatus::Running)
+            && !self.active_counted.swap(true, Ordering::Relaxed)
+        {
+            self.active_panes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn deactivate(&self) {
+        if self.active_counted.swap(false, Ordering::Relaxed) {
+            self.active_panes.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn info(&self, idle_timeout: Duration, window: Option<WindowId>) -> PaneInfo {
@@ -2906,6 +2923,7 @@ impl PaneHandle {
         let mut core = self.core.lock().unwrap();
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Closed;
+            self.deactivate();
         }
         self.mark_dirty();
     }
@@ -2925,6 +2943,7 @@ struct Tombstone {
     kind: String,
     status: Option<i32>,
     sequence: u64,
+    label: Option<String>,
 }
 
 type PaneTargetIndex = hashbrown::HashMap<String, smallvec::SmallVec<[PaneId; 1]>>;
@@ -3133,7 +3152,13 @@ impl Inner {
         Self::remove_indexed(&mut self.tombstone_target_index, &prefix, &id.to_owned());
     }
 
-    fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
+    fn insert_tombstone(
+        &mut self,
+        id: String,
+        kind: String,
+        status: Option<i32>,
+        label: Option<String>,
+    ) {
         let sequence = self.next_tombstone;
         self.next_tombstone = self.next_tombstone.wrapping_add(1);
         let is_new = !self.tombstones.contains_key(&id);
@@ -3143,6 +3168,7 @@ impl Inner {
                 kind,
                 status,
                 sequence,
+                label,
             },
         );
         if is_new {
@@ -3249,6 +3275,7 @@ fn note_pane_exited(
         let mut core = handle.core.lock().unwrap();
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Exited(code);
+            handle.deactivate();
         }
         core.parser
             .callbacks_mut()
@@ -3683,6 +3710,7 @@ pub struct ServerState {
     attachments: Mutex<BTreeMap<u64, AttachmentSize>>,
     next_attachment: AtomicU64,
     pane_reaper: std::sync::mpsc::Sender<PaneReaperRegistration>,
+    active_panes: Arc<AtomicUsize>,
     #[cfg(unix)]
     output_queue: PaneOutputHub,
     memory_cache: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
@@ -4083,6 +4111,7 @@ impl ServerState {
             attachments: Mutex::new(BTreeMap::new()),
             next_attachment: AtomicU64::new(1),
             pane_reaper: spawn_pane_reaper(),
+            active_panes: Arc::new(AtomicUsize::new(0)),
             #[cfg(unix)]
             output_queue: spawn_pane_output_workers(),
             memory_cache: Arc::new(Mutex::new(None)),
@@ -4471,7 +4500,7 @@ impl ServerState {
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: None,
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
         }
     }
@@ -4482,7 +4511,7 @@ impl ServerState {
         let dynamic = wire::NodeStatusDynamic {
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: None,
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
         };
         if compact {
@@ -4548,18 +4577,7 @@ impl ServerState {
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
             panes: inner.panes.len(),
-            active_panes: Some(
-                inner
-                    .panes
-                    .values()
-                    .filter(|pane| {
-                        matches!(
-                            pane.core.lock().unwrap().status,
-                            crate::model::PaneStatus::Running
-                        )
-                    })
-                    .count(),
-            ),
+            active_panes: Some(self.active_panes.load(Ordering::Relaxed)),
             memory_bytes,
             resize_policy: Some(self.resize_policy.as_str().into()),
             started: self.started,
@@ -4864,6 +4882,7 @@ fn restore_session_record(
         let mut inner = state.inner.write().unwrap();
         for handle in handles {
             inner.index_pane(&handle);
+            handle.activate();
             inner.panes.insert(handle.id.clone(), handle);
         }
         inner.index_session(&session);
@@ -6203,6 +6222,8 @@ fn spawn_process_with_id(
         stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
+        active_panes: Arc::clone(&state.active_panes),
+        active_counted: AtomicBool::new(false),
     });
     if journal_output {
         handle.stream_journal.lock().unwrap().enable(0);
@@ -6392,6 +6413,7 @@ fn new_session(
         let mut inner = state.inner.write().unwrap();
         inner.index_pane(&pane);
         inner.index_session(&session);
+        pane.activate();
         inner.panes.insert(pane_id.clone(), Arc::clone(&pane));
         inner.sessions.insert(session_id.clone(), session);
     }
@@ -6992,6 +7014,7 @@ fn create_pane(
         session.revision += 1;
         let revision = session.revision;
         inner.index_pane(&pane);
+        pane.activate();
         inner.panes.insert(pane_id.clone(), Arc::clone(&pane));
         Ok((window_id, revision))
     })();
@@ -7878,6 +7901,8 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session_id();
         let mut window_id = None;
+        let mut window_label = None;
+        let mut session_label = None;
         let mut close_session = false;
         let mut window_closed = false;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
@@ -7905,6 +7930,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             }
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
+                window_label = window.label.clone();
                 window_id = Some(window.id.clone());
                 window_closed = true;
                 if session.active_window >= session.windows.len() {
@@ -7915,6 +7941,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             session.revision += 1;
             close_session = session.windows.is_empty();
             if close_session {
+                session_label = session.label.clone();
                 inner.remove_session(&session_id);
                 state.remove_snapshot_frame(&session_id);
             }
@@ -7922,22 +7949,30 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let removed = inner.panes.remove(pane_id);
         if let Some(removed) = removed {
             inner.unindex_pane(&removed);
+            removed.deactivate();
             let status = removed.core.lock().unwrap().status.clone();
             let code = match status {
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
             exit_status = code;
-            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
+            let label = removed.label.lock().unwrap().clone();
+            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code, label);
         }
         if window_closed && let Some(window_id) = window_id.as_ref() {
-            inner.insert_tombstone(window_id.as_str().to_owned(), "window".into(), exit_status);
+            inner.insert_tombstone(
+                window_id.as_str().to_owned(),
+                "window".into(),
+                exit_status,
+                window_label,
+            );
         }
         if close_session {
             inner.insert_tombstone(
                 session_id.as_str().to_owned(),
                 "session".into(),
                 exit_status,
+                session_label,
             );
             state.event_for(
                 "session_destroyed",
@@ -8104,28 +8139,28 @@ fn stream_pane(
             .unwrap()
             .bytes_since(since, current_output_offset)
     });
-    let (bytes, encoding, output_delta) = if let Some(bytes) = resumed_bytes {
+    let (bytes, encoding, output_delta, scrollback_complete) = if let Some(bytes) = resumed_bytes {
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
-        (bytes, encoding, false)
+        (bytes, encoding, false, false)
     } else if let Some(bytes) = incremental {
         let (incremental_bytes, incremental_encoding) =
             compress_stream_capture_bytes(bytes, compress, zstd);
         if incremental_bytes.len() <= OUTPUT_INCREMENTAL_COMPARE_BYTES {
-            (incremental_bytes, incremental_encoding, true)
+            (incremental_bytes, incremental_encoding, true, false)
         } else {
             let full_bytes = capture_vt_limited(core.parser.screen(), false, false, None);
             let (full_bytes, full_encoding) =
                 compress_stream_capture_bytes(full_bytes, compress, zstd);
             if incremental_bytes.len() <= full_bytes.len() {
-                (incremental_bytes, incremental_encoding, true)
+                (incremental_bytes, incremental_encoding, true, false)
             } else {
-                (full_bytes, full_encoding, false)
+                (full_bytes, full_encoding, false, true)
             }
         }
     } else {
         let bytes = capture_vt_limited(core.parser.screen(), false, false, None);
         let (bytes, encoding) = compress_stream_capture_bytes(bytes, compress, zstd);
-        (bytes, encoding, false)
+        (bytes, encoding, false, true)
     };
     drop(core);
     // output_lock makes the ownership check and subscription atomic. Subscribing
@@ -8146,6 +8181,7 @@ fn stream_pane(
         output_delta,
         available_from: Some(available_from),
         resumed,
+        scrollback_complete,
     })
 }
 
@@ -8222,6 +8258,10 @@ fn capture(
         output_delta: false,
         available_from: None,
         resumed: false,
+        scrollback_complete: matches!(format, CaptureFormat::Vt)
+            && !trim
+            && lines.is_none()
+            && !unchanged,
     })
 }
 
@@ -9168,6 +9208,22 @@ async fn wait_target(
     }
 }
 
+fn tombstone_target_state(
+    inner: &Inner,
+    target: &str,
+) -> Option<(String, Option<i32>, bool, String)> {
+    let mut newest: Option<(&String, &Tombstone)> = None;
+    for (id, tombstone) in &inner.tombstones {
+        if !(matches_id(id, target) || tombstone.label.as_deref() == Some(target)) {
+            continue;
+        }
+        if newest.is_none_or(|(_, current)| tombstone.sequence > current.sequence) {
+            newest = Some((id, tombstone));
+        }
+    }
+    newest.map(|(id, tombstone)| (tombstone.kind.clone(), tombstone.status, true, id.clone()))
+}
+
 fn target_state(
     state: &Arc<ServerState>,
     target: &str,
@@ -9267,7 +9323,7 @@ fn target_state(
                 }
             }
         }
-        return None;
+        return tombstone_target_state(&inner, target);
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
@@ -9290,12 +9346,7 @@ fn target_state(
             }
         }
     }
-    for (id, tombstone) in &inner.tombstones {
-        if matches_id(id, target) {
-            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
-        }
-    }
-    None
+    tombstone_target_state(&inner, target)
 }
 
 fn event_kind_matches(patterns: &[String], kind: &str) -> bool {
@@ -11104,7 +11155,7 @@ mod tests {
             next_tombstone: 0,
         };
         for index in 0..1_280 {
-            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0));
+            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0), None);
         }
         assert_eq!(inner.tombstones.len(), 1024);
         assert!(!inner.tombstones.contains_key("pane:255"));

@@ -58,6 +58,10 @@ async fn catchup_stream_output(
         panic!("unexpected catchup response");
     };
     assert!(catchup.output_delta, "catchup was not incremental");
+    assert!(
+        !catchup.scrollback_complete,
+        "incremental catchup must not be treated as a complete scrollback replay"
+    );
     let bytes = catchup.decode_bytes().unwrap();
     let end = catchup.output_offset.unwrap();
     assert_eq!(bytes.len() as u64, end - since);
@@ -3928,6 +3932,79 @@ async fn server_status_reports_memory_usage() {
 }
 
 #[tokio::test]
+async fn node_status_counts_only_running_panes_as_active() {
+    let (_temp, client) = server_client().await;
+    let Response::NodeStatus(initial) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(initial.active_panes, Some(0));
+
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: quiet_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::NodeStatus(running) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(running.panes, 1);
+    assert_eq!(running.active_panes, Some(1));
+
+    client
+        .request(Request::ClosePanes {
+            targets: vec![created.pane_ids[0].to_string()],
+            session: Some(created.session_id.to_string()),
+        })
+        .await
+        .unwrap();
+    let Response::NodeStatus(closed) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(closed.panes, 0);
+    assert_eq!(closed.active_panes, Some(0));
+}
+
+#[tokio::test]
+async fn node_status_active_count_drops_after_natural_pane_exit() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = quiet_spawn();
+    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "exit 7".into()];
+    let Response::CreatedSession(_) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::NodeStatus(status) = client.request(Request::NodeStatus).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if status.active_panes == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane exit did not update active count"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn server_status_counts_only_running_panes_as_active() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(_) = client
@@ -4561,8 +4638,8 @@ async fn closed_window_and_session_retain_exit_status_for_late_waits() {
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
-            label: None,
-            window_label: None,
+            label: Some("seslab".into()),
+            window_label: Some("winlab".into()),
             spawn,
         })
         .await
@@ -4605,7 +4682,7 @@ async fn closed_window_and_session_retain_exit_status_for_late_waits() {
         .await
         .unwrap();
 
-    for target in [window, session] {
+    for target in [window, session, "winlab".to_owned(), "seslab".to_owned()] {
         let Response::Wait(wait) = client
             .request(Request::Wait {
                 target,
@@ -4620,6 +4697,73 @@ async fn closed_window_and_session_retain_exit_status_for_late_waits() {
         assert_eq!(wait.exit_status, Some(23));
         assert!(!wait.timed_out);
     }
+}
+
+#[tokio::test]
+async fn closed_pane_label_retains_exit_status_for_late_waits() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        keep_open: true,
+        label: Some("waiter".into()),
+        ..shell_spawn()
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"exit 23\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(pane_wait) = client
+        .request(Request::Wait {
+            target: pane.clone(),
+            session: Some(session.clone()),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(pane_wait.exit_status, Some(23));
+    client
+        .request(Request::ClosePanes {
+            targets: vec![pane],
+            session: Some(session),
+        })
+        .await
+        .unwrap();
+
+    let Response::Wait(label_wait) = client
+        .request(Request::Wait {
+            target: "waiter".into(),
+            session: None,
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(label_wait.exit_status, Some(23));
+    assert!(!label_wait.timed_out);
 }
 
 #[tokio::test]
@@ -6361,6 +6505,10 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
     assert!(
         !after_resize.output_delta,
         "catch-up crossed a terminal resize"
+    );
+    assert!(
+        after_resize.scrollback_complete,
+        "a full stream baseline should advertise complete scrollback replay"
     );
 }
 
