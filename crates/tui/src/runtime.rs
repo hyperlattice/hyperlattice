@@ -25,9 +25,10 @@ use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -182,7 +183,8 @@ fn enter_modes() -> io::Result<()> {
         SetTitle("Hyperlattice"),
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableFocusChange
     )?;
     // Push the enhancement flags unconditionally: terminals without
     // support ignore the sequence, and querying first blocks startup for
@@ -203,6 +205,7 @@ pub fn restore_terminal() {
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(stdout(), DisableFocusChange);
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
     let _ = execute!(stdout(), SetTitle("Hyperlattice"));
@@ -461,6 +464,10 @@ fn echo_driven(action: &Action) -> bool {
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
+        // Pure motion only matters as input to a shell that requested it. Any
+        // visible response arrives as shell output, so motion itself must not
+        // invalidate every frame while the pointer moves.
+        Action::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
         _ => true,
     }
 }
@@ -2366,9 +2373,9 @@ async fn pump_input(
                     };
                     let action = match event? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
-                        Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-                            Action::Mouse(mouse)
-                        }
+                        Event::Mouse(mouse) => Action::Mouse(mouse),
+                        Event::FocusGained => Action::Terminal(shell::Msg::Focus(true)),
+                        Event::FocusLost => Action::Terminal(shell::Msg::Focus(false)),
                         Event::Paste(text) => Action::Paste(text),
                         Event::Resize(width, height) => Action::Resize(width, height),
                         _ => continue,
@@ -4036,6 +4043,25 @@ mod tests {
         let reprocessed = prepare_large_paste(&state, action, &paths, &actions);
         assert!(matches!(reprocessed, Action::PasteInline(pasted) if pasted == text));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pure_mouse_motion_does_not_invalidate_frames() {
+        let state = testing::booted(80, 24);
+        let mouse = |kind| ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(!needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::Moved))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Mouse(mouse(MouseEventKind::ScrollUp))
+        ));
     }
 
     #[test]
