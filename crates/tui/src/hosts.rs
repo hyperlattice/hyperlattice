@@ -427,8 +427,11 @@ pub fn resolve(paths: &Paths, name: &str) -> Result<RemoteHost> {
     }
     let discovery = &nodes_file.discovery;
     if discovery.tailscale
-        && fresh_tailscale_cache(&tailscale_cache_file(paths), discovery.cache_seconds)
-        && let Ok(peers) = read_tailscale_cache(paths)
+        && let Ok((peers, generated_at)) = read_tailscale_cache(paths)
+        && tailscale_cache_is_fresh(
+            generated_at,
+            Duration::from_secs(u64::from(discovery.cache_seconds)),
+        )
         && let Some((_, host)) = peers.iter().find_map(|peer| {
             let matches = tailscale_target_name(peer).eq_ignore_ascii_case(name)
                 || peer.registry_name.eq_ignore_ascii_case(name)
@@ -1912,6 +1915,7 @@ pub struct NodePlacementTarget {
     pub auth_method: NodeAuthMethod,
     pub declared: Option<DeclaredNodeCapabilities>,
     pub speculative: bool,
+    pub pre_error: Option<String>,
 }
 
 pub async fn node_placement_targets(paths: &Paths) -> Result<Vec<NodePlacementTarget>> {
@@ -1927,6 +1931,7 @@ pub async fn node_placement_targets(paths: &Paths) -> Result<Vec<NodePlacementTa
                 auth_method: target.auth_method,
                 declared: target.declared,
                 speculative: target.speculative,
+                pre_error: target.pre_error,
             })
         })
         .collect())
@@ -2631,6 +2636,47 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn resolve_uses_fresh_discovered_cache_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r##"
+version = 1
+
+[discovery]
+tailscale = true
+port = 7412
+cache_seconds = 30
+"##,
+        )
+        .unwrap();
+        write_tailscale_cache(
+            &paths,
+            &[TailscalePeer {
+                name: "gpu-box.tailnet.ts.net".into(),
+                registry_name: "gpu-box".into(),
+                dns_name: Some("gpu-box.tailnet.ts.net".into()),
+                os: Some("linux".into()),
+                online: true,
+                ips: vec!["100.64.0.20".into()],
+                tags: vec!["tag:gpu".into()],
+                suggested_endpoint: None,
+            }],
+        )
+        .unwrap();
+
+        let host = resolve(&paths, "gpu-box").unwrap();
+        assert_eq!(host.endpoint, "tcp://100.64.0.20:7412");
+        assert_eq!(host.tags, vec!["gpu"]);
+        assert!(host.tailscale);
     }
 
     #[tokio::test]

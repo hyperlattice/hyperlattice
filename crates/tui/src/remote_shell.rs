@@ -551,6 +551,7 @@ enum AutoProbeOutcome {
     Candidate(String, AutoHostScore, Arc<MuxClient>),
     Incompatible,
     AtCapacity,
+    Misconfigured,
     Unreachable,
 }
 
@@ -590,6 +591,9 @@ async fn probe_auto_host(
     target: crate::hosts::NodePlacementTarget,
     requirements: Vec<String>,
 ) -> AutoProbeOutcome {
+    if target.pre_error.is_some() {
+        return AutoProbeOutcome::Misconfigured;
+    }
     let client =
         tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await;
     let Ok(Ok(client)) = client else {
@@ -614,7 +618,7 @@ async fn probe_auto_host(
         .declared
         .as_ref()
         .and_then(|declared| declared.max_concurrency)
-        .is_some_and(|max| status.sessions >= usize::from(max))
+        .is_some_and(|max| status.sessions >= max)
     {
         return AutoProbeOutcome::AtCapacity;
     }
@@ -667,6 +671,7 @@ async fn select_auto_host(
     let mut probes = Vec::new();
     let mut incompatible = 0usize;
     let mut at_capacity = 0usize;
+    let mut misconfigured = 0usize;
     while !pending.is_empty() {
         let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
             break;
@@ -677,6 +682,7 @@ async fn select_auto_host(
             }
             Some(AutoProbeOutcome::Incompatible) => incompatible += 1,
             Some(AutoProbeOutcome::AtCapacity) => at_capacity += 1,
+            Some(AutoProbeOutcome::Misconfigured) => misconfigured += 1,
             Some(AutoProbeOutcome::Unreachable) => {}
             None => break,
         }
@@ -688,9 +694,9 @@ async fn select_auto_host(
             .collect(),
     )
     .ok_or_else(|| {
-        if incompatible > 0 || at_capacity > 0 {
+        if incompatible > 0 || at_capacity > 0 || misconfigured > 0 {
             eyre::eyre!(
-                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch and {at_capacity} reached their declared concurrency limit",
+                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch, {at_capacity} reached their declared concurrency limit, and {misconfigured} need configuration repair (run `hyperlattice nodes` for details)",
                 requirements.join(" ")
             )
         } else {
@@ -1779,6 +1785,7 @@ mod tests {
             auth_method: crate::node_config::NodeAuthMethod::Token,
             declared: None,
             speculative: false,
+            pre_error: None,
         };
         assert!(static_requirements_match(
             &target,
@@ -1852,6 +1859,7 @@ mod tests {
             auth_method: crate::node_config::NodeAuthMethod::TokenEnv,
             declared: Some(declared),
             speculative: false,
+            pre_error: None,
         };
         let requirements = vec![
             "tag:gpu".into(),
@@ -1864,6 +1872,13 @@ mod tests {
         assert!(matches!(
             probe_auto_host(target.clone(), requirements).await,
             AutoProbeOutcome::Candidate(name, _, _) if name == "builder"
+        ));
+
+        let mut broken = target.clone();
+        broken.pre_error = Some("missing token env".into());
+        assert!(matches!(
+            probe_auto_host(broken, Vec::new()).await,
+            AutoProbeOutcome::Misconfigured
         ));
 
         let mut limited = target;
