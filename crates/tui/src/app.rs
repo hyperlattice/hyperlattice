@@ -968,6 +968,7 @@ pub fn commands() -> Vec<CommandSpec> {
 }
 
 pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
+    let focus_before = state.focus;
     let mut effects = Vec::new();
     run(state, action, &mut effects);
     settle(state, &mut effects);
@@ -979,6 +980,14 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
         for follow_up in follow_ups {
             run(state, follow_up, &mut effects);
         }
+        settle(state, &mut effects);
+    }
+    if state.focus != focus_before {
+        run(
+            state,
+            Action::Terminal(terminal::Msg::SurfaceFocus(state.focus == Focus::Terminal)),
+            &mut effects,
+        );
         settle(state, &mut effects);
     }
     effects

@@ -170,6 +170,7 @@ pub struct State {
     split_drag: Option<usize>,
     broadcast: bool,
     window_focused: bool,
+    surface_focused: bool,
     remote_sessions: Vec<RemoteSessionChoice>,
     tabs: Vec<Tab>,
     tab: usize,
@@ -258,6 +259,7 @@ impl State {
             split_drag: None,
             broadcast: false,
             window_focused: true,
+            surface_focused: false,
             remote_sessions: Vec::new(),
             tabs: Vec::new(),
             tab: 0,
@@ -324,6 +326,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Focus(bool),
+    SurfaceFocus(bool),
     Paste(String),
     Layout(Option<Rect>),
     Run {
@@ -2366,12 +2369,16 @@ fn focus_capable_active_pane(state: &State) -> Option<PaneId> {
     tab.panes.get(tab.active).map(|pane| pane.id)
 }
 
+fn effective_terminal_focus(state: &State) -> bool {
+    state.window_focused && state.surface_focused
+}
+
 fn focus_transition_actions(
     state: &mut State,
     before: Option<PaneId>,
     after: Option<PaneId>,
 ) -> Vec<Action> {
-    if before == after || !state.window_focused {
+    if before == after || !effective_terminal_focus(state) {
         return Vec::new();
     }
     let mut actions = Vec::new();
@@ -2396,6 +2403,25 @@ fn focus_transition_actions(
         }
     }
     actions
+}
+
+fn focus_reporting_input_actions(state: &mut State, focused: bool) -> Vec<Action> {
+    let bytes = if focused {
+        b"\x1b[I".as_slice()
+    } else {
+        b"\x1b[O".as_slice()
+    };
+    if let Some(pane) = state.active()
+        && !pane.ended
+        && let Some(parser) = &mut pane.parser
+        && parser.screen().focus_reporting()
+    {
+        return vec![effect(Operation::Write {
+            pane: pane.id,
+            bytes: bytes.to_vec(),
+        })];
+    }
+    Vec::new()
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -2571,7 +2597,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if !was_focus_reporting && focus_reporting {
                     actions.push(effect(Operation::Write {
                         pane,
-                        bytes: if active && window_focused {
+                        bytes: if active && window_focused && state.surface_focused {
                             b"\x1b[I".to_vec()
                         } else {
                             b"\x1b[O".to_vec()
@@ -2667,7 +2693,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if active && focus_reporting {
                         return vec![effect(Operation::Write {
                             pane: pane.id,
-                            bytes: if state.window_focused {
+                            bytes: if effective_terminal_focus(state) {
                                 b"\x1b[I".to_vec()
                             } else {
                                 b"\x1b[O".to_vec()
@@ -2805,28 +2831,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Focus(focused) => {
+            let before = effective_terminal_focus(state);
             state.window_focused = focused;
-            let bytes = if focused {
-                b"\x1b[I".as_slice()
-            } else {
-                b"\x1b[O".as_slice()
-            };
-            if let Some(actions) = fanout_input(
-                state,
-                |parser| parser.screen().focus_reporting().then(|| bytes.to_vec()),
-                false,
-            ) {
-                return actions;
+            let after = effective_terminal_focus(state);
+            if before != after {
+                return focus_reporting_input_actions(state, after);
             }
-            if let Some(pane) = state.active()
-                && !pane.ended
-                && let Some(parser) = &mut pane.parser
-                && parser.screen().focus_reporting()
-            {
-                return vec![effect(Operation::Write {
-                    pane: pane.id,
-                    bytes: bytes.to_vec(),
-                })];
+        }
+        Msg::SurfaceFocus(focused) => {
+            let before = effective_terminal_focus(state);
+            state.surface_focused = focused;
+            let after = effective_terminal_focus(state);
+            if before != after {
+                return focus_reporting_input_actions(state, after);
             }
         }
         Msg::Paste(text) => {
@@ -4715,7 +4732,11 @@ mod tests {
             panic!("reconnect did not synchronize shell focus: {effects:?}");
         };
         assert_eq!(bytes, b"\x1b[I");
-        for (focused, expected) in [(true, b"\x1b[I".as_slice()), (false, b"\x1b[O".as_slice())] {
+        for (focused, expected) in [
+            (false, b"\x1b[O".as_slice()),
+            (true, b"\x1b[I".as_slice()),
+            (false, b"\x1b[O".as_slice()),
+        ] {
             let effects = update(&mut state, Action::Terminal(Msg::Focus(focused)));
             let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
                 panic!("focus event was not forwarded to the shell: {effects:?}");
@@ -4798,6 +4819,33 @@ mod tests {
             writes(&effects),
             vec![(second, b"\x1b[O".to_vec()), (first, b"\x1b[I".to_vec())]
         );
+    }
+
+    #[test]
+    fn moving_hyperlattice_focus_away_reports_shell_focus_loss() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b[?1004h".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let effects = update(&mut state, Action::Focus(crate::app::Focus::Composer));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("leaving the terminal did not report shell focus loss: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[O");
+        let effects = update(&mut state, Action::Focus(crate::app::Focus::Terminal));
+        let [Effect::Terminal(Operation::Write { ref bytes, .. })] = effects[..] else {
+            panic!("returning to the terminal did not report shell focus: {effects:?}");
+        };
+        assert_eq!(bytes, b"\x1b[I");
     }
 
     #[test]
@@ -6298,6 +6346,7 @@ old-two
             split_drag: None,
             broadcast: false,
             window_focused: true,
+            surface_focused: false,
             remote_sessions: Vec::new(),
             tabs: vec![super::Tab {
                 panes,
