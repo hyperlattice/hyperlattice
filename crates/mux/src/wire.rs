@@ -1352,19 +1352,69 @@ pub fn decode_node_status_request(payload: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(payload.get(..8)?.try_into().ok()?))
 }
 
-pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Option<Frame> {
-    let mut payload = Vec::with_capacity(128);
+pub(crate) struct NodeStatusParts<'a> {
+    pub node: Option<&'a NodeInfo>,
+    pub endpoint: &'a str,
+    pub os: &'a str,
+    pub arch: &'a str,
+    pub sessions: usize,
+    pub panes: usize,
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+}
+
+pub(crate) fn encode_node_status_response_parts(
+    request_id: u64,
+    parts: NodeStatusParts<'_>,
+) -> Option<Frame> {
+    let NodeStatusParts {
+        node,
+        endpoint,
+        os,
+        arch,
+        sessions,
+        panes,
+        active_panes,
+        memory_bytes,
+    } = parts;
+    let string_len = |value: &str| u32::try_from(value.len()).ok().map(|_| 4 + value.len());
+    let mut payload_len = 8
+        + 8
+        + 8
+        + 1
+        + usize::from(active_panes.is_some()) * 8
+        + 1
+        + usize::from(memory_bytes.is_some()) * 8
+        + 1
+        + string_len(endpoint)?
+        + string_len(os)?
+        + string_len(arch)?;
+    if let Some(node) = node {
+        let mut tags_len = 4usize;
+        if u32::try_from(node.tags.len()).is_err() {
+            return None;
+        }
+        for tag in &node.tags {
+            tags_len += string_len(tag)?;
+        }
+        payload_len += string_len(node.id.as_str())?
+            + string_len(&node.name)?
+            + string_len(&node.os)?
+            + string_len(&node.arch)?
+            + tags_len;
+    }
+    let mut payload = Vec::with_capacity(payload_len);
     push_status_u64(&mut payload, request_id);
-    push_status_u64(&mut payload, status.sessions as u64);
-    push_status_u64(&mut payload, status.panes as u64);
-    push_optional_count(&mut payload, status.active_panes)?;
-    if let Some(memory_bytes) = status.memory_bytes {
+    push_status_u64(&mut payload, sessions as u64);
+    push_status_u64(&mut payload, panes as u64);
+    push_optional_count(&mut payload, active_panes)?;
+    if let Some(memory_bytes) = memory_bytes {
         payload.push(1);
         push_status_u64(&mut payload, memory_bytes);
     } else {
         payload.push(0);
     }
-    if let Some(node) = status.node.as_ref() {
+    if let Some(node) = node {
         payload.push(1);
         if !push_status_string(&mut payload, node.id.as_str())
             || !push_status_string(&mut payload, &node.name)
@@ -1377,9 +1427,9 @@ pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Opti
     } else {
         payload.push(0);
     }
-    if !push_status_string(&mut payload, &status.endpoint)
-        || !push_status_string(&mut payload, &status.os)
-        || !push_status_string(&mut payload, &status.arch)
+    if !push_status_string(&mut payload, endpoint)
+        || !push_status_string(&mut payload, os)
+        || !push_status_string(&mut payload, arch)
     {
         return None;
     }
@@ -1387,6 +1437,22 @@ pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Opti
         kind: FRAME_NODE_STATUS_RESPONSE,
         payload: Bytes::from(payload),
     })
+}
+
+pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Option<Frame> {
+    encode_node_status_response_parts(
+        request_id,
+        NodeStatusParts {
+            node: status.node.as_ref(),
+            endpoint: &status.endpoint,
+            os: &status.os,
+            arch: &status.arch,
+            sessions: status.sessions,
+            panes: status.panes,
+            active_panes: status.active_panes,
+            memory_bytes: status.memory_bytes,
+        },
+    )
 }
 
 pub fn decode_node_status_response(payload: &[u8]) -> Option<(u64, NodeStatus)> {

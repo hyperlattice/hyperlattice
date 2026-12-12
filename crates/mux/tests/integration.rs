@@ -2124,6 +2124,44 @@ async fn server_status_reports_stable_node_identity_and_tags() {
 }
 
 #[tokio::test]
+async fn node_status_binary_reports_node_identity_and_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(hl_mux::server::run_server_with_node(
+        root.clone(),
+        100,
+        hl_mux::server::ListenOptions::default(),
+        hl_mux::server::NodeOptions {
+            name: Some("status-node".into()),
+            tags: vec!["gpu".into()],
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(client.supports_capability(hl_mux::wire::CAPABILITY_STATUS_BINARY));
+
+    let Response::NodeStatus(status) = client.request(Request::NodeStatus).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    let node = status.node.expect("node identity missing");
+    assert_eq!(node.name, "status-node");
+    assert_eq!(node.os, std::env::consts::OS);
+    assert_eq!(node.arch, std::env::consts::ARCH);
+    assert!(node.tags.iter().any(|tag| tag == "gpu"));
+    assert_eq!(status.os, std::env::consts::OS);
+    assert_eq!(status.arch, std::env::consts::ARCH);
+    assert_eq!(status.sessions, 0);
+    assert_eq!(status.panes, 0);
+    assert_eq!(status.active_panes, None);
+}
+
+#[tokio::test]
 async fn conditional_clipboard_polling_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let Response::ServerStatus(status) = client.request(Request::ServerStatus).await.unwrap()
