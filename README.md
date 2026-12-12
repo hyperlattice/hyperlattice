@@ -81,7 +81,7 @@ hyperlattice orchestrate read schema --tail 20
 
 ## Distributed engine daemon
 
-Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node.
+Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
 
 ```sh
 hyperlattice daemon start

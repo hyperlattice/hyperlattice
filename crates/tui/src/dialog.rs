@@ -58,6 +58,10 @@ pub enum Msg {
         session: SessionId,
         proposal: PlanProposal,
     },
+    QuestionResolved {
+        session: SessionId,
+        request: RequestId,
+    },
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
@@ -138,6 +142,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     custom: vec![String::new(); count],
                     typing_other: false,
                 }));
+            }
+            Vec::new()
+        }
+        Msg::QuestionResolved { session, request } => {
+            if matches!(
+                &state.open,
+                Some(Dialog::Question(dialog))
+                    if dialog.session == session && dialog.request == request
+            ) {
+                state.open = None;
             }
             Vec::new()
         }
@@ -650,6 +664,47 @@ mod tests {
             })]
         );
         assert!(render(&state).contains("Retry: Linear"));
+    }
+
+    #[test]
+    fn question_dialog_closes_when_another_client_resolves_it() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-q1");
+        let question = AgentQuestion {
+            header: "Retry".into(),
+            question: "Which backoff?".into(),
+            options: vec![QuestionOption {
+                label: "Exponential".into(),
+                description: "Doubles each wait".into(),
+            }],
+            multi_select: false,
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![question],
+                },
+            }),
+        );
+        assert!(super::captures_input(&state.dialog));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())],
+                },
+            }),
+        );
+        assert!(!super::captures_input(&state.dialog));
+        assert!(render(&state).contains("Retry: Exponential"));
     }
 
     #[test]
