@@ -4887,6 +4887,10 @@ mod tests {
             },
         ));
         tokio::task::yield_now().await;
+        let (mut client, _hello) =
+            connect_and_hello(&endpoint, "token", "flush", "flush-client", None)
+                .await
+                .unwrap();
         let session = SessionId::from_u128(84);
         let request = RequestId::new("flush-question");
         engine_outbox
@@ -4918,13 +4922,22 @@ mod tests {
         .await
         .expect("question request was not flushed to the journal");
 
-        send_remote_command(
-            &endpoint,
-            "token",
-            EngineCommand::RespondQuestion {
-                session,
-                request,
-                answers: vec![("Strategy".into(), "Linear".into())].into(),
+        assert!(matches!(
+            next_server_event(&mut client).await,
+            EngineEvent::Agent {
+                event: AgentEvent::QuestionRequest { .. },
+                ..
+            }
+        ));
+        write_frame(
+            &mut client,
+            &EngineClientFrame::Command {
+                id: 7,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request,
+                    answers: vec![("Strategy".into(), "Linear".into())].into(),
+                },
             },
         )
         .await
@@ -4946,9 +4959,62 @@ mod tests {
         })
         .await
         .expect("question resolution was not flushed to the journal");
+        assert!(matches!(
+            next_server_event(&mut client).await,
+            EngineEvent::Agent {
+                event: AgentEvent::QuestionResolved { .. },
+                ..
+            }
+        ));
+        let after_resolution = std::fs::metadata(&path).unwrap().len();
+        engine_outbox
+            .send(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta("bulk output".into()),
+            })
+            .unwrap();
+        assert!(matches!(
+            next_server_event(&mut client).await,
+            EngineEvent::Agent {
+                event: AgentEvent::TextDelta(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            after_resolution,
+            "high-volume output bypassed the journal write batch"
+        );
         server.abort();
         let journal = Journal::load(&path).unwrap();
-        assert_eq!(journal.replay(None).len(), 2);
+        let replay = journal.replay(None);
+        let journaled_event = |entry: &Arc<JournalEntry>| {
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+                .ok()
+                .and_then(|frame| match frame {
+                    EngineServerFrame::Event { event, .. } => Some(event),
+                    _ => None,
+                })
+        };
+        assert!(matches!(
+            replay.first().and_then(journaled_event),
+            Some(EngineEvent::Agent {
+                event: AgentEvent::QuestionRequest { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            replay.get(1).and_then(journaled_event),
+            Some(EngineEvent::Agent {
+                event: AgentEvent::QuestionResolved { .. },
+                ..
+            })
+        ));
+        assert!(
+            matches!(replay.len(), 2 | 3),
+            "unexpected journaled event count: {}",
+            replay.len()
+        );
     }
 
     #[tokio::test]

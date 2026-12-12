@@ -371,7 +371,8 @@ async fn resolve_worker_placement(
         requirements: requirements.to_vec(),
         ..daemon::PlacementOptions::default()
     };
-    let choice = daemon::choose_node_endpoint(&paths, context.adopt, &placement).await?;
+    let choice =
+        daemon::choose_node_endpoint_for_workload(&paths, context.adopt, &placement).await?;
     Ok(Some(WorkerPlacement {
         node: choice.name.into(),
         automatic: true,

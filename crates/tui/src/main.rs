@@ -885,16 +885,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
-                let _ =
-                    hosts::nodes(&paths, false, timeout, probe.jobs, false, true, probe.all).await;
+                let mut reports =
+                    hosts::refresh_nodes_cache(&paths, timeout, probe.jobs, !probe.no_autostart)
+                        .await?;
                 loop {
-                    let reports = hosts::refresh_nodes_cache(
-                        &paths,
-                        timeout,
-                        probe.jobs,
-                        !probe.no_autostart,
-                    )
-                    .await?;
                     print!("\x1b[2J\x1b[H");
                     hosts::print_nodes(&reports, false, probe.all)?;
                     if probe.strict
@@ -905,6 +899,13 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         bail!("one or more mux nodes are offline");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    reports = hosts::refresh_nodes_cache(
+                        &paths,
+                        timeout,
+                        probe.jobs,
+                        !probe.no_autostart,
+                    )
+                    .await?;
                 }
             }
             let reports = hosts::nodes(
@@ -2735,7 +2736,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     bail!("--node cannot be used with --engine-server")
                 }
                 Some("auto") => Some(
-                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    daemon::choose_node_endpoint_for_workload(&paths, adopt_defaults, &placement)
                         .await?
                         .endpoint,
                 ),
@@ -2744,7 +2745,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
                 Some(_) => bail!("placement constraints require --node auto"),
                 None if !placement.is_default() => Some(
-                    daemon::choose_node_endpoint(&paths, adopt_defaults, &placement)
+                    daemon::choose_node_endpoint_for_workload(&paths, adopt_defaults, &placement)
                         .await?
                         .endpoint,
                 ),

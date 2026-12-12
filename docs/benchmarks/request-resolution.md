@@ -118,6 +118,8 @@ Pending request state is rebuilt by replaying the persistent daemon journal when
 
 Permission/question requests and resolutions, turn termination, provider errors, and session lifecycle events now flush their journal entries immediately instead of waiting for the 64 KiB batch used by high-volume output. This is process-crash recovery, not machine-crash fsync durability: entries still do not call `sync_all` on every prompt. Unix journal flushes use positioned writes to avoid a redundant seek. In the median-of-three release append benchmark (`request-resolution-journal-flush.json`), forcing that flush for a 96 B compressed frame raised mean append cost from 83.0 ns to 872.7 ns per event—10.4x for the journal operation, but only about 0.8 µs of added latency for a low-frequency arbitration lifecycle event. High-volume transcript output remains batched.
 
+Post-flush end-to-end loopback medians remained in the existing scheduling-dominated range: permission resolution p50 was 58.41 µs with two clients and 85.44 µs with eight clients; question resolution p50 was 65.46 µs with two clients and 96.00 µs with eight clients. Resolver operations stayed at 72-102 ns with zero allocation traffic for accept/duplicate-resolution operations. These runs are in `request-resolution-durability-rounds.txt`; they measure the integrated journal-flushing path rather than a comparison with flushing disabled.
+
 Event appends are ordered by a daemon-wide sequencer lock before entering the journal, so client-generated resolution events cannot overtake concurrently produced engine events or make the sequence-indexed journal unsorted.
 
 ## Remaining bottleneck

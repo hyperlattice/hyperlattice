@@ -729,10 +729,19 @@ fn node_text(report: &NodeReport) -> String {
 }
 
 fn platform_text(report: &NodeReport) -> String {
-    report
-        .node
-        .as_ref()
-        .map_or_else(|| "-".into(), |node| format!("{}/{}", node.os, node.arch))
+    if let Some(node) = report.node.as_ref() {
+        return format!("{}/{}", node.os, node.arch);
+    }
+    if let Some(declared) = report.declared.as_ref()
+        && (declared.os.is_some() || declared.arch.is_some())
+    {
+        return format!(
+            "{}/{}",
+            declared.os.as_deref().unwrap_or("-"),
+            declared.arch.as_deref().unwrap_or("-")
+        );
+    }
+    "-".into()
 }
 
 fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
@@ -754,16 +763,19 @@ fn age_text(probed_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 fn node_tags_text(report: &NodeReport) -> String {
-    report.node.as_ref().map_or_else(
-        || "-".into(),
-        |node| {
-            if node.tags.is_empty() {
-                "-".into()
-            } else {
-                node.tags.join(",")
-            }
-        },
-    )
+    if let Some(node) = report.node.as_ref() {
+        return if node.tags.is_empty() {
+            "-".into()
+        } else {
+            node.tags.join(",")
+        };
+    }
+    if let Some(declared) = report.declared.as_ref()
+        && !declared.tags.is_empty()
+    {
+        return declared.tags.join(",");
+    }
+    "-".into()
 }
 
 fn offline_node_report(target: &NodeTarget, endpoint: String, error: String) -> NodeReport {
@@ -787,6 +799,21 @@ fn offline_node_report(target: &NodeTarget, endpoint: String, error: String) -> 
     }
 }
 
+fn merge_configured_tags(node: &mut NodeInfo, host: Option<&RemoteHost>) {
+    let Some(host) = host else {
+        return;
+    };
+    for tag in &host.tags {
+        if !node
+            .tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            node.tags.push(tag.clone());
+        }
+    }
+}
+
 async fn probe_node_report(
     root: std::path::PathBuf,
     target: NodeTarget,
@@ -803,24 +830,30 @@ async fn probe_node_report(
         });
     let probe = request_node_server_status(&root, &target);
     match tokio::time::timeout(timeout_duration, probe).await {
-        Ok(Ok((status, rtt_ms))) => NodeReport {
-            name: target.name,
-            aliases: target.aliases,
-            endpoint: status.endpoint,
-            source: target.source,
-            auth_method: target.auth_method,
-            declared: target.declared,
-            speculative: target.speculative,
-            online: true,
-            node: status.node,
-            sessions: Some(status.sessions),
-            panes: Some(status.panes),
-            memory_bytes: status.memory_bytes,
-            rtt_ms: Some(rtt_ms),
-            error: None,
-            cached: false,
-            probed_at: Some(chrono::Utc::now()),
-        },
+        Ok(Ok((status, rtt_ms))) => {
+            let mut node = status.node;
+            if let Some(node) = &mut node {
+                merge_configured_tags(Arc::make_mut(node), target.host.as_ref());
+            }
+            NodeReport {
+                name: target.name,
+                aliases: target.aliases,
+                endpoint: status.endpoint,
+                source: target.source,
+                auth_method: target.auth_method,
+                declared: target.declared,
+                speculative: target.speculative,
+                online: true,
+                node,
+                sessions: Some(status.sessions),
+                panes: Some(status.panes),
+                memory_bytes: status.memory_bytes,
+                rtt_ms: Some(rtt_ms),
+                error: None,
+                cached: false,
+                probed_at: Some(chrono::Utc::now()),
+            }
+        }
         Ok(Err(error)) => offline_node_report(&target, endpoint_label, error),
         Err(_) => offline_node_report(
             &target,
@@ -863,16 +896,14 @@ pub(crate) async fn collect_nodes_probe(
     }
     reports.sort_by_key(|(index, _)| *index);
     let mut unique = Vec::<NodeReport>::new();
+    let mut node_indices = std::collections::HashMap::<String, usize>::new();
     for (_, mut report) in reports {
-        let duplicate = report.node.as_ref().and_then(|node| {
-            unique.iter_mut().find(|existing| {
-                existing
-                    .node
-                    .as_ref()
-                    .is_some_and(|existing| existing.id == node.id)
-            })
-        });
-        if let Some(existing) = duplicate {
+        let node_key = report.node.as_ref().map(|node| node.id.as_str().to_owned());
+        let duplicate = node_key
+            .as_deref()
+            .and_then(|key| node_indices.get(key).copied());
+        if let Some(existing_index) = duplicate {
+            let existing = &mut unique[existing_index];
             if !existing
                 .aliases
                 .iter()
@@ -892,10 +923,151 @@ pub(crate) async fn collect_nodes_probe(
                 }
             }
         } else {
+            if let Some(key) = node_key {
+                node_indices.insert(key, unique.len());
+            }
             unique.push(report);
         }
     }
     Ok(unique)
+}
+
+fn plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn node_summary_text(reports: &[NodeReport], visible: usize, show_all: bool) -> String {
+    let online = reports.iter().filter(|report| report.online).count();
+    let total = reports.len();
+    let mut summary = format!("nodes: {online}/{total} online");
+    let sessions = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.sessions)
+        .sum::<usize>();
+    let panes = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.panes)
+        .sum::<usize>();
+    if sessions > 0 || panes > 0 {
+        summary.push_str(&format!(
+            "; {}; {}",
+            plural(sessions, "session", "sessions"),
+            plural(panes, "pane", "panes")
+        ));
+    }
+    let memory_bytes = reports
+        .iter()
+        .filter(|report| report.online)
+        .filter_map(|report| report.memory_bytes)
+        .sum::<u64>();
+    if memory_bytes > 0 {
+        summary.push_str(&format!("; {}", memory_text(Some(memory_bytes))));
+    }
+    let hidden = reports.len().saturating_sub(visible);
+    if hidden > 0 && !show_all {
+        summary.push_str(&format!(
+            "; {} hidden (use --all)",
+            plural(hidden, "speculative candidate", "speculative candidates")
+        ));
+    }
+    if reports.iter().any(|report| report.cached) {
+        summary.push_str("; cached probe data");
+    }
+    summary
+}
+
+fn node_table_lines(visible: &[&NodeReport]) -> Vec<String> {
+    const HEADERS: [&str; 13] = [
+        "NAME", "STATUS", "SOURCE", "AUTH", "NODE", "PLATFORM", "TAGS", "SESSIONS", "PANES",
+        "MEMORY", "RTT", "AGE", "ENDPOINT",
+    ];
+    const OPTIONAL_DETAIL_COLUMNS: std::ops::Range<usize> = 4..11;
+
+    let rows = visible
+        .iter()
+        .map(|report| {
+            vec![
+                if report.aliases.is_empty() {
+                    report.name.clone()
+                } else {
+                    format!("{}(+{})", report.name, report.aliases.join(","))
+                },
+                if report.cached {
+                    "cached".into()
+                } else if report.online {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
+                report.source.as_str().into(),
+                report.auth_method.as_str().into(),
+                node_text(report),
+                platform_text(report),
+                node_tags_text(report),
+                report
+                    .sessions
+                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
+                memory_text(report.memory_bytes),
+                report
+                    .rtt_ms
+                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
+                age_text(report.probed_at),
+                report.endpoint.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    let mut include = vec![true; HEADERS.len()];
+    for column in OPTIONAL_DETAIL_COLUMNS {
+        include[column] = rows.iter().any(|row| row[column] != "-");
+    }
+    let columns = include
+        .iter()
+        .enumerate()
+        .filter_map(|(index, included)| included.then_some(index))
+        .collect::<Vec<_>>();
+    let widths = columns
+        .iter()
+        .map(|column| {
+            rows.iter().fold(
+                unicode_width::UnicodeWidthStr::width(HEADERS[*column]),
+                |width, row| {
+                    width.max(unicode_width::UnicodeWidthStr::width(row[*column].as_str()))
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let render_row = |values: &[String]| {
+        let mut line = String::new();
+        for (position, (column, width)) in columns.iter().zip(&widths).enumerate() {
+            if position > 0 {
+                line.push_str("  ");
+            }
+            let value = &values[*column];
+            line.push_str(value);
+            if position + 1 < columns.len() {
+                let value_width = unicode_width::UnicodeWidthStr::width(value.as_str());
+                line.push_str(&" ".repeat(width.saturating_sub(value_width)));
+            }
+        }
+        line
+    };
+
+    let header_values = HEADERS
+        .iter()
+        .map(|header| (*header).to_owned())
+        .collect::<Vec<_>>();
+    let mut lines = vec![render_row(&header_values)];
+    lines.extend(rows.iter().map(|row| render_row(row)));
+    lines
 }
 
 fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Result<()> {
@@ -903,44 +1075,17 @@ fn print_node_reports(reports: &[NodeReport], json: bool, show_all: bool) -> Res
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
     }
-    println!(
-        "NAME\tSTATUS\tKIND\tNODE\tPLATFORM\tTAGS\tSESSIONS\tPANES\tMEMORY\tRTT\tAGE\tENDPOINT"
-    );
-    for report in reports
+    let visible = reports
         .iter()
         .filter(|report| show_all || !report.speculative || report.online)
-    {
-        println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            if report.aliases.is_empty() {
-                report.name.clone()
-            } else {
-                format!("{}(+{})", report.name, report.aliases.join(","))
-            },
-            if report.cached {
-                "cached"
-            } else if report.online {
-                "online"
-            } else {
-                "offline"
-            },
-            format_args!("{}:{}", report.source.as_str(), report.auth_method.as_str()),
-            node_text(report),
-            platform_text(report),
-            node_tags_text(report),
-            report
-                .sessions
-                .map_or_else(|| "-".into(), |n| n.to_string()),
-            report.panes.map_or_else(|| "-".into(), |n| n.to_string()),
-            memory_text(report.memory_bytes),
-            report
-                .rtt_ms
-                .map_or_else(|| "-".into(), |rtt| format!("{rtt:.1}ms")),
-            age_text(report.probed_at),
-            report.endpoint,
-        );
+        .collect::<Vec<_>>();
+    println!("{}", node_summary_text(reports, visible.len(), show_all));
+    for line in node_table_lines(&visible) {
+        println!("{line}");
+    }
+    for report in visible {
         if let Some(error) = &report.error {
-            println!("  error: {error}");
+            println!("  error[{}]: {error}", report.name);
         }
     }
     Ok(())
@@ -1400,10 +1545,12 @@ fn remember_tailscale_entry(
     }
 }
 
-fn tailscale_entry_result(entry: TailscaleDiscoveryMemoEntry) -> (Vec<TailscalePeer>, Vec<String>) {
+fn tailscale_entry_result(
+    entry: TailscaleDiscoveryMemoEntry,
+) -> (Arc<Vec<TailscalePeer>>, Vec<String>) {
     let warnings = entry.error.into_iter().collect::<Vec<_>>();
     if let Some(peers) = entry.peers {
-        return (peers.as_ref().clone(), warnings);
+        return (peers, warnings);
     }
     let warning = if warnings.is_empty() {
         vec![
@@ -1413,15 +1560,15 @@ fn tailscale_entry_result(entry: TailscaleDiscoveryMemoEntry) -> (Vec<TailscaleP
     } else {
         warnings
     };
-    (Vec::new(), warning)
+    (Arc::new(Vec::new()), warning)
 }
 
 async fn automatic_tailscale_peers(
     paths: &Paths,
     discovery: &DiscoveryConfig,
-) -> (Vec<TailscalePeer>, Vec<String>) {
+) -> (Arc<Vec<TailscalePeer>>, Vec<String>) {
     if !discovery.tailscale {
-        return (Vec::new(), Vec::new());
+        return (Arc::new(Vec::new()), Vec::new());
     }
     let path = tailscale_cache_file(paths);
     let max_age = Duration::from_secs(u64::from(discovery.cache_seconds));
@@ -1433,7 +1580,7 @@ async fn automatic_tailscale_peers(
     {
         let peers = Arc::new(peers);
         remember_tailscale_entry(&path, Some(peers.clone()), None);
-        return (peers.as_ref().clone(), Vec::new());
+        return (peers, Vec::new());
     }
 
     static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1446,7 +1593,7 @@ async fn automatic_tailscale_peers(
     {
         let peers = Arc::new(peers);
         remember_tailscale_entry(&path, Some(peers.clone()), None);
-        return (peers.as_ref().clone(), Vec::new());
+        return (peers, Vec::new());
     }
 
     let probe = tokio::task::spawn_blocking(|| -> Result<Vec<TailscalePeer>, String> {
@@ -1465,19 +1612,16 @@ async fn automatic_tailscale_peers(
 
     match probe {
         Ok(Ok(peers)) => {
+            let peers = Arc::new(peers);
             if let Err(error) = write_tailscale_cache(paths, &peers) {
                 let warning = format!(
                     "Tailscale discovery succeeded but its cache could not be written: {}",
                     diagnostic_text(error)
                 );
-                remember_tailscale_entry(
-                    &path,
-                    Some(Arc::new(peers.clone())),
-                    Some(warning.clone()),
-                );
+                remember_tailscale_entry(&path, Some(peers.clone()), Some(warning.clone()));
                 return (peers, vec![warning]);
             }
-            remember_tailscale_entry(&path, Some(Arc::new(peers.clone())), None);
+            remember_tailscale_entry(&path, Some(peers.clone()), None);
             (peers, Vec::new())
         }
         result => {
@@ -1493,14 +1637,11 @@ async fn automatic_tailscale_peers(
             if let Ok((peers, _)) = read_tailscale_cache(paths) {
                 let stale_warning =
                     format!("{warning}; using stale cached Tailscale discovery results");
-                remember_tailscale_entry(
-                    &path,
-                    Some(Arc::new(peers.clone())),
-                    Some(stale_warning.clone()),
-                );
+                let peers = Arc::new(peers);
+                remember_tailscale_entry(&path, Some(peers.clone()), Some(stale_warning.clone()));
                 return (peers, vec![stale_warning]);
             }
-            (Vec::new(), vec![warning])
+            (Arc::new(Vec::new()), vec![warning])
         }
     }
 }
@@ -1730,7 +1871,7 @@ fn push_probe_target(
     targets: &mut Vec<NodeTarget>,
     endpoint_index: &mut std::collections::HashMap<String, usize>,
     target: NodeTarget,
-) {
+) -> bool {
     if let Some(host) = target.host.as_ref() {
         let key = host.endpoint.to_ascii_lowercase();
         if let Some(existing) = endpoint_index.get(&key).copied() {
@@ -1742,11 +1883,12 @@ fn push_probe_target(
             {
                 targets[existing].aliases.push(target.name);
             }
-            return;
+            return false;
         }
         endpoint_index.insert(key, targets.len());
     }
     targets.push(target);
+    true
 }
 
 fn tailscale_target_name(peer: &TailscalePeer) -> String {
@@ -1808,10 +1950,12 @@ async fn node_target_plan(
         speculative: false,
     }];
     let mut endpoint_index = std::collections::HashMap::new();
+    let mut target_names = std::collections::HashSet::from(["local".to_owned()]);
+    let mut static_names = std::collections::HashSet::new();
 
     for node in nodes_file.nodes.iter().filter(|node| node.enabled) {
         let (host, auth_method, pre_error) = configured_node_parts(node)?;
-        push_probe_target(
+        let added = push_probe_target(
             &mut targets,
             &mut endpoint_index,
             NodeTarget {
@@ -1823,17 +1967,20 @@ async fn node_target_plan(
                 source: NodeSource::Static,
                 auth_method,
                 declared: node.capabilities(),
-                probe_timeout: Some(Duration::from_millis(u64::from(discovery.probe_timeout_ms))),
+                probe_timeout: None,
                 pre_error,
                 speculative: false,
             },
         );
+        if added {
+            static_names.insert(node.name.to_ascii_lowercase());
+            target_names.insert(node.name.to_ascii_lowercase());
+        }
     }
 
     for host in load(paths)?.into_values() {
-        if targets.iter().any(|target| {
-            target.source == NodeSource::Static && target.name.eq_ignore_ascii_case(&host.name)
-        }) {
+        let host_name_key = host.name.to_ascii_lowercase();
+        if static_names.contains(&host_name_key) {
             warnings.push(format!(
                 "remote registry entry {} is shadowed by nodes.toml and was not probed separately",
                 host.name
@@ -1841,7 +1988,7 @@ async fn node_target_plan(
             continue;
         }
         let auth_method = registry_auth_method(&host);
-        push_probe_target(
+        let added = push_probe_target(
             &mut targets,
             &mut endpoint_index,
             NodeTarget {
@@ -1858,30 +2005,31 @@ async fn node_target_plan(
                 speculative: false,
             },
         );
+        if added {
+            target_names.insert(host_name_key);
+        }
     }
 
     if discovery_enabled {
         let (peers, discovery_warnings) = automatic_tailscale_peers(paths, &discovery).await;
         warnings.extend(discovery_warnings);
-        for peer in peers {
+        for peer in peers.iter() {
             if discovery.online_only && !peer.online {
                 continue;
             }
-            let Some((name, host)) = discovered_remote_host(&peer, discovery.port) else {
+            let Some((name, host)) = discovered_remote_host(peer, discovery.port) else {
                 continue;
             };
-            if targets
-                .iter()
-                .any(|target| target.name.eq_ignore_ascii_case(&name))
-            {
+            let target_name_key = name.to_ascii_lowercase();
+            if target_names.contains(&target_name_key) {
                 continue;
             }
-            push_probe_target(
+            let added = push_probe_target(
                 &mut targets,
                 &mut endpoint_index,
                 NodeTarget {
                     index: 0,
-                    name: name.clone(),
+                    name,
                     aliases: Vec::new(),
                     host: Some(host),
                     autostart: false,
@@ -1898,6 +2046,9 @@ async fn node_target_plan(
                     speculative: true,
                 },
             );
+            if added {
+                target_names.insert(target_name_key);
+            }
         }
     }
 
@@ -2091,6 +2242,10 @@ async fn probe_host_sessions_inner(
             }
         },
     };
+    let mut node = status.node;
+    if let Some(node) = &mut node {
+        merge_configured_tags(node, target.host.as_ref());
+    }
     HostSessionsReport {
         name: target.name,
         aliases: target.aliases,
@@ -2100,7 +2255,7 @@ async fn probe_host_sessions_inner(
         declared: target.declared,
         speculative: target.speculative,
         online: true,
-        node: status.node,
+        node,
         memory_bytes: status.memory_bytes,
         sessions,
         session_revision,
@@ -2638,6 +2793,150 @@ mod tests {
         }
     }
 
+    #[test]
+    fn configured_tags_merge_into_live_node_identity_once() {
+        let mut node = NodeInfo::new("builder");
+        node.tags.push("linux".into());
+        let host = RemoteHost {
+            name: "builder".into(),
+            endpoint: "tcp://builder:7411".into(),
+            tags: vec!["linux".into(), "gpu".into()],
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: false,
+        };
+        merge_configured_tags(&mut node, Some(&host));
+        assert_eq!(node.tags, ["linux", "gpu"]);
+    }
+
+    #[tokio::test]
+    async fn static_nodes_use_full_timeout_while_discovered_peers_use_probe_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"version = 1
+
+[discovery]
+tailscale = true
+online_only = true
+port = 7412
+cache_seconds = 60
+probe_timeout_ms = 123
+
+[[nodes]]
+name = "static-slow-link"
+endpoint = "tcp://100.64.0.10:7412"
+auth = "tailscale"
+"#,
+        )
+        .unwrap();
+        let peers = vec![TailscalePeer {
+            name: "mesh-peer".into(),
+            registry_name: "mesh-peer".into(),
+            dns_name: None,
+            os: None,
+            online: true,
+            ips: vec!["100.64.0.20".into()],
+            tags: vec!["tag:gpu".into()],
+            suggested_endpoint: Some("tcp://100.64.0.20:7411".into()),
+        }];
+        write_tailscale_cache(&paths, &peers).unwrap();
+
+        let plan = node_target_plan(&paths, false, None).await.unwrap();
+        let static_target = plan
+            .targets
+            .iter()
+            .find(|target| target.name == "static-slow-link")
+            .unwrap();
+        assert_eq!(static_target.probe_timeout, None);
+        let discovered = plan
+            .targets
+            .iter()
+            .find(|target| target.name == "mesh-peer")
+            .unwrap();
+        assert_eq!(discovered.probe_timeout, Some(Duration::from_millis(123)));
+        assert_eq!(discovered.host.as_ref().unwrap().tags, ["gpu"]);
+    }
+
+    #[tokio::test]
+    async fn discovered_duplicate_names_are_planned_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            nodes_config_file(&paths),
+            r#"version = 1
+
+[discovery]
+tailscale = true
+online_only = true
+port = 7411
+cache_seconds = 60
+"#,
+        )
+        .unwrap();
+        let peer = |ip: &str| TailscalePeer {
+            name: "mesh-peer".into(),
+            registry_name: "mesh-peer".into(),
+            dns_name: None,
+            os: None,
+            online: true,
+            ips: vec![ip.into()],
+            tags: Vec::new(),
+            suggested_endpoint: Some(format!("tcp://{ip}:7411").into()),
+        };
+        write_tailscale_cache(&paths, &[peer("100.64.0.20"), peer("100.64.0.21")]).unwrap();
+
+        let plan = node_target_plan(&paths, false, None).await.unwrap();
+        assert_eq!(
+            plan.targets
+                .iter()
+                .filter(|target| target.name == "mesh-peer")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_tailscale_peers_reuses_cached_peer_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let peers = vec![TailscalePeer {
+            name: "mesh-peer".into(),
+            registry_name: "mesh-peer".into(),
+            dns_name: None,
+            os: None,
+            online: true,
+            ips: vec!["100.64.0.20".into()],
+            tags: Vec::new(),
+            suggested_endpoint: Some("tcp://100.64.0.20:7411".into()),
+        }];
+        write_tailscale_cache(&paths, &peers).unwrap();
+        let discovery = DiscoveryConfig {
+            tailscale: true,
+            cache_seconds: 60,
+            ..DiscoveryConfig::default()
+        };
+
+        let (first, first_warnings) = automatic_tailscale_peers(&paths, &discovery).await;
+        let (second, second_warnings) = automatic_tailscale_peers(&paths, &discovery).await;
+        assert!(first_warnings.is_empty());
+        assert!(second_warnings.is_empty());
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
     #[tokio::test]
     async fn placement_targets_include_declared_static_capabilities() {
         let temp = tempfile::tempdir().unwrap();
@@ -3150,6 +3449,84 @@ cache_seconds = 30
             cached: false,
             probed_at: Some(chrono::Utc::now() - chrono::Duration::seconds(age_seconds)),
         }
+    }
+
+    #[test]
+    fn offline_node_display_falls_back_to_declared_capabilities() {
+        let mut report = cached_report("declared-node", 0, 1, 0);
+        report.node = None;
+        report.online = false;
+        report.declared = Some(DeclaredNodeCapabilities {
+            tags: vec!["gpu".into(), "linux".into()],
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            repositories: Vec::new(),
+            providers: Vec::new(),
+            max_concurrency: None,
+        });
+        assert_eq!(node_tags_text(&report), "gpu,linux");
+        assert_eq!(platform_text(&report), "linux/x86_64");
+    }
+
+    #[test]
+    fn node_table_omits_empty_detail_columns_for_offline_nodes() {
+        let mut report = cached_report("local", 0, 0, 0);
+        report.online = false;
+        report.node = None;
+        report.sessions = None;
+        report.panes = None;
+        report.memory_bytes = None;
+        report.rtt_ms = None;
+
+        let lines = node_table_lines(&[&report]);
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["NAME", "STATUS", "SOURCE", "AUTH", "AGE", "ENDPOINT"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            [
+                "local",
+                "offline",
+                "registry",
+                "token",
+                "now",
+                "tcp://local:7411"
+            ]
+        );
+        assert!(!lines[0].contains("SESSIONS"));
+    }
+
+    #[test]
+    fn node_summary_includes_online_cluster_capacity() {
+        let mut first = cached_report("builder", 2, 1024 * 1024, 0);
+        first.sessions = Some(1);
+        let mut second = cached_report("runner", 3, 1024 * 1024, 0);
+        second.sessions = Some(2);
+        let reports = vec![first, second];
+
+        assert_eq!(
+            node_summary_text(&reports, 2, true),
+            "nodes: 2/2 online; 3 sessions; 5 panes; 2.0MiB"
+        );
+    }
+
+    #[test]
+    fn node_summary_counts_hidden_speculative_candidates() {
+        let mut visible_report = cached_report("builder", 2, 1024, 0);
+        visible_report.sessions = None;
+        visible_report.panes = None;
+        visible_report.memory_bytes = None;
+        let mut hidden_report = cached_report("mesh-peer", 0, 0, 0);
+        hidden_report.speculative = true;
+        hidden_report.online = false;
+        let reports = vec![visible_report, hidden_report];
+
+        assert_eq!(
+            node_summary_text(&reports, 1, false),
+            "nodes: 1/2 online; 1 speculative candidate hidden (use --all)"
+        );
+        assert_eq!(node_summary_text(&reports, 2, true), "nodes: 1/2 online");
     }
 
     #[test]
