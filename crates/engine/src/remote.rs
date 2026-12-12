@@ -999,6 +999,21 @@ fn installed_providers() -> Vec<String> {
     providers
 }
 
+fn advertised_provider_slugs<'a>(
+    accounts: impl Iterator<Item = &'a Account>,
+    installed: &HashSet<String>,
+    usage: &HashMap<AccountId, UsageState>,
+) -> Vec<String> {
+    let mut providers: Vec<_> = accounts
+        .filter(|account| installed.contains(account.provider.slug()))
+        .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
+        .map(|account| account.provider.slug().to_owned())
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
+}
+
 fn default_max_concurrency() -> usize {
     std::thread::available_parallelism()
         .map(|parallelism| parallelism.get().saturating_mul(4))
@@ -1697,7 +1712,12 @@ impl Hub {
                     .insert(*account, capabilities.clone());
             }
             EngineEvent::Usage { account, state } => {
-                self.usage.write().unwrap().insert(*account, state.clone());
+                let previous = self.usage.write().unwrap().insert(*account, state.clone());
+                if matches!(state, UsageState::SignedOut)
+                    || matches!(previous, Some(UsageState::SignedOut))
+                {
+                    self.refresh_providers();
+                }
             }
             EngineEvent::SessionUpserted(session) => {
                 self.sessions.write().unwrap().insert(session.id);
@@ -1822,20 +1842,16 @@ impl Hub {
         sessions
     }
 
-    fn refresh_capabilities(&self) {
+    fn refresh_providers(&self) {
         let installed: HashSet<_> = installed_providers().into_iter().collect();
         let usage = self.usage.read().unwrap().clone();
-        let mut providers: Vec<_> = self
-            .accounts
-            .read()
-            .unwrap()
-            .values()
-            .filter(|account| installed.contains(account.provider.slug()))
-            .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
-            .map(|account| account.provider.slug().to_owned())
-            .collect();
-        providers.sort();
-        providers.dedup();
+        let providers =
+            advertised_provider_slugs(self.accounts.read().unwrap().values(), &installed, &usage);
+        self.capabilities.write().unwrap().providers = providers;
+    }
+
+    fn refresh_capabilities(&self) {
+        self.refresh_providers();
         let mut repositories: Vec<_> = self
             .projects
             .read()
@@ -1845,9 +1861,7 @@ impl Hub {
             .collect();
         repositories.sort();
         repositories.dedup();
-        let mut capabilities = self.capabilities.write().unwrap();
-        capabilities.providers = providers;
-        capabilities.repositories = repositories;
+        self.capabilities.write().unwrap().repositories = repositories;
     }
 
     fn load(&self) -> NodeLoad {
@@ -4627,6 +4641,38 @@ mod tests {
         assert_eq!(load.accounts.len(), 1);
         assert_eq!(load.accounts[0].quota_headroom_pct, Some(0.0));
         assert_eq!(load.provider_headroom.get("codex"), Some(&0.0));
+    }
+
+    #[test]
+    fn advertised_providers_omit_only_signed_out_accounts() {
+        let account = Account {
+            id: AccountId::from_u128(83),
+            provider: ProviderId::Codex,
+            label: "main".into(),
+            identity: None,
+            profile: hl_core::Profile::Adopted,
+            login: Vec::new(),
+            removable: false,
+        };
+        let installed = HashSet::from(["codex".to_owned()]);
+        let mut usage = HashMap::new();
+        let accounts = [account.clone()];
+        assert_eq!(
+            advertised_provider_slugs(accounts.iter(), &installed, &usage),
+            vec!["codex"]
+        );
+
+        usage.insert(account.id, UsageState::SignedOut);
+        assert!(advertised_provider_slugs(accounts.iter(), &installed, &usage).is_empty());
+
+        usage.insert(
+            account.id,
+            UsageState::Unavailable("quota probe unavailable".into()),
+        );
+        assert_eq!(
+            advertised_provider_slugs(accounts.iter(), &installed, &usage),
+            vec!["codex"]
+        );
     }
 
     #[test]
