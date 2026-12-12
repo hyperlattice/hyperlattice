@@ -46,7 +46,7 @@ impl PlacementOptions {
             tags: self.tags.clone(),
             os: self.os.clone(),
             arch: self.arch.clone(),
-            repository: self.repository.clone(),
+            repositories: self.repository.iter().cloned().collect(),
             provider: self.provider.clone(),
             account: None,
             min_quota_headroom_pct: None,
@@ -467,10 +467,12 @@ fn local_placement_ready(
         .provider
         .as_ref()
         .is_none_or(|provider| capabilities.providers.contains(provider))
-        && constraints
-            .repository
-            .as_ref()
-            .is_none_or(|repository| capabilities.repositories.contains(repository))
+        && constraints.repositories.iter().all(|repository| {
+            capabilities
+                .repositories
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(repository))
+        })
         && constraints.account.as_ref().is_none_or(|account| {
             load.accounts
                 .iter()

@@ -79,7 +79,7 @@ hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --
 hyperlattice orchestrate read schema --tail 20
 ```
 
-Workers can also be placed on the best federated daemon node. Constraints are repeatable or comma-separated (`--constraint` is an alias) and can match tags, repositories, OS/architecture, providers, exact accounts, and minimum quota headroom. Automatic placement includes an explicit structured worker `--provider` as a provider constraint and an explicit `--account` as an exact account constraint:
+Workers can also be placed on the best federated daemon node. Constraints are repeatable or comma-separated (`--constraint` is an alias) and can match tags, repositories, OS/architecture, providers, exact accounts, and minimum quota headroom. Repeated `repo:` constraints are cumulative when a workload needs multiple checkouts. Automatic placement includes an explicit structured worker `--provider` as a provider constraint and an explicit `--account` as an exact account constraint:
 
 ```sh
 hyperlattice orchestrate spawn build \
