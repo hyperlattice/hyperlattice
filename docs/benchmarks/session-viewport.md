@@ -10,23 +10,24 @@ speedup for a resize that still changes the terminal.
 
 Linux x86-64 (Xeon Platinum 8573C), Rust 1.95.0, release build, two TCP mux
 clients, real shell PTYs. Latency is end-to-end request/response, not keystroke
-or screen repaint latency. Values are medians of per-round statistics:
+or screen repaint latency. Values are medians of per-round statistics across
+two process repetitions of the branch after integration with current `main`:
 
 | Viewports | Follow p50 / p95 (µs) | Fixed p50 / p95 (µs) | Follow / fixed allocation (bytes/request) |
 | --- | ---: | ---: | ---: |
-| 1 pane, repeated | 57.58 / 137.75 | 36.88 / 85.07 | 5,073 / 3,405 |
-| 1 pane, mixed | 66.97 / 145.88 | 36.81 / 87.13 | 5,072 / 3,406 |
-| 8 panes, repeated | 59.20 / 124.06 | 36.59 / 77.94 | 8,387 / 3,405 |
-| 8 panes, mixed | 84.52 / 193.66 | 36.55 / 69.59 | 8,386 / 3,406 |
-| 24 panes, repeated | 58.64 / 150.08 | 36.88 / 62.56 | 16,568 / 3,405 |
-| 24 panes, mixed | 141.76 / 389.31 | 36.80 / 88.94 | 16,606 / 3,406 |
-| 11 panes, isolated holdout | 52.59 / 126.39 | 36.80 / 84.82 | 10,038 / 3,414 |
+| 1 pane, repeated | 30.58 / 54.61 | 24.73 / 30.80 | 4,152 / 3,322 |
+| 1 pane, mixed | 44.03 / 91.00 | 23.43 / 28.54 | 4,266 / 3,322 |
+| 8 panes, repeated | 44.64 / 64.36 | 22.13 / 26.22 | 6,321 / 3,321 |
+| 8 panes, mixed | 62.44 / 137.80 | 23.50 / 30.58 | 6,215 / 3,322 |
+| 24 panes, repeated | 49.09 / 83.89 | 23.76 / 31.53 | 7,809 / 3,323 |
+| 24 panes, mixed | 91.23 / 297.35 | 22.62 / 28.42 | 12,016 / 3,322 |
+| 11 panes, isolated holdout | 29.04 / 49.55 | 23.76 / 27.94 | 6,617 / 3,330 |
 
-The 24-pane mixed run was 3.85× faster at p50, 4.38× at p95, and did
-4.87× less allocation traffic with fixed sizing. The holdout used a new pane
+The 24-pane mixed run was 4.03× faster at p50, 10.46× at p95, and did
+3.62× less allocation traffic with fixed sizing. The holdout used a new pane
 count and a different sequence of drags, repeated sizes and viewer switches. Median Linux
-process high-water RSS was 5,476 KiB following vs. 5,352 KiB fixed (2.3% lower).
-Ranges overlapped (5,392–5,508 KiB vs. 5,300–5,484 KiB). This is **not** evidence
+process high-water RSS was 6,876 KiB following vs. 6,812 KiB fixed (0.9% lower).
+Ranges overlapped (6,800–6,920 KiB vs. 6,776–6,884 KiB). This is **not** evidence
 of a large resident-memory improvement. The allocator counter covers both the
 clients and daemon in the test process; it measures traffic, not live memory.
 
@@ -55,14 +56,14 @@ target/release/examples/session_viewport_bench holdout-fixed
 ```
 
 The main run uses 24 warmup and 240 measured resize requests per round, seven
-alternating mode pairs per pane count and workload. Captured results use two
-process repetitions per revision in opposite order, with the same two CPU
-affinities. For the holdout, run each mode in a fresh process and alternate
-which goes first; the saved holdout is seven such pairs. The benchmark checks
-the resulting viewport and (in the second revision) the daemon-reported
-pane rows before accepting results. Repeated sizes are duplicate requests,
-not real-time pauses. Discarding all resize requests would fail the
-follow-client check.
+alternating mode pairs per pane count and workload. The original before/after
+comparison used two process repetitions per revision in opposite order with the
+same two CPU affinities; the integrated-head validation used two unrestricted
+process repetitions. For the holdout, run each mode in a fresh process and
+alternate which goes first; the saved holdout is seven such pairs. The benchmark
+checks the resulting viewport and daemon-reported pane rows before accepting
+results. Repeated sizes are duplicate requests, not real-time pauses.
+Discarding all resize requests would fail the follow-client check.
 
 Raw rows: [revision comparison](session-viewport-rounds.csv) and
 [isolated holdout with RSS](session-viewport-holdout.csv). Measurements are
@@ -74,5 +75,4 @@ cross-machine latency, or sustained terminal output.
 Measure resize request counts during real terminal drags and simultaneous
 output; then coalesce pending notifications per client while preserving the
 latest dimensions. Compare end-to-end repaint and key latency as well as
-allocation, and re-run the pinned and follow-client cases on the combined
-daemon/mux branch before enabling the feature there.
+allocation before changing the resize protocol further.
