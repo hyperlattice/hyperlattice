@@ -431,3 +431,80 @@ probe_timeout_ms = 250
     assert!(all.status.success());
     assert!(String::from_utf8_lossy(&all.stdout).contains("gpu-box.tailnet.ts.net"));
 }
+
+#[test]
+fn nodes_watch_rejects_too_short_interval_before_probing() {
+    let home = tempfile::tempdir().unwrap();
+    let output = hyperlattice(
+        home.path(),
+        &["nodes", "--watch", "--interval", "1ms", "--no-autostart"],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--interval must be at least 100ms"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nodes_watch_restores_the_alternate_screen_on_sigint() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--home")
+        .arg(home.path())
+        .args([
+            "nodes",
+            "--watch",
+            "--interval",
+            "100ms",
+            "--timeout",
+            "50ms",
+            "--no-autostart",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cache = home.path().join("node-cache.json");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cache.exists() {
+        assert!(Instant::now() < deadline, "watch did not probe nodes");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    let interrupt = Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(interrupt.success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("watch did not exit after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "watch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let enter = stdout.find("\x1b[?1049h");
+    let leave = stdout.find("\x1b[?1049l");
+    assert!(
+        enter.is_some(),
+        "missing alternate-screen enter: {stdout:?}"
+    );
+    assert!(
+        leave.is_some(),
+        "missing alternate-screen restore: {stdout:?}"
+    );
+    assert!(enter < leave);
+}

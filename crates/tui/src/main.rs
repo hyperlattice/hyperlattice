@@ -113,6 +113,38 @@ struct Args {
     command: Option<CliCommand>,
 }
 
+struct NodeWatchScreen;
+
+fn enter_node_watch_screen() -> Result<NodeWatchScreen> {
+    let mut stdout = stdout().lock();
+    write!(stdout, "\x1b[?1049h")?;
+    stdout.flush()?;
+    Ok(NodeWatchScreen)
+}
+
+impl Drop for NodeWatchScreen {
+    fn drop(&mut self) {
+        let mut stdout = stdout().lock();
+        let _ = write!(stdout, "\x1b[?1049l");
+        let _ = stdout.flush();
+    }
+}
+
+fn node_watch_frame(text: &str, first_frame: bool) -> String {
+    let mut frame = String::with_capacity(text.len() + 32);
+    if first_frame {
+        frame.push_str("\x1b[2J");
+    }
+    frame.push_str("\x1b[H");
+    for line in text.lines() {
+        frame.push_str("\x1b[2K");
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push_str("\x1b[J");
+    frame
+}
+
 #[derive(Debug, ClapArgs)]
 struct NodeProbeArgs {
     #[arg(long, help = "Print machine-readable JSON")]
@@ -133,6 +165,8 @@ struct NodeProbeArgs {
     strict: bool,
     #[arg(long, help = "Continuously refresh the live node table")]
     watch: bool,
+    #[arg(long, default_value = "2s", help = "Watch refresh interval")]
+    interval: String,
     #[arg(long, help = "Include unreachable speculative Tailscale candidates")]
     all: bool,
 }
@@ -885,12 +919,38 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 if probe.json || probe.cached {
                     bail!("--watch requires live table output");
                 }
-                let mut reports =
-                    hosts::refresh_nodes_cache(&paths, timeout, probe.jobs, !probe.no_autostart)
-                        .await?;
+                let interval = hosts::parse_nodes_timeout(&probe.interval)?;
+                if interval < Duration::from_millis(100) {
+                    bail!("--interval must be at least 100ms");
+                }
+                let mut interval = tokio::time::interval(interval);
+                let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+                let mut watch_screen = None;
+                let mut first_frame = true;
                 loop {
-                    print!("\x1b[2J\x1b[H");
-                    hosts::print_nodes(&reports, false, probe.all)?;
+                    tokio::select! {
+                        _ = &mut ctrl_c => return Ok(()),
+                        _ = interval.tick() => {}
+                    }
+                    let reports = tokio::select! {
+                        _ = &mut ctrl_c => return Ok(()),
+                        reports = hosts::refresh_nodes_cache(
+                            &paths,
+                            timeout,
+                            probe.jobs,
+                            !probe.no_autostart,
+                        ) => reports?,
+                    };
+                    if watch_screen.is_none() {
+                        watch_screen = Some(enter_node_watch_screen()?);
+                    }
+                    let text = hosts::node_reports_text(&reports, false, probe.all)?;
+                    let frame = node_watch_frame(&text, first_frame);
+                    first_frame = false;
+                    let mut stdout = stdout().lock();
+                    write!(stdout, "{frame}")?;
+                    stdout.flush()?;
+                    drop(stdout);
                     if probe.strict
                         && reports
                             .iter()
@@ -898,14 +958,6 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     {
                         bail!("one or more mux nodes are offline");
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    reports = hosts::refresh_nodes_cache(
-                        &paths,
-                        timeout,
-                        probe.jobs,
-                        !probe.no_autostart,
-                    )
-                    .await?;
                 }
             }
             let reports = hosts::nodes(
@@ -3957,6 +4009,15 @@ fn run_cursor_cli_login(no_open_browser: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_watch_frame_clears_every_rewritten_line() {
+        assert_eq!(
+            node_watch_frame("short\n", false),
+            "\x1b[H\x1b[2Kshort\n\x1b[J"
+        );
+        assert!(node_watch_frame("short\n", true).starts_with("\x1b[2J\x1b[H\x1b[2Kshort\n"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
