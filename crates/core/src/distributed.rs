@@ -1,7 +1,5 @@
 use crate::ids::{NodeId, NodeName, ProjectId, SessionId};
-use crate::placement::{
-    NodeAdvertisement, NodeIndex, PlacementDecision, PlacementOutcome, PlacementRequest,
-};
+use crate::placement::{NodeAdvertisement, NodeIndex, PlacementOutcome, PlacementRequest};
 use crate::session::SessionStatus;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -48,8 +46,7 @@ pub struct NodeSessionSummary {
 pub struct NodeAccountStatus {
     pub slug: String,
     pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_headroom_pct: Option<f32>,
+    pub quota_headroom_pct: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -212,15 +209,6 @@ pub fn placement_score(status: &NodeStatus) -> Option<u64> {
     Some(concurrency.saturating_add(occupancy).saturating_add(cpu))
 }
 
-pub fn placement_decision(
-    nodes: &[NodeStatus],
-    constraints: &PlacementConstraints,
-) -> Result<Option<PlacementDecision>, String> {
-    let advertisements: Vec<NodeAdvertisement> = nodes.iter().map(Into::into).collect();
-    let index = NodeIndex::build(&advertisements)?;
-    Ok(index.decide(&constraints.placement_request()))
-}
-
 pub fn placement_outcome(
     nodes: &[NodeStatus],
     constraints: &PlacementConstraints,
@@ -234,7 +222,8 @@ pub fn place_node<'a>(
     nodes: &'a [NodeStatus],
     constraints: &PlacementConstraints,
 ) -> Option<&'a NodeStatus> {
-    let selected = placement_decision(nodes, constraints).ok()??;
+    let outcome = placement_outcome(nodes, constraints).ok()?;
+    let selected = outcome.decision?;
     nodes.iter().find(|node| node.node == selected.node)
 }
 
@@ -331,12 +320,12 @@ mod tests {
             crate::NodeAccountStatus {
                 slug: "codex-main".into(),
                 provider: "codex".into(),
-                quota_headroom_pct: Some(80.0),
+                quota_headroom_pct: 80.0,
             },
             crate::NodeAccountStatus {
                 slug: "codex-alt".into(),
                 provider: "codex".into(),
-                quota_headroom_pct: Some(10.0),
+                quota_headroom_pct: 10.0,
             },
         ];
         let constraints = PlacementConstraints {
@@ -350,45 +339,6 @@ mod tests {
             ..constraints
         };
         assert!(place_node(&[node], &constraints).is_none());
-    }
-
-    #[test]
-    fn placement_distinguishes_unknown_usage_from_zero_headroom() {
-        let mut node = node(0, 4, None);
-        node.load.accounts = vec![
-            crate::NodeAccountStatus {
-                slug: "codex-exhausted".into(),
-                provider: "codex".into(),
-                quota_headroom_pct: Some(0.0),
-            },
-            crate::NodeAccountStatus {
-                slug: "claude-unknown".into(),
-                provider: "claude".into(),
-                quota_headroom_pct: None,
-            },
-        ];
-
-        let exact_exhausted = PlacementConstraints {
-            account: Some("codex-exhausted".into()),
-            ..PlacementConstraints::default()
-        };
-        assert!(place_node(&[node.clone()], &exact_exhausted).is_some());
-        let positive_quota = PlacementConstraints {
-            min_quota_headroom_pct: Some(1.0),
-            ..exact_exhausted
-        };
-        assert!(place_node(&[node.clone()], &positive_quota).is_none());
-
-        let unknown_provider = PlacementConstraints {
-            provider: Some("claude".into()),
-            ..PlacementConstraints::default()
-        };
-        assert!(place_node(&[node.clone()], &unknown_provider).is_some());
-        let positive_quota = PlacementConstraints {
-            min_quota_headroom_pct: Some(1.0),
-            ..unknown_provider
-        };
-        assert!(place_node(&[node], &positive_quota).is_none());
     }
 
     #[test]

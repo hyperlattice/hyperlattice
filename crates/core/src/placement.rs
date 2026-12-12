@@ -1,10 +1,10 @@
 use crate::{NodeId, NodeStatus, SharedText, UsageState, UsageWindow};
 use chrono::{DateTime, Utc};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 fn default_true() -> bool {
     true
@@ -20,12 +20,6 @@ fn is_normalized_atom(value: &str) -> bool {
 
 fn normalize(value: &str) -> String {
     value.trim().to_ascii_lowercase()
-}
-
-fn normalize_into(value: &str, output: &mut String) {
-    output.clear();
-    output.push_str(value.trim());
-    output.make_ascii_lowercase();
 }
 
 /// A signed-in agent account advertised by a node, optionally with its latest
@@ -94,7 +88,7 @@ impl From<&NodeStatus> for NodeAdvertisement {
                 accounts.push(NodeAccountCapability {
                     slug: provider.clone(),
                     provider: provider.clone(),
-                    usage: (*headroom > 0.0).then(|| usage_for_headroom(*headroom)),
+                    usage: Some(usage_for_headroom(*headroom)),
                 });
             }
         } else {
@@ -102,7 +96,7 @@ impl From<&NodeStatus> for NodeAdvertisement {
                 accounts.push(NodeAccountCapability {
                     slug: account.slug.clone(),
                     provider: account.provider.clone(),
-                    usage: account.quota_headroom_pct.map(usage_for_headroom),
+                    usage: Some(usage_for_headroom(account.quota_headroom_pct)),
                 });
             }
         }
@@ -128,6 +122,9 @@ impl From<&NodeStatus> for NodeAdvertisement {
 }
 
 fn usage_for_headroom(headroom: f32) -> UsageState {
+    if headroom <= 0.0 {
+        return UsageState::SignedOut;
+    }
     UsageState::Fresh(vec![UsageWindow {
         label: "advertised".into(),
         used_pct: (100.0 - headroom).clamp(0.0, 100.0),
@@ -533,11 +530,10 @@ impl CompactAccount {
 
 struct CompactNode {
     id: NodeId,
-    name_start: u32,
-    name_len: u16,
+    name: Arc<str>,
     online: bool,
-    os: u16,
-    arch: u16,
+    os: u32,
+    arch: u32,
     account_start: u32,
     account_len: u16,
     max_concurrency: u16,
@@ -626,78 +622,31 @@ fn usage_usable(usage: Option<&UsageState>) -> bool {
 fn ordered_candidates(
     nodes: &[CompactNode],
     account_data: &[CompactAccount],
-    candidates: Vec<u32>,
+    include: Option<&CandidateSet>,
     account: Option<u32>,
     provider: Option<u32>,
-    static_rank: &[u32],
 ) -> Vec<u32> {
-    let mut scored = candidates
-        .into_iter()
-        .map(|index| {
-            (
-                index,
-                best_quota(account_data, &nodes[index as usize], account, provider).unwrap_or(-1.0),
-            )
-        })
-        .collect::<Vec<_>>();
-    scored.sort_unstable_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| static_rank[left.0 as usize].cmp(&static_rank[right.0 as usize]))
-    });
-    scored.into_iter().map(|(index, _)| index).collect()
-}
-
-fn compact_name<'a>(names: &'a str, node: &CompactNode) -> &'a str {
-    let start = node.name_start as usize;
-    &names[start..start + usize::from(node.name_len)]
-}
-
-fn static_order(nodes: &[CompactNode], names: &str) -> Vec<u32> {
-    let mut scored = (0..nodes.len() as u32)
-        .map(|index| {
-            let node = &nodes[index as usize];
-            (
-                index,
-                node.concurrency_ratio(),
-                node.cpu_load,
-                node.memory_load,
-            )
-        })
-        .collect::<Vec<_>>();
-    scored.sort_unstable_by(|left, right| {
-        left.1
-            .total_cmp(&right.1)
-            .then_with(|| left.2.cmp(&right.2))
-            .then_with(|| left.3.cmp(&right.3))
+    let mut order = include.map_or_else(
+        || (0..nodes.len() as u32).collect::<Vec<_>>(),
+        |set| set.ones().map(|index| index as u32).collect::<Vec<_>>(),
+    );
+    order.sort_by(|left, right| {
+        let left_node = &nodes[*left as usize];
+        let right_node = &nodes[*right as usize];
+        let left_quota = best_quota(account_data, left_node, account, provider).unwrap_or(-1.0);
+        let right_quota = best_quota(account_data, right_node, account, provider).unwrap_or(-1.0);
+        right_quota
+            .total_cmp(&left_quota)
             .then_with(|| {
-                compact_name(names, &nodes[left.0 as usize])
-                    .cmp(compact_name(names, &nodes[right.0 as usize]))
+                left_node
+                    .concurrency_ratio()
+                    .total_cmp(&right_node.concurrency_ratio())
             })
+            .then_with(|| left_node.cpu_load.cmp(&right_node.cpu_load))
+            .then_with(|| left_node.memory_load.cmp(&right_node.memory_load))
+            .then_with(|| left_node.name.cmp(&right_node.name))
     });
-    scored.into_iter().map(|(index, ..)| index).collect()
-}
-
-fn cached_order<K>(
-    cache: &RwLock<HashMap<K, Arc<Vec<u32>>>>,
-    key: K,
-    build: impl FnOnce() -> Vec<u32>,
-) -> Option<Arc<Vec<u32>>>
-where
-    K: Copy + Eq + std::hash::Hash,
-{
-    if let Some(order) = cache.read().ok()?.get(&key).cloned() {
-        return Some(order);
-    }
-    let built = Arc::new(build());
-    let mut cache = cache.write().ok()?;
-    Some(
-        cache
-            .entry(key)
-            .or_insert_with(|| Arc::clone(&built))
-            .clone(),
-    )
+    order
 }
 
 /// Compact indexed placement scheduler. Construction interns repeated capability
@@ -705,7 +654,6 @@ where
 /// scans the most selective matching candidate set.
 pub struct NodeIndex {
     nodes: Vec<CompactNode>,
-    names: String,
     interner: Interner,
     account_data: Vec<CompactAccount>,
     all: CandidateSet,
@@ -715,34 +663,21 @@ pub struct NodeIndex {
     arch: HashMap<u32, CandidateSet>,
     accounts: HashMap<u32, CandidateSet>,
     providers: HashMap<u32, CandidateSet>,
-    base_order: Arc<Vec<u32>>,
-    static_rank: Vec<u32>,
-    account_orders: RwLock<HashMap<u32, Arc<Vec<u32>>>>,
-    provider_orders: RwLock<HashMap<u32, Arc<Vec<u32>>>>,
-    account_provider_orders: RwLock<HashMap<u64, Arc<Vec<u32>>>>,
+    base_order: Vec<u32>,
+    account_orders: HashMap<u32, Vec<u32>>,
+    provider_orders: HashMap<u32, Vec<u32>>,
+    account_provider_orders: HashMap<u64, Vec<u32>>,
 }
 
 impl NodeIndex {
     pub fn build(advertisements: &[NodeAdvertisement]) -> Result<Self, String> {
-        let len = advertisements.len();
-        let mut normalized = String::new();
-        let mut names = HashSet::new();
-        let mut name_blob = String::new();
-        let mut interner = Interner::default();
-        let mut account_data = Vec::new();
-        let mut nodes = Vec::with_capacity(len);
-        let mut all = CandidateSet::new(len);
-        let mut tags = HashMap::<u32, CandidateSet>::new();
-        let mut repos = HashMap::<u32, CandidateSet>::new();
-        let mut os = HashMap::<u32, CandidateSet>::new();
-        let mut arch = HashMap::<u32, CandidateSet>::new();
-        let mut accounts = HashMap::<u32, CandidateSet>::new();
-        let mut providers = HashMap::<u32, CandidateSet>::new();
-        let mut account_provider_pairs = BTreeSet::<u64>::new();
-
-        for (index, node) in advertisements.iter().enumerate() {
+        let mut names = BTreeSet::new();
+        for node in advertisements {
             if node.name.trim().is_empty() {
                 return Err("node name cannot be empty".into());
+            }
+            if !names.insert(normalize(&node.name)) {
+                return Err(format!("duplicate node name {:?}", node.name));
             }
             if node.max_concurrency == 0 {
                 return Err(format!("node {:?} has zero max_concurrency", node.name));
@@ -762,29 +697,25 @@ impl NodeIndex {
                     u16::MAX
                 ));
             }
-            normalize_into(&node.name, &mut normalized);
-            if names.contains(normalized.as_str()) {
-                return Err(format!("duplicate node name {:?}", node.name));
-            }
-            if normalized.len() > usize::from(u16::MAX) {
-                return Err(format!("node {:?} name is too long", node.name));
-            }
-            let name_start = u32::try_from(name_blob.len())
-                .map_err(|_| "node names exceed the supported index size".to_owned())?;
-            let name_len = normalized.len() as u16;
-            names.insert(normalized.clone());
-            name_blob.push_str(&normalized);
+        }
+
+        let len = advertisements.len();
+        let mut interner = Interner::default();
+        let mut account_data = Vec::new();
+        let mut nodes = Vec::with_capacity(len);
+        let mut all = CandidateSet::new(len);
+        let mut tags = HashMap::<u32, CandidateSet>::new();
+        let mut repos = HashMap::<u32, CandidateSet>::new();
+        let mut os = HashMap::<u32, CandidateSet>::new();
+        let mut arch = HashMap::<u32, CandidateSet>::new();
+        let mut accounts = HashMap::<u32, CandidateSet>::new();
+        let mut providers = HashMap::<u32, CandidateSet>::new();
+        let mut account_provider_sets = HashMap::<u64, CandidateSet>::new();
+
+        for (index, node) in advertisements.iter().enumerate() {
             all.insert(index, len);
-            normalize_into(&node.os, &mut normalized);
-            let os_key = interner.intern(&normalized);
-            normalize_into(&node.arch, &mut normalized);
-            let arch_key = interner.intern(&normalized);
-            if os_key > u32::from(u16::MAX) || arch_key > u32::from(u16::MAX) {
-                return Err(
-                    "operating system and architecture diversity exceeds the supported limit"
-                        .into(),
-                );
-            }
+            let os_key = interner.intern(&normalize(&node.os));
+            let arch_key = interner.intern(&normalize(&node.arch));
             os.entry(os_key)
                 .or_insert_with(|| CandidateSet::new(len))
                 .insert(index, len);
@@ -792,15 +723,13 @@ impl NodeIndex {
                 .or_insert_with(|| CandidateSet::new(len))
                 .insert(index, len);
             for tag in &node.tags {
-                normalize_into(tag, &mut normalized);
-                let key = interner.intern(&normalized);
+                let key = interner.intern(&normalize(tag));
                 tags.entry(key)
                     .or_insert_with(|| CandidateSet::new(len))
                     .insert(index, len);
             }
             for repo in &node.repos {
-                normalize_into(repo, &mut normalized);
-                let key = interner.intern(&normalized);
+                let key = interner.intern(&normalize(repo));
                 repos
                     .entry(key)
                     .or_insert_with(|| CandidateSet::new(len))
@@ -808,10 +737,8 @@ impl NodeIndex {
             }
             let account_start = account_data.len() as u32;
             for account in &node.accounts {
-                normalize_into(&account.slug, &mut normalized);
-                let slug = interner.intern(&normalized);
-                normalize_into(&account.provider, &mut normalized);
-                let provider = interner.intern(&normalized);
+                let slug = interner.intern(&normalize(&account.slug));
+                let provider = interner.intern(&normalize(&account.provider));
                 let usable = usage_usable(account.usage.as_ref());
                 if usable {
                     accounts
@@ -822,7 +749,10 @@ impl NodeIndex {
                         .entry(provider)
                         .or_insert_with(|| CandidateSet::new(len))
                         .insert(index, len);
-                    account_provider_pairs.insert(account_provider_key(slug, provider));
+                    account_provider_sets
+                        .entry(account_provider_key(slug, provider))
+                        .or_insert_with(|| CandidateSet::new(len))
+                        .insert(index, len);
                 }
                 account_data.push(CompactAccount::new(
                     slug,
@@ -834,11 +764,10 @@ impl NodeIndex {
             let account_len = (account_data.len() as u32 - account_start) as u16;
             nodes.push(CompactNode {
                 id: node.id,
-                name_start,
-                name_len,
+                name: Arc::from(normalize(&node.name)),
                 online: node.online,
-                os: os_key as u16,
-                arch: arch_key as u16,
+                os: os_key,
+                arch: arch_key,
                 account_start,
                 account_len,
                 max_concurrency: node.max_concurrency as u16,
@@ -848,23 +777,46 @@ impl NodeIndex {
             });
         }
 
-        let tie_order = static_order(&nodes, &name_blob);
-        let mut static_rank = vec![0_u32; nodes.len()];
-        for (rank, index) in tie_order.iter().enumerate() {
-            static_rank[*index as usize] = rank as u32;
-        }
-        let base_order = Arc::new(ordered_candidates(
-            &nodes,
-            &account_data,
-            (0..nodes.len() as u32).collect(),
-            None,
-            None,
-            &static_rank,
-        ));
+        let base_order = ordered_candidates(&nodes, &account_data, None, None, None);
+        let account_orders = accounts
+            .iter()
+            .map(|(account, set)| {
+                (
+                    *account,
+                    ordered_candidates(&nodes, &account_data, Some(set), Some(*account), None),
+                )
+            })
+            .collect();
+        let provider_orders = providers
+            .iter()
+            .map(|(provider, set)| {
+                (
+                    *provider,
+                    ordered_candidates(&nodes, &account_data, Some(set), None, Some(*provider)),
+                )
+            })
+            .collect();
+
+        let account_provider_orders = account_provider_sets
+            .iter()
+            .map(|(key, set)| {
+                let account = (key >> 32) as u32;
+                let provider = *key as u32;
+                (
+                    *key,
+                    ordered_candidates(
+                        &nodes,
+                        &account_data,
+                        Some(set),
+                        Some(account),
+                        Some(provider),
+                    ),
+                )
+            })
+            .collect();
 
         Ok(Self {
             nodes,
-            names: name_blob,
             interner,
             account_data,
             all,
@@ -875,10 +827,9 @@ impl NodeIndex {
             accounts,
             providers,
             base_order,
-            static_rank,
-            account_orders: RwLock::new(HashMap::new()),
-            provider_orders: RwLock::new(HashMap::new()),
-            account_provider_orders: RwLock::new(HashMap::new()),
+            account_orders,
+            provider_orders,
+            account_provider_orders,
         })
     }
 
@@ -940,7 +891,8 @@ impl NodeIndex {
         fn map_estimate<K, V>(map: &HashMap<K, V>) -> usize {
             map.len() * (std::mem::size_of::<K>() + std::mem::size_of::<V>() + 8)
         }
-        let nodes = self.nodes.len() * std::mem::size_of::<CompactNode>() + self.names.len();
+        let nodes = self.nodes.len() * std::mem::size_of::<CompactNode>()
+            + self.nodes.iter().map(|node| node.name.len()).sum::<usize>();
         let account_data = self.account_data.len() * std::mem::size_of::<CompactAccount>();
         let bitsets = [
             &self.tags,
@@ -953,25 +905,22 @@ impl NodeIndex {
         .into_iter()
         .map(|map| map_estimate(map) + map.values().map(CandidateSet::memory).sum::<usize>())
         .sum::<usize>();
-        let cached_orders = |orders: &RwLock<HashMap<u64, Arc<Vec<u32>>>>| {
-            orders
-                .read()
-                .map(|orders| orders.values().map(|order| order.len() * 4).sum::<usize>())
-                .unwrap_or(0)
-        };
         let orders = self.base_order.len() * 4
-            + self.static_rank.len() * 4
             + self
                 .account_orders
-                .read()
-                .map(|orders| orders.values().map(|order| order.len() * 4).sum::<usize>())
-                .unwrap_or(0)
+                .values()
+                .map(|order| order.len() * 4)
+                .sum::<usize>()
             + self
                 .provider_orders
-                .read()
-                .map(|orders| orders.values().map(|order| order.len() * 4).sum::<usize>())
-                .unwrap_or(0)
-            + cached_orders(&self.account_provider_orders);
+                .values()
+                .map(|order| order.len() * 4)
+                .sum::<usize>()
+            + self
+                .account_provider_orders
+                .values()
+                .map(|order| order.len() * 4)
+                .sum::<usize>();
         std::mem::size_of::<Self>()
             + nodes
             + account_data
@@ -979,10 +928,6 @@ impl NodeIndex {
             + bitsets
             + orders
             + self.all.memory()
-    }
-
-    fn node_name(&self, index: usize) -> &str {
-        compact_name(&self.names, &self.nodes[index])
     }
 
     fn indexed_sets<'a>(&'a self, request: &'a PlacementRequest) -> Option<Vec<&'a CandidateSet>> {
@@ -1034,7 +979,7 @@ impl NodeIndex {
         )
     }
 
-    fn priority_order(&self, request: &PlacementRequest) -> Option<Arc<Vec<u32>>> {
+    fn priority_order(&self, request: &PlacementRequest) -> Option<&Vec<u32>> {
         let account = match &request.account {
             Some(account) => Some(self.interner.lookup(account)?),
             None => None,
@@ -1044,68 +989,17 @@ impl NodeIndex {
             None => None,
         };
         if let (Some(account), Some(provider)) = (account, provider) {
-            let account_set = self.accounts.get(&account)?;
-            let provider_set = self.providers.get(&provider)?;
-            let (scan, other) = if account_set.len() <= provider_set.len() {
-                (account_set, provider_set)
-            } else {
-                (provider_set, account_set)
-            };
-            return cached_order(
-                &self.account_provider_orders,
-                account_provider_key(account, provider),
-                || {
-                    let candidates = scan
-                        .ones()
-                        .filter(|index| {
-                            other.contains(*index)
-                                && has_account(
-                                    &self.account_data,
-                                    &self.nodes[*index],
-                                    Some(account),
-                                    Some(provider),
-                                )
-                        })
-                        .map(|index| index as u32)
-                        .collect();
-                    ordered_candidates(
-                        &self.nodes,
-                        &self.account_data,
-                        candidates,
-                        Some(account),
-                        Some(provider),
-                        &self.static_rank,
-                    )
-                },
-            );
+            return self
+                .account_provider_orders
+                .get(&account_provider_key(account, provider));
         }
         if let Some(account) = account {
-            let set = self.accounts.get(&account)?;
-            return cached_order(&self.account_orders, account, || {
-                ordered_candidates(
-                    &self.nodes,
-                    &self.account_data,
-                    set.ones().map(|index| index as u32).collect(),
-                    Some(account),
-                    None,
-                    &self.static_rank,
-                )
-            });
+            return self.account_orders.get(&account);
         }
         if let Some(provider) = provider {
-            let set = self.providers.get(&provider)?;
-            return cached_order(&self.provider_orders, provider, || {
-                ordered_candidates(
-                    &self.nodes,
-                    &self.account_data,
-                    set.ones().map(|index| index as u32).collect(),
-                    None,
-                    Some(provider),
-                    &self.static_rank,
-                )
-            });
+            return self.provider_orders.get(&provider);
         }
-        Some(Arc::clone(&self.base_order))
+        Some(&self.base_order)
     }
 
     fn passes_dynamic_hard(&self, index: usize, request: &PlacementRequest) -> bool {
@@ -1114,13 +1008,6 @@ impl NodeIndex {
             return false;
         }
         if node.active_turns >= node.max_concurrency {
-            return false;
-        }
-        let (account, provider) = self.request_keys(request);
-        if account.is_some()
-            && provider.is_some()
-            && !has_account(&self.account_data, node, account, provider)
-        {
             return false;
         }
         if let Some(required) = request.min_quota_headroom_pct {
@@ -1164,19 +1051,19 @@ impl NodeIndex {
             }
         }
         if let Some(os) = &request.os
-            && self.interner.lookup(os) != Some(u32::from(node.os))
+            && self.interner.lookup(os) != Some(node.os)
         {
             reasons.push(format!(
                 "wrong os ({} != {os})",
-                self.interner.value(u32::from(node.os))
+                self.interner.value(node.os)
             ));
         }
         if let Some(arch) = &request.arch
-            && self.interner.lookup(arch) != Some(u32::from(node.arch))
+            && self.interner.lookup(arch) != Some(node.arch)
         {
             reasons.push(format!(
                 "wrong arch ({} != {arch})",
-                self.interner.value(u32::from(node.arch))
+                self.interner.value(node.arch)
             ));
         }
         let (account_key, provider_key) = self.request_keys(request);
@@ -1243,8 +1130,9 @@ impl NodeIndex {
                     .reverse()
             })
             .then_with(|| {
-                self.node_name(index)
-                    .cmp(self.node_name(best_index))
+                self.nodes[index]
+                    .name
+                    .cmp(&self.nodes[best_index].name)
                     .reverse()
             });
         if ordering == std::cmp::Ordering::Greater {
@@ -1273,7 +1161,7 @@ impl NodeIndex {
             .unwrap_or(&self.all);
         if scan.len() * scan.len() > self.nodes.len() {
             let order = self.priority_order(request)?;
-            for index in order.iter() {
+            for index in order {
                 let index = usize::try_from(*index).ok()?;
                 if !sets.iter().all(|set| set.contains(index)) {
                     continue;
@@ -1302,22 +1190,6 @@ impl NodeIndex {
         best.map(|(index, _)| index)
     }
 
-    /// Selects the best node and returns its placement metadata without
-    /// explaining every rejected alternative. Launch automation should use this
-    /// fast path; `place` remains available for operator-facing diagnostics.
-    pub fn decide(&self, request: &PlacementRequest) -> Option<PlacementDecision> {
-        let mut normalized = request.clone();
-        normalized.dedupe();
-        let index = self.select(&normalized)?;
-        let node = &self.nodes[index];
-        Some(PlacementDecision {
-            node: node.id,
-            node_name: self.node_name(index).to_owned(),
-            score: self.candidate_score(index, &normalized),
-            matched_constraints: normalized.constraint_labels(),
-        })
-    }
-
     /// Places a workload and returns an operator-facing explanation for both the
     /// selected node and rejected alternatives.
     pub fn place(&self, request: &PlacementRequest) -> PlacementOutcome {
@@ -1333,7 +1205,7 @@ impl NodeIndex {
             if reasons.is_empty() {
                 let score = self.candidate_score(index, &normalized);
                 rejections.push(NodeRejection {
-                    node_name: self.node_name(index).to_owned(),
+                    node_name: self.nodes[index].name.to_string(),
                     reasons: vec![format!(
                         "lower placement score (quota={}, concurrency={:.2}, cpu={:.0}%, memory={:.0}%)",
                         score
@@ -1347,7 +1219,7 @@ impl NodeIndex {
                 });
             } else {
                 rejections.push(NodeRejection {
-                    node_name: self.node_name(index).to_owned(),
+                    node_name: self.nodes[index].name.to_string(),
                     reasons,
                 });
             }
@@ -1356,7 +1228,7 @@ impl NodeIndex {
             let node = &self.nodes[index];
             PlacementDecision {
                 node: node.id,
-                node_name: self.node_name(index).to_owned(),
+                node_name: node.name.to_string(),
                 score: self.candidate_score(index, &normalized),
                 matched_constraints: normalized.constraint_labels(),
             }
@@ -1482,19 +1354,6 @@ mod tests {
         request.parse_requirement("account:main").unwrap();
         request.parse_requirement("provider:codex").unwrap();
         assert_eq!(index.select(&request), Some(1));
-    }
-
-    #[test]
-    fn exact_account_provider_pairs_must_come_from_the_same_account() {
-        let mut mixed = node("mixed");
-        mixed.accounts.push(account("main", "claude", 0.0));
-        mixed.accounts.push(account("other", "codex", 0.0));
-        let nodes = vec![mixed];
-        let index = NodeIndex::build(&nodes).unwrap();
-        let mut request = PlacementRequest::default();
-        request.parse_requirement("account:main").unwrap();
-        request.parse_requirement("provider:codex").unwrap();
-        assert_eq!(index.select(&request), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     NodeId, NodeName, NodeStatus, PlacementConstraints, PlacementScore, SessionId,
-    placement_decision, placement_outcome,
+    placement_outcome,
 };
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
@@ -404,7 +404,7 @@ pub async fn choose_node_endpoint(
                         entry.slug.eq_ignore_ascii_case(account)
                     }) && constraints.provider.as_ref().is_none_or(|provider| {
                         entry.provider.eq_ignore_ascii_case(provider)
-                    }) && entry.quota_headroom_pct.is_some_and(|headroom| headroom >= required)
+                    }) && entry.quota_headroom_pct >= required
                 }) || constraints.account.is_none() && constraints.provider.as_ref().is_some_and(|provider| {
                     load.provider_headroom
                         .get(provider)
@@ -480,11 +480,9 @@ pub async fn choose_node_endpoint(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
-    let decision = placement_decision(&nodes, &constraints)
+    let outcome = placement_outcome(&nodes, &constraints)
         .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
-    let Some(decision) = decision else {
-        let outcome = placement_outcome(&nodes, &constraints)
-            .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
+    let Some(decision) = outcome.decision else {
         let reasons = outcome
             .rejections
             .iter()

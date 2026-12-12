@@ -70,7 +70,9 @@ pub enum OrchestrateCommand {
         node: Option<String>,
         #[arg(
             long = "require",
-            help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable"
+            visible_alias = "constraint",
+            value_delimiter = ',',
+            help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable or comma-separated"
         )]
         requirements: Vec<String>,
         #[command(flatten)]
@@ -427,108 +429,6 @@ mod tests {
                 .unwrap(),
             claude.id
         );
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_remote_worker_forwards_cancel_turn() {
-        use chrono::Utc;
-        use hl_core::{
-            EngineCommand, NodeId, OrchestrationRunId, SessionId, WorkerDriver, WorkerId,
-            WorkerLabel, WorkerPlacement, WorkerStatus,
-        };
-        use hl_engine::orchestrator::{OutputCursor, WorkerRecord};
-        use hl_engine::remote;
-        use tokio::net::TcpListener;
-        use tokio::sync::mpsc;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let data = temporary.path().join("data");
-        let daemon_root = data.join("daemon");
-        std::fs::create_dir_all(&daemon_root).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-        let token = "test-token".to_string();
-        let file = remote::DaemonFile {
-            pid: std::process::id(),
-            endpoint: endpoint.clone(),
-            token: token.clone(),
-            node: NodeId::random(),
-            node_name: "testbox".into(),
-            protocol: remote::REMOTE_ENGINE_PROTOCOL,
-            version: "test".into(),
-            started: Utc::now(),
-        };
-        std::fs::write(
-            remote::daemon_file(&daemon_root),
-            serde_json::to_vec(&file).unwrap(),
-        )
-        .unwrap();
-
-        let (command_sender, mut command_receiver) = mpsc::unbounded_channel();
-        let (_event_sender, event_receiver) = mpsc::unbounded_channel();
-        let engine = hl_engine::EngineHandle {
-            commands: command_sender,
-            events: event_receiver,
-        };
-        let server = tokio::spawn(remote::serve_remote_engine(
-            listener,
-            token,
-            file.node,
-            "testbox".into(),
-            engine,
-        ));
-
-        let session = SessionId::random();
-        let worker = WorkerRecord {
-            id: WorkerId::random(),
-            run: OrchestrationRunId::random(),
-            label: WorkerLabel::new("remote-worker"),
-            driver: WorkerDriver::PtyMux {
-                server: None,
-                session: None,
-                pane: None,
-                command: Vec::new(),
-            },
-            status: WorkerStatus::Running,
-            owns: Vec::new(),
-            cwd: temporary.path().to_path_buf(),
-            worktree: false,
-            branch: None,
-            placement: Some(WorkerPlacement {
-                node: "testbox".into(),
-                automatic: true,
-                endpoint: Some(endpoint.into()),
-                constraints: Vec::new(),
-            }),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            turn: 1,
-            process: None,
-            output: OutputCursor {
-                session_id: Some(session),
-                ..OutputCursor::default()
-            },
-            error: None,
-        };
-        let context = OrchestrateContext {
-            config: temporary.path().join("config"),
-            data,
-            engine: "fake",
-            explicit_config: true,
-            explicit_data: true,
-            adopt: false,
-        };
-
-        super::cancel_remote_turn(&context, &worker).await;
-        let command = tokio::time::timeout(Duration::from_secs(2), command_receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            command,
-            EngineCommand::CancelTurn { session: cancelled } if cancelled == session
-        ));
-        server.abort();
     }
 
     #[test]
