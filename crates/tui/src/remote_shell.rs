@@ -773,22 +773,11 @@ fn summarize_failure_list(values: &[String]) -> String {
     summary
 }
 
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/' | ':')
-        })
-    {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 fn automatic_placement_plan_command(requirements: &[String]) -> String {
     let mut command = "hyperlattice nodes plan".to_owned();
     for requirement in requirements {
         command.push_str(" --require ");
-        command.push_str(&shell_quote(requirement));
+        command.push_str(&shell_words::quote(requirement));
     }
     command
 }
