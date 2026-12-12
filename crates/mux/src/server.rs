@@ -4465,8 +4465,8 @@ impl ServerState {
         let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
         wire::NodeStatus {
-            node: Some(self.node.clone()),
-            endpoint: self.endpoint.clone(),
+            node: Some(std::sync::Arc::new(self.node.clone())),
+            endpoint: self.endpoint.clone().into(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             sessions: inner.sessions.len(),
@@ -4474,6 +4474,33 @@ impl ServerState {
             active_panes: None,
             memory_bytes,
         }
+    }
+
+    fn node_status_frame(&self, request_id: u64, compact: bool) -> Option<wire::Frame> {
+        let memory_bytes = self.memory_bytes();
+        let inner = self.inner.read().unwrap();
+        let dynamic = wire::NodeStatusDynamic {
+            sessions: inner.sessions.len(),
+            panes: inner.panes.len(),
+            active_panes: None,
+            memory_bytes,
+        };
+        if compact {
+            return wire::encode_node_status_compact_response(request_id, dynamic);
+        }
+        wire::encode_node_status_response_ref(
+            request_id,
+            wire::NodeStatusRef {
+                node: Some(&self.node),
+                endpoint: &self.endpoint,
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                sessions: dynamic.sessions,
+                panes: dynamic.panes,
+                active_panes: dynamic.active_panes,
+                memory_bytes,
+            },
+        )
     }
 
     fn status(&self) -> ServerStatus {
@@ -5140,6 +5167,7 @@ where
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
         wire::CAPABILITY_NODE_STATUS.into(),
         wire::CAPABILITY_STATUS_BINARY.into(),
+        wire::CAPABILITY_STATUS_COMPACT.into(),
         wire::CAPABILITY_STREAM_ATTACH.into(),
         wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
     ];
@@ -5189,7 +5217,13 @@ where
     while let Some(frame) = wire::read_frame(&mut reader).await? {
         match frame.kind {
             wire::FRAME_NODE_STATUS_REQUEST => {
-                if let Some(request_id) = wire::decode_node_status_request(&frame.payload) {
+                if let Some((request_id, compact)) =
+                    wire::decode_node_status_request(&frame.payload)
+                {
+                    if let Some(frame) = state.node_status_frame(request_id, compact) {
+                        let _ = control_outgoing.send(frame).await;
+                        continue;
+                    }
                     let result = handle_request(
                         Arc::clone(&state),
                         Request::NodeStatus,

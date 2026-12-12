@@ -38,6 +38,7 @@ pub const FRAME_INPUT_NACK: u8 = 28;
 pub const FRAME_STREAM_RESPONSE: u8 = 29;
 pub const FRAME_NODE_STATUS_RESPONSE: u8 = 30;
 pub const FRAME_NODE_STATUS_REQUEST: u8 = 31;
+pub const FRAME_NODE_STATUS_COMPACT_RESPONSE: u8 = 32;
 
 pub const CAPABILITY_SNAPSHOT_LZ4: &str = "snapshot-lz4";
 pub const CAPABILITY_SNAPSHOT_ZSTD: &str = "snapshot-zstd";
@@ -56,6 +57,7 @@ pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
 pub const CAPABILITY_NODE_STATUS: &str = "node-status-v1";
 pub const CAPABILITY_STATUS_BINARY: &str = "status-binary-v1";
+pub const CAPABILITY_STATUS_COMPACT: &str = "status-compact-v1";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
 pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
@@ -821,12 +823,12 @@ pub struct EventJournalStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatus {
     #[serde(default)]
-    pub node: Option<crate::model::NodeInfo>,
-    pub endpoint: String,
+    pub node: Option<std::sync::Arc<crate::model::NodeInfo>>,
+    pub endpoint: std::sync::Arc<str>,
     #[serde(default)]
-    pub os: String,
+    pub os: std::sync::Arc<str>,
     #[serde(default)]
-    pub arch: String,
+    pub arch: std::sync::Arc<str>,
     pub sessions: usize,
     pub panes: usize,
     #[serde(default)]
@@ -834,13 +836,39 @@ pub struct NodeStatus {
     pub memory_bytes: Option<u64>,
 }
 
+pub(crate) struct NodeStatusRef<'a> {
+    pub node: Option<&'a crate::model::NodeInfo>,
+    pub endpoint: &'a str,
+    pub os: &'a str,
+    pub arch: &'a str,
+    pub sessions: usize,
+    pub panes: usize,
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+}
+
+impl NodeStatus {
+    pub(crate) fn as_ref(&self) -> NodeStatusRef<'_> {
+        NodeStatusRef {
+            node: self.node.as_deref(),
+            endpoint: &self.endpoint,
+            os: &self.os,
+            arch: &self.arch,
+            sessions: self.sessions,
+            panes: self.panes,
+            active_panes: self.active_panes,
+            memory_bytes: self.memory_bytes,
+        }
+    }
+}
+
 impl From<ServerStatus> for NodeStatus {
     fn from(status: ServerStatus) -> Self {
         Self {
-            node: status.node,
-            endpoint: status.endpoint,
-            os: status.os,
-            arch: status.arch,
+            node: status.node.map(std::sync::Arc::new),
+            endpoint: status.endpoint.into(),
+            os: status.os.into(),
+            arch: status.arch.into(),
             sessions: status.sessions,
             panes: status.panes,
             active_panes: status.active_panes,
@@ -1342,29 +1370,143 @@ fn take_optional_count(payload: &[u8], position: &mut usize) -> Option<Option<us
 }
 
 pub fn encode_node_status_request(request_id: u64) -> Frame {
+    encode_node_status_request_mode(request_id, false)
+}
+
+pub(crate) fn encode_node_status_request_mode(request_id: u64, compact: bool) -> Frame {
+    let mut payload = Vec::with_capacity(if compact { 9 } else { 8 });
+    payload.extend_from_slice(&request_id.to_le_bytes());
+    if compact {
+        payload.push(1);
+    }
     Frame {
         kind: FRAME_NODE_STATUS_REQUEST,
-        payload: Bytes::copy_from_slice(&request_id.to_le_bytes()),
+        payload: Bytes::from(payload),
     }
 }
 
-pub fn decode_node_status_request(payload: &[u8]) -> Option<u64> {
-    Some(u64::from_le_bytes(payload.get(..8)?.try_into().ok()?))
+pub(crate) fn decode_node_status_request(payload: &[u8]) -> Option<(u64, bool)> {
+    let request_id = u64::from_le_bytes(payload.get(..8)?.try_into().ok()?);
+    match payload.len() {
+        8 => Some((request_id, false)),
+        9 => match payload[8] {
+            0 => Some((request_id, false)),
+            1 => Some((request_id, true)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
-pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Option<Frame> {
-    let mut payload = Vec::with_capacity(128);
-    push_status_u64(&mut payload, request_id);
-    push_status_u64(&mut payload, status.sessions as u64);
-    push_status_u64(&mut payload, status.panes as u64);
-    push_optional_count(&mut payload, status.active_panes)?;
-    if let Some(memory_bytes) = status.memory_bytes {
+#[derive(Clone, Copy)]
+pub(crate) struct NodeStatusDynamic {
+    pub sessions: usize,
+    pub panes: usize,
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+}
+
+fn push_node_status_dynamic(
+    payload: &mut Vec<u8>,
+    request_id: u64,
+    dynamic: NodeStatusDynamic,
+) -> Option<()> {
+    push_status_u64(payload, request_id);
+    push_status_u64(payload, u64::try_from(dynamic.sessions).ok()?);
+    push_status_u64(payload, u64::try_from(dynamic.panes).ok()?);
+    push_optional_count(payload, dynamic.active_panes)?;
+    if let Some(memory_bytes) = dynamic.memory_bytes {
         payload.push(1);
-        push_status_u64(&mut payload, memory_bytes);
+        push_status_u64(payload, memory_bytes);
     } else {
         payload.push(0);
     }
-    if let Some(node) = status.node.as_ref() {
+    Some(())
+}
+
+fn take_node_status_dynamic(
+    payload: &[u8],
+    position: &mut usize,
+) -> Option<(u64, NodeStatusDynamic)> {
+    let request_id = take_status_u64(payload, position)?;
+    let sessions = usize::try_from(take_status_u64(payload, position)?).ok()?;
+    let panes = usize::try_from(take_status_u64(payload, position)?).ok()?;
+    let active_panes = take_optional_count(payload, position)?;
+    let memory_bytes = match *take_status(payload, position, 1)?.first()? {
+        0 => None,
+        1 => Some(take_status_u64(payload, position)?),
+        _ => return None,
+    };
+    Some((
+        request_id,
+        NodeStatusDynamic {
+            sessions,
+            panes,
+            active_panes,
+            memory_bytes,
+        },
+    ))
+}
+
+fn node_status_dynamic_encoded_len(dynamic: NodeStatusDynamic) -> usize {
+    24 + if dynamic.active_panes.is_some() { 9 } else { 1 }
+        + if dynamic.memory_bytes.is_some() { 9 } else { 1 }
+}
+
+pub(crate) fn encode_node_status_compact_response(
+    request_id: u64,
+    dynamic: NodeStatusDynamic,
+) -> Option<Frame> {
+    let mut payload = Vec::with_capacity(node_status_dynamic_encoded_len(dynamic));
+    push_node_status_dynamic(&mut payload, request_id, dynamic)?;
+    Some(Frame {
+        kind: FRAME_NODE_STATUS_COMPACT_RESPONSE,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub(crate) fn decode_node_status_compact_response(
+    payload: &[u8],
+) -> Option<(u64, NodeStatusDynamic)> {
+    let mut position = 0;
+    let decoded = take_node_status_dynamic(payload, &mut position)?;
+    (position == payload.len()).then_some(decoded)
+}
+
+pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Option<Frame> {
+    encode_node_status_response_ref(request_id, status.as_ref())
+}
+
+fn node_status_identity_encoded_len(status: &NodeStatusRef<'_>) -> usize {
+    let node_len = status.node.map_or(0, |node| {
+        4 + node.id.as_str().len()
+            + 4
+            + node.name.len()
+            + 4
+            + node.os.len()
+            + 4
+            + node.arch.len()
+            + 4
+            + node.tags.iter().map(|tag| 4 + tag.len()).sum::<usize>()
+    });
+    1 + node_len + 12 + status.endpoint.len() + status.os.len() + status.arch.len()
+}
+
+pub(crate) fn encode_node_status_response_ref(
+    request_id: u64,
+    status: NodeStatusRef<'_>,
+) -> Option<Frame> {
+    let dynamic = NodeStatusDynamic {
+        sessions: status.sessions,
+        panes: status.panes,
+        active_panes: status.active_panes,
+        memory_bytes: status.memory_bytes,
+    };
+    let mut payload = Vec::with_capacity(
+        node_status_dynamic_encoded_len(dynamic) + node_status_identity_encoded_len(&status),
+    );
+    push_node_status_dynamic(&mut payload, request_id, dynamic)?;
+    if let Some(node) = status.node {
         payload.push(1);
         if !push_status_string(&mut payload, node.id.as_str())
             || !push_status_string(&mut payload, &node.name)
@@ -1377,9 +1519,9 @@ pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Opti
     } else {
         payload.push(0);
     }
-    if !push_status_string(&mut payload, &status.endpoint)
-        || !push_status_string(&mut payload, &status.os)
-        || !push_status_string(&mut payload, &status.arch)
+    if !push_status_string(&mut payload, status.endpoint)
+        || !push_status_string(&mut payload, status.os)
+        || !push_status_string(&mut payload, status.arch)
     {
         return None;
     }
@@ -1391,15 +1533,7 @@ pub fn encode_node_status_response(request_id: u64, status: &NodeStatus) -> Opti
 
 pub fn decode_node_status_response(payload: &[u8]) -> Option<(u64, NodeStatus)> {
     let mut position = 0;
-    let request_id = take_status_u64(payload, &mut position)?;
-    let sessions = usize::try_from(take_status_u64(payload, &mut position)?).ok()?;
-    let panes = usize::try_from(take_status_u64(payload, &mut position)?).ok()?;
-    let active_panes = take_optional_count(payload, &mut position)?;
-    let memory_bytes = match *take_status(payload, &mut position, 1)?.first()? {
-        0 => None,
-        1 => Some(take_status_u64(payload, &mut position)?),
-        _ => return None,
-    };
+    let (request_id, dynamic) = take_node_status_dynamic(payload, &mut position)?;
     let node = match *take_status(payload, &mut position, 1)?.first()? {
         0 => None,
         1 => {
@@ -1427,14 +1561,14 @@ pub fn decode_node_status_response(payload: &[u8]) -> Option<(u64, NodeStatus)> 
     Some((
         request_id,
         NodeStatus {
-            node,
-            endpoint,
-            os,
-            arch,
-            sessions,
-            panes,
-            active_panes,
-            memory_bytes,
+            node: node.map(std::sync::Arc::new),
+            endpoint: endpoint.into(),
+            os: os.into(),
+            arch: arch.into(),
+            sessions: dynamic.sessions,
+            panes: dynamic.panes,
+            active_panes: dynamic.active_panes,
+            memory_bytes: dynamic.memory_bytes,
         },
     ))
 }
@@ -1569,11 +1703,47 @@ mod tests {
     }
 
     #[test]
+    fn compact_node_status_requests_and_responses_round_trip() {
+        let legacy = encode_node_status_request(42);
+        assert_eq!(
+            decode_node_status_request(&legacy.payload),
+            Some((42, false))
+        );
+        let compact = encode_node_status_request_mode(42, true);
+        assert_eq!(compact.payload.len(), 9);
+        assert_eq!(
+            decode_node_status_request(&compact.payload),
+            Some((42, true))
+        );
+        assert_eq!(
+            decode_node_status_request(&compact.payload[..8]),
+            Some((42, false))
+        );
+        assert_eq!(decode_node_status_request(&compact.payload[..7]), None);
+
+        let dynamic = NodeStatusDynamic {
+            sessions: 3,
+            panes: 7,
+            active_panes: Some(2),
+            memory_bytes: Some(4096),
+        };
+        let response = encode_node_status_compact_response(42, dynamic).unwrap();
+        assert_eq!(response.payload.len(), 42);
+        let (request_id, decoded) = decode_node_status_compact_response(&response.payload).unwrap();
+        assert_eq!(request_id, 42);
+        assert_eq!(decoded.sessions, 3);
+        assert_eq!(decoded.panes, 7);
+        assert_eq!(decoded.active_panes, Some(2));
+        assert_eq!(decoded.memory_bytes, Some(4096));
+        assert!(decode_node_status_compact_response(&response.payload[..20]).is_none());
+    }
+
+    #[test]
     fn binary_node_status_round_trips_and_rejects_truncation() {
         let mut node = NodeInfo::new("builder");
         node.tags = vec!["linux".into(), "gpu".into()];
         let status = NodeStatus {
-            node: Some(node.clone()),
+            node: Some(std::sync::Arc::new(node.clone())),
             endpoint: "tcp://100.64.0.2:7411".into(),
             os: "linux".into(),
             arch: "x86_64".into(),
