@@ -281,9 +281,10 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
     let mut rows = Vec::new();
     for (name, count, answer_bytes) in scenarios {
         let payload = answers(count, answer_bytes);
+        let request = RequestId::new(format!("bench-{name}"));
         let command = EngineCommand::RespondQuestion {
             session,
-            request: RequestId::new(format!("bench-{name}")),
+            request: request.clone(),
             answers: payload.clone(),
         };
         let event = EngineServerFrame::Event {
@@ -291,7 +292,7 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
             event: EngineEvent::Agent {
                 session,
                 event: AgentEvent::QuestionResolved {
-                    id: RequestId::new(format!("bench-{name}")),
+                    id: request.clone(),
                     answers: payload.clone(),
                 },
             },
@@ -302,11 +303,13 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
         let event_json = serde_json::to_vec(&event).unwrap().len();
 
         const CLONES: usize = 1024;
+        let legacy_request = request.to_string();
+        let legacy_answers = payload.to_vec();
         let mut shared_clones = Vec::with_capacity(CLONES);
         let shared_region = Region::new(GLOBAL);
         let shared_started = Instant::now();
         for _ in 0..CLONES {
-            shared_clones.push(event.clone());
+            shared_clones.push((request.clone(), payload.clone()));
         }
         let shared_clone_ns = shared_started.elapsed().as_nanos() as f64 / CLONES as f64;
         let shared_stats = shared_region.change();
@@ -317,7 +320,7 @@ fn encoding_report(session: SessionId) -> serde_json::Value {
         let deep_region = Region::new(GLOBAL);
         let deep_started = Instant::now();
         for _ in 0..CLONES {
-            deep_clones.push(payload.to_vec());
+            deep_clones.push((legacy_request.clone(), legacy_answers.clone()));
         }
         let deep_clone_ns = deep_started.elapsed().as_nanos() as f64 / CLONES as f64;
         let deep_stats = deep_region.change();
@@ -453,7 +456,7 @@ async fn main() {
         },
         "atomic_question_resolution_note": "turn completion includes the fake backend's scripted post-answer output; use fanout latency for prompt-dismissal UX",
         "wire_and_memory": encoding_report(session),
-        "wire_and_memory_note": "retained-memory rows measure heap retained by live clones, not transport buffers or the rest of the process; a null ratio means the shared clones retained zero heap bytes per clone",
+        "wire_and_memory_note": "clone rows isolate the request id plus answers payload retained or copied when a resolution event is cloned; they exclude transport buffers and the outer event envelope, and a null ratio means the shared clones retained zero heap bytes per clone",
     });
     let text = serde_json::to_string_pretty(&report).unwrap();
     std::fs::write(&output, format!("{text}\n")).unwrap();
