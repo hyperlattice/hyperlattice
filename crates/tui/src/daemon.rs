@@ -378,7 +378,7 @@ pub async fn choose_node_endpoint(
                         entry.slug.eq_ignore_ascii_case(account)
                     }) && constraints.provider.as_ref().is_none_or(|provider| {
                         entry.provider.eq_ignore_ascii_case(provider)
-                    }) && entry.quota_headroom_pct >= required
+                    }) && entry.quota_headroom_pct.is_some_and(|headroom| headroom >= required)
                 }) || constraints.account.is_none() && constraints.provider.as_ref().is_some_and(|provider| {
                     load.provider_headroom
                         .get(provider)
