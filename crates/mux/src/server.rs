@@ -4474,6 +4474,7 @@ impl ServerState {
             "event_journal".into(),
             "event_sync".into(),
             wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+            wire::CAPABILITY_NODE_STATUS.into(),
             wire::CAPABILITY_STREAM_ATTACH.into(),
             wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
             "conditional_session_inspection".into(),
@@ -5117,6 +5118,7 @@ where
         wire::CAPABILITY_STREAM_RESUME.into(),
         wire::CAPABILITY_STREAM_BINARY.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+        wire::CAPABILITY_NODE_STATUS.into(),
         wire::CAPABILITY_STREAM_ATTACH.into(),
         wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
     ];
@@ -5413,6 +5415,7 @@ async fn handle_request_inner(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::NodeStatus => Ok(Response::NodeStatus(state.status().into())),
         Request::GetSessionViewport { session } => {
             if session.trim().is_empty() {
                 bail!("name a mux session");

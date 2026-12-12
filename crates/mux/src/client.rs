@@ -878,6 +878,10 @@ impl MuxClient {
             .any(|server| server == capability)
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed) && !self.read_task.is_finished()
+    }
+
     pub async fn request(&self, op: Request) -> Result<Response> {
         let request_id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();

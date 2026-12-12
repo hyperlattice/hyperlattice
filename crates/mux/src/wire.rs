@@ -51,6 +51,7 @@ pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
 pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
+pub const CAPABILITY_NODE_STATUS: &str = "node-status-v1";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
 pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
@@ -163,6 +164,7 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    NodeStatus,
     ServerStop,
     NewSession {
         label: Option<String>,
@@ -813,6 +815,37 @@ pub struct EventJournalStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeStatus {
+    #[serde(default)]
+    pub node: Option<crate::model::NodeInfo>,
+    pub endpoint: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    pub sessions: usize,
+    pub panes: usize,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+}
+
+impl From<ServerStatus> for NodeStatus {
+    fn from(status: ServerStatus) -> Self {
+        Self {
+            node: status.node,
+            endpoint: status.endpoint,
+            os: status.os,
+            arch: status.arch,
+            sessions: status.sessions,
+            panes: status.panes,
+            active_panes: status.active_panes,
+            memory_bytes: status.memory_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
@@ -864,6 +897,7 @@ pub struct RenameResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    NodeStatus(NodeStatus),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
