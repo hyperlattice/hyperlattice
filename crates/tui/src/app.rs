@@ -317,6 +317,12 @@ struct PendingRecallLoad {
     snippet: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubmittedResolution {
+    Permission(String),
+    Question(hl_core::QuestionAnswers),
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -355,6 +361,7 @@ pub struct AppState {
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
+    submitted_resolutions: HashMap<(SessionId, RequestId), SubmittedResolution>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
@@ -451,6 +458,7 @@ impl AppState {
             compare: None,
             pending_carry_draft: None,
             focus_after_permission: None,
+            submitted_resolutions: HashMap::new(),
             last_prompts: std::collections::HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
@@ -1242,6 +1250,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             answers,
         } => {
             let answers: hl_core::QuestionAnswers = answers.into();
+            state.submitted_resolutions.insert(
+                (session, request.clone()),
+                SubmittedResolution::Question(answers.clone()),
+            );
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_question(&request, answers.clone());
             }
@@ -1813,11 +1825,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
             state.history_loading.remove(session);
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
             state.history_loading.remove(session);
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
@@ -1832,6 +1850,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if state.history_loading.remove(old) {
                 state.history_loading.insert(new.id);
             }
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != old);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
@@ -1919,11 +1940,47 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         questions: questions.clone(),
                     }));
                 }
-                AgentEvent::QuestionResolved { id, .. } if touches_active => {
-                    follow_ups.push(Action::Dialog(dialog::Msg::QuestionResolved {
-                        session: *session,
-                        request: id.clone(),
-                    }));
+                AgentEvent::PermissionResolved { id, option } => {
+                    if let Some(submitted) =
+                        state.submitted_resolutions.remove(&(*session, id.clone()))
+                        && !matches!(
+                            &submitted,
+                            SubmittedResolution::Permission(submitted_option)
+                                if submitted_option == option
+                        )
+                    {
+                        follow_ups.push(notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "Another client resolved a request in {} first; your response was not applied.",
+                                title(*session)
+                            ),
+                        ));
+                    }
+                }
+                AgentEvent::QuestionResolved { id, answers } => {
+                    if let Some(submitted) =
+                        state.submitted_resolutions.remove(&(*session, id.clone()))
+                        && !matches!(
+                            &submitted,
+                            SubmittedResolution::Question(submitted_answers)
+                                if submitted_answers == answers
+                        )
+                    {
+                        follow_ups.push(notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "Another client resolved a request in {} first; your response was not applied.",
+                                title(*session)
+                            ),
+                        ));
+                    }
+                    if touches_active {
+                        follow_ups.push(Action::Dialog(dialog::Msg::QuestionResolved {
+                            session: *session,
+                            request: id.clone(),
+                        }));
+                    }
                 }
                 AgentEvent::PlanProposal(proposal) if touches_active => {
                     follow_ups.push(Action::Dialog(dialog::Msg::OpenPlan {
@@ -4451,6 +4508,10 @@ fn answer_permission(state: &mut AppState, kinds: &[PermissionKind]) -> Vec<Acti
         )];
     };
     let (request, option) = (prompt.id.clone(), option.id.clone());
+    state.submitted_resolutions.insert(
+        (session, request.clone()),
+        SubmittedResolution::Permission(option.clone()),
+    );
     transcript.answer_permission(&request, &option);
     state.model.refresh_attention(session);
     if let Some(focus) = state.focus_after_permission.take() {
@@ -5436,7 +5497,7 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
-    use hl_core::{AgentQuestion, RequestId};
+    use hl_core::{AgentQuestion, QuestionOption, RequestId};
 
     #[test]
     fn initial_history_load_begins_event_deferral() {
@@ -5878,6 +5939,137 @@ mod tests {
         );
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("permissionPending"));
+    }
+
+    #[test]
+    fn losing_a_permission_response_race_is_called_out() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: RequestId::new("turn0-permission"),
+                    option: "reject-once".into(),
+                },
+            }),
+        );
+
+        assert!(
+            render(&state).contains("your response was not applied"),
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn winning_a_permission_response_race_does_not_warn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+3");
+        let session = state.model.active.unwrap();
+        press(&mut state, "y");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionResolved {
+                    id: RequestId::new("turn0-permission"),
+                    option: "allow-once".into(),
+                },
+            }),
+        );
+
+        assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn losing_a_question_response_race_is_called_out() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-question");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Exponential".into(),
+                                description: "Doubles each wait".into(),
+                            },
+                            QuestionOption {
+                                label: "Linear".into(),
+                                description: "Constant wait".into(),
+                            },
+                        ],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        update(
+            &mut state,
+            Action::AnswerQuestion {
+                session,
+                request: request.clone(),
+                answers: vec![("Retry".into(), "Linear".into())],
+            },
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
+                },
+            }),
+        );
+
+        assert!(
+            render(&state).contains("your response was not applied"),
+            "{}",
+            render(&state)
+        );
+    }
+
+    #[test]
+    fn winning_a_question_response_race_does_not_warn() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let request = RequestId::new("shared-question");
+        update(
+            &mut state,
+            Action::AnswerQuestion {
+                session,
+                request: request.clone(),
+                answers: vec![("Retry".into(), "Linear".into())],
+            },
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Linear".into())].into(),
+                },
+            }),
+        );
+
+        assert!(!render(&state).contains("your response was not applied"));
     }
 
     #[test]
