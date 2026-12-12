@@ -828,7 +828,7 @@ async fn choose_node_endpoint_inner(
     }
 
     let _placement_lock = if reserve {
-        match lock_placement_leases(&daemon_root(paths)).await {
+        match lock_placement_leases(&daemon_root).await {
             Ok(lock) => Some(lock),
             Err(error) => {
                 eprintln!("could not serialize placement leases: {error}");
@@ -839,7 +839,7 @@ async fn choose_node_endpoint_inner(
         None
     };
     if reserve {
-        let leases = active_placement_leases(&daemon_root(paths));
+        let leases = active_placement_leases(&daemon_root);
         apply_placement_leases(&mut nodes, &leases);
     }
     let outcome = placement_outcome_with_tie_seed(&nodes, &constraints, tie_seed)
@@ -893,7 +893,7 @@ async fn choose_node_endpoint_inner(
         .get(&selected.node)
         .cloned()
         .ok_or_else(|| eyre::eyre!("selected daemon node has no endpoint"))?;
-    if reserve && let Err(error) = write_placement_lease(&daemon_root(paths), selected.node) {
+    if reserve && let Err(error) = write_placement_lease(&daemon_root, selected.node) {
         eprintln!("could not record placement lease: {error}");
     }
     Ok(PlacementChoice {
