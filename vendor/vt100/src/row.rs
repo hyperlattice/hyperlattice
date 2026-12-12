@@ -1353,6 +1353,20 @@ impl Row {
     }
 
 
+    pub(crate) fn plain_contents_len(&self, width: u16) -> Option<usize> {
+        match &self.storage {
+            RowStorage::Fresh(_) => Some(0),
+            RowStorage::RepeatedPlain(_, cols) => Some(usize::from(width.min(*cols))),
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let len = usize::from(width).min(logical_len);
+                let range = &bytes[..len];
+                Some(range.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn write_plain_contents_bytes(
         &self,
         contents: &mut Vec<u8>,
