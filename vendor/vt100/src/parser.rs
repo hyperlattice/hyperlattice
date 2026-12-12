@@ -253,6 +253,21 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_generation_counts_archived_rows_through_eviction() {
+        let mut parser = crate::Parser::new(3, 20, 4);
+        for line in 0..20 {
+            parser.process(format!("line {line}\r\n").as_bytes());
+        }
+        assert_eq!(parser.screen().scrollback_rows(), 4);
+        let generation = parser.screen().scrollback_generation();
+        assert!(generation > 4);
+
+        parser.process(b"another\r\n");
+        assert_eq!(parser.screen().scrollback_rows(), 4);
+        assert_eq!(parser.screen().scrollback_generation(), generation + 1);
+    }
+
+    #[test]
     fn printable_ascii_len_matches_exact_ascii_boundaries() {
         for len in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 255] {
             assert_eq!(printable_ascii_len(&vec![b'a'; len]), len);

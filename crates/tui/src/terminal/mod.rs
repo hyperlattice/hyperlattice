@@ -52,6 +52,7 @@ pub struct ShellTask {
     pub tab_zoomed: bool,
     pub scrollback_offset: usize,
     pub scrollback_rows: usize,
+    pub scrollback_generation: u64,
     pub scrollback_anchor: Vec<u64>,
 }
 
@@ -70,6 +71,7 @@ pub struct RestoredShell {
     pub tab_zoomed: bool,
     pub scrollback_offset: usize,
     pub scrollback_rows: usize,
+    pub scrollback_generation: u64,
     pub scrollback_anchor: Vec<u64>,
     pub defer_layout: bool,
 }
@@ -188,6 +190,7 @@ struct Tab {
 struct ScrollbackViewportRestore {
     offset: usize,
     scrollback_rows: Option<usize>,
+    scrollback_generation: Option<u64>,
     anchor: Vec<u64>,
 }
 
@@ -221,6 +224,7 @@ struct Pane {
 struct Replies {
     bytes: Vec<u8>,
     title: Option<Vec<u8>>,
+    scrollback_generation_tracked: bool,
 }
 
 impl vt100::Callbacks for Replies {
@@ -348,6 +352,10 @@ pub enum Msg {
     ResyncStart {
         pane: PaneId,
         scrollback_complete: bool,
+    },
+    ScrollbackGeneration {
+        pane: PaneId,
+        generation: u64,
     },
     Connection {
         pane: PaneId,
@@ -537,6 +545,11 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
                 .parser
                 .as_ref()
                 .map(|parser| parser.screen().scrollback_rows())
+                .unwrap_or(0),
+            scrollback_generation: pane
+                .parser
+                .as_ref()
+                .map(|parser| parser.screen().scrollback_generation())
                 .unwrap_or(0),
             scrollback_anchor: pane
                 .parser
@@ -1390,12 +1403,35 @@ fn viewport_anchor(screen: &vt100::Screen) -> Vec<u64> {
     if immutable_rows < 3 {
         return Vec::new();
     }
-    let rows: Vec<String> = screen.rows(0, cols).take(immutable_rows).collect();
-    if rows.iter().all(|row| row.trim().is_empty()) {
-        Vec::new()
-    } else {
-        rows.iter().map(|row| viewport_row_hash(row)).collect()
+    let mut hashes = Vec::with_capacity(immutable_rows);
+    let mut non_blank = false;
+    screen.fold_rows_limited(0, cols, immutable_rows, (), |(), row| {
+        non_blank |= !row.trim().is_empty();
+        hashes.push(viewport_row_hash(row));
+    });
+    if non_blank { hashes } else { Vec::new() }
+}
+
+fn viewport_anchor_matches_at_offset(
+    screen: &mut vt100::Screen,
+    offset: usize,
+    anchor: &[u64],
+) -> bool {
+    if anchor.len() < 3 {
+        return true;
     }
+    let original = screen.scrollback();
+    screen.set_scrollback(offset);
+    let (_, cols) = screen.size();
+    let mut index = 0;
+    let mut matches = true;
+    screen.fold_rows_limited(0, cols, anchor.len(), (), |(), row| {
+        matches &= viewport_row_hash(row) == anchor[index];
+        index += 1;
+    });
+    let matches = matches && index == anchor.len();
+    screen.set_scrollback(original);
+    matches
 }
 
 struct ViewportAnchorSearch<'a> {
@@ -2505,6 +2541,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         offset: restored.scrollback_offset,
                         scrollback_rows: (restored.scrollback_rows > 0)
                             .then_some(restored.scrollback_rows),
+                        scrollback_generation: (restored.scrollback_generation > 0)
+                            .then_some(restored.scrollback_generation),
                         anchor: restored.scrollback_anchor.clone(),
                     });
                 if let Some(cwd) = restored.cwd {
@@ -2666,6 +2704,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.scrollback_replay_complete = scrollback_complete;
             }
         }
+        Msg::ScrollbackGeneration { pane, generation } => {
+            if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                parser.screen_mut().set_scrollback_generation(generation);
+                parser.callbacks_mut().scrollback_generation_tracked = true;
+            }
+        }
         Msg::Connection { pane, connection } => {
             let active = state
                 .tabs
@@ -2683,7 +2727,29 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .scrollback_rows
                             .map(|rows| parser.screen().scrollback_rows().saturating_sub(rows))
                             .unwrap_or(0);
-                        let offset = anchored_scrollback_offset(parser.screen(), &restore.anchor)
+                        let generation_offset = restore.scrollback_generation.and_then(|saved| {
+                            let current = parser.screen().scrollback_generation();
+                            let saturated = parser.screen().scrollback_rows()
+                                >= parser.screen().scrollback_capacity();
+                            if current < saved
+                                || (saturated && !parser.callbacks().scrollback_generation_tracked)
+                            {
+                                return None;
+                            }
+                            let archived = usize::try_from(current - saved).unwrap_or(usize::MAX);
+                            Some(restore.offset.saturating_add(archived))
+                        });
+                        let generation_offset = generation_offset.filter(|offset| {
+                            viewport_anchor_matches_at_offset(
+                                parser.screen_mut(),
+                                *offset,
+                                &restore.anchor,
+                            )
+                        });
+                        let offset = generation_offset
+                            .or_else(|| {
+                                anchored_scrollback_offset(parser.screen(), &restore.anchor)
+                            })
                             .unwrap_or(restore.offset + disconnected_rows);
                         parser.screen_mut().set_scrollback(offset);
                         focus_reporting = parser.screen().focus_reporting();
@@ -2714,6 +2780,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 scrollback_rows: pane
                                     .scrollback_replay_complete
                                     .then(|| parser.screen().scrollback_rows()),
+                                scrollback_generation: Some(
+                                    parser.screen().scrollback_generation(),
+                                ),
                                 anchor: viewport_anchor(parser.screen()),
                             })
                             .filter(|restore| restore.offset > 0);
@@ -3536,6 +3605,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
@@ -3601,6 +3671,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 5,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
@@ -3693,6 +3764,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 5,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
@@ -3720,6 +3792,7 @@ mod tests {
             pane.restore_scrollback_offset = Some(ScrollbackViewportRestore {
                 offset: 5,
                 scrollback_rows: Some(baseline_rows),
+                scrollback_generation: None,
                 anchor: Vec::new(),
             });
         }
@@ -3763,6 +3836,169 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_generation_counts_archived_rows_through_eviction() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 20, 4, Replies::default());
+        for line in 0..20 {
+            parser.process(format!("line {line}\r\n").as_bytes());
+        }
+        assert_eq!(parser.screen().scrollback_rows(), 4);
+        let generation = parser.screen().scrollback_generation();
+        assert!(generation > 4);
+
+        parser.process(b"another\r\n");
+        assert_eq!(parser.screen().scrollback_rows(), 4);
+        assert_eq!(parser.screen().scrollback_generation(), generation + 1);
+    }
+
+    #[test]
+    fn tracked_scrollback_generation_restores_offset_without_anchor_scan() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 5,
+                scrollback_rows: 0,
+                scrollback_generation: 100,
+                scrollback_anchor: Vec::new(),
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        state.terminal.by_id(pane).unwrap().scrollback = 60;
+        let bytes = (0..100)
+            .map(|line| format!("generation line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::ScrollbackGeneration {
+                pane,
+                generation: 140,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .unwrap();
+        assert_eq!(parser.screen().scrollback_rows(), 60);
+        assert_eq!(parser.screen().scrollback_generation(), 140);
+        assert!(parser.callbacks().scrollback_generation_tracked);
+        assert_eq!(parser.screen().scrollback(), 45);
+    }
+
+    #[test]
+    fn incorrect_scrollback_generation_falls_back_to_viewport_anchor() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 0,
+                scrollback_rows: 0,
+                scrollback_generation: 0,
+                scrollback_anchor: Vec::new(),
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        state.terminal.by_id(pane).unwrap().scrollback = 60;
+        let bytes = (0..100)
+            .map(|line| format!("fallback line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::ScrollbackGeneration {
+                pane,
+                generation: 200,
+            }),
+        );
+        let anchor = {
+            let parser = state
+                .terminal
+                .by_id(pane)
+                .and_then(|pane| pane.parser.as_mut())
+                .unwrap();
+            parser.screen_mut().set_scrollback(5);
+            let anchor = viewport_anchor(parser.screen());
+            parser.screen_mut().set_scrollback(0);
+            anchor
+        };
+        assert!(!anchor.is_empty());
+        state
+            .terminal
+            .by_id(pane)
+            .unwrap()
+            .restore_scrollback_offset = Some(ScrollbackViewportRestore {
+            offset: 5,
+            scrollback_rows: None,
+            scrollback_generation: Some(150),
+            anchor,
+        });
+
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .unwrap();
+        assert_eq!(parser.screen().scrollback(), 5);
+    }
+
+    #[test]
     fn shell_tasks_capture_viewport_anchor_hashes() {
         let mut state = booted(100, 30);
         let pane = press(&mut state, "ctrl+alt+d")
@@ -3792,6 +4028,7 @@ mod tests {
         let task = tasks.iter().find(|task| task.id == pane.number()).unwrap();
         assert!(!task.scrollback_anchor.is_empty());
         assert_eq!(task.scrollback_anchor, expected);
+        assert!(task.scrollback_generation > 0);
     }
 
     #[test]
@@ -3816,6 +4053,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 1,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: anchor,
                 defer_layout: false,
             })),
@@ -3907,6 +4145,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 8,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             })),
@@ -3983,6 +4222,7 @@ mod tests {
                 tab_zoomed,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
@@ -4016,6 +4256,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
@@ -4097,6 +4338,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: true,
             }))
@@ -4153,6 +4395,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: true,
             }))
@@ -4204,6 +4447,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
@@ -4271,6 +4515,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
@@ -4326,6 +4571,7 @@ mod tests {
                 tab_zoomed: false,
                 scrollback_offset: 0,
                 scrollback_rows: 0,
+                scrollback_generation: 0,
                 scrollback_anchor: Vec::new(),
                 defer_layout: false,
             }))
