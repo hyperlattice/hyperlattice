@@ -17,7 +17,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -523,6 +523,70 @@ pub struct NodeReport {
     pub memory_bytes: Option<u64>,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub probed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+// These placement decode mirrors must preserve the exact positional cache layout.
+// CompactString fields are wire-compatible substitutions for String/Arc<str> fields.
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementDeclaredCapabilities {
+    #[serde(default)]
+    pub tags: Vec<CompactString>,
+    #[serde(default)]
+    pub os: Option<CompactString>,
+    #[serde(default)]
+    pub arch: Option<CompactString>,
+    #[serde(default)]
+    pub repositories: Vec<CompactString>,
+    #[serde(default)]
+    pub providers: Vec<CompactString>,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementNodeId(pub CompactString);
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementNodeInfo {
+    pub id: NodePlacementNodeId,
+    pub name: CompactString,
+    pub os: CompactString,
+    pub arch: CompactString,
+    #[serde(default)]
+    pub tags: Vec<CompactString>,
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+pub struct NodePlacementCacheEntry {
+    pub name: CompactString,
+    #[serde(default)]
+    pub aliases: Vec<CompactString>,
+    pub endpoint: CompactString,
+    #[serde(default)]
+    pub source: NodeSource,
+    #[serde(default)]
+    pub auth_method: NodeAuthMethod,
+    #[serde(default)]
+    pub declared: Option<NodePlacementDeclaredCapabilities>,
+    #[serde(default)]
+    pub speculative: bool,
+    pub online: bool,
+    pub node: Option<NodePlacementNodeInfo>,
+    pub sessions: Option<usize>,
+    pub panes: Option<usize>,
+    #[serde(default)]
+    pub active_panes: Option<usize>,
+    pub memory_bytes: Option<u64>,
+    pub rtt_ms: Option<f64>,
+    pub error: Option<CompactString>,
     #[serde(default)]
     pub cached: bool,
     #[serde(default)]
@@ -1499,6 +1563,57 @@ fn decode_compressed_cache<T: DeserializeOwned>(bytes: &[u8], magic: &[u8; 5]) -
         .deserialize_from(lz4_flex::frame::FrameDecoder::new(compressed))?)
 }
 
+fn fold_legacy_json_cache<T: DeserializeOwned, A>(
+    reader: impl std::io::Read,
+    mut acc: A,
+    mut fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    for item in serde_json::from_reader::<_, Vec<T>>(reader)? {
+        fold(&mut acc, item);
+    }
+    Ok(acc)
+}
+
+fn fold_compressed_cache_reader<T: DeserializeOwned, A>(
+    mut reader: impl std::io::Read,
+    mut acc: A,
+    mut fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    let len: u64 = bincode::options()
+        .with_varint_encoding()
+        .deserialize_from(&mut reader)?;
+    for _ in 0..len {
+        let item = bincode::options()
+            .with_varint_encoding()
+            .deserialize_from(&mut reader)?;
+        fold(&mut acc, item);
+    }
+    Ok(acc)
+}
+
+fn fold_cache_file<T: DeserializeOwned, A>(
+    mut file: std::fs::File,
+    magic: &[u8; 5],
+    acc: A,
+    fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    let mut prefix = vec![0; magic.len()];
+    match file.read_exact(&mut prefix) {
+        Ok(()) if prefix == magic => {
+            fold_compressed_cache_reader(lz4_flex::frame::FrameDecoder::new(file), acc, fold)
+        }
+        Ok(()) => {
+            file.rewind()?;
+            fold_legacy_json_cache(file, acc, fold)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            file.rewind()?;
+            fold_legacy_json_cache(file, acc, fold)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn write_owner_only_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1546,7 +1661,7 @@ fn write_cached_node_cache<T: Serialize + ?Sized>(paths: &Paths, cached: &T) -> 
     Ok(())
 }
 
-fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+pub(crate) fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
     write_cached_node_cache(paths, &CachedNodeReportSource::Nodes(reports))
 }
 
@@ -1557,16 +1672,36 @@ fn write_node_cache_from_host_sessions(
     write_cached_node_cache(paths, &CachedNodeReportSource::HostSessions(reports))
 }
 
-fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+pub(crate) fn read_node_cache_bytes(paths: &Paths) -> Result<Vec<u8>> {
     match std::fs::read(node_cache_file(paths)) {
-        Ok(bytes) => decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC),
+        Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let bytes = std::fs::read(legacy_node_cache_file(paths))
-                .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
-            Ok(serde_json::from_slice(&bytes)?)
+            std::fs::read(legacy_node_cache_file(paths))
+                .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))
         }
         Err(error) => Err(error.into()),
     }
+}
+
+#[doc(hidden)]
+pub fn fold_node_cache<T: DeserializeOwned, A>(
+    paths: &Paths,
+    acc: A,
+    fold: impl FnMut(&mut A, T),
+) -> Result<A> {
+    match std::fs::File::open(node_cache_file(paths)) {
+        Ok(file) => return fold_cache_file(file, NODE_CACHE_MAGIC, acc, fold),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = std::fs::File::open(legacy_node_cache_file(paths))
+        .map_err(|_| eyre!("no cached node reports; run `hyperlattice nodes` first"))?;
+    fold_legacy_json_cache(file, acc, fold)
+}
+
+pub(crate) fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+    let bytes = read_node_cache_bytes(paths)?;
+    decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC)
 }
 
 fn cached_nodes(paths: &Paths, json: bool, show_all: bool) -> Result<Vec<NodeReport>> {
@@ -4135,6 +4270,39 @@ cache_seconds = 30
         assert_eq!(decoded[0].endpoint.as_ref(), "ssh://builder");
         assert_eq!(decoded[0].active_panes, Some(1));
         assert!(decoded[0].node.is_some());
+    }
+
+    #[test]
+    fn placement_cache_entries_stream_compressed_and_legacy_json_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let report = cached_report_with_tags("builder", 3, 20_000_000, 5, &["gpu"]);
+        write_node_cache(&paths, std::slice::from_ref(&report)).unwrap();
+
+        let compressed: Vec<NodePlacementCacheEntry> =
+            fold_node_cache(&paths, Vec::new(), |entries, entry| entries.push(entry)).unwrap();
+        assert_eq!(compressed.len(), 1);
+        assert_eq!(compressed[0].name, "builder");
+        assert_eq!(
+            compressed[0].node.as_ref().map(|node| node.os.as_str()),
+            Some("macos")
+        );
+        assert_eq!(compressed[0].active_panes.or(compressed[0].panes), Some(3));
+
+        std::fs::remove_file(node_cache_file(&paths)).unwrap();
+        std::fs::write(
+            legacy_node_cache_file(&paths),
+            serde_json::to_vec(&[report]).unwrap(),
+        )
+        .unwrap();
+        let legacy: Vec<NodePlacementCacheEntry> =
+            fold_node_cache(&paths, Vec::new(), |entries, entry| entries.push(entry)).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].name, "builder");
+        assert_eq!(legacy[0].panes, Some(3));
     }
 
     #[test]
