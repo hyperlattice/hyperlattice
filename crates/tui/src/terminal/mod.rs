@@ -40,6 +40,7 @@ impl PaneId {
 pub struct ShellTask {
     pub id: u64,
     pub label: String,
+    pub manual_label: bool,
     pub ended: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub host: Option<String>,
@@ -55,6 +56,7 @@ pub struct RestoredShell {
     pub cwd: Option<PathBuf>,
     pub host: Option<String>,
     pub label: Option<String>,
+    pub manual_label: bool,
     pub mux_session: Option<String>,
     pub mux_pane: Option<String>,
     pub tab: Option<usize>,
@@ -455,6 +457,7 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             ended: pane.ended,
             cwd: pane.cwd.clone(),
             host: pane.host.clone(),
+            manual_label: pane.manual_label,
             mux_session: pane.mux_session.clone(),
             mux_pane: pane.mux_pane.clone(),
             tab: tab_index,
@@ -2054,10 +2057,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     mux_identity,
                 );
             }
-            if let Some(pane) = state.active()
-                && let Some(cwd) = restored.cwd
-            {
-                pane.cwd = Some(cwd);
+            if let Some(pane) = state.active() {
+                pane.manual_label = restored.manual_label;
+                if let Some(cwd) = restored.cwd {
+                    pane.cwd = Some(cwd);
+                }
             }
             let mut actions = vec![Action::Focus(Focus::Terminal)];
             actions.extend(sync_layout(
@@ -2815,6 +2819,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/tmp/project")),
                 host: Some("builder".into()),
                 label: Some("deploy shell".into()),
+                manual_label: true,
                 mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
                 mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
                 tab: Some(0),
@@ -2851,6 +2856,18 @@ mod tests {
             state.terminal.tabs[0].panes[0].label.as_deref(),
             Some("deploy shell")
         );
+        let pane = state.terminal.tabs[0].panes[0].id;
+        update(
+            &mut state,
+            Action::Terminal(Msg::Label {
+                pane,
+                label: "process title".into(),
+            }),
+        );
+        assert_eq!(
+            state.terminal.tabs[0].panes[0].label.as_deref(),
+            Some("deploy shell")
+        );
     }
 
     #[test]
@@ -2861,6 +2878,7 @@ mod tests {
                 cwd: None,
                 host: Some("builder".into()),
                 label: None,
+                manual_label: false,
                 mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
                 mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
                 tab: Some(tab),
@@ -2886,6 +2904,7 @@ mod tests {
                 cwd: None,
                 host: Some("builder".into()),
                 label: None,
+                manual_label: false,
                 mux_session: None,
                 mux_pane: None,
                 tab: Some(tab),

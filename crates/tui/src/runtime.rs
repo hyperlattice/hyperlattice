@@ -1151,6 +1151,7 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             cwd: task.cwd,
             host: task.host,
             label: Some(task.label),
+            manual_label: task.manual_label,
             mux_session: task.mux_session,
             mux_pane: task.mux_pane,
             tab: Some(task.tab),
@@ -1169,6 +1170,7 @@ fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
                 "cwd": shell.cwd.as_ref().map(|cwd| cwd.display().to_string()),
                 "host": shell.host,
                 "label": shell.label,
+                "manual_label": shell.manual_label,
                 "mux_session": shell.mux_session,
                 "mux_pane": shell.mux_pane,
                 "tab": shell.tab,
@@ -1286,6 +1288,7 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                             cwd: entry.as_str().map(PathBuf::from),
                             host: None,
                             label: None,
+                            manual_label: false,
                             mux_session: None,
                             mux_pane: None,
                             tab: None,
@@ -1294,10 +1297,13 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                             active_tab: false,
                         };
                     }
+                    let label = layout_string(entry, "label", 256);
                     shell::RestoredShell {
                         cwd: layout_string(entry, "cwd", 4096).map(PathBuf::from),
                         host: layout_string(entry, "host", 255),
-                        label: layout_string(entry, "label", 256),
+                        manual_label: entry["manual_label"].as_bool().unwrap_or(false)
+                            && label.is_some(),
+                        label,
                         mux_session: layout_mux_id(entry, "mux_session", "session:"),
                         mux_pane: layout_mux_id(entry, "mux_pane", "pane:"),
                         tab: entry["tab"]
@@ -3284,6 +3290,7 @@ mod tests {
             cwd: None,
             host: None,
             label: None,
+            manual_label: false,
             mux_session: None,
             mux_pane: None,
             tab,
@@ -3309,6 +3316,7 @@ mod tests {
             cwd: None,
             host: None,
             label: Some(label.into()),
+            manual_label: false,
             mux_session: None,
             mux_pane: None,
             tab: Some(tab),
@@ -3342,6 +3350,7 @@ mod tests {
         let task = |id, host: Option<&str>, ended| shell::ShellTask {
             id,
             label: format!("Shell {id}"),
+            manual_label: false,
             ended,
             cwd: Some(PathBuf::from(format!("/tmp/{id}"))),
             host: host.map(str::to_owned),
@@ -3372,6 +3381,7 @@ mod tests {
             cwd: Some(PathBuf::from("/tmp/project")),
             host: Some("builder".into()),
             label: Some("Shell 1".into()),
+            manual_label: true,
             mux_session: Some("session:00000000-0000-0000-0000-000000000001".into()),
             mux_pane: Some("pane:00000000-0000-0000-0000-000000000002".into()),
             tab: Some(0),
