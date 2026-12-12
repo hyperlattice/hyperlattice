@@ -84,6 +84,34 @@ Across the three current runs, two-client p50 stayed within 65.76-72.43 µs and 
 
 Every benchmark round also verifies that exactly one response reaches the engine and that all clients receive the same winning resolution. Raw daemon output is in `request-resolution-rounds.txt`; raw transcript output is in `request-resolution-transcript.json`.
 
+## Duplicate-suppression follow-up
+
+The follow-up implementation retains a compact resolved-marker entry after the winning response is accepted. The first daemon-emitted resolution is journaled and broadcast; a later duplicate resolution for the same request is dropped before journaling or client fan-out. Resolved markers are bounded by the same request cache and are evicted before unresolved prompts when the cache fills. Backend connectors also validate option IDs and question shape before forwarding a response, so malformed duplicate input does not consume the winning entry.
+
+Median-of-three release runs:
+
+| measurement | median cost | allocation traffic |
+| --- | ---: | ---: |
+| first permission resolution tracking | 75.3 ns | 0 B/op |
+| duplicate permission resolution suppression | 74.5 ns | 0 B/op |
+| first question resolution tracking | 71.4 ns | 0 B/op |
+| duplicate question resolution suppression | 70.5 ns | 0 B/op |
+| retained resolved permission marker | 154.01 B live/entry | — |
+| retained resolved question marker | 153.97 B live/entry | — |
+
+The retained marker is a deliberate bounded memory trade-off: roughly 154 B per resolved request until eviction, compared with 202.01 B for a pending permission and 185.97 B for a pending question. In exchange, duplicate events no longer grow the journal or cause every attached client to re-render an already resolved prompt. End-to-end loopback latency remained noise-level unchanged: permission p50 was 61.05 µs with two clients and 94.09 µs with eight clients; question p50 was 67.30 µs with two clients and 92.03 µs with eight clients.
+
+Transcript duplicate application is constant-time because resolved events use the existing request-position index and exact duplicate resolutions no-op before incrementing the UI revision. A differing authoritative resolution still replaces the optimistic local answer so all clients converge on the winning response. Across start/middle/end positions and 100-50,000 item transcripts, duplicate application medians stayed within 10.0-13.0 ns. The pending-prompt fast path uses compact per-kind open counts. This measurement uses transcripts without an open prompt—the common redraw state—and rotates across four independent transcript instances to reduce loop-hoisting and cache artifacts:
+
+| transcript items | legacy reverse scan | open-count fast path | speedup |
+| ---: | ---: | ---: | ---: |
+| 100 | 78.7 ns | 1.58 ns | 48.8x |
+| 1,000 | 981.3 ns | 1.57 ns | 622.3x |
+| 10,000 | 26,612.1 ns | 1.65 ns | 15,960.9x |
+| 50,000 | 163,781.1 ns | 2.15 ns | 75,388.3x |
+
+These are operation-level UX costs, not a claim that the whole interface is literally 75,000x better. They mean a no-op duplicate or redraw with no open prompt no longer scans tens of thousands of transcript items; the fast path is effectively constant-time. The older prompt-resolution table above still covers first-resolution lookup. Raw follow-up daemon output is in `request-resolution-dedupe-rounds.txt`; raw and median transcript output is in `request-resolution-transcript-followup.json`.
+
 ## Restart resilience
 
 Pending request state is rebuilt by replaying the persistent daemon journal when a remote engine restarts. A restarted daemon can therefore still validate and arbitrate a response to a question that was requested before the restart. This is best-effort for prompts still present in the bounded journal window rather than a second unbounded state journal. It is covered by both an in-memory journal replay test and a loopback daemon restart test.
