@@ -1069,7 +1069,6 @@ impl Model {
                 let refresh = matches!(
                     &event,
                     AgentEvent::PermissionResolved { .. }
-                        | AgentEvent::QuestionResolved { .. }
                         | AgentEvent::TurnEnded(_)
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)

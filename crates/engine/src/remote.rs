@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 10;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 9;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -5081,48 +5081,6 @@ mod tests {
             path.display(),
             serde_json::to_string_pretty(&report).unwrap()
         );
-    }
-
-    #[test]
-    fn question_resolution_uses_the_vec_wire_shape_and_roundtrips() {
-        let answers_vec = vec![("Strategy".to_owned(), "Linear".to_owned())];
-        let answers: hl_core::QuestionAnswers = answers_vec.clone().into();
-        assert_eq!(
-            bincode::serialize(&answers_vec).unwrap(),
-            bincode::serialize(&answers).unwrap()
-        );
-        let request_text = "q1".to_owned();
-        let request_id = hl_core::RequestId::new("q1");
-        assert_eq!(
-            bincode::serialize(&request_text).unwrap(),
-            bincode::serialize(&request_id.0).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_string(&request_text).unwrap(),
-            serde_json::to_string(&request_id.0).unwrap()
-        );
-        let frame = EngineServerFrame::Event {
-            seq: 1,
-            event: EngineEvent::Agent {
-                session: hl_core::SessionId::from_u128(12),
-                event: hl_core::AgentEvent::QuestionResolved {
-                    id: hl_core::RequestId::new("q1"),
-                    answers,
-                },
-            },
-        };
-        let bytes = bincode::serialize(&frame).unwrap();
-        let decoded: EngineServerFrame = bincode::deserialize(&bytes).unwrap();
-        assert!(matches!(
-            decoded,
-            EngineServerFrame::Event {
-                event: EngineEvent::Agent {
-                    event: hl_core::AgentEvent::QuestionResolved { .. },
-                    ..
-                },
-                ..
-            }
-        ));
     }
 
     #[test]

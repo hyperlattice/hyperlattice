@@ -1,7 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::Arc;
 use uuid::Uuid;
 
 macro_rules! uuid_id {
@@ -77,25 +76,5 @@ uuid_id!(ProjectId);
 uuid_id!(WorkerId);
 uuid_id!(SessionId);
 string_id!(NodeName);
-
-// Request ids are cloned into every client transcript and resolution event;
-// sharing the text keeps fanout from allocating per clone.
-#[derive(
-    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(transparent)]
-pub struct RequestId(pub Arc<str>);
-
-impl RequestId {
-    pub fn new(value: impl Into<Arc<str>>) -> Self {
-        Self(value.into())
-    }
-}
-
-impl fmt::Display for RequestId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
+string_id!(RequestId);
 string_id!(ToolCallId);

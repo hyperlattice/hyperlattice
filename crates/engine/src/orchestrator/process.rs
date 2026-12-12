@@ -71,9 +71,6 @@ pub(super) fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine)
                 AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_) => {
                     cursor.waiting_for_input = true;
                 }
-                AgentEvent::QuestionResolved { .. } => {
-                    cursor.waiting_for_input = false;
-                }
                 AgentEvent::TurnEnded(_) => {
                     cursor.waiting_for_approval = false;
                     cursor.waiting_for_input = false;

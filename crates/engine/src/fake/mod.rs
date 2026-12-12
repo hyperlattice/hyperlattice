@@ -9,9 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
     McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, ProjectId,
-    QuestionAnswers, RequestId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
-    SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
-    event_matches_search,
+    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason,
+    SubagentInfo, TokenUsage, ToolStatus, UsageState, event_matches_search,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,14 +46,8 @@ pub fn spawn(options: FakeOptions) -> EngineHandle {
 
 enum Control {
     Cancel,
-    Permission {
-        request: RequestId,
-        option: String,
-    },
-    Question {
-        request: RequestId,
-        answers: QuestionAnswers,
-    },
+    Permission(bool),
+    Question(Vec<(String, String)>),
     Plan(PlanDecision),
     Steer(String),
 }
@@ -842,21 +835,17 @@ impl World {
                 }
             }
             EngineCommand::RespondPermission {
-                session,
-                request,
-                option,
+                session, option, ..
             } => {
                 if let Some(control) = self.turns.get(&session) {
-                    let _ = control.send(Control::Permission { request, option });
+                    let _ = control.send(Control::Permission(option.starts_with("allow")));
                 }
             }
             EngineCommand::RespondQuestion {
-                session,
-                request,
-                answers,
+                session, answers, ..
             } => {
                 if let Some(control) = self.turns.get(&session) {
-                    let _ = control.send(Control::Question { request, answers });
+                    let _ = control.send(Control::Question(answers));
                 }
             }
             EngineCommand::RespondPlan {
@@ -1307,15 +1296,11 @@ async fn play_turn(mut turn: Turn) {
     match wait {
         WaitKind::Permission => {
             turn.status(SessionStatus::WaitingPermission);
-            let Some(Control::Permission { request, option }) = turn.wait_control().await else {
+            let Some(Control::Permission(allowed)) = turn.wait_control().await else {
                 return turn.cancelled();
             };
             turn.status(SessionStatus::Running);
-            turn.agent(AgentEvent::PermissionResolved {
-                id: request,
-                option: option.clone(),
-            });
-            for event in after_permission(option.starts_with("allow"), turn.number) {
+            for event in after_permission(allowed, turn.number) {
                 if turn.pause().await.is_none() {
                     return;
                 }
@@ -1324,14 +1309,10 @@ async fn play_turn(mut turn: Turn) {
         }
         WaitKind::Question => {
             turn.status(SessionStatus::WaitingPermission);
-            let Some(Control::Question { request, answers }) = turn.wait_control().await else {
+            let Some(Control::Question(answers)) = turn.wait_control().await else {
                 return turn.cancelled();
             };
             turn.status(SessionStatus::Running);
-            turn.agent(AgentEvent::QuestionResolved {
-                id: request,
-                answers: answers.clone(),
-            });
             for event in after_question(&answers) {
                 if turn.pause().await.is_none() {
                     return;
@@ -1650,7 +1631,7 @@ mod tests {
             .send(EngineCommand::RespondQuestion {
                 session: forked.id,
                 request: id,
-                answers: vec![("Strategy".into(), "Exponential backoff".into())].into(),
+                answers: vec![("Strategy".into(), "Exponential backoff".into())],
             })
             .unwrap();
         next_matching(&mut engine, |event| {

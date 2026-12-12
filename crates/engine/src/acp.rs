@@ -749,26 +749,10 @@ impl AcpClient {
         request: &RequestId,
         option: &str,
     ) -> Result<(), String> {
-        if !self
-            .pending_permissions
-            .get(request)
-            .is_some_and(|pending| {
-                pending
-                    .options
-                    .iter()
-                    .any(|candidate| candidate.id == option)
-            })
-        {
-            return Ok(());
-        }
         let Some(pending) = self.pending_permissions.remove(request) else {
             return Ok(());
         };
         self.select_option(pending.rpc, option).await?;
-        self.emit_agent(AgentEvent::PermissionResolved {
-            id: request.clone(),
-            option: option.to_owned(),
-        });
         if self.pending_permissions.is_empty() && self.active_prompt_id.is_some() {
             self.emit_status(SessionStatus::Running);
         }
@@ -831,6 +815,10 @@ impl AcpClient {
             })
             .collect();
         for (request, option) in approved {
+            self.emit_agent(AgentEvent::PermissionResolved {
+                id: request.clone(),
+                option: option.clone(),
+            });
             self.respond_permission(&request, &option).await?;
         }
         Ok(())
@@ -2445,7 +2433,6 @@ mod tests {
             .unwrap();
 
         let mut saw_permission = false;
-        let mut resolutions = 0;
         let mut saw_turn_end = false;
         while let Some(event) = events_rx.recv().await {
             match event {
@@ -2457,29 +2444,10 @@ mod tests {
                     saw_permission = true;
                     handle
                         .send(SessionControl::RespondPermission {
-                            request: id.clone(),
-                            option: "not-an-option".into(),
-                        })
-                        .unwrap();
-                    handle
-                        .send(SessionControl::RespondPermission {
-                            request: id.clone(),
+                            request: id,
                             option: "allow-once".into(),
                         })
                         .unwrap();
-                    handle
-                        .send(SessionControl::RespondPermission {
-                            request: id,
-                            option: "reject-once".into(),
-                        })
-                        .unwrap();
-                }
-                EngineEvent::Agent {
-                    event: AgentEvent::PermissionResolved { option, .. },
-                    ..
-                } => {
-                    assert_eq!(option, "allow-once");
-                    resolutions += 1;
                 }
                 EngineEvent::Agent {
                     event: AgentEvent::TurnEnded(StopReason::EndTurn),
@@ -2492,7 +2460,6 @@ mod tests {
             }
         }
         assert!(saw_permission);
-        assert_eq!(resolutions, 1);
         assert!(saw_turn_end);
     }
 
