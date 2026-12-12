@@ -928,7 +928,7 @@ impl Live {
             if new_project && let Some(project) = self.projects.get(&project) {
                 self.emit(EngineEvent::ProjectUpserted(project.clone()));
             }
-            let branch = std::process::Command::new("git")
+            let branch = crate::process::git_command()
                 .arg("-C")
                 .arg(&record.worktree)
                 .args(["branch", "--show-current"])
@@ -2344,10 +2344,15 @@ impl Live {
     }
 
     fn dispatch(&mut self, session: SessionId, mut control: SessionControl) {
-        if let Some(context) = self
-            .handoffs
-            .get_mut(&session)
-            .and_then(|handoff| handoff.context.take())
+        let carries_prompt = matches!(
+            control,
+            SessionControl::Prompt { .. } | SessionControl::Steer { .. }
+        );
+        if carries_prompt
+            && let Some(context) = self
+                .handoffs
+                .get_mut(&session)
+                .and_then(|handoff| handoff.context.take())
         {
             control = match control {
                 SessionControl::Prompt { text, attachments } => SessionControl::Prompt {

@@ -596,7 +596,9 @@ fn write_untracked_archive(
             .write_all(&metadata.len().to_be_bytes())
             .map_err(err)?;
         let copied = copy_limited(&mut input, writer, metadata.len()).map_err(err)?;
-        if copied != metadata.len() {
+        let mut extra = [0];
+        let grew = input.read(&mut extra).map_err(err)? != 0;
+        if copied != metadata.len() || grew {
             return Err(format!("untracked file changed while reading: {text}"));
         }
         stats.files += 1;
@@ -1328,7 +1330,7 @@ fn fetch_remote_objects(
     let Some(remote) = manifest.workspace.remote_url.as_deref() else {
         return Err("the handoff does not include a repository remote URL".into());
     };
-    let mut refs = Vec::new();
+    let mut refs = vec![wanted.to_owned()];
     if let Some(branch) = manifest
         .workspace
         .upstream
@@ -1339,6 +1341,9 @@ fn fetch_remote_objects(
     }
     if let Some(branch) = manifest.workspace.branch.as_deref() {
         refs.push(branch.to_owned());
+    }
+    if let Some(base) = manifest.workspace.base.as_deref() {
+        refs.push(base.to_owned());
     }
     refs.push(manifest.workspace.head.clone());
     refs.dedup();
@@ -1505,13 +1510,13 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         ));
     }
     let temp = tempfile::tempdir().map_err(err)?;
+    if let Some(base) = manifest.workspace.base.as_deref()
+        && manifest.workspace.bundle == BundleMode::Incremental
+        && !base_exists
+    {
+        ensure_commit(&repository, &manifest, base)?;
+    }
     if !head_exists {
-        if let Some(base) = manifest.workspace.base.as_deref()
-            && manifest.workspace.bundle == BundleMode::Incremental
-            && !base_exists
-        {
-            ensure_commit(&repository, &manifest, base)?;
-        }
         if let Some(section) = section_info(&sections, SECTION_BUNDLE) {
             let bundle = temp.path().join("commits.bundle");
             extract_section(input, &section, &bundle)?;
