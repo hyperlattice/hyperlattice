@@ -633,14 +633,15 @@ fn static_requirements_match(
         .all(|requirement| static_requirement_matches(target, requirement))
 }
 
-fn static_requirement_mismatch(
+fn static_requirement_mismatches(
     target: &crate::hosts::NodePlacementTarget,
     requirements: &[String],
-) -> Option<String> {
+) -> Vec<String> {
     requirements
         .iter()
-        .find(|requirement| !static_requirement_matches(target, requirement))
+        .filter(|requirement| !static_requirement_matches(target, requirement))
         .cloned()
+        .collect()
 }
 
 fn dynamic_requirements_match(os: &str, arch: &str, requirements: &[String]) -> bool {
@@ -836,7 +837,7 @@ struct AutoHostSelection {
 
 struct AutoStaticFilter {
     name: String,
-    requirement: String,
+    mismatches: String,
 }
 
 struct AutoProbeBatch {
@@ -861,10 +862,14 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
         if static_requirements_match(&target, requirements) {
             matched.push(target);
         } else {
+            let mismatches = static_requirement_mismatches(&target, requirements);
             statically_filtered.push(AutoStaticFilter {
                 name: target.host.name.clone(),
-                requirement: static_requirement_mismatch(&target, requirements)
-                    .unwrap_or_else(|| "unknown requirement".to_owned()),
+                mismatches: if mismatches.is_empty() {
+                    "unknown requirement".to_owned()
+                } else {
+                    mismatches.join(", ")
+                },
             });
         }
     }
@@ -998,7 +1003,7 @@ async fn automatic_placement_plan(
             active_panes: None,
             max_concurrency: None,
             latency_ms: None,
-            detail: format!("does not match {}", filtered.requirement),
+            detail: format!("does not match {}", filtered.mismatches),
             selected: false,
         });
     }
