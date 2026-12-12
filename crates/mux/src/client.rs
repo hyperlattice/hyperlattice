@@ -461,6 +461,8 @@ impl MuxClient {
                         wire::CAPABILITY_INPUT_V2.into(),
                         wire::CAPABILITY_INPUT_LZ4.into(),
                         wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
+                        wire::CAPABILITY_NODE_STATUS.into(),
+                        wire::CAPABILITY_STATUS_BINARY.into(),
                     ],
                 },
             )?,
@@ -543,6 +545,16 @@ impl MuxClient {
                                 read_pending_inputs.lock().unwrap().remove(&sequence)
                         {
                             let _ = sender.send(false);
+                        }
+                    }
+                    wire::FRAME_NODE_STATUS_RESPONSE => {
+                        if let Some((request_id, status)) =
+                            wire::decode_node_status_response(&frame.payload)
+                        {
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Ok(Response::NodeStatus(status)));
+                            }
                         }
                     }
                     wire::FRAME_STREAM_RESPONSE => {
@@ -878,11 +890,21 @@ impl MuxClient {
             .any(|server| server == capability)
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed) && !self.read_task.is_finished()
+    }
+
     pub async fn request(&self, op: Request) -> Result<Response> {
         let request_id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(request_id, sender);
-        let frame = Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?;
+        let binary_node_status = matches!(op, Request::NodeStatus)
+            && self.supports_capability(wire::CAPABILITY_STATUS_BINARY);
+        let frame = if binary_node_status {
+            wire::encode_node_status_request(request_id)
+        } else {
+            Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?
+        };
         {
             let mut writer = self.writer.lock().await;
             wire::write_frame(&mut *writer, &frame).await?;

@@ -4461,6 +4461,21 @@ impl ServerState {
         cached.map(|(_, bytes)| bytes)
     }
 
+    fn node_status(&self) -> wire::NodeStatus {
+        let memory_bytes = self.memory_bytes();
+        let inner = self.inner.read().unwrap();
+        wire::NodeStatus {
+            node: Some(self.node.clone()),
+            endpoint: self.endpoint.clone(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            sessions: inner.sessions.len(),
+            panes: inner.panes.len(),
+            active_panes: None,
+            memory_bytes,
+        }
+    }
+
     fn status(&self) -> ServerStatus {
         let memory_bytes = self.memory_bytes();
         let inner = self.inner.read().unwrap();
@@ -4474,6 +4489,8 @@ impl ServerState {
             "event_journal".into(),
             "event_sync".into(),
             wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+            wire::CAPABILITY_NODE_STATUS.into(),
+            wire::CAPABILITY_STATUS_BINARY.into(),
             wire::CAPABILITY_STREAM_ATTACH.into(),
             wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
             "conditional_session_inspection".into(),
@@ -4893,6 +4910,7 @@ struct ClientCapabilities {
     capture_binary: bool,
     event_batch_zstd: bool,
     stream_binary: bool,
+    status_binary: bool,
 }
 
 impl ClientCapabilities {
@@ -4931,6 +4949,9 @@ impl ClientCapabilities {
             stream_binary: capabilities
                 .iter()
                 .any(|capability| capability == wire::CAPABILITY_STREAM_BINARY),
+            status_binary: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_STATUS_BINARY),
         }
     }
 }
@@ -5117,6 +5138,8 @@ where
         wire::CAPABILITY_STREAM_RESUME.into(),
         wire::CAPABILITY_STREAM_BINARY.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
+        wire::CAPABILITY_NODE_STATUS.into(),
+        wire::CAPABILITY_STATUS_BINARY.into(),
         wire::CAPABILITY_STREAM_ATTACH.into(),
         wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
     ];
@@ -5165,9 +5188,26 @@ where
 
     while let Some(frame) = wire::read_frame(&mut reader).await? {
         match frame.kind {
+            wire::FRAME_NODE_STATUS_REQUEST => {
+                if let Some(request_id) = wire::decode_node_status_request(&frame.payload) {
+                    let result = handle_request(
+                        Arc::clone(&state),
+                        Request::NodeStatus,
+                        bulk_outgoing.clone(),
+                        client_id.clone(),
+                        capabilities,
+                    )
+                    .await;
+                    send_response_frame(control_outgoing.clone(), capabilities, request_id, result)
+                        .await;
+                }
+            }
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
-                if matches!(envelope.op, Request::Ping | Request::StreamPane { .. }) {
+                if matches!(
+                    envelope.op,
+                    Request::Ping | Request::NodeStatus | Request::StreamPane { .. }
+                ) {
                     let result = handle_request(
                         Arc::clone(&state),
                         envelope.op,
@@ -5321,6 +5361,13 @@ async fn send_response_frame(
         Ok(response) => ResponseEnvelope::ok(request_id, response),
         Err(error) => ResponseEnvelope::error(request_id, error.to_string()),
     };
+    if capabilities.status_binary
+        && let Some(Response::NodeStatus(status)) = response.response.as_ref()
+        && let Some(frame) = wire::encode_node_status_response(request_id, status)
+    {
+        let _ = outgoing.send(frame).await;
+        return;
+    }
     if capabilities.stream_binary
         && let Some(Response::Capture(capture)) = response.response.as_ref()
         && capture.output_offset.is_some()
@@ -5413,6 +5460,7 @@ async fn handle_request_inner(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::NodeStatus => Ok(Response::NodeStatus(state.node_status())),
         Request::GetSessionViewport { session } => {
             if session.trim().is_empty() {
                 bail!("name a mux session");
