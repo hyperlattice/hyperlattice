@@ -627,6 +627,17 @@ enum ClipboardCommand {
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
+    if matches!(&args.command, Some(CliCommand::Handoff { .. })) {
+        let paths = Paths::resolve(
+            args.config_dir.clone(),
+            args.data_dir.clone(),
+            args.home.clone(),
+        )?;
+        let Some(CliCommand::Handoff { command }) = args.command else {
+            unreachable!()
+        };
+        return hyperlattice::handoff_cli::run(&paths, command);
+    }
     if let Some(CliCommand::ExportAll { jobs, .. }) = &args.command {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(*jobs)

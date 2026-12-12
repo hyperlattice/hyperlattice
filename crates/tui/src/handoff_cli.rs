@@ -1,3 +1,5 @@
+// This module is compiled into both `hyperlattice` and the standalone
+// `hl-handoff` binary; keep it free of interactive TUI dependencies.
 use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Context as _, Result, bail};
