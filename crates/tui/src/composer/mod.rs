@@ -2583,14 +2583,15 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     continue;
                 }
                 for entry in &entries {
-                    if let Some((_, prompt)) = state.pending_shared_payloads.remove(&entry.id) {
-                        state.shared_payloads.insert(entry.id, prompt);
+                    if let Some(prompt) = state.pending_shared_payloads.remove(&(session, entry.id))
+                    {
+                        state.shared_payloads.insert((session, entry.id), prompt);
                     }
-                    visible.insert(entry.id);
+                    visible.insert((session, entry.id));
                 }
                 queues.insert(session, entries);
             }
-            state.shared_payloads.retain(|id, _| visible.contains(id));
+            state.shared_payloads.retain(|key, _| visible.contains(key));
             state.shared_queues = queues;
             let ready: Vec<_> = state
                 .host_drain_pending
@@ -5712,18 +5713,15 @@ mod tests {
             .shared_queues
             .insert(session, vec![entry.clone()]);
         state.composer.pending_shared_payloads.insert(
-            entry.id,
-            (
-                session,
-                super::Prompt {
-                    text: entry.text.to_string(),
-                    attachments: vec![Attachment::Image {
-                        mime: "image/png".into(),
-                        data: vec![1, 2, 3].into(),
-                    }],
-                    expand_shortcuts: true,
-                },
-            ),
+            (session, entry.id),
+            super::Prompt {
+                text: entry.text.to_string(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+                expand_shortcuts: true,
+            },
         );
         let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
         snapshot.turn_queues.clear();
@@ -5734,7 +5732,7 @@ mod tests {
             state
                 .composer
                 .pending_shared_payloads
-                .contains_key(&entry.id)
+                .contains_key(&(session, entry.id))
         );
         update(
             &mut state,
@@ -5745,7 +5743,12 @@ mod tests {
                 }],
             }),
         );
-        assert!(state.composer.shared_payloads.contains_key(&entry.id));
+        assert!(
+            state
+                .composer
+                .shared_payloads
+                .contains_key(&(session, entry.id))
+        );
     }
 
     #[test]
