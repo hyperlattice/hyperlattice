@@ -2,8 +2,8 @@ use bincode::Options as _;
 use hl_mux::model::{NodeInfo, PaneId, SessionId, SessionInfo};
 use hyperlattice::hosts::{
     CachedHostSessionReportList as BenchHostSessionReportList,
-    CachedNodeReportSource as BenchNodeReportSource, HostSessionsReport, NodeReport,
-    fold_node_cache,
+    CachedNodeReportSource as BenchNodeReportSource, HostSessionsReport, NodePlacementCacheEntry,
+    NodeReport, fold_node_cache,
 };
 use hyperlattice::node_config::{DeclaredNodeCapabilities, NodeAuthMethod, NodeSource};
 use hyperlattice::paths::Paths;
@@ -356,8 +356,10 @@ fn materializing_cache_file_scan(path: &std::path::Path) -> usize {
 }
 
 fn streaming_cache_file_scan(paths: &Paths) -> usize {
-    fold_node_cache(paths, 0usize, |acc, report| {
-        scan_report_load(acc, &report);
+    fold_node_cache(paths, 0usize, |acc, report: NodePlacementCacheEntry| {
+        if report.online && report.node.is_some() {
+            *acc += report.active_panes.or(report.panes).unwrap_or(0);
+        }
     })
     .unwrap()
 }
