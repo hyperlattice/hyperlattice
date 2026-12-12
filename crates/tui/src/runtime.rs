@@ -1139,12 +1139,19 @@ fn shell_layout_path(paths: &Paths) -> Option<PathBuf> {
     )
 }
 
-fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
-    let cwds: Vec<Option<String>> = shell::shell_tasks(&state.terminal)
+fn restorable_shell_cwds(tasks: Vec<shell::ShellTask>) -> Vec<Option<String>> {
+    tasks
         .into_iter()
-        .filter(|task| !task.ended)
+        .filter(|task| !task.ended && task.host.is_none())
         .map(|task| task.cwd.map(|cwd| cwd.display().to_string()))
-        .collect();
+        .collect()
+}
+
+fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
+    // Restore currently recreates panes through the local-shell path. Until
+    // remote ownership and mux identity are persisted, leave remote shells out
+    // rather than reopening them as different local shells.
+    let cwds = restorable_shell_cwds(shell::shell_tasks(&state.terminal));
     let serialized = serde_json::json!({ "shells": cwds });
     let Ok(bytes) = serde_json::to_vec(&serialized) else {
         return;
@@ -3132,6 +3139,24 @@ mod tests {
     use crate::shell_flow::SHELL_OUTPUT_CREDIT;
     use crate::testing;
     use chrono::Duration;
+
+    #[test]
+    fn shell_layout_restore_excludes_remote_shells() {
+        let task = |id, host: Option<&str>, ended| shell::ShellTask {
+            id,
+            label: format!("Shell {id}"),
+            ended,
+            cwd: Some(PathBuf::from(format!("/tmp/{id}"))),
+            host: host.map(str::to_owned),
+        };
+        let restored = restorable_shell_cwds(vec![
+            task(1, None, false),
+            task(2, Some("builder"), false),
+            task(3, Some("builder@7f3a"), false),
+            task(4, None, true),
+        ]);
+        assert_eq!(restored, vec![Some("/tmp/1".to_owned())]);
+    }
 
     #[cfg(unix)]
     #[test]
