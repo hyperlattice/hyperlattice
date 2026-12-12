@@ -747,20 +747,44 @@ fn system_cpu_load() -> Option<f32> {
 }
 
 #[cfg(target_os = "linux")]
-fn system_memory_available_bytes() -> Option<u64> {
+fn system_memory() -> Option<(u64, f32)> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
-    Some(kib.saturating_mul(1024))
+    let value = |prefix: &str| {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    let total = value("MemTotal:")?;
+    let available = value("MemAvailable:")?;
+    let used = if total == 0 {
+        0.0
+    } else {
+        1.0 - (available as f32 / total as f32)
+    };
+    Some((available.saturating_mul(1024), used.clamp(0.0, 1.0)))
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_available_bytes() -> Option<u64> {
+    system_memory().map(|(available, _)| available)
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_load() -> Option<f32> {
+    system_memory().map(|(_, load)| load)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory_available_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_memory_load() -> Option<f32> {
     None
 }
 
@@ -1279,20 +1303,29 @@ impl Hub {
         let accounts = self.accounts.read().unwrap().clone();
         let usage = self.usage.read().unwrap().clone();
         let mut provider_headroom = std::collections::BTreeMap::new();
+        let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
             let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
+            account_statuses.push(hl_core::NodeAccountStatus {
+                slug: account.slug(),
+                provider: provider.clone(),
+                quota_headroom_pct: headroom,
+            });
             provider_headroom
                 .entry(provider)
                 .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
                 .or_insert(headroom);
         }
+        account_statuses.sort_by(|left, right| left.slug.cmp(&right.slug));
         NodeLoad {
             active_turns,
             sessions: self.sessions.read().unwrap().len(),
             cpu_load: system_cpu_load(),
             memory_available_bytes: system_memory_available_bytes(),
+            memory_load: system_memory_load(),
             provider_headroom,
+            accounts: account_statuses,
         }
     }
 

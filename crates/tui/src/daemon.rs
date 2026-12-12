@@ -3,7 +3,8 @@ use crate::paths::Paths;
 use clap::{Args, Subcommand};
 use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
-    NodeId, NodeName, NodeStatus, PlacementConstraints, SessionId, place_node, placement_score,
+    NodeId, NodeName, NodeStatus, PlacementConstraints, PlacementScore, SessionId,
+    placement_outcome,
 };
 use hl_engine::live::LiveOptions;
 use hl_engine::remote::{self, DaemonFile, DaemonPeer, EngineServerFrame, ListenOptions};
@@ -29,17 +30,32 @@ pub struct PlacementOptions {
     pub repository: Option<String>,
     #[arg(long)]
     pub provider: Option<String>,
+    #[arg(
+        long = "require",
+        visible_alias = "constraint",
+        value_delimiter = ',',
+        help = "Placement constraint tag:x, repo:x, os:x, arch:x, account:x, provider:x, or quota:n; repeatable or comma-separated"
+    )]
+    pub requirements: Vec<String>,
 }
 
 impl PlacementOptions {
-    fn constraints(&self) -> PlacementConstraints {
-        PlacementConstraints {
+    fn constraints(&self) -> Result<PlacementConstraints> {
+        let mut constraints = PlacementConstraints {
             tags: self.tags.clone(),
             os: self.os.clone(),
             arch: self.arch.clone(),
             repository: self.repository.clone(),
             provider: self.provider.clone(),
+            account: None,
+            min_quota_headroom_pct: None,
+        };
+        for requirement in &self.requirements {
+            constraints
+                .parse_requirement(requirement)
+                .map_err(|error| eyre!("{error}"))?;
         }
+        Ok(constraints)
     }
 
     pub fn is_default(&self) -> bool {
@@ -48,6 +64,7 @@ impl PlacementOptions {
             && self.arch.is_none()
             && self.repository.is_none()
             && self.provider.is_none()
+            && self.requirements.is_empty()
     }
 }
 
@@ -55,7 +72,7 @@ pub struct PlacementChoice {
     pub node: NodeId,
     pub name: String,
     pub endpoint: String,
-    pub score: u64,
+    pub score: PlacementScore,
     pub local: bool,
 }
 
@@ -337,7 +354,7 @@ pub async fn choose_node_endpoint(
 ) -> Result<PlacementChoice> {
     connect_or_start(paths, adopt).await?;
     let file = read_file(paths)?;
-    let constraints = placement.constraints();
+    let constraints = placement.constraints()?;
     let mut hello = remote::ping_remote(&file.endpoint, &file.token).await?;
     for _ in 0..30 {
         let ready = matches!(
@@ -351,6 +368,22 @@ pub async fn choose_node_endpoint(
                     && load.provider_headroom.contains_key(provider)
             }) && constraints.repository.as_ref().is_none_or(|repository| {
                 capabilities.repositories.contains(repository)
+            }) && constraints.account.as_ref().is_none_or(|account| {
+                load.accounts
+                    .iter()
+                    .any(|entry| entry.slug.eq_ignore_ascii_case(account))
+            }) && constraints.min_quota_headroom_pct.is_none_or(|required| {
+                load.accounts.iter().any(|entry| {
+                    constraints.account.as_ref().is_none_or(|account| {
+                        entry.slug.eq_ignore_ascii_case(account)
+                    }) && constraints.provider.as_ref().is_none_or(|provider| {
+                        entry.provider.eq_ignore_ascii_case(provider)
+                    }) && entry.quota_headroom_pct >= required
+                }) || constraints.account.is_none() && constraints.provider.as_ref().is_some_and(|provider| {
+                    load.provider_headroom
+                        .get(provider)
+                        .is_some_and(|headroom| *headroom >= required)
+                })
             })
         );
         if ready {
@@ -421,18 +454,35 @@ pub async fn choose_node_endpoint(
         endpoints.insert(node, (peer.name.clone(), peer.endpoint.clone(), false));
     }
 
-    let selected = place_node(&nodes, &constraints)
-        .ok_or_else(|| eyre::eyre!("no online daemon node satisfies the placement constraints"))?;
-    let mut score = placement_score(selected).unwrap_or(0);
-    if let Some(provider) = constraints.provider.as_deref() {
-        let headroom = selected
-            .load
-            .provider_headroom
-            .get(provider)
-            .copied()
-            .unwrap_or(0.0);
-        score = score.saturating_add(((100.0 - headroom).clamp(0.0, 100.0) * 100.0) as u64);
-    }
+    let outcome = placement_outcome(&nodes, &constraints)
+        .map_err(|error| eyre::eyre!("invalid distributed node placement: {error}"))?;
+    let Some(decision) = outcome.decision else {
+        let reasons = outcome
+            .rejections
+            .iter()
+            .take(3)
+            .map(|rejection| format!("{}: {}", rejection.node_name, rejection.reasons.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if reasons.is_empty() {
+            bail!(
+                "no online daemon node satisfies the placement constraints; register a matching peer with `hyperlattice daemon discover --add` or relax the constraints"
+            );
+        }
+        bail!(
+            "no online daemon node satisfies the placement constraints ({reasons}{}); register a matching peer with `hyperlattice daemon discover --add` or relax the constraints",
+            if outcome.rejections.len() > 3 {
+                "; …"
+            } else {
+                ""
+            }
+        );
+    };
+    let selected = nodes
+        .iter()
+        .find(|node| node.node == decision.node)
+        .ok_or_else(|| eyre::eyre!("selected daemon node is no longer available"))?;
+    let score = decision.score;
     let (configured_name, endpoint, local) = endpoints
         .get(&selected.node)
         .cloned()
@@ -1172,10 +1222,18 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 );
             } else {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}\tquota={}\tconcurrency={:.2}\tcpu={:.0}%\tmemory={:.0}%",
                     choice.name,
                     choice.endpoint,
-                    if choice.local { "local" } else { "peer" }
+                    if choice.local { "local" } else { "peer" },
+                    choice
+                        .score
+                        .quota_headroom_pct
+                        .map(|quota| format!("{quota:.0}%"))
+                        .unwrap_or_else(|| "-".into()),
+                    choice.score.concurrency_ratio,
+                    choice.score.cpu_load * 100.0,
+                    choice.score.memory_load * 100.0,
                 );
             }
             Ok(())
@@ -1195,8 +1253,12 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
                 } else {
                     bail!("placement constraints require --node auto");
                 }
-            } else {
+            } else if placement.is_default() {
                 connect_or_start(paths, adopt).await?
+            } else {
+                choose_node_endpoint(paths, adopt, &placement)
+                    .await?
+                    .endpoint
             };
             println!("{endpoint}");
             Ok(())

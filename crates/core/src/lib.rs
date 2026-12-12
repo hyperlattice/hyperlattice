@@ -26,8 +26,9 @@ pub use agent::{
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use distributed::{
-    GlobalPaneId, GlobalSessionId, NodeCapabilities, NodeLoad, NodeSessionSummary, NodeStatus,
-    PlacementConstraints, PtyResizePolicy, place_node, placement_score,
+    GlobalPaneId, GlobalSessionId, NodeAccountStatus, NodeCapabilities, NodeLoad,
+    NodeSessionSummary, NodeStatus, PlacementConstraints, PtyResizePolicy, place_node,
+    placement_outcome, placement_score,
 };
 pub use ids::{
     AccountId, NodeId, NodeName, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId,
