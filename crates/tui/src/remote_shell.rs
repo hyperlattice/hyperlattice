@@ -467,8 +467,8 @@ async fn connect_host_shared(host: &crate::hosts::RemoteHost) -> eyre::Result<Ar
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct AutoHostScore {
     panes: usize,
-    speculative: usize,
     latency_micros: u64,
+    speculative: usize,
 }
 
 fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
@@ -1716,16 +1716,16 @@ mod tests {
                 "discovered".into(),
                 AutoHostScore {
                     panes: 1,
-                    speculative: 1,
                     latency_micros: 1_000,
+                    speculative: 1,
                 },
             ),
             (
                 "configured".into(),
                 AutoHostScore {
                     panes: 1,
+                    latency_micros: 1_000,
                     speculative: 0,
-                    latency_micros: 2_000,
                 },
             ),
         ]);
