@@ -578,6 +578,7 @@ async fn run_server_inner(
     spawn_session_store_worker(Arc::clone(&state));
     write_server_file(&root, &file)?;
     spawn_idle_monitor(&state);
+    spawn_output_flush_monitor(&state);
     let shutdown = Arc::clone(&state.shutdown);
     let accept_state = Arc::clone(&state);
     let shutdown_root = root.clone();
@@ -2063,6 +2064,7 @@ const OUTPUT_BATCH_RETAIN_BYTES: usize = 4 * 1024;
 struct OutputBatchState {
     pending: Vec<u8>,
     pending_offset: Option<u64>,
+    flush_at: Option<std::time::Instant>,
     last_write: Option<std::time::Instant>,
 }
 
@@ -2241,6 +2243,7 @@ struct PaneHandle {
     output_subscribers: PaneMutex<Vec<OutputSubscriber>>,
     output_subscriber_count: AtomicUsize,
     output_batch_pending: AtomicBool,
+    output_flush_scheduled: AtomicBool,
     output_pooled: bool,
     stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
@@ -2514,17 +2517,16 @@ impl PaneHandle {
         {
             let batch = output.batch_mut();
             first_chunk = batch.pending.is_empty();
+            let now = std::time::Instant::now();
             if first_chunk {
                 batch.pending_offset = Some(offset);
+                batch.flush_at = Some(now + OUTPUT_BATCH_IDLE);
             }
-            let now = std::time::Instant::now();
             let continuation = batch
                 .last_write
                 .is_some_and(|last_write| now.duration_since(last_write) < OUTPUT_BATCH_IDLE);
             batch.last_write = Some(now);
-            if first_chunk
-                && (!self.output_pooled || !continuation || bytes.len() >= OUTPUT_BATCH_BYTES)
-            {
+            if first_chunk && (!continuation || bytes.len() >= OUTPUT_BATCH_BYTES) {
                 publish_direct = true;
             } else {
                 batch.pending.extend_from_slice(bytes);
@@ -2533,7 +2535,8 @@ impl PaneHandle {
                     self.publish_output_locked(&batch.pending, pending_offset);
                     batch.pending.clear();
                     batch.pending_offset = None;
-                    self.output_batch_pending.store(true, Ordering::Release);
+                    batch.flush_at = None;
+                    self.output_batch_pending.store(false, Ordering::Release);
                 } else {
                     self.output_batch_pending.store(true, Ordering::Release);
                 }
@@ -2553,6 +2556,7 @@ impl PaneHandle {
                 self.publish_output_locked(&batch.pending, offset);
                 batch.pending.clear();
                 batch.pending_offset = None;
+                batch.flush_at = None;
             }
             release_batch = batch.pending.capacity() > OUTPUT_BATCH_RETAIN_BYTES;
         }
@@ -3432,6 +3436,9 @@ fn process_pane_output(
 ) {
     let mut output = handle.output_lock.lock().unwrap();
     handle.queue_output_locked(bytes, &mut output);
+    if !handle.output_pooled && handle.output_batch_pending.load(Ordering::Acquire) {
+        schedule_output_flush(state, handle);
+    }
     let (replies, title, clipboard_copy, program_records) = {
         let mut core = handle.core.lock().unwrap();
         core.parser.process(bytes);
@@ -3574,6 +3581,7 @@ pub struct ServerState {
     event_journal: Mutex<EventJournal>,
     idle_timeout: Duration,
     idle_schedule: IdleSchedule,
+    output_flush_schedule: OutputFlushSchedule,
     snapshot_epoch: Arc<AtomicU64>,
     snapshot_frames: Mutex<HashMap<SessionId, (SnapshotCacheKey, bytes::Bytes)>>,
     completion_waiters: Mutex<CompletionWaiters>,
@@ -3660,6 +3668,141 @@ impl IdleSchedule {
             .peek()
             .map(|entry| entry.deadline)
     }
+}
+
+struct OutputFlushEntry {
+    deadline: Instant,
+    sequence: u64,
+    pane: Arc<PaneHandle>,
+}
+
+impl PartialEq for OutputFlushEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+    }
+}
+impl Eq for OutputFlushEntry {}
+impl PartialOrd for OutputFlushEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for OutputFlushEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.sequence.cmp(&self.sequence))
+    }
+}
+
+struct OutputFlushSchedule {
+    entries: Mutex<BinaryHeap<OutputFlushEntry>>,
+    next_sequence: AtomicU64,
+    wake: Notify,
+}
+
+impl Default for OutputFlushSchedule {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(BinaryHeap::new()),
+            next_sequence: AtomicU64::new(0),
+            wake: Notify::new(),
+        }
+    }
+}
+
+impl OutputFlushSchedule {
+    fn push(&self, deadline: Instant, pane: Arc<PaneHandle>) {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        self.entries.lock().unwrap().push(OutputFlushEntry {
+            deadline,
+            sequence,
+            pane,
+        });
+        self.wake.notify_one();
+    }
+
+    fn pop_due(&self, now: Instant) -> Vec<OutputFlushEntry> {
+        let mut entries = self.entries.lock().unwrap();
+        let mut due = Vec::new();
+        while entries.peek().is_some_and(|entry| entry.deadline <= now) {
+            due.push(entries.pop().unwrap());
+        }
+        due
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .lock()
+            .unwrap()
+            .peek()
+            .map(|entry| entry.deadline)
+    }
+}
+
+fn schedule_output_flush(state: &Arc<ServerState>, pane: &Arc<PaneHandle>) {
+    if pane
+        .output_flush_scheduled
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        state
+            .output_flush_schedule
+            .push(Instant::now() + OUTPUT_BATCH_IDLE, Arc::clone(pane));
+    }
+}
+
+fn spawn_output_flush_monitor(state: &Arc<ServerState>) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let shutdown = Arc::clone(&state.shutdown);
+        loop {
+            let now = Instant::now();
+            let due = state.output_flush_schedule.pop_due(now);
+            if due.is_empty() {
+                let wait = state
+                    .output_flush_schedule
+                    .next_deadline()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_secs(3_600));
+                let shutdown_notification = shutdown.notified();
+                tokio::pin!(shutdown_notification);
+                if tokio::select! {
+                    () = tokio::time::sleep(wait) => false,
+                    () = state.output_flush_schedule.wake.notified() => false,
+                    () = &mut shutdown_notification => true,
+                } {
+                    break;
+                }
+                continue;
+            }
+
+            for entry in due {
+                let pane = entry.pane;
+                let mut output = pane.output_lock.lock().unwrap();
+                let mut reschedule = None;
+                if let Some(batch) = output.batch.as_deref()
+                    && !batch.pending.is_empty()
+                {
+                    let deadline = batch.flush_at;
+                    if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                        pane.output_flush_scheduled.store(false, Ordering::Release);
+                        pane.flush_output_batch_locked(&mut output);
+                    } else {
+                        reschedule = deadline;
+                    }
+                } else {
+                    pane.output_flush_scheduled.store(false, Ordering::Release);
+                    pane.output_batch_pending.store(false, Ordering::Release);
+                }
+                drop(output);
+                if let Some(deadline) = reschedule {
+                    state.output_flush_schedule.push(deadline, pane);
+                }
+            }
+        }
+    });
 }
 
 fn spawn_idle_monitor(state: &Arc<ServerState>) {
@@ -3837,6 +3980,7 @@ impl ServerState {
                 event_journal_options,
             )),
             idle_schedule: IdleSchedule::default(),
+            output_flush_schedule: OutputFlushSchedule::default(),
             idle_timeout: options.idle_timeout,
             snapshot_epoch: Arc::new(AtomicU64::new(1)),
             snapshot_frames: Mutex::new(HashMap::new()),
@@ -5865,6 +6009,7 @@ fn spawn_process_with_id(
         output_subscribers: PaneMutex::new(output_subscribers),
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
         output_batch_pending: AtomicBool::new(false),
+        output_flush_scheduled: AtomicBool::new(false),
         output_pooled,
         stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
