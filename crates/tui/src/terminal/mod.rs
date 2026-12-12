@@ -3170,16 +3170,22 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
 
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
-        PaneKind::Shell => pane.label.clone().unwrap_or_else(|| {
-            pane.parser
+        PaneKind::Shell => {
+            let parser_title = pane
+                .parser
                 .as_ref()
                 .and_then(|parser| parser.callbacks().title.as_deref())
                 .and_then(|title| {
                     let title = String::from_utf8_lossy(title).trim().to_owned();
                     (!title.is_empty()).then_some(title)
-                })
-                .unwrap_or_else(|| format!("Shell {}", pane.id.0))
-        }),
+                });
+            if pane.manual_label {
+                pane.label.clone()
+            } else {
+                parser_title.or_else(|| pane.label.clone())
+            }
+            .unwrap_or_else(|| format!("Shell {}", pane.id.0))
+        }
         PaneKind::Chat => {
             let session = pane.session.and_then(|id| cx.model.session(id));
             let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
@@ -4819,6 +4825,27 @@ mod tests {
             writes(&effects),
             vec![(second, b"\x1b[O".to_vec()), (first, b"\x1b[I".to_vec())]
         );
+    }
+
+    #[test]
+    fn fresh_stream_titles_replace_stale_automatic_shell_labels() {
+        let mut state = booted(160, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        state.terminal.by_id(pane).unwrap().label = Some("stale title".into());
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes: b"\x1b]0;current title\x07".to_vec(),
+                scrollback_complete: true,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("current title"), "{screen}");
+        assert!(!screen.contains("stale title"), "{screen}");
     }
 
     #[test]
