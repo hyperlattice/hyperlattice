@@ -468,6 +468,7 @@ async fn connect_host_shared(host: &crate::hosts::RemoteHost) -> eyre::Result<Ar
 struct AutoHostScore {
     panes: usize,
     latency_micros: u64,
+    speculative: usize,
 }
 
 fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
@@ -477,27 +478,69 @@ fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
         .map(|(name, _)| name)
 }
 
-fn static_requirements_match(host: &crate::hosts::RemoteHost, requirements: &[String]) -> bool {
+fn static_requirements_match(
+    target: &crate::hosts::NodePlacementTarget,
+    requirements: &[String],
+) -> bool {
     requirements.iter().all(|requirement| {
         if let Some(tag) = requirement.strip_prefix("tag:") {
-            host.tags.iter().any(|candidate| candidate == tag)
-        } else if let Some(repo) = requirement.strip_prefix("repo:") {
-            host.repos.iter().any(|candidate| candidate == repo)
+            target
+                .host
+                .tags
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(tag))
+                || target.declared.as_ref().is_some_and(|declared| {
+                    declared
+                        .tags
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(tag))
+                })
+        } else if let Some(repo) = requirement
+            .strip_prefix("repo:")
+            .or_else(|| requirement.strip_prefix("repository:"))
+        {
+            target
+                .host
+                .repos
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(repo))
+                || target.declared.as_ref().is_some_and(|declared| {
+                    declared
+                        .repositories
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(repo))
+                })
+        } else if let Some(provider) = requirement.strip_prefix("provider:") {
+            target.declared.as_ref().is_some_and(|declared| {
+                declared
+                    .providers
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(provider))
+            })
+        } else if let Some(os) = requirement.strip_prefix("os:") {
+            target
+                .declared
+                .as_ref()
+                .and_then(|declared| declared.os.as_deref())
+                .is_none_or(|declared| declared.eq_ignore_ascii_case(os))
+        } else if let Some(arch) = requirement.strip_prefix("arch:") {
+            target
+                .declared
+                .as_ref()
+                .and_then(|declared| declared.arch.as_deref())
+                .is_none_or(|declared| declared.eq_ignore_ascii_case(arch))
         } else {
             true
         }
     })
 }
 
-fn dynamic_requirements_match(
-    status: &hl_mux::wire::ServerStatus,
-    requirements: &[String],
-) -> bool {
+fn dynamic_requirements_match(os: &str, arch: &str, requirements: &[String]) -> bool {
     requirements.iter().all(|requirement| {
-        if let Some(os) = requirement.strip_prefix("os:") {
-            status.os == os
-        } else if let Some(arch) = requirement.strip_prefix("arch:") {
-            status.arch == arch
+        if let Some(required_os) = requirement.strip_prefix("os:") {
+            os.eq_ignore_ascii_case(required_os)
+        } else if let Some(required_arch) = requirement.strip_prefix("arch:") {
+            arch.eq_ignore_ascii_case(required_arch)
         } else {
             true
         }
@@ -507,34 +550,84 @@ fn dynamic_requirements_match(
 enum AutoProbeOutcome {
     Candidate(String, AutoHostScore, Arc<MuxClient>),
     Incompatible,
+    AtCapacity,
+    Misconfigured,
     Unreachable,
 }
 
+struct AutoProbeStatus {
+    os: String,
+    arch: String,
+    sessions: usize,
+    panes: usize,
+    active_panes: Option<usize>,
+}
+
+impl From<hl_mux::wire::ServerStatus> for AutoProbeStatus {
+    fn from(status: hl_mux::wire::ServerStatus) -> Self {
+        Self {
+            os: status.os,
+            arch: status.arch,
+            sessions: status.sessions,
+            panes: status.panes,
+            active_panes: status.active_panes,
+        }
+    }
+}
+
+impl From<hl_mux::wire::NodeStatus> for AutoProbeStatus {
+    fn from(status: hl_mux::wire::NodeStatus) -> Self {
+        Self {
+            os: status.os,
+            arch: status.arch,
+            sessions: status.sessions,
+            panes: status.panes,
+            active_panes: status.active_panes,
+        }
+    }
+}
+
 async fn probe_auto_host(
-    host: crate::hosts::RemoteHost,
+    target: crate::hosts::NodePlacementTarget,
     requirements: Vec<String>,
 ) -> AutoProbeOutcome {
-    let client = tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&host)).await;
+    if target.pre_error.is_some() {
+        return AutoProbeOutcome::Misconfigured;
+    }
+    let client =
+        tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await;
     let Ok(Ok(client)) = client else {
         return AutoProbeOutcome::Unreachable;
     };
-    let started = std::time::Instant::now();
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.request(Request::ServerStatus),
-    )
-    .await;
-    let Ok(Ok(Response::ServerStatus(status))) = response else {
-        return AutoProbeOutcome::Unreachable;
+    let request = if client.supports_capability(hl_mux::wire::CAPABILITY_NODE_STATUS) {
+        Request::NodeStatus
+    } else {
+        Request::ServerStatus
     };
-    if !dynamic_requirements_match(&status, &requirements) {
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(Duration::from_secs(2), client.request(request)).await;
+    let status = match response {
+        Ok(Ok(Response::NodeStatus(status))) => AutoProbeStatus::from(status),
+        Ok(Ok(Response::ServerStatus(status))) => AutoProbeStatus::from(status),
+        _ => return AutoProbeOutcome::Unreachable,
+    };
+    if !dynamic_requirements_match(&status.os, &status.arch, &requirements) {
         return AutoProbeOutcome::Incompatible;
+    }
+    if target
+        .declared
+        .as_ref()
+        .and_then(|declared| declared.max_concurrency)
+        .is_some_and(|max| status.sessions >= max)
+    {
+        return AutoProbeOutcome::AtCapacity;
     }
     let latency = started.elapsed();
     AutoProbeOutcome::Candidate(
-        host.name,
+        target.host.name,
         AutoHostScore {
             panes: status.active_panes.unwrap_or(status.panes),
+            speculative: usize::from(target.speculative),
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
         },
         client,
@@ -551,32 +644,34 @@ async fn select_auto_host(
     paths: &Paths,
     requirements: &[String],
 ) -> eyre::Result<AutoHostSelection> {
-    let hosts = hosts::load(paths)?;
-    if hosts.is_empty() {
+    let targets = hosts::node_placement_targets(paths).await?;
+    if targets.is_empty() {
         eyre::bail!(
-            "`--node auto` needs at least one registered host; run `hyperlattice hosts add <name> ssh://...`"
+            "`--node auto` needs a static nodes.toml entry, a registered host, or Tailscale discovery; run `hyperlattice nodes init` or `hyperlattice hosts add <name> ssh://...`"
         );
     }
     use futures_util::StreamExt as _;
     use futures_util::stream::FuturesUnordered;
 
-    let hosts: Vec<_> = hosts
-        .into_values()
-        .filter(|host| static_requirements_match(host, requirements))
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|target| static_requirements_match(target, requirements))
         .collect();
-    if hosts.is_empty() {
+    if targets.is_empty() {
         eyre::bail!(
-            "no registered host matches {}; use `hyperlattice hosts add --tag <tag> --repo <repo> ...` to add capabilities",
+            "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
             requirements.join(" ")
         );
     }
-    let mut pending: FuturesUnordered<_> = hosts
+    let mut pending: FuturesUnordered<_> = targets
         .into_iter()
-        .map(|host| probe_auto_host(host, requirements.to_vec()))
+        .map(|target| probe_auto_host(target, requirements.to_vec()))
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut probes = Vec::new();
     let mut incompatible = 0usize;
+    let mut at_capacity = 0usize;
+    let mut misconfigured = 0usize;
     while !pending.is_empty() {
         let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
             break;
@@ -586,6 +681,8 @@ async fn select_auto_host(
                 probes.push((name, score, client));
             }
             Some(AutoProbeOutcome::Incompatible) => incompatible += 1,
+            Some(AutoProbeOutcome::AtCapacity) => at_capacity += 1,
+            Some(AutoProbeOutcome::Misconfigured) => misconfigured += 1,
             Some(AutoProbeOutcome::Unreachable) => {}
             None => break,
         }
@@ -597,13 +694,15 @@ async fn select_auto_host(
             .collect(),
     )
     .ok_or_else(|| {
-        if incompatible > 0 {
+        if incompatible > 0 || at_capacity > 0 || misconfigured > 0 {
             eyre::eyre!(
-                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch",
+                "no reachable host matches {}; {incompatible} otherwise-eligible host(s) advertise a different os/arch, {at_capacity} reached their declared concurrency limit, and {misconfigured} need configuration repair (run `hyperlattice nodes` for details)",
                 requirements.join(" ")
             )
         } else {
-            eyre::eyre!("`--node auto` could not reach any registered host; run `hyperlattice hosts status <name>`")
+            eyre::eyre!(
+                "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes` to inspect probe errors"
+            )
         }
     })?;
     let (_, score, client) = probes
@@ -1375,7 +1474,7 @@ async fn remote_shell_task(
                     text: format!("Could not auto-select a remote host: {error}"),
                 }));
                 let text = format!(
-                    "Could not auto-select a remote host: {error}\r\nRegister one with `hyperlattice hosts add <name> ssh://...`, or choose a host explicitly with `/spawn --node <name>`.\r\n"
+                    "Could not auto-select a remote host: {error}\r\nConfigure one with `hyperlattice nodes init` or `hyperlattice hosts add <name> ssh://...`, or choose a host explicitly with `/spawn --node <name>`.\r\n"
                 );
                 let _ = actions.send(Action::Terminal(shell::Msg::Resync {
                     pane,
@@ -1576,7 +1675,7 @@ async fn remote_shell_task(
 mod tests {
     use super::*;
     use hl_mux::model::{SessionInfo, WindowId, WindowInfo};
-    use hl_mux::server::run_server;
+    use hl_mux::server::{NodeOptions, run_server, run_server_with_node};
     use hl_mux::wire::{CreatedSession, SpawnRequest};
 
     #[test]
@@ -1586,6 +1685,7 @@ mod tests {
                 "busy-fast".into(),
                 AutoHostScore {
                     panes: 4,
+                    speculative: 0,
                     latency_micros: 1,
                 },
             ),
@@ -1593,6 +1693,7 @@ mod tests {
                 "idle-slow".into(),
                 AutoHostScore {
                     panes: 1,
+                    speculative: 0,
                     latency_micros: 100_000,
                 },
             ),
@@ -1600,11 +1701,35 @@ mod tests {
                 "idle-fast".into(),
                 AutoHostScore {
                     panes: 1,
+                    speculative: 0,
                     latency_micros: 10_000,
                 },
             ),
         ]);
         assert_eq!(selected.as_deref(), Some("idle-fast"));
+    }
+
+    #[test]
+    fn auto_host_scoring_prefers_configured_nodes_for_equal_load() {
+        let selected = best_auto_host(vec![
+            (
+                "discovered".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 1_000,
+                    speculative: 1,
+                },
+            ),
+            (
+                "configured".into(),
+                AutoHostScore {
+                    panes: 1,
+                    latency_micros: 1_000,
+                    speculative: 0,
+                },
+            ),
+        ]);
+        assert_eq!(selected.as_deref(), Some("configured"));
     }
 
     #[test]
@@ -1626,12 +1751,18 @@ mod tests {
             event_journal: None,
         };
         assert!(dynamic_requirements_match(
-            &status,
+            &status.os,
+            &status.arch,
             &["os:linux".into(), "arch:x86_64".into()]
         ));
-        assert!(!dynamic_requirements_match(&status, &["os:macos".into()]));
         assert!(!dynamic_requirements_match(
-            &status,
+            &status.os,
+            &status.arch,
+            &["os:macos".into()]
+        ));
+        assert!(!dynamic_requirements_match(
+            &status.os,
+            &status.arch,
             &["arch:aarch64".into()]
         ));
     }
@@ -1647,12 +1778,21 @@ mod tests {
             token: None,
             tailscale: false,
         };
+        let target = crate::hosts::NodePlacementTarget {
+            host,
+            aliases: Vec::new(),
+            source: crate::node_config::NodeSource::Registry,
+            auth_method: crate::node_config::NodeAuthMethod::Token,
+            declared: None,
+            speculative: false,
+            pre_error: None,
+        };
         assert!(static_requirements_match(
-            &host,
+            &target,
             &["tag:linux".into(), "repo:hyperlattice".into()]
         ));
-        assert!(!static_requirements_match(&host, &["tag:macos".into()]));
-        assert!(!static_requirements_match(&host, &["repo:other".into()]));
+        assert!(!static_requirements_match(&target, &["tag:macos".into()]));
+        assert!(!static_requirements_match(&target, &["repo:other".into()]));
     }
 
     #[tokio::test]
@@ -1666,7 +1806,91 @@ mod tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("auto selection without hosts unexpectedly succeeded"),
         };
-        assert!(error.contains("hyperlattice hosts add"));
+        assert!(
+            error.contains("hyperlattice nodes init") || error.contains("hyperlattice hosts add")
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_probe_uses_declared_capabilities_and_concurrency_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server_with_node(
+            root.clone(),
+            4096,
+            Default::default(),
+            NodeOptions {
+                name: Some("static-builder".into()),
+                tags: vec!["gpu".into()],
+            },
+        ));
+        let server_file = root.join("server.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test mux did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let server: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+        let declared = crate::node_config::DeclaredNodeCapabilities {
+            tags: vec!["gpu".into()],
+            os: None,
+            arch: None,
+            repositories: vec!["hyperlattice/hyperlattice".into()],
+            providers: vec!["codex".into()],
+            max_concurrency: Some(1),
+        };
+        let target = crate::hosts::NodePlacementTarget {
+            host: crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: server["endpoint"].as_str().unwrap().into(),
+                tags: declared.tags.clone(),
+                repos: declared.repositories.clone(),
+                engine_endpoint: None,
+                token: Some(server["token"].as_str().unwrap().into()),
+                tailscale: false,
+            },
+            aliases: Vec::new(),
+            source: crate::node_config::NodeSource::Static,
+            auth_method: crate::node_config::NodeAuthMethod::TokenEnv,
+            declared: Some(declared),
+            speculative: false,
+            pre_error: None,
+        };
+        let requirements = vec![
+            "tag:gpu".into(),
+            "repo:hyperlattice/hyperlattice".into(),
+            "provider:codex".into(),
+            format!("os:{}", std::env::consts::OS),
+            format!("arch:{}", std::env::consts::ARCH),
+        ];
+        assert!(static_requirements_match(&target, &requirements));
+        assert!(matches!(
+            probe_auto_host(target.clone(), requirements).await,
+            AutoProbeOutcome::Candidate(name, _, _) if name == "builder"
+        ));
+
+        let mut broken = target.clone();
+        broken.pre_error = Some("missing token env".into());
+        assert!(matches!(
+            probe_auto_host(broken, Vec::new()).await,
+            AutoProbeOutcome::Misconfigured
+        ));
+
+        let mut limited = target;
+        limited
+            .declared
+            .as_mut()
+            .expect("declared capabilities")
+            .max_concurrency = Some(0);
+        assert!(matches!(
+            probe_auto_host(limited, Vec::new()).await,
+            AutoProbeOutcome::AtCapacity
+        ));
     }
 
     #[tokio::test]
@@ -1695,7 +1919,10 @@ mod tests {
             Err(error) => error.to_string(),
             Ok(_) => panic!("unmatched auto selection unexpectedly succeeded"),
         };
-        assert!(error.contains("no registered host matches"));
+        assert!(
+            error.contains("no static, registered, or discovered host matches"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
