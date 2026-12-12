@@ -427,6 +427,7 @@ pub(crate) fn open_remote_shell(
 }
 
 const REMOTE_CLIENT_POOL_CAPACITY: usize = 32;
+const AUTO_PROBE_CONCURRENCY: usize = REMOTE_CLIENT_POOL_CAPACITY;
 const REMOTE_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_CLIENT_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -699,7 +700,7 @@ impl From<hl_mux::wire::NodeStatus> for AutoProbeStatus {
 
 async fn probe_auto_host(
     target: crate::hosts::NodePlacementTarget,
-    requirements: Vec<String>,
+    requirements: &[String],
 ) -> AutoProbeOutcome {
     if let Some(error) = target.pre_error.clone() {
         return AutoProbeOutcome::Misconfigured {
@@ -730,7 +731,7 @@ async fn probe_auto_host(
             };
         }
     };
-    if !dynamic_requirements_match(&status.os, &status.arch, &requirements) {
+    if !dynamic_requirements_match(&status.os, &status.arch, requirements) {
         return AutoProbeOutcome::Incompatible {
             name: target.host.name.clone(),
             os: status.os,
@@ -858,7 +859,6 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
         );
     }
     use futures_util::StreamExt as _;
-    use futures_util::stream::FuturesUnordered;
 
     let mut matched = Vec::new();
     let mut statically_filtered = Vec::new();
@@ -887,20 +887,16 @@ async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Resul
             Some((target.host.name.clone(), limit))
         })
         .collect();
-    let mut pending: FuturesUnordered<_> = matched
-        .into_iter()
-        .map(|target| probe_auto_host(target, requirements.to_vec()))
-        .collect();
+    let mut pending = futures_util::stream::iter(
+        matched
+            .into_iter()
+            .map(|target| probe_auto_host(target, requirements)),
+    )
+    .buffer_unordered(AUTO_PROBE_CONCURRENCY);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut outcomes = Vec::new();
-    while !pending.is_empty() {
-        let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
-            break;
-        };
-        match probe {
-            Some(outcome) => outcomes.push(outcome),
-            None => break,
-        }
+    while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, pending.next()).await {
+        outcomes.push(outcome);
     }
     Ok(AutoProbeBatch {
         statically_filtered,
@@ -2447,7 +2443,7 @@ mod tests {
             format!("arch:{}", std::env::consts::ARCH),
         ];
         assert!(static_requirement_mismatches(&target, &requirements).is_empty());
-        let outcome = probe_auto_host(target.clone(), requirements).await;
+        let outcome = probe_auto_host(target.clone(), &requirements).await;
         let AutoProbeOutcome::Candidate(name, _, client) = outcome else {
             panic!("static builder was not an automatic-placement candidate");
         };
@@ -2455,14 +2451,14 @@ mod tests {
 
         create_sleep_session(&client, "occupies-capacity").await;
         assert!(matches!(
-            probe_auto_host(target.clone(), Vec::new()).await,
+            probe_auto_host(target.clone(), &[]).await,
             AutoProbeOutcome::AtCapacity { .. }
         ));
 
         let mut broken = target.clone();
         broken.pre_error = Some("missing token env".into());
         assert!(matches!(
-            probe_auto_host(broken, Vec::new()).await,
+            probe_auto_host(broken, &[]).await,
             AutoProbeOutcome::Misconfigured { .. }
         ));
     }
