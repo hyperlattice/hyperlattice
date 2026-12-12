@@ -130,16 +130,37 @@ impl Drop for NodeWatchScreen {
     }
 }
 
-fn node_watch_frame(text: &str, first_frame: bool) -> String {
+fn node_watch_terminal_size() -> (usize, usize) {
+    crossterm::terminal::size()
+        .map(|(width, height)| (usize::from(width).max(1), usize::from(height).max(1)))
+        .unwrap_or((80, 24))
+}
+
+fn push_display_width_limited(output: &mut String, line: &str, width: usize) {
+    let mut used = 0;
+    for character in line.chars() {
+        let character_width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > width {
+            break;
+        }
+        output.push(character);
+        used += character_width;
+    }
+}
+
+fn node_watch_frame(text: &str, first_frame: bool, size: (usize, usize)) -> String {
+    let (width, height) = size;
     let mut frame = String::with_capacity(text.len() + 32);
     if first_frame {
         frame.push_str("\x1b[2J");
     }
     frame.push_str("\x1b[H");
-    for line in text.lines() {
+    for (index, line) in text.lines().take(height).enumerate() {
+        if index > 0 {
+            frame.push('\n');
+        }
         frame.push_str("\x1b[2K");
-        frame.push_str(line);
-        frame.push('\n');
+        push_display_width_limited(&mut frame, line, width);
     }
     frame.push_str("\x1b[J");
     frame
@@ -945,7 +966,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         watch_screen = Some(enter_node_watch_screen()?);
                     }
                     let text = hosts::node_reports_text(&reports, false, probe.all)?;
-                    let frame = node_watch_frame(&text, first_frame);
+                    let frame = node_watch_frame(&text, first_frame, node_watch_terminal_size());
                     first_frame = false;
                     let mut stdout = stdout().lock();
                     write!(stdout, "{frame}")?;
@@ -4013,10 +4034,28 @@ mod tests {
     #[test]
     fn node_watch_frame_clears_every_rewritten_line() {
         assert_eq!(
-            node_watch_frame("short\n", false),
-            "\x1b[H\x1b[2Kshort\n\x1b[J"
+            node_watch_frame("short\n", false, (80, 24)),
+            "\x1b[H\x1b[2Kshort\x1b[J"
         );
-        assert!(node_watch_frame("short\n", true).starts_with("\x1b[2J\x1b[H\x1b[2Kshort\n"));
+        assert_eq!(
+            node_watch_frame("one\ntwo\n", false, (80, 24)),
+            "\x1b[H\x1b[2Kone\n\x1b[2Ktwo\x1b[J"
+        );
+        assert!(
+            node_watch_frame("short\n", true, (80, 24)).starts_with("\x1b[2J\x1b[H\x1b[2Kshort")
+        );
+    }
+
+    #[test]
+    fn node_watch_frame_stays_inside_terminal_width_and_height() {
+        assert_eq!(
+            node_watch_frame("abcdef\na界bc\n", false, (4, 24)),
+            "\x1b[H\x1b[2Kabcd\n\x1b[2Ka界b\x1b[J"
+        );
+        assert_eq!(
+            node_watch_frame("one\ntwo\nthree\n", false, (80, 2)),
+            "\x1b[H\x1b[2Kone\n\x1b[2Ktwo\x1b[J"
+        );
     }
 
     #[cfg(target_os = "macos")]
