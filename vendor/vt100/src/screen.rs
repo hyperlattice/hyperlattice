@@ -89,8 +89,14 @@ pub struct ScrollbackRow<'a> {
 
 impl<'a> ScrollbackRow<'a> {
     /// Returns the row's cells.
-    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + Clone + '_ {
+    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + '_ {
         self.row.cells()
+    }
+
+    /// Writes the row's contents without allocating cells when every cell has
+    /// default styling. Returns false when the row needs styled rendering.
+    pub fn write_plain_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
+        self.row.write_plain_contents_bytes(contents, width)
     }
 
     /// Returns whether the row soft-wraps into the next row.
@@ -736,9 +742,25 @@ impl Screen {
         true
     }
 
+
+    /// Writes a visible row's contents without allocating cells when every
+    /// cell has default styling. Missing rows are empty. Returns false when
+    /// the row needs styled rendering.
+    #[must_use]
+    pub fn write_plain_row_contents_bytes(
+        &self,
+        row: u16,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        self.grid().visible_row(row).is_none_or(|row| {
+            row.write_plain_contents_bytes(contents, width)
+        })
+    }
+
     /// Returns the cells in a visible row.
     #[must_use]
-    pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + Clone + '_> {
+    pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
         self.grid().visible_row(row).map(crate::row::Row::cells)
     }
 
@@ -762,7 +784,7 @@ impl Screen {
     pub fn scrollback_row_cells(
         &self,
         row: usize,
-    ) -> Option<impl Iterator<Item = &crate::Cell> + Clone + '_> {
+    ) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
         self.grid()
             .scrollback_row(row)
             .map(crate::row::Row::cells)

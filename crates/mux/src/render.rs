@@ -694,22 +694,20 @@ fn push_hyperlink(out: &mut Vec<u8>, hyperlink: Option<&str>) {
     out.extend_from_slice(b"\x1b\\");
 }
 
-fn render_vt_row<'a>(
-    out: &mut Vec<u8>,
-    cells: impl Iterator<Item = &'a vt100::Cell> + Clone,
-    width: u16,
-) {
-    let cells = cells.take(usize::from(width));
-    let mut end = 0;
-    let mut index = 0;
-    for cell in cells.clone() {
-        index += 1;
+fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
+    let cells = cells
+        .take(usize::from(width))
+        .collect::<smallvec::SmallVec<[_; 256]>>();
+    let mut end = cells.len();
+    while end > 0 {
+        let cell = cells[end - 1];
         if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            end = index;
+            break;
         }
+        end -= 1;
     }
     let mut active = HtmlCellStyle::default();
-    for cell in cells.take(end) {
+    for cell in &cells[..end] {
         if cell.is_wide_continuation() {
             continue;
         }
@@ -744,17 +742,21 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     capture_vt_limited(screen, trim, unwrap, None)
 }
 
+fn append_capture_vt_line_ending(out: &mut Vec<u8>, wrapped: bool, unwrap: bool) {
+    if !(unwrap && wrapped) {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 fn append_capture_vt_row<'a>(
     out: &mut Vec<u8>,
-    cells: impl Iterator<Item = &'a vt100::Cell> + Clone,
+    cells: impl Iterator<Item = &'a vt100::Cell>,
     cols: u16,
     wrapped: bool,
     unwrap: bool,
 ) {
     render_vt_row(out, cells, cols);
-    if !(unwrap && wrapped) {
-        out.extend_from_slice(b"\r\n");
-    }
+    append_capture_vt_line_ending(out, wrapped, unwrap);
 }
 
 pub fn capture_vt_limited(
@@ -769,26 +771,31 @@ pub fn capture_vt_limited(
         let visible_skip = if let Some(lines) = lines {
             let (scrollback_take, visible_skip) = capture_tail_bounds(screen, lines);
             for row in scrollback_tail_views(screen, scrollback_take) {
-                append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+                if row.write_plain_contents_bytes(&mut out, cols) {
+                    append_capture_vt_line_ending(&mut out, row.wrapped(), unwrap);
+                } else {
+                    append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+                }
             }
             visible_skip
         } else {
             for row in screen.scrollback_row_views() {
-                append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+                if row.write_plain_contents_bytes(&mut out, cols) {
+                    append_capture_vt_line_ending(&mut out, row.wrapped(), unwrap);
+                } else {
+                    append_capture_vt_row(&mut out, row.cells(), cols, row.wrapped(), unwrap);
+                }
             }
             0
         };
         for row in (visible_skip as u16)..rows {
-            if let Some(cells) = screen.row_cells(row) {
-                append_capture_vt_row(&mut out, cells, cols, screen.row_wrapped(row), unwrap);
+            let wrapped = screen.row_wrapped(row);
+            if screen.write_plain_row_contents_bytes(row, &mut out, cols) {
+                append_capture_vt_line_ending(&mut out, wrapped, unwrap);
+            } else if let Some(cells) = screen.row_cells(row) {
+                append_capture_vt_row(&mut out, cells, cols, wrapped, unwrap);
             } else {
-                append_capture_vt_row(
-                    &mut out,
-                    std::iter::empty(),
-                    cols,
-                    screen.row_wrapped(row),
-                    unwrap,
-                );
+                append_capture_vt_row(&mut out, std::iter::empty(), cols, wrapped, unwrap);
             }
         }
         if !out.ends_with(b"\n") {
@@ -1231,6 +1238,16 @@ mod tests {
         assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
         assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
         assert!(vt.ends_with(b"\r\n"));
+    }
+
+    #[test]
+    fn capture_vt_preserves_plain_interior_spaces_and_empty_rows() {
+        let mut parser = vt100::Parser::new(3, 8, 10);
+        parser.process(b"ab  cd");
+        assert_eq!(
+            capture_vt(parser.screen(), false, false),
+            b"ab  cd\r\n\r\n\r\n"
+        );
     }
 
     #[test]

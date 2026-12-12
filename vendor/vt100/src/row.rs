@@ -157,7 +157,6 @@ fn styled_attrs(cells: &[crate::Cell; 128]) -> crate::attrs::Attrs {
     *cells[0].attrs()
 }
 
-#[derive(Clone)]
 enum CellIter<'a> {
     Cells {
         iter: std::slice::Iter<'a, crate::Cell>,
@@ -633,7 +632,7 @@ impl Row {
         self.plain = true;
     }
 
-    pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> + Clone {
+    pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
         match &self.storage {
             RowStorage::Fresh(cols) => CellIter::Empty {
                 remaining: usize::from(*cols),
@@ -1350,6 +1349,35 @@ impl Row {
                     }
                 }
             }
+        }
+    }
+
+
+    pub(crate) fn write_plain_contents_bytes(
+        &self,
+        contents: &mut Vec<u8>,
+        width: u16,
+    ) -> bool {
+        match &self.storage {
+            RowStorage::Fresh(_) => true,
+            RowStorage::RepeatedPlain(byte, cols) => {
+                let len = usize::from(width.min(*cols));
+                contents.resize(contents.len() + len, *byte);
+                true
+            }
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let len = usize::from(width).min(logical_len);
+                let range = &bytes[..len];
+                if let Some(last) = range.iter().rposition(|byte| *byte != 0) {
+                    contents.reserve(last + 1);
+                    for byte in &range[..=last] {
+                        contents.push(if *byte == 0 { b' ' } else { *byte });
+                    }
+                }
+                true
+            }
+            _ => false,
         }
     }
 

@@ -22,7 +22,7 @@ fn spawn_request(index: usize, target: bool) -> SpawnRequest {
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "i=0; while [ $i -lt 80 ]; do echo \"restore benchmark line $i\"; i=$((i+1)); done; exec sleep 30".into(),
+                "i=0; while [ $i -lt 80 ]; do echo \"restore benchmark line $i $RANDOM $RANDOM $((i*i))\"; i=$((i+1)); done; exec sleep 30".into(),
             ]
         } else {
             vec!["sleep".into(), "30".into()]
@@ -39,7 +39,7 @@ fn spawn_request(index: usize, target: bool) -> SpawnRequest {
         } else {
             format!("tui-shell:/tmp/other-{index}")
         }),
-        scrollback: Some(0),
+        scrollback: Some(200),
         rows: None,
         cols: None,
         stream_output: false,
