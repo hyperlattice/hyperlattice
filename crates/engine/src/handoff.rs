@@ -22,6 +22,7 @@ const COMPRESSION_ZSTD: u8 = 2;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_PACKAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffManifest {
@@ -732,6 +733,36 @@ fn normalize_remote_url(root: &Path, url: &str) -> String {
         .unwrap_or(url.to_owned())
 }
 
+fn copy_transcript_bounded(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    let mut tail = Vec::with_capacity(MAX_TRANSCRIPT_PACKAGE_BYTES * 2);
+    let mut chunk = [0; CHUNK_BYTES];
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > MAX_TRANSCRIPT_PACKAGE_BYTES * 2 {
+            let oldest_kept = tail.len() - MAX_TRANSCRIPT_PACKAGE_BYTES;
+            let start = memchr::memchr(b'\n', &tail[oldest_kept..])
+                .map(|index| oldest_kept + index + 1)
+                .unwrap_or(tail.len());
+            tail.drain(..start);
+        }
+    }
+    let start = if tail.len() > MAX_TRANSCRIPT_PACKAGE_BYTES {
+        let oldest_kept = tail.len() - MAX_TRANSCRIPT_PACKAGE_BYTES;
+        memchr::memchr(b'\n', &tail[oldest_kept..])
+            .map(|index| oldest_kept + index + 1)
+            .unwrap_or(tail.len())
+    } else {
+        0
+    };
+    writer.write_all(&tail[start..])?;
+    Ok((tail.len() - start) as u64)
+}
+
 fn write_git_patch(root: &Path, writer: &mut dyn Write) -> Result<(), String> {
     let mut child = git_command()
         .current_dir(root)
@@ -833,7 +864,7 @@ fn write_container(
                 SECTION_TRANSCRIPT,
                 true,
                 &mut |writer| {
-                    io::copy(input.reader, writer).map_err(err)?;
+                    copy_transcript_bounded(input.reader, writer).map_err(err)?;
                     Ok(())
                 },
             )?);
@@ -1878,6 +1909,26 @@ mod tests {
             restore_untracked_archive(&mut bytes.as_slice(), temp.path(), false, &mut warnings)
                 .unwrap_err();
         assert!(error.contains("escapes the worktree"));
+    }
+
+    #[test]
+    fn transcript_package_copy_is_bounded_to_complete_recent_lines() {
+        let mut input = String::new();
+        for index in 0..1800 {
+            input.push_str(&format!("{{\"role\":\"user\",\"text\":\"message-{index:04}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n"));
+        }
+        let mut output = Vec::new();
+        let copied = copy_transcript_bounded(&mut input.as_bytes(), &mut output).unwrap();
+        assert!(copied <= MAX_TRANSCRIPT_PACKAGE_BYTES as u64);
+        assert_eq!(copied as usize, output.len());
+        assert!(output.ends_with(b"\n"));
+        assert!(String::from_utf8_lossy(&output).contains("message-1799"));
+        assert!(!String::from_utf8_lossy(&output).contains("message-0000"));
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.lines()
+                .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+        );
     }
 
     #[test]
