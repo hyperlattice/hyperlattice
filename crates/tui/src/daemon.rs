@@ -413,6 +413,27 @@ fn local_placement_ready(
         })
 }
 
+fn peer_placement_blocker(
+    peer: &DaemonPeer,
+    status: Option<&remote::DaemonPeerStatus>,
+) -> Option<String> {
+    let Some(status) = status else {
+        return Some(format!("{} has no reported status", peer.name));
+    };
+    if !status.connected {
+        let detail = status
+            .error
+            .as_deref()
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default();
+        return Some(format!("{} is disconnected{detail}", peer.name));
+    }
+    if status.node.is_none() || status.capabilities.is_none() || status.load.is_none() {
+        return Some(format!("{} has incomplete node status", peer.name));
+    }
+    None
+}
+
 pub async fn choose_node_endpoint(
     paths: &Paths,
     adopt: bool,
@@ -471,20 +492,20 @@ pub async fn choose_node_endpoint(
             statuses = remote::read_daemon_peer_status(&daemon_root(paths));
         }
     }
+    let mut unavailable_peers = Vec::new();
     for peer in peers {
-        let Some(status) = statuses.iter().find(|status| status.name == peer.name) else {
-            continue;
-        };
-        let (Some(node), Some(capabilities), Some(load)) = (
-            status.node,
-            status.capabilities.clone(),
-            status.load.clone(),
-        ) else {
-            continue;
-        };
-        if !status.connected {
+        let status = statuses.iter().find(|status| status.name == peer.name);
+        if let Some(reason) = peer_placement_blocker(&peer, status) {
+            unavailable_peers.push(reason);
             continue;
         }
+        let status = status.expect("available peers have statuses");
+        let node = status.node.expect("available peers have node ids");
+        let capabilities = status
+            .capabilities
+            .clone()
+            .expect("available peers have capabilities");
+        let load = status.load.clone().expect("available peers have load");
         let name = status
             .node_name
             .clone()
@@ -509,19 +530,36 @@ pub async fn choose_node_endpoint(
             .map(|rejection| format!("{}: {}", rejection.node_name, rejection.reasons.join(", ")))
             .collect::<Vec<_>>()
             .join("; ");
-        if reasons.is_empty() {
-            bail!(
-                "no online daemon node satisfies the placement constraints; register a matching peer with `hyperlattice daemon discover --add` or relax the constraints"
+        let mut message = if reasons.is_empty() {
+            "no online daemon node satisfies the placement constraints".to_owned()
+        } else {
+            format!(
+                "no online daemon node satisfies the placement constraints ({reasons}{})",
+                if outcome.rejections.len() > 3 {
+                    "; …"
+                } else {
+                    ""
+                }
+            )
+        };
+        if !unavailable_peers.is_empty() {
+            message.push_str("; unavailable peers: ");
+            message.push_str(
+                &unavailable_peers
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
             );
-        }
-        bail!(
-            "no online daemon node satisfies the placement constraints ({reasons}{}); register a matching peer with `hyperlattice daemon discover --add` or relax the constraints",
-            if outcome.rejections.len() > 3 {
-                "; …"
-            } else {
-                ""
+            if unavailable_peers.len() > 3 {
+                message.push_str(", …");
             }
+        }
+        message.push_str(
+            "; register a matching peer with `hyperlattice daemon discover --add` or relax the constraints",
         );
+        bail!("{message}");
     };
     let selected = nodes
         .iter()
@@ -2351,6 +2389,43 @@ mod tests {
             &capabilities,
             &load
         ));
+    }
+
+    #[test]
+    fn peer_placement_blockers_explain_missing_and_disconnected_peers() {
+        let peer = DaemonPeer {
+            name: "builder".into(),
+            endpoint: "ssh://builder".into(),
+            token: "token".into(),
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, None),
+            Some("builder has no reported status".into())
+        );
+        let disconnected = remote::DaemonPeerStatus {
+            name: "builder".into(),
+            endpoint: "ssh://builder".into(),
+            node: None,
+            node_name: None,
+            connected: false,
+            capabilities: None,
+            load: None,
+            sessions: Vec::new(),
+            checked: chrono::Utc::now(),
+            error: Some("connection refused".into()),
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, Some(&disconnected)),
+            Some("builder is disconnected (connection refused)".into())
+        );
+        let incomplete = remote::DaemonPeerStatus {
+            connected: true,
+            ..disconnected.clone()
+        };
+        assert_eq!(
+            peer_placement_blocker(&peer, Some(&incomplete)),
+            Some("builder has incomplete node status".into())
+        );
     }
 
     #[test]
