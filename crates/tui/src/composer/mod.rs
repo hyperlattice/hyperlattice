@@ -3877,10 +3877,18 @@ fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> Str
         SessionStatus::WaitingPermission => "Permission needed",
         _ => "",
     };
-    match (status, queued(state, session)) {
-        (_, 0) => status.to_owned(),
-        ("", count) => format!("{count} queued"),
-        (status, count) => format!("{count} queued · {status}"),
+    let count = queued(state, session);
+    let shared = state.shared_queues.get(&session).map_or(0, Vec::len);
+    let queued = match (count, shared) {
+        (0, _) => String::new(),
+        (count, shared) if shared == count => format!("{count} queued · shared"),
+        (count, 0) => format!("{count} queued · this client"),
+        (count, shared) => format!("{count} queued · {shared} shared"),
+    };
+    match (status, queued) {
+        (_, queued) if queued.is_empty() => status.to_owned(),
+        ("", queued) => queued,
+        (status, queued) => format!("{queued} · {status}"),
     }
 }
 
@@ -5242,6 +5250,17 @@ mod tests {
             }),
         );
         assert!(effects.is_empty(), "unexpected effects: {effects:?}");
+    }
+
+    #[test]
+    fn the_footer_marks_host_shared_queue_entries() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "shared follow-up");
+        press(&mut state, "tab");
+        assert!(render(&state).contains("1 queued · shared"));
     }
 
     #[test]

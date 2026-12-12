@@ -409,6 +409,60 @@ where
     Ok(bincode::deserialize(payload)?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReplayStateKey {
+    TokenUsage(SessionId),
+    SessionStatus(SessionId),
+    TurnQueue(SessionId),
+    SessionConfig(SessionId),
+    SessionGoal(SessionId),
+    PromptCommands(SessionId),
+    Capabilities(AccountId),
+    Usage(AccountId),
+    TokenSpend(AccountId),
+    McpStatus(AccountId),
+}
+
+fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
+    match event {
+        EngineEvent::TokenUsage { session, .. } => Some(ReplayStateKey::TokenUsage(*session)),
+        EngineEvent::SessionStatus { session, .. } => Some(ReplayStateKey::SessionStatus(*session)),
+        EngineEvent::TurnQueue { session, .. } => Some(ReplayStateKey::TurnQueue(*session)),
+        EngineEvent::SessionConfig { session, .. } => Some(ReplayStateKey::SessionConfig(*session)),
+        EngineEvent::SessionGoal { session, .. } => Some(ReplayStateKey::SessionGoal(*session)),
+        EngineEvent::PromptCommands { session, .. } => {
+            Some(ReplayStateKey::PromptCommands(*session))
+        }
+        EngineEvent::Capabilities { account, .. } => Some(ReplayStateKey::Capabilities(*account)),
+        EngineEvent::Usage { account, .. } => Some(ReplayStateKey::Usage(*account)),
+        EngineEvent::TokenSpend { account, .. } => Some(ReplayStateKey::TokenSpend(*account)),
+        EngineEvent::McpStatus { account, .. } => Some(ReplayStateKey::McpStatus(*account)),
+        _ => None,
+    }
+}
+
+fn compact_replay(entries: Vec<Arc<JournalEntry>>) -> Vec<Arc<JournalEntry>> {
+    let mut newer = HashSet::new();
+    let mut keep = vec![true; entries.len()];
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let Ok(EngineServerFrame::Event { event, .. }) =
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        else {
+            continue;
+        };
+        if let Some(key) = replay_state_key(&event)
+            && !newer.insert(key)
+        {
+            keep[index] = false;
+        }
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect()
+}
+
 struct JournalEntry {
     seq: u64,
     frame: Arc<Vec<u8>>,
@@ -672,20 +726,22 @@ impl Journal {
 
     fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
         let Some(after_seq) = after_seq else {
-            return self.entries.iter().cloned().collect();
+            return compact_replay(self.entries.iter().cloned().collect());
         };
         let contiguous = self
             .entries
             .front()
             .is_some_and(|first| first.seq <= after_seq.saturating_add(1));
         if !contiguous {
-            return self.entries.iter().cloned().collect();
+            return compact_replay(self.entries.iter().cloned().collect());
         }
-        self.entries
-            .iter()
-            .filter(|entry| entry.seq > after_seq)
-            .cloned()
-            .collect()
+        compact_replay(
+            self.entries
+                .iter()
+                .filter(|entry| entry.seq > after_seq)
+                .cloned()
+                .collect(),
+        )
     }
 
     fn latest_seq(&self) -> u64 {
@@ -3945,6 +4001,61 @@ mod tests {
         };
         assert_eq!(seq, 5);
         server.abort();
+    }
+
+    #[test]
+    fn replay_compaction_keeps_cancellation_and_the_latest_queue_state() {
+        let session = SessionId::from_u128(93);
+        let entry = |index: u128, text: &str| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: text.into(),
+            attachment_count: 0,
+        };
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(JournalEntry {
+                seq,
+                frame: Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+                ),
+            })
+        };
+        let first = entry(1, "first");
+        let second = entry(2, "second");
+        let entries = vec![
+            frame(
+                1,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![first.clone()],
+                },
+            ),
+            frame(
+                2,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![first.clone(), second.clone()],
+                },
+            ),
+            frame(
+                3,
+                EngineEvent::TurnQueueCancelled {
+                    session,
+                    entries: vec![first, second],
+                },
+            ),
+            frame(
+                4,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![entry(3, "replacement")],
+                },
+            ),
+        ];
+
+        let compacted = compact_replay(entries);
+        let seqs: Vec<_> = compacted.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs, vec![3, 4]);
     }
 
     #[test]

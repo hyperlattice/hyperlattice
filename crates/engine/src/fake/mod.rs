@@ -344,10 +344,10 @@ impl World {
     }
 
     fn enqueue_prompt(&mut self, session: SessionId, id: TurnQueueId, text: String) {
-        self.turn_queues
-            .entry(session)
-            .or_default()
-            .push_back(FakeQueuedPrompt { id, text });
+        let queue = self.turn_queues.entry(session).or_default();
+        if !queue.iter().any(|work| work.id == id) {
+            queue.push_back(FakeQueuedPrompt { id, text });
+        }
         self.emit_turn_queue(session);
     }
 

@@ -793,10 +793,10 @@ impl Live {
     }
 
     fn enqueue_work(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
-        self.turn_queues
-            .entry(session)
-            .or_default()
-            .push_back(QueuedWork { id, control });
+        let queue = self.turn_queues.entry(session).or_default();
+        if !queue.iter().any(|work| work.id == id) {
+            queue.push_back(QueuedWork { id, control });
+        }
         self.emit_turn_queue(session);
     }
 
@@ -4146,6 +4146,26 @@ mod tests {
         let queues = queue_events(&mut events);
         assert_eq!(queues.len(), 1);
         assert!(queues[0].is_empty());
+    }
+
+    #[test]
+    fn duplicate_queue_ids_are_idempotent() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 85);
+        live.active_turns.insert(session);
+        let id = TurnQueueId::from_u128(8501);
+        for _ in 0..2 {
+            live.handle(EngineCommand::QueuePrompt {
+                session,
+                id,
+                text: "same retried command".into(),
+                attachments: Vec::new(),
+            });
+        }
+        let queues = queue_events(&mut events);
+        assert_eq!(queues.len(), 2);
+        assert!(queues.iter().all(|entries| entries.len() == 1));
     }
 
     #[test]
