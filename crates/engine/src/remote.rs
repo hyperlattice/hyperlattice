@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 13;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 14;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -48,6 +48,19 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const FIRST_FRAME_LIMIT: usize = 16 * 1024;
 const MUX_FRAME_HELLO: u8 = 1;
 
+fn default_include_sessions() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HelloOptions {
+    after_seq: Option<u64>,
+    skip_replay: bool,
+    control_snapshot: bool,
+    include_sessions: bool,
+    probe_only: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EngineClientFrame {
     Hello {
@@ -60,6 +73,10 @@ pub enum EngineClientFrame {
         skip_replay: bool,
         #[serde(default)]
         control_snapshot: bool,
+        #[serde(default = "default_include_sessions")]
+        include_sessions: bool,
+        #[serde(default)]
+        probe_only: bool,
     },
     Command {
         id: u64,
@@ -79,6 +96,8 @@ enum EngineClientFrameRef<'a> {
         after_seq: Option<u64>,
         skip_replay: bool,
         control_snapshot: bool,
+        include_sessions: bool,
+        probe_only: bool,
     },
     Command {
         id: u64,
@@ -2734,7 +2753,10 @@ async fn select_auto_handoff_peer(
 
     let probes: Vec<_> =
         futures_util::stream::iter(peers.values().cloned().map(|peer| async move {
-            (peer.clone(), ping_remote(&peer.endpoint, &peer.token).await)
+            (
+                peer.clone(),
+                probe_remote_capacity(&peer.endpoint, &peer.token).await,
+            )
         }))
         .buffer_unordered(8)
         .collect()
@@ -2950,9 +2972,11 @@ async fn perform_handoff(hub: Arc<Hub>, session: SessionId, node: String) -> Res
         &peer.token,
         "hyperlattice-handoff",
         &format!("handoff-{}", Uuid::new_v4()),
-        None,
-        true,
-        true,
+        HelloOptions {
+            skip_replay: true,
+            control_snapshot: true,
+            ..HelloOptions::default()
+        },
     )
     .await?;
     let snapshot = match hello {
@@ -3552,6 +3576,8 @@ async fn handle_client_with_first_payload(
         after_seq,
         skip_replay,
         control_snapshot,
+        include_sessions,
+        probe_only,
     } = hello
     else {
         bail!("remote engine client did not start with a handshake");
@@ -3579,6 +3605,34 @@ async fn handle_client_with_first_payload(
         bail!("unsupported remote engine protocol");
     }
 
+    if probe_only {
+        let latest_seq = hub.journal.read().unwrap().latest_seq();
+        let capabilities = hub.capabilities.read().unwrap().clone();
+        let load = hub.load();
+        let sessions = if include_sessions {
+            hub.session_summaries()
+        } else {
+            Vec::new()
+        };
+        let snapshot = control_snapshot.then(|| hub.snapshot());
+        write_frame(
+            &mut writer,
+            &EngineServerFrame::HelloOk {
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                node: hub.node,
+                node_name: hub.node_name.clone(),
+                latest_seq,
+                capabilities,
+                load,
+                sessions,
+                snapshot,
+                epoch: Some(hub.epoch),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
     let subscription = hub.broadcast.subscribe();
     let (latest_seq, replay) = if skip_replay {
         (hub.journal.read().unwrap().latest_seq(), Vec::new())
@@ -3599,7 +3653,11 @@ async fn handle_client_with_first_payload(
             replay,
             subscription,
             control_receiver,
-            control_snapshot,
+            HelloOptions {
+                control_snapshot,
+                include_sessions,
+                ..HelloOptions::default()
+            },
         )
         .await
             && !is_expected_disconnect(&error)
@@ -3917,7 +3975,7 @@ async fn write_client(
     replay: Vec<Arc<JournalEntry>>,
     mut subscription: broadcast::Receiver<u64>,
     mut control: mpsc::UnboundedReceiver<u64>,
-    control_snapshot: bool,
+    hello_options: HelloOptions,
 ) -> Result<()> {
     queue_frame(
         &writer,
@@ -3928,8 +3986,12 @@ async fn write_client(
             latest_seq,
             capabilities: hub.capabilities.read().unwrap().clone(),
             load: hub.load(),
-            sessions: hub.session_summaries(),
-            snapshot: control_snapshot.then(|| hub.snapshot()),
+            sessions: if hello_options.include_sessions {
+                hub.session_summaries()
+            } else {
+                Vec::new()
+            },
+            snapshot: hello_options.control_snapshot.then(|| hub.snapshot()),
             epoch: Some(hub.epoch),
         },
     )?;
@@ -4104,14 +4166,14 @@ async fn start_ssh_daemon(endpoint: &str) -> Result<()> {
 
 pub async fn ensure_ssh_daemon(endpoint: &str) -> Result<String> {
     if let Ok(token) = discover_ssh_token(endpoint).await
-        && ping_remote(endpoint, &token).await.is_ok()
+        && probe_remote_capacity(endpoint, &token).await.is_ok()
     {
         return Ok(token);
     }
     start_ssh_daemon(endpoint).await?;
     for _ in 0..30 {
         if let Ok(token) = discover_ssh_token(endpoint).await
-            && ping_remote(endpoint, &token).await.is_ok()
+            && probe_remote_capacity(endpoint, &token).await.is_ok()
         {
             return Ok(token);
         }
@@ -4127,7 +4189,17 @@ async fn connect_and_hello(
     client_id: &str,
     after_seq: Option<u64>,
 ) -> Result<(Transport, EngineServerFrame)> {
-    connect_and_hello_inner(endpoint, token, client, client_id, after_seq, false, false).await
+    connect_and_hello_inner(
+        endpoint,
+        token,
+        client,
+        client_id,
+        HelloOptions {
+            after_seq,
+            ..HelloOptions::default()
+        },
+    )
+    .await
 }
 
 async fn connect_and_hello_inner(
@@ -4135,9 +4207,7 @@ async fn connect_and_hello_inner(
     token: &str,
     client: &str,
     client_id: &str,
-    after_seq: Option<u64>,
-    skip_replay: bool,
-    control_snapshot: bool,
+    hello_options: HelloOptions,
 ) -> Result<(Transport, EngineServerFrame)> {
     let default_remote = default_ssh_remote();
     let mut stream =
@@ -4149,9 +4219,11 @@ async fn connect_and_hello_inner(
             protocol: REMOTE_ENGINE_PROTOCOL,
             client: client.to_owned(),
             client_id: client_id.to_owned(),
-            after_seq,
-            skip_replay,
-            control_snapshot,
+            after_seq: hello_options.after_seq,
+            skip_replay: hello_options.skip_replay,
+            control_snapshot: hello_options.control_snapshot,
+            include_sessions: hello_options.include_sessions,
+            probe_only: hello_options.probe_only,
         },
     )
     .await?;
@@ -4199,9 +4271,10 @@ pub async fn send_remote_command_and_wait(
         token,
         "hyperlattice-cli",
         &format!("hyperlattice-cli-{}", Uuid::new_v4()),
-        None,
-        true,
-        false,
+        HelloOptions {
+            skip_replay: true,
+            ..HelloOptions::default()
+        },
     )
     .await?;
     write_frame(&mut stream, &EngineClientFrame::Command { id: 1, command }).await?;
@@ -4262,9 +4335,30 @@ pub async fn ping_remote(endpoint: &str, token: &str) -> Result<EngineServerFram
         token,
         "hyperlattice-cli",
         "hyperlattice-cli",
-        None,
-        true,
-        false,
+        HelloOptions {
+            skip_replay: true,
+            include_sessions: true,
+            probe_only: true,
+            ..HelloOptions::default()
+        },
+    )
+    .await?;
+    Ok(hello)
+}
+
+/// Probes current node capabilities and load with a one-shot handshake, without
+/// paying the server-side or network cost of serializing recent session summaries.
+pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
+    let (_, hello) = connect_and_hello_inner(
+        endpoint,
+        token,
+        "hyperlattice-cli",
+        "hyperlattice-cli",
+        HelloOptions {
+            skip_replay: true,
+            probe_only: true,
+            ..HelloOptions::default()
+        },
     )
     .await?;
     Ok(hello)
@@ -4693,7 +4787,10 @@ mod tests {
             Vec::new(),
             subscription,
             control,
-            false,
+            HelloOptions {
+                include_sessions: true,
+                ..HelloOptions::default()
+            },
         ));
         let _hello = frames.recv().await.expect("hello frame");
         for expected_seq in 1..=3 {
@@ -6113,6 +6210,8 @@ mod tests {
                 after_seq: Some(100),
                 skip_replay: false,
                 control_snapshot: false,
+                include_sessions: false,
+                probe_only: false,
             },
         )
         .await
@@ -6225,6 +6324,8 @@ mod tests {
                 after_seq: Some(1),
                 skip_replay: false,
                 control_snapshot: false,
+                include_sessions: false,
+                probe_only: false,
             },
         )
         .await
@@ -6792,6 +6893,8 @@ mod tests {
             after_seq: None,
             skip_replay: false,
             control_snapshot: false,
+            include_sessions: false,
+            probe_only: false,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_eq!(encoded[4], 0);
@@ -6894,6 +6997,8 @@ mod tests {
             after_seq: None,
             skip_replay: false,
             control_snapshot: false,
+            include_sessions: false,
+            probe_only: false,
         };
         let encoded = encode_frame(&hello).unwrap();
         assert_ne!(
@@ -7146,6 +7251,17 @@ mod tests {
         assert_eq!(summaries[0].title, "distributed shell");
         assert_eq!(summaries[0].project_name, "website");
         assert_eq!(summaries[0].status, SessionStatus::Running);
+
+        let EngineServerFrame::HelloOk {
+            sessions: light_sessions,
+            load,
+            ..
+        } = probe_remote_capacity(&endpoint, "token").await.unwrap()
+        else {
+            panic!("expected hello ok");
+        };
+        assert!(light_sessions.is_empty());
+        assert_eq!(load.sessions, 1);
         server.abort();
     }
 
@@ -7204,9 +7320,11 @@ mod tests {
             "token",
             "snapshot-test",
             "snapshot-test-client",
-            None,
-            true,
-            true,
+            HelloOptions {
+                skip_replay: true,
+                control_snapshot: true,
+                ..HelloOptions::default()
+            },
         )
         .await
         .unwrap();
@@ -8683,6 +8801,165 @@ mod tests {
     async fn medium_frames_roundtrip_with_lz4_compression() {
         let (raw, encoded) = compressed_event_roundtrip(80).await;
         assert!(encoded < raw, "{encoded} < {raw}");
+    }
+
+    #[tokio::test]
+    #[ignore = "manual performance benchmark"]
+    async fn benchmark_capacity_probe_roundtrip() {
+        use std::time::Instant;
+
+        fn median_us(mut samples: Vec<u128>) -> f64 {
+            samples.sort_unstable();
+            samples[samples.len() / 2] as f64
+        }
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(992),
+            "probe-bench".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+
+        let persistent_full_probe = || {
+            connect_and_hello_inner(
+                &endpoint,
+                "token",
+                "hyperlattice-cli",
+                "hyperlattice-cli",
+                HelloOptions {
+                    skip_replay: true,
+                    include_sessions: true,
+                    ..HelloOptions::default()
+                },
+            )
+        };
+        for _ in 0..10 {
+            std::hint::black_box(persistent_full_probe().await.unwrap());
+            std::hint::black_box(probe_remote_capacity(&endpoint, "token").await.unwrap());
+        }
+        let iterations = 200;
+        let mut full = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            std::hint::black_box(persistent_full_probe().await.unwrap());
+            full.push(started.elapsed().as_micros());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut capacity = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            std::hint::black_box(probe_remote_capacity(&endpoint, "token").await.unwrap());
+            capacity.push(started.elapsed().as_micros());
+        }
+        server.abort();
+
+        let full_us = median_us(full);
+        let capacity_us = median_us(capacity);
+        println!(
+            "capacity probe roundtrip benchmark: {}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "iterations": iterations,
+                "persistent_probe_median_us": full_us,
+                "capacity_probe_median_us": capacity_us,
+                "roundtrip_speedup": full_us / capacity_us.max(1.0),
+            }))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_placement_probe_payload() {
+        use std::time::Instant;
+
+        let hub = test_hub();
+        let project = Project {
+            id: ProjectId::from_u128(990),
+            root: PathBuf::from("/tmp/probe-bench"),
+            name: "probe-bench".into(),
+        };
+        hub.projects
+            .write()
+            .unwrap()
+            .insert(project.id, project.clone());
+        let mut reports = Vec::new();
+        for session_count in [0_usize, 8, 64, 256] {
+            hub.session_meta.write().unwrap().clear();
+            hub.sessions.write().unwrap().clear();
+            for index in 0..session_count {
+                let session = SessionMeta {
+                    id: SessionId::from_u128(10_000 + index as u128),
+                    account: AccountId::from_u128(991),
+                    project: project.id,
+                    title: format!(
+                        "Investigate distributed scheduler regression {index:03}-{:016x}",
+                        (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ),
+                    cwd: project.root.clone(),
+                    branch: Some("main".into()),
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                };
+                hub.sessions.write().unwrap().insert(session.id);
+                hub.session_meta
+                    .write()
+                    .unwrap()
+                    .insert(session.id, session);
+            }
+
+            let iterations = 200;
+            let started = Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(hub.session_summaries());
+            }
+            let summaries_us = started.elapsed().as_micros() as f64 / iterations as f64;
+            let summaries = hub.session_summaries();
+            let frame = |sessions: Vec<NodeSessionSummary>| EngineServerFrame::HelloOk {
+                protocol: REMOTE_ENGINE_PROTOCOL,
+                node: hub.node,
+                node_name: hub.node_name.clone(),
+                latest_seq: 0,
+                capabilities: hub.capabilities.read().unwrap().clone(),
+                load: hub.load(),
+                sessions,
+                snapshot: None,
+                epoch: Some(hub.epoch),
+            };
+            let full_frame = frame(summaries);
+            let light_frame = frame(Vec::new());
+            let full_raw_bytes = bincode::serialize(&full_frame).unwrap().len() + 4;
+            let light_raw_bytes = bincode::serialize(&light_frame).unwrap().len() + 4;
+            let full_wire_bytes = encode_frame(&full_frame).unwrap().len();
+            let light_wire_bytes = encode_frame(&light_frame).unwrap().len();
+            reports.push(serde_json::json!({
+                "daemon_sessions": session_count,
+                "summarized_sessions": session_count.min(64),
+                "summary_generation_us": summaries_us,
+                "full_probe_raw_bytes": full_raw_bytes,
+                "capacity_probe_raw_bytes": light_raw_bytes,
+                "raw_byte_reduction": full_raw_bytes as f64 / light_raw_bytes.max(1) as f64,
+                "full_probe_wire_bytes": full_wire_bytes,
+                "capacity_probe_wire_bytes": light_wire_bytes,
+                "wire_byte_reduction": full_wire_bytes as f64 / light_wire_bytes.max(1) as f64,
+            }));
+        }
+        println!(
+            "placement probe benchmark: {}",
+            serde_json::to_string_pretty(&reports).unwrap()
+        );
     }
 
     #[test]
