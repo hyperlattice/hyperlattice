@@ -62,6 +62,18 @@ fn migrate_queue_payload_keys(
     }
 }
 
+fn migrate_owned_queue_keys(owned: &mut HashSet<QueuePayloadKey>, old: SessionId, new: SessionId) {
+    let keys = owned
+        .iter()
+        .filter(|(owner, _)| *owner == old)
+        .copied()
+        .collect::<Vec<_>>();
+    for (_, id) in keys {
+        owned.remove(&(old, id));
+        owned.insert((new, id));
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     input: TextArea<'static>,
@@ -70,6 +82,7 @@ pub struct State {
     shared_queues: HashMap<SessionId, Vec<TurnQueueEntry>>,
     shared_payloads: HashMap<QueuePayloadKey, Prompt>,
     pending_shared_payloads: HashMap<QueuePayloadKey, Prompt>,
+    owned_shared: HashSet<QueuePayloadKey>,
     host_drain_pending: HashSet<SessionId>,
     cancelled_shared: HashMap<SessionId, Vec<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
@@ -438,6 +451,7 @@ fn enqueue_prompt(
             state
                 .pending_shared_payloads
                 .insert((session, id), prompt.clone());
+            state.owned_shared.insert((session, id));
             state
                 .shared_queues
                 .entry(session)
@@ -526,11 +540,11 @@ fn queue_overview(state: &State, session: Option<SessionId>) -> Vec<Action> {
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let origin = if state
-                .pending_shared_payloads
-                .contains_key(&(session, entry.id))
-            {
-                "shared · sending"
+            let key = (session, entry.id);
+            let origin = if state.pending_shared_payloads.contains_key(&key) {
+                "you · sending"
+            } else if state.owned_shared.contains(&key) {
+                "you"
             } else {
                 "shared"
             };
@@ -771,6 +785,7 @@ fn restore_shared_prompt(
     }
     state.shared_payloads.remove(&(session, entry.id));
     state.pending_shared_payloads.remove(&(session, entry.id));
+    state.owned_shared.remove(&(session, entry.id));
     restore_prompt_in_editor(state, prompt);
     vec![
         Action::Effect(Effect::Engine(EngineCommand::RemoveQueuedPrompt {
@@ -2304,6 +2319,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             migrate_queue_payload_keys(&mut state.shared_payloads, old, new);
             migrate_queue_payload_keys(&mut state.pending_shared_payloads, old, new);
+            migrate_owned_queue_keys(&mut state.owned_shared, old, new);
             if let Some(draft) = state.drafts.remove(&old) {
                 state.drafts.insert(new, draft);
             }
@@ -2325,6 +2341,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state
                 .pending_shared_payloads
                 .retain(|(owner, _), _| *owner != session);
+            state.owned_shared.retain(|(owner, _)| *owner != session);
             state.host_drain_pending.remove(&session);
             state.cancelled_shared.remove(&session);
             state.drafts.remove(&session);
@@ -2593,6 +2610,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 queues.insert(session, entries);
             }
             state.shared_payloads.retain(|key, _| visible.contains(key));
+            state.owned_shared.retain(|key| {
+                visible.contains(key) || state.pending_shared_payloads.contains_key(key)
+            });
             state.shared_queues = queues;
             let ready: Vec<_> = state
                 .host_drain_pending
@@ -2618,6 +2638,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state
                 .shared_payloads
                 .retain(|key, _| key.0 != session || visible.contains(key));
+            state.owned_shared.retain(|key| {
+                key.0 != session
+                    || visible.contains(key)
+                    || state.pending_shared_payloads.contains_key(key)
+            });
             if entries.is_empty() {
                 state.shared_queues.remove(&session);
                 if state.host_drain_pending.remove(&session) {
@@ -2657,6 +2682,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state
                 .shared_payloads
                 .retain(|key, _| key.0 != session || visible.contains(key));
+            state.owned_shared.retain(|key| {
+                key.0 != session
+                    || visible.contains(key)
+                    || state.pending_shared_payloads.contains_key(key)
+            });
             if empty {
                 state.shared_queues.remove(&session);
                 if state.host_drain_pending.remove(&session) {
@@ -2680,6 +2710,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     });
                 }
                 state.shared_payloads.remove(&(session, entry.id));
+                state.owned_shared.remove(&(session, entry.id));
             }
             if !prompts.is_empty() {
                 state.cancelled_shared.insert(session, prompts);
@@ -2709,6 +2740,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     {
                         state.shared_payloads.insert((session, entry.id), prompt);
                     }
+                    state.owned_shared.remove(&(session, entry.id));
                     if let Some(prompt) = state.shared_payloads.remove(&(session, entry.id)) {
                         cancelled.push(prompt);
                     } else if entry.kind == TurnQueueKind::Prompt {
@@ -5766,7 +5798,7 @@ mod tests {
         press(&mut state, "enter");
 
         let screen = render(&state);
-        assert!(screen.contains("shared · sending"), "{screen}");
+        assert!(screen.contains("you · sending"), "{screen}");
         assert!(screen.contains("this client · shell"), "{screen}");
     }
 
@@ -5779,6 +5811,31 @@ mod tests {
         type_text(&mut state, "shared follow-up");
         press(&mut state, "tab");
         assert!(render(&state).contains("1 queued · shared"));
+    }
+
+    #[test]
+    fn the_queue_overview_remembers_acknowledged_entries_from_this_client() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "initial");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue shared follow-up");
+        press(&mut state, "enter");
+        let entry = state.composer.shared_queues.get(&session).unwrap()[0].clone();
+        update(
+            &mut state,
+            Action::Composer(Msg::TurnQueue {
+                session,
+                entries: vec![entry],
+            }),
+        );
+        type_text(&mut state, "/queue");
+        press(&mut state, "enter");
+
+        let screen = render(&state);
+        assert!(screen.contains("you · prompt"), "{screen}");
+        assert!(!screen.contains("you · sending"), "{screen}");
     }
 
     #[test]
@@ -6449,6 +6506,8 @@ mod tests {
                 expand_shortcuts: true,
             },
         );
+        state.composer.owned_shared.insert((old, shared_id));
+        state.composer.owned_shared.insert((old, pending_id));
 
         update(
             &mut state,
@@ -6479,6 +6538,9 @@ mod tests {
                 .pending_shared_payloads
                 .contains_key(&(old, pending_id))
         );
+        assert!(state.composer.owned_shared.contains(&(new, shared_id)));
+        assert!(state.composer.owned_shared.contains(&(new, pending_id)));
+        assert!(!state.composer.owned_shared.contains(&(old, shared_id)));
     }
 
     #[test]
