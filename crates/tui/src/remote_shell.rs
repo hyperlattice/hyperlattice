@@ -466,7 +466,7 @@ async fn connect_host_shared(host: &crate::hosts::RemoteHost) -> eyre::Result<Ar
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct AutoHostScore {
-    panes: usize,
+    active_panes: usize,
     latency_micros: u64,
     speculative: usize,
 }
@@ -623,7 +623,7 @@ async fn probe_auto_host(
     AutoProbeOutcome::Candidate(
         target.host.name,
         AutoHostScore {
-            panes: status.active_panes.unwrap_or(status.panes),
+            active_panes: status.active_panes.unwrap_or(status.panes),
             speculative: usize::from(target.speculative),
             latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
         },
@@ -1456,9 +1456,9 @@ async fn remote_shell_task(
                 let _ = actions.send(Action::Notify(hl_core::Notice {
                     level: hl_core::NoticeLevel::Info,
                     text: format!(
-                        "Auto-selected remote host '{}' ({} panes, {}ms).",
+                        "Auto-selected remote host '{}' ({} active panes, {}ms).",
                         selected.name,
-                        selected.score.panes,
+                        selected.score.active_panes,
                         selected.score.latency_micros / 1000
                     ),
                 }));
@@ -1681,7 +1681,7 @@ mod tests {
             (
                 "busy-fast".into(),
                 AutoHostScore {
-                    panes: 4,
+                    active_panes: 4,
                     speculative: 0,
                     latency_micros: 1,
                 },
@@ -1689,7 +1689,7 @@ mod tests {
             (
                 "idle-slow".into(),
                 AutoHostScore {
-                    panes: 1,
+                    active_panes: 1,
                     speculative: 0,
                     latency_micros: 100_000,
                 },
@@ -1697,7 +1697,7 @@ mod tests {
             (
                 "idle-fast".into(),
                 AutoHostScore {
-                    panes: 1,
+                    active_panes: 1,
                     speculative: 0,
                     latency_micros: 10_000,
                 },
@@ -1712,7 +1712,7 @@ mod tests {
             (
                 "discovered".into(),
                 AutoHostScore {
-                    panes: 1,
+                    active_panes: 1,
                     latency_micros: 1_000,
                     speculative: 1,
                 },
@@ -1720,7 +1720,7 @@ mod tests {
             (
                 "configured".into(),
                 AutoHostScore {
-                    panes: 1,
+                    active_panes: 1,
                     latency_micros: 1_000,
                     speculative: 0,
                 },
@@ -1866,9 +1866,16 @@ mod tests {
             format!("arch:{}", std::env::consts::ARCH),
         ];
         assert!(static_requirements_match(&target, &requirements));
+        let outcome = probe_auto_host(target.clone(), requirements).await;
+        let AutoProbeOutcome::Candidate(name, _, client) = outcome else {
+            panic!("static builder was not an automatic-placement candidate");
+        };
+        assert_eq!(name, "builder");
+
+        create_sleep_session(&client, "occupies-capacity").await;
         assert!(matches!(
-            probe_auto_host(target.clone(), requirements).await,
-            AutoProbeOutcome::Candidate(name, _, _) if name == "builder"
+            probe_auto_host(target.clone(), Vec::new()).await,
+            AutoProbeOutcome::AtCapacity
         ));
 
         let mut broken = target.clone();
@@ -1876,17 +1883,6 @@ mod tests {
         assert!(matches!(
             probe_auto_host(broken, Vec::new()).await,
             AutoProbeOutcome::Misconfigured
-        ));
-
-        let mut limited = target;
-        limited
-            .declared
-            .as_mut()
-            .expect("declared capabilities")
-            .max_concurrency = Some(0);
-        assert!(matches!(
-            probe_auto_host(limited, Vec::new()).await,
-            AutoProbeOutcome::AtCapacity
         ));
     }
 
