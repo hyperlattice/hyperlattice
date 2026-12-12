@@ -288,7 +288,9 @@ fn alternate_screen_contents_reattach_after_restarting_the_tui() {
     first.screen.wait_for("HL_SHELL>").unwrap();
     first.screen.send(b"echo PRIMARY_$((70+2))\r");
     first.screen.wait_for("PRIMARY_72").unwrap();
-    first.screen.send(b"printf '\\033[?1049hALT_94\\n'\r");
+    first
+        .screen
+        .send(b"printf '\\033[?1049h'; echo ALT_$((90+4))\r");
     first.screen.wait_for("ALT_94").unwrap();
     assert!(
         !first
