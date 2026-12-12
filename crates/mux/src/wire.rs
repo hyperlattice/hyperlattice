@@ -54,6 +54,7 @@ pub const CAPABILITY_INPUT_LZ4: &str = "input-lz4";
 pub const CAPABILITY_EVENT_BATCH_ZSTD: &str = "event-batch-zstd";
 pub const CAPABILITY_STREAM_RESUME: &str = "stream-resume-v1";
 pub const CAPABILITY_STREAM_BINARY: &str = "stream-binary-v1";
+pub const CAPABILITY_STREAM_METADATA: &str = "stream-metadata-v1";
 pub const CAPABILITY_CONDITIONAL_SESSION_LISTS: &str = "conditional_session_lists";
 pub const CAPABILITY_NODE_STATUS: &str = "node-status-v1";
 pub const CAPABILITY_STATUS_BINARY: &str = "status-binary-v1";
@@ -470,6 +471,8 @@ pub struct CaptureResult {
     pub resumed: bool,
     #[serde(default)]
     pub scrollback_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback_generation: Option<u64>,
 }
 
 impl Serialize for CaptureResult {
@@ -487,7 +490,9 @@ impl Serialize for CaptureResult {
         } else {
             &self.bytes_base64
         };
-        let field_count = 11 + usize::from(self.encoding.is_some());
+        let field_count = 11
+            + usize::from(self.encoding.is_some())
+            + usize::from(self.scrollback_generation.is_some());
         let mut state = serializer.serialize_struct("CaptureResult", field_count)?;
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("bytes_base64", bytes_base64)?;
@@ -503,6 +508,9 @@ impl Serialize for CaptureResult {
         state.serialize_field("available_from", &self.available_from)?;
         state.serialize_field("resumed", &self.resumed)?;
         state.serialize_field("scrollback_complete", &self.scrollback_complete)?;
+        if let Some(scrollback_generation) = self.scrollback_generation {
+            state.serialize_field("scrollback_generation", &scrollback_generation)?;
+        }
         state.end()
     }
 }
@@ -512,7 +520,11 @@ impl CaptureResult {
         if self.binary {
             let payload_len = self.binary_bytes.as_ref().map_or(0, |bytes| bytes.len());
             if self.output_offset.is_some() && self.available_from.is_some() {
-                return payload_len + STREAM_RESPONSE_FIXED_LEN + self.pane.as_str().len() + 5;
+                return payload_len
+                    + STREAM_RESPONSE_FIXED_LEN
+                    + usize::from(self.scrollback_generation.is_some()) * 8
+                    + self.pane.as_str().len()
+                    + 5;
             }
             payload_len + 13
         } else {
@@ -569,6 +581,14 @@ const STREAM_ENCODING_LZ4: u8 = 2;
 const STREAM_RESPONSE_FIXED_LEN: usize = 8 + 2 + 1 + 4 + 8 + 8 + 1 + 1 + 4;
 
 pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option<Frame> {
+    encode_stream_response_with_metadata(request_id, result, false)
+}
+
+pub fn encode_stream_response_with_metadata(
+    request_id: u64,
+    result: &CaptureResult,
+    include_metadata: bool,
+) -> Option<Frame> {
     let pane = result.pane.as_str().as_bytes();
     let pane_len = u16::try_from(pane.len()).ok()?;
     let bytes = result.binary_bytes.as_ref()?;
@@ -586,7 +606,14 @@ pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option
         crate::model::PaneStatus::Closed => (1_u8, 0_i32),
         crate::model::PaneStatus::Exited(code) => (2_u8, code),
     };
-    let mut payload = Vec::with_capacity(STREAM_RESPONSE_FIXED_LEN + pane.len() + bytes.len());
+    let metadata = if include_metadata {
+        result.scrollback_generation
+    } else {
+        None
+    };
+    let metadata_len = usize::from(metadata.is_some()) * 8;
+    let mut payload =
+        Vec::with_capacity(STREAM_RESPONSE_FIXED_LEN + metadata_len + pane.len() + bytes.len());
     payload.extend_from_slice(&request_id.to_le_bytes());
     payload.extend_from_slice(&pane_len.to_le_bytes());
     payload.push(status);
@@ -596,10 +623,14 @@ pub fn encode_stream_response(request_id: u64, result: &CaptureResult) -> Option
     payload.push(
         u8::from(result.resumed)
             | (u8::from(result.output_delta) << 1)
-            | (u8::from(result.scrollback_complete) << 2),
+            | (u8::from(result.scrollback_complete) << 2)
+            | (u8::from(metadata.is_some()) << 3),
     );
     payload.push(encoding);
     payload.extend_from_slice(&payload_len.to_le_bytes());
+    if let Some(scrollback_generation) = metadata {
+        payload.extend_from_slice(&scrollback_generation.to_le_bytes());
+    }
     payload.extend_from_slice(pane);
     payload.extend_from_slice(bytes);
     Some(Frame {
@@ -621,6 +652,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
     let resumed = payload[31] & 1 != 0;
     let output_delta = payload[31] & 2 != 0;
     let scrollback_complete = payload[31] & 4 != 0;
+    let has_metadata = payload[31] & 8 != 0;
     let encoding = match payload[32] {
         STREAM_ENCODING_IDENTITY => None,
         STREAM_ENCODING_ZSTD => Some("zstd".into()),
@@ -628,12 +660,21 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
         _ => return None,
     };
     let payload_len = u32::from_le_bytes(payload[33..37].try_into().ok()?) as usize;
-    let data_start = STREAM_RESPONSE_FIXED_LEN.checked_add(pane_len)?;
+    let scrollback_generation = if has_metadata {
+        if payload.len() < STREAM_RESPONSE_FIXED_LEN + 8 {
+            return None;
+        }
+        Some(u64::from_le_bytes(payload[37..45].try_into().ok()?))
+    } else {
+        None
+    };
+    let pane_start = STREAM_RESPONSE_FIXED_LEN.checked_add(usize::from(has_metadata) * 8)?;
+    let data_start = pane_start.checked_add(pane_len)?;
     let data_end = data_start.checked_add(payload_len)?;
     if payload.len() != data_end {
         return None;
     }
-    let pane = std::str::from_utf8(&payload[STREAM_RESPONSE_FIXED_LEN..data_start]).ok()?;
+    let pane = std::str::from_utf8(&payload[pane_start..data_start]).ok()?;
     let status = match status {
         0 => crate::model::PaneStatus::Running,
         1 => crate::model::PaneStatus::Closed,
@@ -656,6 +697,7 @@ pub fn decode_stream_response(payload: &Bytes) -> Option<(u64, CaptureResult)> {
             available_from: Some(available_from),
             resumed,
             scrollback_complete,
+            scrollback_generation,
         },
     ))
 }
@@ -1709,6 +1751,65 @@ mod tests {
             panic!("unexpected request variant");
         };
         assert!(!require_unwatched);
+    }
+
+    fn stream_capture_result(scrollback_generation: Option<u64>) -> CaptureResult {
+        CaptureResult {
+            pane: "pane:00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            bytes_base64: String::new(),
+            binary: true,
+            binary_bytes: Some(Bytes::from_static(b"baseline")),
+            encoding: None,
+            status: crate::model::PaneStatus::Running,
+            revision: "stream-binary:42".into(),
+            unchanged: false,
+            output_offset: Some(42),
+            output_delta: false,
+            available_from: Some(0),
+            resumed: false,
+            scrollback_complete: true,
+            scrollback_generation,
+        }
+    }
+
+    #[test]
+    fn stream_response_metadata_round_trips_when_negotiated() {
+        let result = stream_capture_result(Some(1_234));
+        let frame = encode_stream_response_with_metadata(7, &result, true).unwrap();
+        let (request_id, decoded) = decode_stream_response(&frame.payload).unwrap();
+        assert_eq!(request_id, 7);
+        assert_eq!(decoded.pane, result.pane);
+        assert_eq!(decoded.scrollback_generation, Some(1_234));
+        assert_eq!(
+            decoded.binary_bytes.as_deref(),
+            Some(b"baseline".as_slice())
+        );
+    }
+
+    #[test]
+    fn stream_response_legacy_encoding_omits_metadata() {
+        let result = stream_capture_result(Some(1_234));
+        let frame = encode_stream_response(7, &result).unwrap();
+        let (request_id, decoded) = decode_stream_response(&frame.payload).unwrap();
+        assert_eq!(request_id, 7);
+        assert_eq!(decoded.scrollback_generation, None);
+        assert_eq!(
+            decoded.binary_bytes.as_deref(),
+            Some(b"baseline".as_slice())
+        );
+    }
+
+    #[test]
+    fn capture_result_json_defaults_missing_scrollback_generation() {
+        let encoded = serde_json::to_string(&stream_capture_result(Some(1_234))).unwrap();
+        assert!(encoded.contains("\"scrollback_generation\":1234"));
+        let decoded: CaptureResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.scrollback_generation, Some(1_234));
+
+        let encoded = serde_json::to_string(&stream_capture_result(None)).unwrap();
+        assert!(!encoded.contains("scrollback_generation"));
+        let decoded: CaptureResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.scrollback_generation, None);
     }
 
     #[test]

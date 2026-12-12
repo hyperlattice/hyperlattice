@@ -13,6 +13,7 @@ pub struct Grid {
     saved_origin_mode: bool,
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_row_count: usize,
+    scrollback_generation: u64,
     scrollback_len: usize,
     scrollback_offset: usize,
 }
@@ -32,6 +33,7 @@ impl Grid {
             saved_origin_mode: false,
             scrollback: std::collections::VecDeque::new(),
             scrollback_row_count: 0,
+            scrollback_generation: 0,
             scrollback_len,
             scrollback_offset: 0,
         }
@@ -276,6 +278,14 @@ impl Grid {
 
     pub fn scrollback_rows(&self) -> usize {
         self.scrollback_row_count
+    }
+
+    pub fn scrollback_generation(&self) -> u64 {
+        self.scrollback_generation
+    }
+
+    pub fn set_scrollback_generation(&mut self, generation: u64) {
+        self.scrollback_generation = generation;
     }
 
     pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -678,6 +688,7 @@ impl Grid {
             self.scrollback.push_back(archived);
         }
         self.scrollback_row_count += 1;
+        self.scrollback_generation = self.scrollback_generation.wrapping_add(1);
         if self.scrollback_row_count > self.scrollback_len {
             self.scrollback_row_count -= 1;
             let evict_entry = {
@@ -856,6 +867,7 @@ impl Grid {
                     self.scrollback.push_back(entry);
                 }
                 self.scrollback_row_count += 1;
+                self.scrollback_generation = self.scrollback_generation.wrapping_add(1);
                 let evicted = if self.scrollback_row_count > self.scrollback_len {
                     self.scrollback_row_count -= 1;
                     let evict_entry = {

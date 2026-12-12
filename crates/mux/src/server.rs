@@ -4549,6 +4549,7 @@ impl ServerState {
             wire::CAPABILITY_STATUS_BINARY.into(),
             wire::CAPABILITY_STREAM_ATTACH.into(),
             wire::CAPABILITY_STREAM_EXCLUSIVE.into(),
+            wire::CAPABILITY_STREAM_METADATA.into(),
             "conditional_session_inspection".into(),
             "session_viewport".into(),
             "conditional_clipboard".into(),
@@ -4956,6 +4957,7 @@ struct ClientCapabilities {
     capture_binary: bool,
     event_batch_zstd: bool,
     stream_binary: bool,
+    stream_metadata: bool,
     status_binary: bool,
 }
 
@@ -4995,6 +4997,9 @@ impl ClientCapabilities {
             stream_binary: capabilities
                 .iter()
                 .any(|capability| capability == wire::CAPABILITY_STREAM_BINARY),
+            stream_metadata: capabilities
+                .iter()
+                .any(|capability| capability == wire::CAPABILITY_STREAM_METADATA),
             status_binary: capabilities
                 .iter()
                 .any(|capability| capability == wire::CAPABILITY_STATUS_BINARY),
@@ -5183,6 +5188,7 @@ where
         wire::CAPABILITY_EVENT_BATCH_ZSTD.into(),
         wire::CAPABILITY_STREAM_RESUME.into(),
         wire::CAPABILITY_STREAM_BINARY.into(),
+        wire::CAPABILITY_STREAM_METADATA.into(),
         wire::CAPABILITY_CONDITIONAL_SESSION_LISTS.into(),
         wire::CAPABILITY_NODE_STATUS.into(),
         wire::CAPABILITY_STATUS_BINARY.into(),
@@ -5425,7 +5431,11 @@ async fn send_response_frame(
         && let Some(Response::Capture(capture)) = response.response.as_ref()
         && capture.output_offset.is_some()
         && capture.available_from.is_some()
-        && let Some(frame) = wire::encode_stream_response(request_id, capture)
+        && let Some(frame) = wire::encode_stream_response_with_metadata(
+            request_id,
+            capture,
+            capabilities.stream_metadata,
+        )
     {
         let _ = outgoing.send(frame).await;
         return;
@@ -8148,6 +8158,7 @@ fn stream_pane(
         (available_from, resumed, resumed_bytes)
     };
     let status = core.status.clone();
+    let scrollback_generation = core.parser.screen().scrollback_generation();
     let incremental = since_output_offset.filter(|_| !resumed).and_then(|since| {
         pane.output_journal
             .lock()
@@ -8197,6 +8208,7 @@ fn stream_pane(
         available_from: Some(available_from),
         resumed,
         scrollback_complete,
+        scrollback_generation: Some(scrollback_generation),
     })
 }
 
@@ -8277,6 +8289,7 @@ fn capture(
             && !trim
             && lines.is_none()
             && !unchanged,
+        scrollback_generation: None,
     })
 }
 
@@ -10312,7 +10325,6 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(4, 20, 0, PaneCallbacks::default());
         parser.process(b"\x1b]0;build shell\x07visible");
         let capture = stream_capture_vt(&parser);
-
         let mut restored = vt100::Parser::new_with_callbacks(4, 20, 0, PaneCallbacks::default());
         restored.process(&capture);
         assert_eq!(
