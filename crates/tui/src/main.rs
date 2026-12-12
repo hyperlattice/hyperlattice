@@ -2636,7 +2636,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
             output_last_message,
             json,
             node,
-            placement,
+            mut placement,
             image,
             file,
         }) => {
@@ -2698,6 +2698,16 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 Err(report) => return Err(report),
             };
             let scan_history = !sessions.is_empty() || last || fork.is_some();
+            if matches!(node.as_deref(), Some("auto"))
+                || (node.is_none() && !placement.is_default())
+            {
+                daemon::infer_account_placement(
+                    paths.data.clone(),
+                    adopt_defaults,
+                    &mut placement,
+                    account.as_deref(),
+                )?;
+            }
             let engine_server = match node.as_deref() {
                 Some(_) if args.engine_server.is_some() => {
                     bail!("--node cannot be used with --engine-server")

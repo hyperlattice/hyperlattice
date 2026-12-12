@@ -3,7 +3,7 @@ use super::{DriverKind, OrchestrateContext, RunSelector, open_store};
 use crate::daemon;
 use crate::paths::Paths;
 use eyre::{Result, bail, eyre};
-use hl_core::{PlacementConstraints, WorkerPlacement};
+use hl_core::{PlacementConstraints, ProviderId, WorkerPlacement};
 use hl_engine::accounts::Profiles;
 use hl_engine::orchestrator::{
     self, AccountId, NewWorker, OrchestratorStore, WorkerDriver, WorkerLabel, WorkerProvider,
@@ -98,6 +98,61 @@ pub(super) fn resolve_structured_account(
     }
     bail!("no account matches {selector:?}")
 }
+fn infer_worker_account_requirements(
+    context: &OrchestrateContext,
+    driver: &WorkerDriver,
+    account: Option<&str>,
+    node: Option<&str>,
+    requirements: Vec<String>,
+) -> Result<Vec<String>> {
+    let automatic_placement = node
+        .map(str::trim)
+        .filter(|node| !node.is_empty())
+        .is_some_and(|node| node == "auto")
+        || (node.is_none() && !requirements.is_empty());
+    if !automatic_placement {
+        return Ok(requirements);
+    }
+    let Some(selector) = account
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty())
+    else {
+        return Ok(requirements);
+    };
+    if ProviderId::parse(selector).is_some() {
+        return Ok(requirements);
+    }
+    let WorkerDriver::Structured {
+        account: Some(account),
+        ..
+    } = driver
+    else {
+        return Ok(requirements);
+    };
+    let profiles = Profiles::load(context.data.clone(), context.adopt);
+    let Some(record) = profiles.get(*account) else {
+        return Ok(requirements);
+    };
+    let mut placement = daemon::PlacementOptions {
+        requirements,
+        ..daemon::PlacementOptions::default()
+    };
+    daemon::infer_account_placement(
+        context.data.clone(),
+        context.adopt,
+        &mut placement,
+        Some(&record.slug),
+    )?;
+    Ok(placement.requirements)
+}
+
+fn structured_account_spawn_selector(context: &OrchestrateContext, account: AccountId) -> String {
+    Profiles::load(context.data.clone(), context.adopt)
+        .get(account)
+        .map(|record| record.slug.clone())
+        .unwrap_or_else(|| account.to_string())
+}
+
 fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
@@ -169,7 +224,7 @@ fn spawn_structured(
         }
         let account_selection = account
             .as_ref()
-            .map(|account| account.to_string())
+            .map(|account| structured_account_spawn_selector(context, *account))
             .or_else(|| {
                 (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
             });
@@ -329,6 +384,13 @@ pub(super) async fn spawn_worker(
         DriverKind::Cloud => bail!("cloud orchestrator workers are not implemented yet"),
     };
     let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+    let requirements = infer_worker_account_requirements(
+        context,
+        &driver,
+        account.as_deref(),
+        node.as_deref(),
+        requirements,
+    )?;
     let requirements =
         infer_worker_provider_requirement(node.as_deref(), &requirements, provider.as_deref())?;
     let placement = resolve_worker_placement(context, node.as_deref(), &requirements).await?;
@@ -403,6 +465,112 @@ mod tests {
             infer_worker_provider_requirement(Some("auto"), &[], Some("hyperlattice"))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    fn account_inference_context() -> (tempfile::TempDir, OrchestrateContext) {
+        let temporary = tempfile::tempdir().unwrap();
+        let context = OrchestrateContext {
+            config: temporary.path().join("config"),
+            data: temporary.path().join("data"),
+            engine: "fake",
+            explicit_config: true,
+            explicit_data: true,
+            adopt: false,
+        };
+        (temporary, context)
+    }
+
+    #[test]
+    fn structured_worker_spawns_use_canonical_account_slugs() {
+        let (_temporary, context) = account_inference_context();
+        assert_eq!(
+            structured_account_spawn_selector(&context, hl_core::AccountSlot::CodexAlt.id()),
+            "codex-alt"
+        );
+    }
+
+    #[test]
+    fn explicit_worker_accounts_infer_exact_account_placement() {
+        let (_temporary, context) = account_inference_context();
+        let driver = structured_driver(
+            WorkerProvider::Codex,
+            Some(hl_core::AccountSlot::CodexAlt.id()),
+            None,
+            None,
+        );
+        let requirements = infer_worker_account_requirements(
+            &context,
+            &driver,
+            Some("Codex Alt"),
+            Some("auto"),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(requirements, vec!["provider:codex", "account:codex-alt"]);
+    }
+
+    #[test]
+    fn pinned_workers_do_not_infer_account_placement() {
+        let (_temporary, context) = account_inference_context();
+        let driver = structured_driver(
+            WorkerProvider::Codex,
+            Some(hl_core::AccountSlot::CodexAlt.id()),
+            None,
+            None,
+        );
+        let requirements = infer_worker_account_requirements(
+            &context,
+            &driver,
+            Some("codex-alt"),
+            Some("builder"),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(requirements.is_empty());
+    }
+
+    #[test]
+    fn provider_wide_worker_accounts_do_not_infer_exact_account_placement() {
+        let (_temporary, context) = account_inference_context();
+        let driver = structured_driver(
+            WorkerProvider::Codex,
+            Some(hl_core::AccountSlot::CodexMain.id()),
+            None,
+            None,
+        );
+        let requirements = infer_worker_account_requirements(
+            &context,
+            &driver,
+            Some("codex"),
+            Some("auto"),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(requirements.is_empty());
+    }
+
+    #[test]
+    fn conflicting_worker_account_constraints_are_rejected() {
+        let (_temporary, context) = account_inference_context();
+        let driver = structured_driver(
+            WorkerProvider::Codex,
+            Some(hl_core::AccountSlot::CodexAlt.id()),
+            None,
+            None,
+        );
+        let error = infer_worker_account_requirements(
+            &context,
+            &driver,
+            Some("codex-alt"),
+            Some("auto"),
+            vec!["account:codex-main".into()],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting with placement account")
         );
     }
 
