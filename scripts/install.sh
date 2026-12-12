@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repo=${HYPERLATTICE_REPO:-hyperlattice/hyperlattice-cli}
+repo=${HYPERLATTICE_REPO:-hyperlattice/hyperlattice}
 version=${HYPERLATTICE_VERSION:-latest}
 install_dir=${HYPERLATTICE_INSTALL_DIR:-"$HOME/.local/bin"}
 release_base=${HYPERLATTICE_RELEASE_BASE:-}
@@ -281,14 +281,13 @@ if download_with_gh || { download "$base_url/$asset" "$tmp/$asset" && download "
     fi
     chmod 755 "$install_dir/hyperlattice"
 else
-    echo "The release download failed. For this private repository, sign in with GitHub CLI first: gh auth login. Direct downloads need curl or wget." >&2
+    echo "The release download failed. Check the release tag and your connection. Direct downloads need curl or wget." >&2
     if ! command -v cargo >/dev/null 2>&1; then
         echo "No prebuilt release was available, and Cargo is not installed." >&2
         echo "Install Rust from https://rustup.rs/ and rerun this installer." >&2
         exit 1
     fi
     echo "No prebuilt release was available; building with Cargo instead..."
-    echo "If Cargo cannot read the private repository, run: gh auth setup-git" >&2
     if [ -n "$tag" ]; then
         CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git "https://github.com/$repo.git" --tag "$tag" hyperlattice
     else

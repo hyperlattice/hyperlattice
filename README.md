@@ -4,13 +4,13 @@ Hyperlattice puts your Codex, Claude Code, Devin, and Cursor chats in one termin
 
 ## Install
 
-Clone the repository and install with Rust 1.95 or newer.
+Install with Rust 1.95 or newer.
 
 ```sh
-git clone https://github.com/hyperlattice/hyperlattice.git
-cd hyperlattice
-cargo install --locked --path crates/tui
+cargo install --locked --git https://github.com/hyperlattice/hyperlattice.git hyperlattice
 ```
+
+From an existing clone, run `cargo install --locked --path crates/tui` instead.
 
 The installers fetch GitHub release archives with `gh` and verify their checksums. The shell installer can build from source if an archive is unavailable.
 

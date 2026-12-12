@@ -5,11 +5,9 @@ use hl_core::{
     original_span_for_folded_match,
 };
 use rayon::prelude::*;
-use std::borrow::Cow;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hasher};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::Read;
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
@@ -35,7 +33,7 @@ enum Revision {
     File {
         fingerprint: FileFingerprint,
         offset: u64,
-        prefix_hash: u64,
+        prefix_hash: [u8; 32],
     },
     Activity(DateTime<Utc>),
     Missing,
@@ -85,7 +83,7 @@ impl Text {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Doc {
     session: SessionId,
     source: Source,
@@ -95,6 +93,13 @@ struct Doc {
     revision: Revision,
     committed: Text,
     pending: Text,
+}
+
+enum Update {
+    Keep,
+    Retitle,
+    Append(Doc),
+    Replace(Doc),
 }
 
 enum Plan<'a> {
@@ -129,7 +134,7 @@ impl SearchIndex {
             ..RefreshStats::default()
         };
         let docs = &self.docs;
-        let updates: Vec<(Option<Doc>, RefreshStats)> = unique
+        let updates: Vec<(Update, RefreshStats)> = unique
             .par_iter()
             .with_min_len(8)
             .map(|found| {
@@ -140,36 +145,54 @@ impl SearchIndex {
                     Plan::Keep => {
                         stats.unchanged = 1;
                         let doc = existing.unwrap();
-                        (doc.title != found.title || doc.updated_at != found.updated_at)
-                            .then(|| retitle(doc.clone(), found))
+                        if doc.title != found.title || doc.updated_at != found.updated_at {
+                            Update::Retitle
+                        } else {
+                            Update::Keep
+                        }
                     }
                     Plan::Append(doc, fingerprint) => {
                         match append(doc, found, fingerprint, &mut stats) {
                             Some(doc) => {
                                 stats.appended = 1;
-                                Some(doc)
+                                Update::Append(doc)
                             }
                             None => {
                                 stats.rebuilt = 1;
-                                Some(build(found, &mut stats))
+                                Update::Replace(build(found, &mut stats))
                             }
                         }
                     }
                     Plan::Rebuild => {
                         stats.rebuilt = 1;
-                        Some(build(found, &mut stats))
+                        Update::Replace(build(found, &mut stats))
                     }
                 };
                 (doc, stats)
             })
             .collect();
-        for (doc, delta) in updates {
+        for (found, (update, delta)) in unique.into_iter().zip(updates) {
             stats.unchanged += delta.unchanged;
             stats.appended += delta.appended;
             stats.rebuilt += delta.rebuilt;
             stats.bytes_read += delta.bytes_read;
-            if let Some(doc) = doc {
-                self.docs.insert(doc.session, doc);
+            match update {
+                Update::Keep => {}
+                Update::Retitle => {
+                    let doc = self.docs.get_mut(&found.session_id()).unwrap();
+                    doc.title_folded = fold_search_text(&found.title);
+                    doc.title.clone_from(&found.title);
+                    doc.updated_at = found.updated_at;
+                }
+                Update::Append(mut delta) => {
+                    let doc = self.docs.get_mut(&delta.session).unwrap();
+                    doc.committed.extend(delta.committed);
+                    delta.committed = std::mem::take(&mut doc.committed);
+                    *doc = delta;
+                }
+                Update::Replace(doc) => {
+                    self.docs.insert(doc.session, doc);
+                }
             }
         }
         stats
@@ -212,13 +235,6 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
     let mut index = SearchIndex::new();
     index.refresh(found);
     index.search(query, limit)
-}
-
-fn retitle(mut doc: Doc, found: &Found) -> Doc {
-    doc.title_folded = fold_search_text(&found.title);
-    doc.title = found.title.clone();
-    doc.updated_at = found.updated_at;
-    doc
 }
 
 fn plan<'a>(existing: Option<&'a Doc>, found: &Found) -> Plan<'a> {
@@ -284,24 +300,11 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
             let Some(fingerprint) = FileFingerprint::at(path) else {
                 return empty_doc(found, Revision::Missing);
             };
-            let mut doc = empty_doc(found, Revision::Missing);
-            match read_from(path, 0, fingerprint.len) {
-                Some(bytes) => {
-                    stats.bytes_read += bytes.len() as u64;
-                    let (committed, pending, consumed) = index_lines(&found.source, &bytes);
-                    doc.committed = committed;
-                    doc.pending = pending;
-                    doc.committed.compact();
-                    doc.pending.compact();
-                    let offset = consumed as u64;
-                    doc.revision = Revision::File {
-                        fingerprint,
-                        offset,
-                        prefix_hash: hash_parts(&[&bytes[..consumed]]),
-                    };
-                }
-                None => doc.revision = Revision::Missing,
-            }
+            let Some(mut doc) = read_history(path, found, fingerprint, None, stats) else {
+                return empty_doc(found, Revision::Missing);
+            };
+            doc.committed.compact();
+            doc.pending.compact();
             doc
         }
     }
@@ -324,61 +327,75 @@ fn append(
     else {
         return None;
     };
-    if fingerprint.len < offset {
-        return None;
-    }
-    // A rewrite can leave the first and last few kilobytes unchanged, so the
-    // whole committed prefix must be validated before its indexed text is reused.
-    let prefix = read_from(path, 0, offset)?;
-    stats.bytes_read += prefix.len() as u64;
-    if hash_parts(&[&prefix]) != prefix_hash {
-        return None;
-    }
-    let tail = read_from(path, offset, fingerprint.len)?;
-    stats.bytes_read += tail.len() as u64;
-    let (committed, pending, consumed) = index_lines(&found.source, &tail);
-    let mut next = retitle(doc.clone(), found);
-    next.committed.extend(committed);
-    next.pending = pending;
-    let new_offset = offset + consumed as u64;
-    next.revision = Revision::File {
-        fingerprint,
-        offset: new_offset,
-        prefix_hash: hash_parts(&[&prefix, &tail[..consumed]]),
-    };
-    Some(next)
+    read_history(path, found, fingerprint, Some((offset, prefix_hash)), stats)
 }
 
-fn read_from(path: &Path, start: u64, end: u64) -> Option<Vec<u8>> {
+// Validate the entire old prefix (including middle-only rewrites), then
+// continue the same digest and parse only new records from this file handle.
+fn read_history(
+    path: &std::path::Path,
+    found: &Found,
+    fingerprint: FileFingerprint,
+    prefix: Option<(u64, [u8; 32])>,
+    stats: &mut RefreshStats,
+) -> Option<Doc> {
     let mut file = std::fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::with_capacity(end.saturating_sub(start) as usize);
-    file.take(end.saturating_sub(start))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
-}
-
-fn hash_parts(parts: &[&[u8]]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    let mut len = 0u64;
-    for part in parts {
-        hasher.write(part);
-        len += part.len() as u64;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut digest = Sha256::new();
+    let mut position = 0;
+    if let Some((offset, expected)) = prefix {
+        if offset > fingerprint.len {
+            return None;
+        }
+        while position < offset {
+            let count = (offset - position).min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count]).ok()?;
+            digest.update(&buffer[..count]);
+            position += count as u64;
+            stats.bytes_read += count as u64;
+        }
+        if digest.clone().finalize()[..] != expected {
+            return None;
+        }
     }
-    hasher.write_u64(len);
-    hasher.finish()
-}
-
-fn index_lines(source: &Source, bytes: &[u8]) -> (Text, Text, usize) {
-    let consumed = memchr::memrchr(b'\n', bytes).map_or(0, |index| index + 1);
-    let mut committed = Text::default();
-    for line in bytes[..consumed].split(|byte| *byte == b'\n') {
-        index_line(source, line, &mut committed);
+    let mut doc = empty_doc(found, Revision::Missing);
+    let mut offset = position;
+    let mut committed_digest = digest.clone();
+    let mut line = Vec::new();
+    while position < fingerprint.len {
+        let count = (fingerprint.len - position).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..count];
+        file.read_exact(chunk).ok()?;
+        stats.bytes_read += count as u64;
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', chunk) {
+            let part = &chunk[start..end];
+            if line.is_empty() {
+                index_line(&found.source, part, &mut doc.committed);
+            } else {
+                super::append_capped(&mut line, part);
+                index_line(&found.source, &line, &mut doc.committed);
+                line.clear();
+            }
+            start = end + 1;
+        }
+        // Only newline-terminated records survive the next refresh.
+        if start > 0 {
+            digest.update(&chunk[..start]);
+            committed_digest = digest.clone();
+            offset = position + start as u64;
+        }
+        digest.update(&chunk[start..]);
+        super::append_capped(&mut line, &chunk[start..]);
+        position += count as u64;
     }
-    let mut pending = Text::default();
-    index_line(source, &bytes[consumed..], &mut pending);
-    (committed, pending, consumed)
+    index_line(&found.source, &line, &mut doc.pending);
+    doc.revision = Revision::File {
+        fingerprint,
+        offset,
+        prefix_hash: committed_digest.finalize().into(),
+    };
+    Some(doc)
 }
 
 fn index_line(source: &Source, line: &[u8], out: &mut Text) {
@@ -466,35 +483,13 @@ struct Matcher {
     exact_unquoted: Option<String>,
 }
 
-struct IndexedText<'a> {
-    text: Cow<'a, str>,
-    original: &'a str,
-    direct: bool,
-}
-
-fn indexed_text<'a>(original: &'a str, ascii_folded: &'a str) -> IndexedText<'a> {
-    if original.is_ascii() {
-        IndexedText {
-            text: Cow::Borrowed(ascii_folded),
-            original,
-            direct: true,
-        }
-    } else {
-        IndexedText {
-            text: Cow::Owned(fold_search_text(original)),
-            original,
-            direct: false,
-        }
-    }
-}
-
-fn snippet_at(indexed: &IndexedText<'_>, at: usize, end: usize) -> String {
-    let (start, stop) = if indexed.direct {
+fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
+    let (start, stop) = if indexed.original.is_ascii() {
         (at, end)
     } else {
-        original_span_for_folded_match(indexed.original, at, end).unwrap_or((at, end))
+        original_span_for_folded_match(&indexed.original, at, end).unwrap_or((at, end))
     };
-    make_snippet(indexed.original, start, stop.saturating_sub(start))
+    make_snippet(&indexed.original, start, stop.saturating_sub(start))
 }
 
 impl Matcher {
@@ -512,72 +507,32 @@ impl Matcher {
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let title = indexed_text(&doc.title, &doc.title_folded);
-        let title_text = title.text.as_ref();
-        let title_match = self
-            .requirements
-            .iter()
-            .all(|requirement| find_requirement(title_text, requirement).is_some());
+        let mut title_match = true;
+        let committed_folded = &doc.committed.folded;
+        let pending_folded = &doc.pending.folded;
 
-        let committed = indexed_text(&doc.committed.original, &doc.committed.folded);
-        let pending = indexed_text(&doc.pending.original, &doc.pending.folded);
-        let committed_folded = committed.text.as_ref();
-        let pending_folded = pending.text.as_ref();
-
-        let mut snippet = None;
-        let mut committed_spans = self.exact_unquoted.is_some().then(Vec::new);
+        // Delay Unicode offset conversion and formatting until every term matched.
+        let mut candidate = None;
         for requirement in &self.requirements {
-            let title_hit = find_requirement(title_text, requirement);
-            let committed_hit = find_requirement(committed_folded, requirement);
-            if let Some(spans) = &mut committed_spans {
-                spans.push(committed_hit);
-            }
-            let pending_hit = committed_hit
-                .is_none()
-                .then(|| find_requirement(pending_folded, requirement))
-                .flatten();
-            if title_hit.is_none() && committed_hit.is_none() && pending_hit.is_none() {
+            let title_hit = find_requirement(&doc.title_folded, requirement).is_some();
+            title_match &= title_hit;
+            if let Some((at, end)) = find_requirement(committed_folded, requirement) {
+                candidate.get_or_insert((&doc.committed, at, end));
+            } else if let Some((at, end)) = find_requirement(pending_folded, requirement) {
+                candidate.get_or_insert((&doc.pending, at, end));
+            } else if !title_hit {
                 return None;
-            }
-            if snippet.is_none() {
-                if let Some((at, end)) = committed_hit {
-                    snippet = Some(snippet_at(&committed, at, end));
-                } else if let Some((at, end)) = pending_hit {
-                    snippet = Some(snippet_at(&pending, at, end));
-                }
             }
         }
         if let Some(exact) = &self.exact_unquoted {
-            let committed_exact = committed_spans
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .collect::<Option<Vec<_>>>()
-                .and_then(|spans| {
-                    let start = spans.first()?.0;
-                    let end = spans.last()?.1;
-                    (end >= start
-                        && end - start == exact.len()
-                        && committed_folded.get(start..end) == Some(exact.as_str()))
-                    .then_some((start, end, true))
-                })
-                .or_else(|| {
-                    memchr::memmem::find(committed_folded.as_bytes(), exact.as_bytes())
-                        .map(|at| (at, at + exact.len(), true))
-                });
-            let pending_exact = committed_exact
-                .is_none()
-                .then(|| {
-                    memchr::memmem::find(pending_folded.as_bytes(), exact.as_bytes())
-                        .map(|at| (at, at + exact.len(), false))
-                })
-                .flatten();
-            if let Some((at, end, from_committed)) = committed_exact.or(pending_exact) {
-                let indexed = if from_committed { &committed } else { &pending };
-                snippet = Some(snippet_at(indexed, at, end));
+            for text in [&doc.committed, &doc.pending] {
+                if let Some(at) = memchr::memmem::find(text.folded.as_bytes(), exact.as_bytes()) {
+                    candidate = Some((text, at, at + exact.len()));
+                    break;
+                }
             }
         }
+        let snippet = candidate.map(|(text, at, end)| snippet_at(text, at, end));
         (title_match || snippet.is_some()).then(|| SearchHit {
             session: doc.session,
             title: doc.title.clone(),
@@ -734,7 +689,7 @@ mod tests {
     use crate::history::AccountRef;
     use hl_core::AccountSlot;
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn codex_line(role: &str, text: &str) -> String {
         let kind = if role == "user" {
@@ -849,6 +804,69 @@ mod tests {
     fn append_to(path: &Path, text: &str) {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual timing and peak RSS measurement"]
+    fn large_history_refresh() {
+        let mut fixture = fixture(1);
+        let path = &fixture.paths[0];
+        let block = format!("{}\n", "x".repeat(65535));
+        let mut file = std::fs::File::create(path).unwrap();
+        for _ in 0..2048 {
+            file.write_all(block.as_bytes()).unwrap();
+        }
+        drop(file);
+        append_to(
+            path,
+            &codex_line("user", &format!("é{}", "a".repeat(4 * 1024 * 1024))),
+        );
+        let mut index = SearchIndex::new();
+        let start = std::time::Instant::now();
+        index.refresh(&fixture.found);
+        eprintln!("build {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        for i in 0..50 {
+            fixture.found[0].title = format!("rename {i}");
+            assert_eq!(index.refresh(&fixture.found).unchanged, 2);
+        }
+        eprintln!("50 renames {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(index.search("absent", 1).is_empty());
+        }
+        eprintln!("10 misses {:?}", start.elapsed());
+        append_to(path, &codex_line("assistant", "new content"));
+        let start = std::time::Instant::now();
+        assert_eq!(index.refresh(&fixture.found).appended, 1);
+        eprintln!("append {:?}", start.elapsed());
+        assert_eq!(index.search("new content", 1).len(), 1);
+    }
+
+    #[test]
+    fn split_records_survive_renames_and_multiple_appends() {
+        let mut fixture = fixture(1);
+        let path = &fixture.paths[0];
+        let first = codex_line("user", &format!("{} original", "x".repeat(70000)));
+        std::fs::write(path, &first).unwrap();
+        let mut index = SearchIndex::new();
+        index.refresh(&fixture.found);
+        let id = fixture.found[0].session_id();
+        let buffer = index.docs[&id].committed.original.as_ptr();
+        fixture.found[0].title = "Renamed Café".into();
+        assert_eq!(index.refresh(&fixture.found).bytes_read, 0);
+        assert_eq!(index.docs[&id].committed.original.as_ptr(), buffer);
+        assert!(index.search("renamed", 1)[0].title_match);
+
+        let second = codex_line("assistant", &format!("{} pending", "y".repeat(80000)));
+        append_to(path, second.trim_end());
+        assert_eq!(index.refresh(&fixture.found).appended, 1);
+        assert_eq!(index.search("pending", 1).len(), 1);
+        append_to(path, "\n");
+        assert_eq!(index.refresh(&fixture.found).appended, 1);
+        append_to(path, &codex_line("user", "latest"));
+        assert_eq!(index.refresh(&fixture.found).appended, 1);
+        assert_matches_uncached(&index, &fixture.found, &["original", "pending", "latest"]);
     }
 
     #[test]
@@ -1118,6 +1136,17 @@ mod tests {
         assert_eq!(index.refresh(&second).rebuilt, 1);
         assert_eq!(index.search("second draft", 10).len(), 1);
         assert_matches_uncached(&index, &second, &["draft", "plan"]);
+    }
+
+    #[test]
+    fn cached_folding_matches_whole_transcript_across_appends() {
+        let mut text = Text::default();
+        text.push("Café Σ");
+        let mut tail = Text::default();
+        tail.push("\u{301}Resume\u{301} Σίγμα");
+        tail.push("ASCII");
+        text.extend(tail);
+        assert_eq!(text.folded, fold_search_text(&text.original));
     }
 
     #[test]
