@@ -833,7 +833,6 @@ mod tests {
                 load: Some(hl_core::NodeLoad {
                     active_turns: 2,
                     sessions: 1,
-                    session_summary_version: 0,
                     cpu_load: Some(0.5),
                     memory_available_bytes: Some(8 * 1024 * 1024 * 1024),
                     memory_load: Some(0.5),

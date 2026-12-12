@@ -57,8 +57,6 @@ pub struct NodeLoad {
     #[serde(default)]
     pub sessions: usize,
     #[serde(default)]
-    pub session_summary_version: u64,
-    #[serde(default)]
     pub cpu_load: Option<f32>,
     #[serde(default)]
     pub memory_available_bytes: Option<u64>,
@@ -262,7 +260,6 @@ mod tests {
             load: NodeLoad {
                 active_turns,
                 sessions: 0,
-                session_summary_version: 0,
                 cpu_load,
                 memory_available_bytes: None,
                 memory_load: None,

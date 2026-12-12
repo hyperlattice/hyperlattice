@@ -2731,6 +2731,7 @@ mod tests {
             sessions: Vec::new(),
             snapshot: None,
             epoch: None,
+            session_summary_version: 0,
         };
         let hello = wait_for_local_placement_hello(
             "tcp://127.0.0.1:1",
@@ -2892,6 +2893,7 @@ mod tests {
                 sessions: Vec::new(),
                 snapshot: None,
                 epoch: None,
+                session_summary_version: 0,
             }),
         );
         assert_eq!(status.node, Some(node));

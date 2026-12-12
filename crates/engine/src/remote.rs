@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 15;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 16;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -128,6 +128,7 @@ pub enum EngineServerFrame {
         sessions: Vec<NodeSessionSummary>,
         snapshot: Option<hl_core::Snapshot>,
         epoch: Option<u64>,
+        session_summary_version: u64,
     },
     Event {
         seq: u64,
@@ -158,6 +159,7 @@ enum EngineServerFrameRef<'a> {
         sessions: &'a [NodeSessionSummary],
         snapshot: Option<&'a hl_core::Snapshot>,
         epoch: Option<u64>,
+        session_summary_version: u64,
     },
     Event {
         seq: u64,
@@ -1900,20 +1902,20 @@ impl Hub {
         let statuses = self.session_status.read().unwrap();
         let projects = self.projects.read().unwrap();
         selected
-            .iter()
+            .into_iter()
             .map(|(session, project, title, updated_at)| NodeSessionSummary {
-                session: *session,
-                project: *project,
+                session,
+                project,
                 project_name: projects
-                    .get(project)
+                    .get(&project)
                     .map(|project| project.name.clone())
                     .unwrap_or_else(|| "unknown".into()),
-                title: title.clone(),
+                title,
                 status: statuses
-                    .get(session)
+                    .get(&session)
                     .copied()
                     .unwrap_or(SessionStatus::Idle),
-                updated_at: *updated_at,
+                updated_at,
             })
             .collect()
     }
@@ -1980,7 +1982,6 @@ impl Hub {
         NodeLoad {
             active_turns,
             sessions: self.sessions.read().unwrap().len(),
-            session_summary_version: self.session_summary_version.load(Ordering::Relaxed),
             cpu_load: system_cpu_load(),
             memory_available_bytes: system_memory_available_bytes(),
             memory_load: system_memory_load(),
@@ -2336,7 +2337,6 @@ fn same_observed_load(first: &NodeLoad, second: &NodeLoad) -> bool {
     };
     first.active_turns == second.active_turns
         && first.sessions == second.sessions
-        && first.session_summary_version == second.session_summary_version
         && cpu_close
         && memory_close
         && first.provider_headroom == second.provider_headroom
@@ -3138,11 +3138,12 @@ fn spawn_peer_watcher(
                     load,
                     sessions,
                     epoch,
+                    session_summary_version,
                     ..
                 }) => {
                     let session_summary_epoch = epoch.unwrap_or_default();
                     let reuse_sessions = known_session_summary
-                        == Some((load.session_summary_version, session_summary_epoch))
+                        == Some((session_summary_version, session_summary_epoch))
                         && sessions.is_empty();
                     let sessions = if reuse_sessions {
                         current
@@ -3178,7 +3179,7 @@ fn spawn_peer_watcher(
                         node_name: node_name.clone(),
                         connected: true,
                         sessions: sessions.clone(),
-                        session_summary_version: load.session_summary_version,
+                        session_summary_version,
                         session_summary_epoch,
                         capabilities: capabilities.clone(),
                         load: load.clone(),
@@ -3457,8 +3458,9 @@ async fn handle_client_with_first_payload(
         let latest_seq = hub.journal.read().unwrap().latest_seq();
         let capabilities = hub.capabilities.read().unwrap().clone();
         let load = hub.load();
+        let current_session_summary_version = hub.session_summary_version.load(Ordering::Relaxed);
         let sessions = if include_sessions
-            && !(session_summary_version == Some(load.session_summary_version)
+            && !(session_summary_version == Some(current_session_summary_version)
                 && session_summary_epoch == Some(hub.epoch))
         {
             hub.session_summaries()
@@ -3478,6 +3480,7 @@ async fn handle_client_with_first_payload(
                 sessions,
                 snapshot,
                 epoch: Some(hub.epoch),
+                session_summary_version: current_session_summary_version,
             },
         )
         .await?;
@@ -3828,8 +3831,9 @@ async fn write_client(
     hello_options: HelloOptions,
 ) -> Result<()> {
     let load = hub.load();
+    let session_summary_version = hub.session_summary_version.load(Ordering::Relaxed);
     let sessions = if hello_options.include_sessions
-        && !(hello_options.session_summary_version == Some(load.session_summary_version)
+        && !(hello_options.session_summary_version == Some(session_summary_version)
             && hello_options.session_summary_epoch == Some(hub.epoch))
     {
         hub.session_summaries()
@@ -3848,6 +3852,7 @@ async fn write_client(
             sessions,
             snapshot: hello_options.control_snapshot.then(|| hub.snapshot()),
             epoch: Some(hub.epoch),
+            session_summary_version,
         },
     )?;
     let mut written = latest_seq;
@@ -4844,8 +4849,6 @@ mod tests {
         second.accounts[0].quota_headroom_pct = None;
         assert!(!same_observed_load(&first, &second));
         second.accounts[0].quota_headroom_pct = Some(80.0);
-        second.session_summary_version += 1;
-        assert!(!same_observed_load(&first, &second));
     }
 
     #[test]
@@ -6888,15 +6891,15 @@ mod tests {
             {
                 let EngineServerFrame::HelloOk {
                     sessions,
-                    load,
                     epoch,
+                    session_summary_version,
                     ..
                 } = frame
                 else {
                     unreachable!();
                 };
                 if sessions.len() == 1 {
-                    first = Some((load.session_summary_version, epoch.unwrap()));
+                    first = Some((session_summary_version, epoch.unwrap()));
                     break;
                 }
             }
@@ -6907,6 +6910,7 @@ mod tests {
         let EngineServerFrame::HelloOk {
             sessions: cached_sessions,
             load: cached_load,
+            session_summary_version: cached_version,
             ..
         } = probe_remote_peer(&endpoint, "token", Some(version), Some(epoch))
             .await
@@ -6915,8 +6919,24 @@ mod tests {
             panic!("expected hello ok");
         };
         assert!(cached_sessions.is_empty());
-        assert_eq!(cached_load.session_summary_version, version);
+        assert_eq!(cached_version, version);
         assert_eq!(cached_load.sessions, 1);
+
+        let EngineServerFrame::HelloOk {
+            sessions: restarted_sessions,
+            ..
+        } = probe_remote_peer(
+            &endpoint,
+            "token",
+            Some(version),
+            Some(epoch.wrapping_add(1)),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected hello ok");
+        };
+        assert_eq!(restarted_sessions.len(), 1);
 
         engine_outbox
             .send(EngineEvent::SessionStatus {
@@ -7594,6 +7614,7 @@ mod tests {
                         sessions: Vec::new(),
                         snapshot: None,
                         epoch: Some(epoch),
+                        session_summary_version: 0,
                     },
                 )
                 .await
@@ -7659,6 +7680,7 @@ mod tests {
                         sessions: Vec::new(),
                         snapshot: None,
                         epoch: None,
+                        session_summary_version: 0,
                     },
                 )
                 .await
@@ -8663,6 +8685,7 @@ mod tests {
                 sessions,
                 snapshot: None,
                 epoch: Some(hub.epoch),
+                session_summary_version: 0,
             };
             let full_frame = frame(summaries);
             let light_frame = frame(Vec::new());
