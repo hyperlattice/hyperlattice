@@ -616,6 +616,19 @@ fn usage_usable(usage: Option<&UsageState>) -> bool {
     !matches!(usage, Some(UsageState::SignedOut))
 }
 
+fn quota_preference_cmp(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
+    fn class(headroom: Option<f32>) -> u8 {
+        match headroom {
+            Some(headroom) if headroom > 0.0 => 2,
+            None => 1,
+            Some(_) => 0,
+        }
+    }
+    class(left)
+        .cmp(&class(right))
+        .then_with(|| left.unwrap_or(0.0).total_cmp(&right.unwrap_or(0.0)))
+}
+
 fn ordered_candidates(
     nodes: &[CompactNode],
     account_data: &[CompactAccount],
@@ -630,10 +643,9 @@ fn ordered_candidates(
     order.sort_by(|left, right| {
         let left_node = &nodes[*left as usize];
         let right_node = &nodes[*right as usize];
-        let left_quota = best_quota(account_data, left_node, account, provider).unwrap_or(-1.0);
-        let right_quota = best_quota(account_data, right_node, account, provider).unwrap_or(-1.0);
-        right_quota
-            .total_cmp(&left_quota)
+        let left_quota = best_quota(account_data, left_node, account, provider);
+        let right_quota = best_quota(account_data, right_node, account, provider);
+        quota_preference_cmp(right_quota, left_quota)
             .then_with(|| {
                 left_node
                     .concurrency_ratio()
@@ -1128,29 +1140,27 @@ impl NodeIndex {
         let Some((best_index, best_score)) = best else {
             return Some((index, score));
         };
-        let quota = score.quota_headroom_pct.unwrap_or(-1.0);
-        let best_quota = best_score.quota_headroom_pct.unwrap_or(-1.0);
-        let ordering = quota
-            .total_cmp(&best_quota)
-            .then_with(|| {
-                score
-                    .concurrency_ratio
-                    .total_cmp(&best_score.concurrency_ratio)
-                    .reverse()
-            })
-            .then_with(|| score.cpu_load.total_cmp(&best_score.cpu_load).reverse())
-            .then_with(|| {
-                score
-                    .memory_load
-                    .total_cmp(&best_score.memory_load)
-                    .reverse()
-            })
-            .then_with(|| {
-                self.nodes[index]
-                    .name
-                    .cmp(&self.nodes[best_index].name)
-                    .reverse()
-            });
+        let ordering =
+            quota_preference_cmp(score.quota_headroom_pct, best_score.quota_headroom_pct)
+                .then_with(|| {
+                    score
+                        .concurrency_ratio
+                        .total_cmp(&best_score.concurrency_ratio)
+                        .reverse()
+                })
+                .then_with(|| score.cpu_load.total_cmp(&best_score.cpu_load).reverse())
+                .then_with(|| {
+                    score
+                        .memory_load
+                        .total_cmp(&best_score.memory_load)
+                        .reverse()
+                })
+                .then_with(|| {
+                    self.nodes[index]
+                        .name
+                        .cmp(&self.nodes[best_index].name)
+                        .reverse()
+                });
         if ordering == std::cmp::Ordering::Greater {
             Some((index, score))
         } else {
@@ -1475,6 +1485,46 @@ mod tests {
         let mut request = PlacementRequest::default();
         request.parse_requirement("provider:codex").unwrap();
         assert!(index.select(&request).is_none());
+    }
+
+    #[test]
+    fn unknown_quota_outranks_observed_exhausted_quota() {
+        let mut exhausted = node("exhausted");
+        exhausted.accounts.push(NodeAccountCapability {
+            slug: "codex-main".into(),
+            provider: "codex".into(),
+            usage: Some(UsageState::Fresh(vec![UsageWindow {
+                label: "5h".into(),
+                used_pct: 100.0,
+                resets_at: None,
+            }])),
+        });
+        let mut unknown = node("unknown");
+        unknown.accounts.push(NodeAccountCapability {
+            slug: "codex-main".into(),
+            provider: "codex".into(),
+            usage: None,
+        });
+        let index = NodeIndex::build(&[exhausted, unknown]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("provider:codex").unwrap();
+        assert_eq!(index.select(&request), Some(1));
+    }
+
+    #[test]
+    fn positive_quota_outranks_unknown_quota() {
+        let mut unknown = node("unknown");
+        unknown.accounts.push(NodeAccountCapability {
+            slug: "codex-main".into(),
+            provider: "codex".into(),
+            usage: None,
+        });
+        let mut positive = node("positive");
+        positive.accounts.push(account("codex-main", "codex", 1.0));
+        let index = NodeIndex::build(&[unknown, positive]).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("provider:codex").unwrap();
+        assert_eq!(index.select(&request), Some(1));
     }
 
     #[test]
