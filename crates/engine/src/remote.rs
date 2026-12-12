@@ -1141,11 +1141,14 @@ impl Journal {
         let base_len = usize::from(self.base_entry.is_some());
         let mut retained =
             Vec::with_capacity(base_len + self.entries.len() + self.critical_entries.len());
-        let ordinary_seqs: HashSet<u64> = self.entries.iter().map(|entry| entry.seq).collect();
         let base_seq = self.base_entry.as_ref().map(|base| base.seq);
         if let Some(base) = &self.base_entry {
             let mut flags = JOURNAL_RECORD_BASE;
-            if ordinary_seqs.contains(&base.seq) {
+            if self
+                .entries
+                .binary_search_by_key(&base.seq, |entry| entry.seq)
+                .is_ok()
+            {
                 flags |= JOURNAL_RECORD_ORDINARY;
             }
             retained.push(JournalRecord {
@@ -1159,13 +1162,9 @@ impl Journal {
                 continue;
             }
             while let Some(next) = critical.next_if(|critical| critical.entry.seq < entry.seq) {
-                let mut flags = JOURNAL_RECORD_CRITICAL;
-                if ordinary_seqs.contains(&next.entry.seq) {
-                    flags |= JOURNAL_RECORD_ORDINARY;
-                }
                 retained.push(JournalRecord {
                     entry: Arc::clone(&next.entry),
-                    flags,
+                    flags: JOURNAL_RECORD_CRITICAL,
                 });
             }
             let duplicated_critical = critical
@@ -1183,15 +1182,9 @@ impl Journal {
                 flags,
             });
         }
-        retained.extend(critical.map(|critical| {
-            let mut flags = JOURNAL_RECORD_CRITICAL;
-            if ordinary_seqs.contains(&critical.entry.seq) {
-                flags |= JOURNAL_RECORD_ORDINARY;
-            }
-            JournalRecord {
-                entry: Arc::clone(&critical.entry),
-                flags,
-            }
+        retained.extend(critical.map(|critical| JournalRecord {
+            entry: Arc::clone(&critical.entry),
+            flags: JOURNAL_RECORD_CRITICAL,
         }));
         retained
     }
