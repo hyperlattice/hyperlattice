@@ -569,61 +569,70 @@ fn best_auto_host(candidates: Vec<(String, AutoHostScore)>) -> Option<String> {
         .map(|(name, _)| name)
 }
 
-fn static_requirements_match(
+fn static_requirement_matches(
+    target: &crate::hosts::NodePlacementTarget,
+    requirement: &str,
+) -> bool {
+    if let Some(tag) = requirement.strip_prefix("tag:") {
+        target
+            .host
+            .tags
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(tag))
+            || target.declared.as_ref().is_some_and(|declared| {
+                declared
+                    .tags
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(tag))
+            })
+    } else if let Some(repo) = requirement
+        .strip_prefix("repo:")
+        .or_else(|| requirement.strip_prefix("repository:"))
+    {
+        target
+            .host
+            .repos
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(repo))
+            || target.declared.as_ref().is_some_and(|declared| {
+                declared
+                    .repositories
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(repo))
+            })
+    } else if let Some(provider) = requirement.strip_prefix("provider:") {
+        target.declared.as_ref().is_some_and(|declared| {
+            declared
+                .providers
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(provider))
+        })
+    } else if let Some(os) = requirement.strip_prefix("os:") {
+        target
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.os.as_deref())
+            .is_none_or(|declared| declared.eq_ignore_ascii_case(os))
+    } else if let Some(arch) = requirement.strip_prefix("arch:") {
+        target
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.arch.as_deref())
+            .is_none_or(|declared| declared.eq_ignore_ascii_case(arch))
+    } else {
+        true
+    }
+}
+
+fn static_requirement_mismatches(
     target: &crate::hosts::NodePlacementTarget,
     requirements: &[String],
-) -> bool {
-    requirements.iter().all(|requirement| {
-        if let Some(tag) = requirement.strip_prefix("tag:") {
-            target
-                .host
-                .tags
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(tag))
-                || target.declared.as_ref().is_some_and(|declared| {
-                    declared
-                        .tags
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(tag))
-                })
-        } else if let Some(repo) = requirement
-            .strip_prefix("repo:")
-            .or_else(|| requirement.strip_prefix("repository:"))
-        {
-            target
-                .host
-                .repos
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(repo))
-                || target.declared.as_ref().is_some_and(|declared| {
-                    declared
-                        .repositories
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(repo))
-                })
-        } else if let Some(provider) = requirement.strip_prefix("provider:") {
-            target.declared.as_ref().is_some_and(|declared| {
-                declared
-                    .providers
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(provider))
-            })
-        } else if let Some(os) = requirement.strip_prefix("os:") {
-            target
-                .declared
-                .as_ref()
-                .and_then(|declared| declared.os.as_deref())
-                .is_none_or(|declared| declared.eq_ignore_ascii_case(os))
-        } else if let Some(arch) = requirement.strip_prefix("arch:") {
-            target
-                .declared
-                .as_ref()
-                .and_then(|declared| declared.arch.as_deref())
-                .is_none_or(|declared| declared.eq_ignore_ascii_case(arch))
-        } else {
-            true
-        }
-    })
+) -> Vec<String> {
+    requirements
+        .iter()
+        .filter(|requirement| !static_requirement_matches(target, requirement))
+        .cloned()
+        .collect()
 }
 
 fn dynamic_requirements_match(os: &str, arch: &str, requirements: &[String]) -> bool {
@@ -797,18 +806,18 @@ fn automatic_placement_failure(
             requirements.join(" ")
         };
         return format!(
-            "no reachable host matches {}; {} (run `hyperlattice nodes` for details)",
+            "no reachable host matches {}; {} (run `hyperlattice nodes plan` for a placement breakdown)",
             requirements,
             details.join("; ")
         );
     }
     if !unreachable.is_empty() {
         return format!(
-            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes` to inspect probe errors",
+            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes plan` for a placement breakdown",
             summarize_failure_list(unreachable)
         );
     }
-    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes` to inspect probe errors".into()
+    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes plan` for a placement breakdown".into()
 }
 
 struct AutoHostSelection {
@@ -817,10 +826,18 @@ struct AutoHostSelection {
     client: Arc<MuxClient>,
 }
 
-async fn select_auto_host(
-    paths: &Paths,
-    requirements: &[String],
-) -> eyre::Result<AutoHostSelection> {
+struct AutoStaticFilter {
+    name: String,
+    mismatches: String,
+}
+
+struct AutoProbeBatch {
+    statically_filtered: Vec<AutoStaticFilter>,
+    probed_hosts: Vec<String>,
+    outcomes: Vec<AutoProbeOutcome>,
+}
+
+async fn probe_auto_hosts(paths: &Paths, requirements: &[String]) -> eyre::Result<AutoProbeBatch> {
     let targets = hosts::node_placement_targets(paths).await?;
     if targets.is_empty() {
         eyre::bail!(
@@ -830,49 +847,80 @@ async fn select_auto_host(
     use futures_util::StreamExt as _;
     use futures_util::stream::FuturesUnordered;
 
-    let targets: Vec<_> = targets
-        .into_iter()
-        .filter(|target| static_requirements_match(target, requirements))
-        .collect();
-    if targets.is_empty() {
-        eyre::bail!(
-            "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
-            requirements.join(" ")
-        );
+    let mut matched = Vec::new();
+    let mut statically_filtered = Vec::new();
+    for target in targets {
+        let mismatches = static_requirement_mismatches(&target, requirements);
+        if mismatches.is_empty() {
+            matched.push(target);
+        } else {
+            statically_filtered.push(AutoStaticFilter {
+                name: target.host.name.clone(),
+                mismatches: mismatches.join(", "),
+            });
+        }
     }
-    let mut pending: FuturesUnordered<_> = targets
+    let probed_hosts = matched
+        .iter()
+        .map(|target| target.host.name.clone())
+        .collect();
+    let mut pending: FuturesUnordered<_> = matched
         .into_iter()
         .map(|target| probe_auto_host(target, requirements.to_vec()))
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut probes = Vec::new();
-    let mut incompatible = Vec::new();
-    let mut at_capacity = Vec::new();
-    let mut misconfigured = Vec::new();
-    let mut unreachable = Vec::new();
+    let mut outcomes = Vec::new();
     while !pending.is_empty() {
         let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
             break;
         };
         match probe {
-            Some(AutoProbeOutcome::Candidate(name, score, client)) => {
+            Some(outcome) => outcomes.push(outcome),
+            None => break,
+        }
+    }
+    Ok(AutoProbeBatch {
+        statically_filtered,
+        probed_hosts,
+        outcomes,
+    })
+}
+
+async fn select_auto_host(
+    paths: &Paths,
+    requirements: &[String],
+) -> eyre::Result<AutoHostSelection> {
+    let batch = probe_auto_hosts(paths, requirements).await?;
+    if batch.probed_hosts.is_empty() {
+        eyre::bail!(
+            "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
+            requirements.join(" ")
+        );
+    }
+    let mut probes = Vec::new();
+    let mut incompatible = Vec::new();
+    let mut at_capacity = Vec::new();
+    let mut misconfigured = Vec::new();
+    let mut unreachable = Vec::new();
+    for outcome in batch.outcomes {
+        match outcome {
+            AutoProbeOutcome::Candidate(name, score, client) => {
                 probes.push((name, score, client));
             }
-            Some(AutoProbeOutcome::Incompatible { name, os, arch }) => {
+            AutoProbeOutcome::Incompatible { name, os, arch } => {
                 incompatible.push(format!("{name}({os}/{arch})"));
             }
-            Some(AutoProbeOutcome::AtCapacity {
+            AutoProbeOutcome::AtCapacity {
                 name,
                 active_panes,
                 max_concurrency,
-            }) => {
+            } => {
                 at_capacity.push(format!("{name}({active_panes}/{max_concurrency})"));
             }
-            Some(AutoProbeOutcome::Misconfigured { name, error }) => {
+            AutoProbeOutcome::Misconfigured { name, error } => {
                 misconfigured.push(format!("{name}({error})"));
             }
-            Some(AutoProbeOutcome::Unreachable { name }) => unreachable.push(name),
-            None => break,
+            AutoProbeOutcome::Unreachable { name } => unreachable.push(name),
         }
     }
     let selected = best_auto_host(
@@ -899,6 +947,248 @@ async fn select_auto_host(
         score,
         client,
     })
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct AutoPlacementPlanRow {
+    name: String,
+    result: String,
+    active_panes: Option<usize>,
+    max_concurrency: Option<usize>,
+    latency_ms: Option<u64>,
+    detail: String,
+    selected: bool,
+}
+
+#[derive(serde::Serialize)]
+struct AutoPlacementPlan {
+    requirements: Vec<String>,
+    selected: Option<String>,
+    rows: Vec<AutoPlacementPlanRow>,
+}
+
+async fn automatic_placement_plan(
+    paths: &Paths,
+    requirements: &[String],
+) -> eyre::Result<AutoPlacementPlan> {
+    let batch = probe_auto_hosts(paths, requirements).await?;
+    let selected = best_auto_host(
+        batch
+            .outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                AutoProbeOutcome::Candidate(name, score, _) => Some((name.clone(), *score)),
+                _ => None,
+            })
+            .collect(),
+    );
+    let mut rows = Vec::new();
+    for filtered in batch.statically_filtered {
+        rows.push(AutoPlacementPlanRow {
+            name: filtered.name,
+            result: "filtered".into(),
+            active_panes: None,
+            max_concurrency: None,
+            latency_ms: None,
+            detail: format!("does not match {}", filtered.mismatches),
+            selected: false,
+        });
+    }
+    let mut completed = HashSet::new();
+    for outcome in batch.outcomes {
+        match outcome {
+            AutoProbeOutcome::Candidate(name, score, _) => {
+                completed.insert(name.clone());
+                let is_selected = selected.as_ref() == Some(&name);
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: if is_selected {
+                        "selected".into()
+                    } else {
+                        "candidate".into()
+                    },
+                    active_panes: Some(score.active_panes),
+                    max_concurrency: None,
+                    latency_ms: Some(score.latency_micros / 1000),
+                    detail: if score.speculative == 0 {
+                        "eligible".into()
+                    } else {
+                        "eligible speculative candidate".into()
+                    },
+                    selected: is_selected,
+                });
+            }
+            AutoProbeOutcome::Incompatible { name, os, arch } => {
+                completed.insert(name.clone());
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: "incompatible".into(),
+                    active_panes: None,
+                    max_concurrency: None,
+                    latency_ms: None,
+                    detail: format!("advertises {os}/{arch}"),
+                    selected: false,
+                });
+            }
+            AutoProbeOutcome::AtCapacity {
+                name,
+                active_panes,
+                max_concurrency,
+            } => {
+                completed.insert(name.clone());
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: "at-capacity".into(),
+                    active_panes: Some(active_panes),
+                    max_concurrency: Some(max_concurrency),
+                    latency_ms: None,
+                    detail: "reached the declared concurrency limit".into(),
+                    selected: false,
+                });
+            }
+            AutoProbeOutcome::Misconfigured { name, error } => {
+                completed.insert(name.clone());
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: "misconfigured".into(),
+                    active_panes: None,
+                    max_concurrency: None,
+                    latency_ms: None,
+                    detail: error,
+                    selected: false,
+                });
+            }
+            AutoProbeOutcome::Unreachable { name } => {
+                completed.insert(name.clone());
+                rows.push(AutoPlacementPlanRow {
+                    name,
+                    result: "unreachable".into(),
+                    active_panes: None,
+                    max_concurrency: None,
+                    latency_ms: None,
+                    detail: "connect/status probe failed".into(),
+                    selected: false,
+                });
+            }
+        }
+    }
+    for name in batch.probed_hosts {
+        if !completed.contains(&name) {
+            rows.push(AutoPlacementPlanRow {
+                name,
+                result: "timeout".into(),
+                active_panes: None,
+                max_concurrency: None,
+                latency_ms: None,
+                detail: "probe did not complete within 3s".into(),
+                selected: false,
+            });
+        }
+    }
+    fn plan_rank(row: &AutoPlacementPlanRow) -> usize {
+        match row.result.as_str() {
+            "selected" => 0,
+            "candidate" => 1,
+            "at-capacity" => 2,
+            "incompatible" => 3,
+            "misconfigured" => 4,
+            "unreachable" => 5,
+            "timeout" => 6,
+            _ => 7,
+        }
+    }
+    rows.sort_by(|left, right| {
+        plan_rank(left)
+            .cmp(&plan_rank(right))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(AutoPlacementPlan {
+        requirements: requirements.to_vec(),
+        selected,
+        rows,
+    })
+}
+
+fn auto_placement_plan_table(rows: &[AutoPlacementPlanRow]) -> Vec<String> {
+    const HEADERS: [&str; 5] = ["NAME", "RESULT", "ACTIVE", "RTT", "DETAIL"];
+    let values = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.name.clone(),
+                row.result.clone(),
+                match (row.active_panes, row.max_concurrency) {
+                    (Some(active), Some(max)) => format!("{active}/{max}"),
+                    (Some(active), None) => active.to_string(),
+                    _ => "-".into(),
+                },
+                row.latency_ms
+                    .map_or_else(|| "-".into(), |latency| format!("{latency}ms")),
+                row.detail.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let widths = HEADERS.iter().enumerate().map(|(column, header)| {
+        values.iter().fold(
+            unicode_width::UnicodeWidthStr::width(*header),
+            |width, row| width.max(unicode_width::UnicodeWidthStr::width(row[column].as_str())),
+        )
+    });
+    let render_row = |values: &[String], widths: &[usize]| {
+        let mut line = String::new();
+        for (column, value) in values.iter().enumerate() {
+            if column > 0 {
+                line.push_str("  ");
+            }
+            line.push_str(value);
+            if column + 1 < values.len() {
+                let value_width = unicode_width::UnicodeWidthStr::width(value.as_str());
+                line.push_str(&" ".repeat(widths[column].saturating_sub(value_width)));
+            }
+        }
+        line
+    };
+    let widths = widths.collect::<Vec<_>>();
+    let headers = HEADERS
+        .iter()
+        .map(|header| (*header).to_owned())
+        .collect::<Vec<_>>();
+    let mut lines = vec![render_row(&headers, &widths)];
+    lines.extend(values.iter().map(|row| render_row(row, &widths)));
+    lines
+}
+
+pub(crate) async fn print_automatic_placement_plan(
+    paths: &Paths,
+    requirements: &[String],
+    json: bool,
+) -> eyre::Result<()> {
+    let plan = automatic_placement_plan(paths, requirements).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    if requirements.is_empty() {
+        println!("automatic placement plan");
+    } else {
+        println!("automatic placement plan for {}", requirements.join(" "));
+    }
+    for line in auto_placement_plan_table(&plan.rows) {
+        println!("{line}");
+    }
+    let eligible = plan
+        .rows
+        .iter()
+        .filter(|row| matches!(row.result.as_str(), "selected" | "candidate"))
+        .count();
+    match plan.selected {
+        Some(selected) => println!(
+            "selected {selected} ({eligible}/{} nodes eligible)",
+            plan.rows.len()
+        ),
+        None => println!("no eligible automatic-placement host"),
+    }
+    Ok(())
 }
 
 enum WatchOutcome {
@@ -2014,12 +2304,26 @@ mod tests {
             speculative: false,
             pre_error: None,
         };
-        assert!(static_requirements_match(
-            &target,
-            &["tag:linux".into(), "repo:hyperlattice".into()]
-        ));
-        assert!(!static_requirements_match(&target, &["tag:macos".into()]));
-        assert!(!static_requirements_match(&target, &["repo:other".into()]));
+        assert!(
+            static_requirement_mismatches(
+                &target,
+                &["tag:linux".into(), "repo:hyperlattice".into()]
+            )
+            .is_empty()
+        );
+        assert!(!static_requirement_mismatches(&target, &["tag:macos".into()]).is_empty());
+        assert!(!static_requirement_mismatches(&target, &["repo:other".into()]).is_empty());
+        assert_eq!(
+            static_requirement_mismatches(
+                &target,
+                &[
+                    "tag:macos".into(),
+                    "repo:other".into(),
+                    "provider:codex".into(),
+                ]
+            ),
+            vec!["tag:macos", "repo:other", "provider:codex"]
+        );
     }
 
     #[tokio::test]
@@ -2095,7 +2399,7 @@ mod tests {
             format!("os:{}", std::env::consts::OS),
             format!("arch:{}", std::env::consts::ARCH),
         ];
-        assert!(static_requirements_match(&target, &requirements));
+        assert!(static_requirement_mismatches(&target, &requirements).is_empty());
         let outcome = probe_auto_host(target.clone(), requirements).await;
         let AutoProbeOutcome::Candidate(name, _, client) = outcome else {
             panic!("static builder was not an automatic-placement candidate");
@@ -2188,6 +2492,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn automatic_placement_plan_shows_statically_filtered_hosts() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![crate::hosts::RemoteHost {
+            name: "linux-builder".into(),
+            endpoint: "tcp://127.0.0.1:1".into(),
+            tags: vec!["linux".into()],
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale: false,
+        }];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+
+        let plan = automatic_placement_plan(&paths, &["tag:gpu".into()])
+            .await
+            .unwrap();
+        assert_eq!(plan.selected, None);
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.rows[0].name, "linux-builder");
+        assert_eq!(plan.rows[0].result, "filtered");
+        assert_eq!(plan.rows[0].detail, "does not match tag:gpu");
+        let table = auto_placement_plan_table(&plan.rows);
+        assert!(table[0].contains("RESULT"));
+        assert!(table[1].contains("filtered"));
+    }
+
     #[test]
     fn automatic_placement_failure_names_rejection_reasons() {
         let incompatible = vec!["builder(macos/aarch64)".to_owned()];
@@ -2202,7 +2542,7 @@ mod tests {
         );
         assert_eq!(
             error,
-            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes` for details)"
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan` for a placement breakdown)"
         );
     }
 

@@ -111,6 +111,18 @@ fn nodes_and_daemon_status_report_the_local_node() {
     assert_eq!(public[0]["token_configured"], true);
     assert_eq!(public[0]["tailscale_auth"], false);
 
+    let plan = hyperlattice(home.path(), &["nodes", "plan", "--json"]);
+    assert!(
+        plan.status.success(),
+        "nodes plan failed: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan_json["selected"], "builder");
+    assert_eq!(plan_json["rows"][0]["name"], "builder");
+    assert_eq!(plan_json["rows"][0]["result"], "selected");
+    assert_eq!(plan_json["rows"][0]["selected"], true);
+
     let new = hyperlattice(home.path(), &["mux", "new", "global-federation"]);
     assert!(
         new.status.success(),

@@ -932,7 +932,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         Some(CliCommand::Nodes { command, probe }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             if let Some(command) = command {
-                hosts::run_nodes_command(&paths, command)?;
+                hosts::run_nodes_command(&paths, command).await?;
                 return Ok(());
             }
             let timeout = hosts::parse_nodes_timeout(&probe.timeout)?;

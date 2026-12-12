@@ -1,6 +1,6 @@
 use hl_core::{
-    Attachment, EngineEvent, SessionId, Snapshot, TurnQueueChange, TurnQueueEntry, TurnQueueId,
-    TurnQueueKind, apply_turn_queue_changes,
+    Attachment, EngineCommand, EngineEvent, SessionId, Snapshot, TurnQueueChange, TurnQueueEntry,
+    TurnQueueId, TurnQueueKind, apply_turn_queue_changes,
 };
 use hl_engine::EngineHandle;
 use hl_engine::remote::{RemoteClientOptions, connect_remote, serve_remote_engine};
@@ -115,6 +115,28 @@ fn measure_live<T>(build: impl FnOnce() -> T) -> isize {
     let after = live_bytes(GLOBAL.stats());
     black_box(&value);
     after - before
+}
+
+fn edit_uplink() {
+    for attachment_bytes in [1_024, 65_536] {
+        let command = |attachments: Option<Vec<Attachment>>| EngineCommand::EditQueuedPrompt {
+            session: SessionId::from_u128(1),
+            id: TurnQueueId::from_u128(1),
+            text: "edited follow-up: inspect the distributed queue behavior".into(),
+            attachments,
+        };
+        let text_only = bincode::serialize(&command(None)).unwrap().len();
+        let replacement = bincode::serialize(&command(Some(vec![Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![7; attachment_bytes].into(),
+        }])))
+        .unwrap()
+        .len();
+        println!(
+            "edit_uplink attachment_bytes={attachment_bytes} text_only_command_bytes={text_only} replacement_command_bytes={replacement} retransmission_reduction={:.1}x",
+            replacement as f64 / text_only as f64,
+        );
+    }
 }
 
 fn payload_memory() {
@@ -505,6 +527,7 @@ async fn remote_propagation(
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
+    edit_uplink();
     payload_memory();
     clone_memory();
     let clients = std::env::args()
