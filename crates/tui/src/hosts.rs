@@ -1,12 +1,12 @@
 use crate::paths::Paths;
 use clap::Subcommand;
+use compact_str::CompactString;
 use eyre::{Result, bail, eyre};
 use hl_mux::client::MuxClient;
 use hl_mux::model::{NodeInfo, SessionInfo};
 #[cfg(test)]
 use hl_mux::wire::SpawnRequest;
 use hl_mux::wire::{Request, Response};
-use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -374,18 +374,18 @@ fn cached_nodes(paths: &Paths, json: bool) -> Result<Vec<NodeReport>> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TailscalePeer {
-    pub name: String,
-    pub registry_name: String,
-    pub dns_name: Option<String>,
-    pub os: Option<String>,
+    pub name: CompactString,
+    pub registry_name: CompactString,
+    pub dns_name: Option<CompactString>,
+    pub os: Option<CompactString>,
     pub online: bool,
-    pub ips: Vec<String>,
-    pub tags: Vec<String>,
-    pub suggested_endpoint: Option<String>,
+    pub ips: Vec<CompactString>,
+    pub tags: Vec<CompactString>,
+    pub suggested_endpoint: Option<CompactString>,
 }
 
-fn registry_name(raw: &str) -> String {
-    let mut output = String::new();
+fn registry_name(raw: &str) -> CompactString {
+    let mut output = CompactString::with_capacity(raw.len().min(64));
     let mut last_dash = false;
     for byte in raw.bytes().map(|byte| byte.to_ascii_lowercase()) {
         let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
@@ -412,174 +412,345 @@ fn registry_name(raw: &str) -> String {
     }
 }
 
-#[derive(Debug, Default)]
-struct TailscaleStatusDocument<'a> {
-    peers: Vec<TailscalePeerDocument<'a>>,
+struct TailscaleStatusParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-impl<'de> Deserialize<'de> for TailscaleStatusDocument<'de> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct StatusVisitor;
-
-        impl<'de> Visitor<'de> for StatusVisitor {
-            type Value = TailscaleStatusDocument<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Tailscale status object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut peers = Vec::new();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key.as_ref() == "Peer" {
-                        peers = map.next_value::<PeerEntries<'de>>()?.0;
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(TailscaleStatusDocument { peers })
-            }
-        }
-
-        deserializer.deserialize_map(StatusVisitor)
+impl<'a> TailscaleStatusParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
-}
 
-struct PeerEntries<'a>(Vec<TailscalePeerDocument<'a>>);
-
-impl<'de> Deserialize<'de> for PeerEntries<'de> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct PeerEntriesVisitor;
-
-        impl<'de> Visitor<'de> for PeerEntriesVisitor {
-            type Value = PeerEntries<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Tailscale peer map")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut entries = Vec::new();
-                while map.next_key::<IgnoredAny>()?.is_some() {
-                    entries.push(map.next_value::<TailscalePeerDocument<'de>>()?);
-                }
-                Ok(PeerEntries(entries))
-            }
-        }
-
-        deserializer.deserialize_map(PeerEntriesVisitor)
+    fn error(&self, message: &str) -> eyre::Report {
+        eyre!(
+            "invalid Tailscale status JSON at byte {}: {message}",
+            self.pos
+        )
     }
-}
 
-#[derive(Debug)]
-struct StringList(Vec<String>);
-
-impl<'de> Deserialize<'de> for StringList {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct StringListVisitor;
-
-        impl<'de> Visitor<'de> for StringListVisitor {
-            type Value = StringList;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a string array")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<Cow<'de, str>>()? {
-                    values.push(value.into_owned());
-                }
-                Ok(StringList(values))
-            }
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
         }
-
-        deserializer.deserialize_seq(StringListVisitor)
     }
-}
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct TailscalePeerDocument<'a> {
-    #[serde(rename = "HostName", borrow)]
-    host_name: Option<Cow<'a, str>>,
-    #[serde(rename = "DNSName", borrow)]
-    dns_name: Option<Cow<'a, str>>,
-    #[serde(rename = "OS", borrow)]
-    os: Option<Cow<'a, str>>,
-    #[serde(rename = "Online")]
-    online: Option<bool>,
-    #[serde(rename = "TailscaleIPs")]
-    ips: Option<StringList>,
-    #[serde(rename = "Tags")]
-    tags: Option<StringList>,
-}
-
-fn owned_nonempty(value: Option<Cow<'_, str>>) -> Option<String> {
-    value.and_then(|value| {
-        if value.as_ref().is_empty() {
-            None
+    fn consume(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
         } else {
-            Some(value.into_owned())
+            false
         }
-    })
-}
+    }
 
-fn owned_dns_name(value: Option<Cow<'_, str>>) -> Option<String> {
-    value.and_then(|value| {
-        let trimmed = value.as_ref().trim_end_matches('.');
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
-}
+    fn expect(&mut self, byte: u8) -> Result<()> {
+        if self.consume(byte) {
+            Ok(())
+        } else {
+            Err(self.error(&format!("expected `{}`", byte as char)))
+        }
+    }
 
-pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
-    let status: TailscaleStatusDocument<'_> = sonic_rs::from_slice(bytes)?;
-    let mut peers = Vec::with_capacity(status.peers.len());
-    for peer in status.peers {
-        let dns_name = owned_dns_name(peer.dns_name);
-        let host_name = owned_nonempty(peer.host_name);
-        let name = host_name
-            .as_deref()
-            .or(dns_name.as_deref())
-            .unwrap_or("tailscale-peer")
-            .to_owned();
-        let ips: Vec<String> = peer.ips.map(|ips| ips.0).unwrap_or_default();
+    fn consume_literal(&mut self, literal: &[u8]) -> Result<()> {
+        self.skip_ws();
+        if self.bytes.len() >= self.pos + literal.len()
+            && &self.bytes[self.pos..self.pos + literal.len()] == literal
+        {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(self.error("invalid literal"))
+        }
+    }
+
+    fn scan_string(&mut self) -> Result<(usize, usize, bool)> {
+        self.expect(b'"')?;
+        let start = self.pos;
+        let mut cursor = self.pos;
+        let mut escaped = false;
+        loop {
+            let Some(relative) = memchr::memchr2(b'"', b'\\', &self.bytes[cursor..]) else {
+                return Err(self.error("unterminated string"));
+            };
+            let index = cursor + relative;
+            match self.bytes[index] {
+                b'\\' => {
+                    escaped = true;
+                    if index + 1 >= self.bytes.len() {
+                        return Err(self.error("unterminated escape sequence"));
+                    }
+                    cursor = index + 2;
+                }
+                b'"' => {
+                    let end = index;
+                    self.pos = index + 1;
+                    return Ok((start, end, escaped));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<Cow<'a, str>> {
+        self.skip_ws();
+        let quote_start = self.pos;
+        let (start, end, escaped) = self.scan_string()?;
+        if escaped {
+            let raw = &self.bytes[quote_start..self.pos];
+            return serde_json::from_slice::<String>(raw)
+                .map(Cow::Owned)
+                .map_err(|error| self.error(&format!("invalid string escape: {error}")));
+        }
+        let raw = &self.bytes[start..end];
+        if raw.iter().any(|byte| *byte < 0x20) {
+            return Err(self.error("unescaped control character in string"));
+        }
+        std::str::from_utf8(raw)
+            .map(Cow::Borrowed)
+            .map_err(|_| self.error("invalid UTF-8 string"))
+    }
+
+    fn skip_string(&mut self) -> Result<()> {
+        self.scan_string().map(|_| ())
+    }
+
+    fn skip_number(&mut self) -> Result<()> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.error("invalid number")),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(self.error("invalid fraction"));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(self.error("invalid exponent"));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_value(&mut self) -> Result<()> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'"') => self.skip_string(),
+            Some(b'{') => {
+                self.pos += 1;
+                if self.consume(b'}') {
+                    return Ok(());
+                }
+                loop {
+                    self.skip_string()?;
+                    self.expect(b':')?;
+                    self.skip_value()?;
+                    if self.consume(b'}') {
+                        return Ok(());
+                    }
+                    self.expect(b',')?;
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                if self.consume(b']') {
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    if self.consume(b']') {
+                        return Ok(());
+                    }
+                    self.expect(b',')?;
+                }
+            }
+            Some(b't') => self.consume_literal(b"true"),
+            Some(b'f') => self.consume_literal(b"false"),
+            Some(b'n') => self.consume_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn text_value(&mut self) -> Result<Option<Cow<'a, str>>> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'"') {
+            self.parse_string().map(Some)
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn bool_value(&mut self) -> Result<Option<bool>> {
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            Some(b't') => {
+                self.consume_literal(b"true")?;
+                Ok(Some(true))
+            }
+            Some(b'f') => {
+                self.consume_literal(b"false")?;
+                Ok(Some(false))
+            }
+            _ => {
+                self.skip_value()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn string_array(&mut self) -> Result<Vec<CompactString>> {
+        let mut values = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'[') {
+            self.skip_value()?;
+            return Ok(values);
+        }
+        self.pos += 1;
+        if self.consume(b']') {
+            return Ok(values);
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'"') {
+                let value = self.parse_string()?;
+                if !value.is_empty() {
+                    values.push(CompactString::from(value.as_ref()));
+                }
+            } else {
+                self.skip_value()?;
+            }
+            if self.consume(b']') {
+                return Ok(values);
+            }
+            self.expect(b',')?;
+        }
+    }
+
+    fn parse_peer(&mut self) -> Result<TailscalePeer> {
+        self.expect(b'{')?;
+        let mut host_name = None;
+        let mut dns_name = None;
+        let mut os = None;
+        let mut online = false;
+        let mut ips = Vec::new();
+        let mut tags = Vec::new();
+        if !self.consume(b'}') {
+            loop {
+                let key = self.parse_string()?;
+                self.expect(b':')?;
+                match key.as_ref() {
+                    "HostName" => host_name = self.text_value()?,
+                    "DNSName" => dns_name = self.text_value()?,
+                    "OS" => os = self.text_value()?,
+                    "Online" => online = self.bool_value()?.unwrap_or(false),
+                    "TailscaleIPs" => ips = self.string_array()?,
+                    "Tags" => tags = self.string_array()?,
+                    _ => self.skip_value()?,
+                }
+                if self.consume(b'}') {
+                    break;
+                }
+                self.expect(b',')?;
+            }
+        }
+        let dns_name = dns_name.and_then(|value| {
+            let trimmed = value.as_ref().trim_end_matches('.');
+            (!trimmed.is_empty()).then(|| CompactString::from(trimmed))
+        });
+        let host_name = host_name.and_then(|value| {
+            (!value.as_ref().is_empty()).then(|| CompactString::from(value.as_ref()))
+        });
+        let name = host_name.unwrap_or_else(|| {
+            dns_name.as_deref().map_or_else(
+                || CompactString::from("tailscale-peer"),
+                CompactString::from,
+            )
+        });
+        let os = os.and_then(|value| {
+            (!value.as_ref().is_empty()).then(|| CompactString::from(value.as_ref()))
+        });
         let suggested_endpoint = ips
             .iter()
             .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
             .or(ips.first())
-            .map(|ip| format!("tcp://{ip}:7411"));
-        peers.push(TailscalePeer {
+            .map(|ip| compact_str::format_compact!("tcp://{ip}:7411"));
+        Ok(TailscalePeer {
             registry_name: registry_name(&name),
             name,
             dns_name,
-            os: owned_nonempty(peer.os),
-            online: peer.online.unwrap_or(false),
+            os,
+            online,
             ips,
-            tags: peer.tags.map(|tags| tags.0).unwrap_or_default(),
+            tags,
             suggested_endpoint,
-        });
+        })
     }
-    peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
-    Ok(peers)
+
+    fn parse_status(&mut self) -> Result<Vec<TailscalePeer>> {
+        let mut peers = Vec::new();
+        self.expect(b'{')?;
+        if !self.consume(b'}') {
+            loop {
+                let key = self.parse_string()?;
+                self.expect(b':')?;
+                if key.as_ref() == "Peer" {
+                    self.expect(b'{')?;
+                    if !self.consume(b'}') {
+                        loop {
+                            self.parse_string()?;
+                            self.expect(b':')?;
+                            peers.push(self.parse_peer()?);
+                            if self.consume(b'}') {
+                                break;
+                            }
+                            self.expect(b',')?;
+                        }
+                    }
+                } else {
+                    self.skip_value()?;
+                }
+                if self.consume(b'}') {
+                    break;
+                }
+                self.expect(b',')?;
+            }
+        }
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(self.error("trailing data"));
+        }
+        peers.sort_by(|left, right| left.registry_name.cmp(&right.registry_name));
+        Ok(peers)
+    }
+}
+
+pub fn parse_tailscale_status(bytes: &[u8]) -> Result<Vec<TailscalePeer>> {
+    TailscaleStatusParser::new(bytes).parse_status()
 }
 
 pub(crate) fn tailscale_binary() -> std::path::PathBuf {
@@ -606,15 +777,15 @@ fn add_tailscale_peers(paths: &Paths, peers: &[TailscalePeer]) -> Result<(usize,
             skipped += 1;
             continue;
         };
-        if hosts.contains_key(&peer.registry_name) {
+        if hosts.contains_key(peer.registry_name.as_str()) {
             already_registered += 1;
             continue;
         }
         hosts.insert(
-            peer.registry_name.clone(),
+            peer.registry_name.to_string(),
             RemoteHost {
-                name: peer.registry_name.clone(),
-                endpoint: endpoint.clone(),
+                name: peer.registry_name.to_string(),
+                endpoint: endpoint.to_string(),
                 tags: Vec::new(),
                 repos: Vec::new(),
                 engine_endpoint: None,
@@ -1597,6 +1768,53 @@ mod tests {
             Some("tcp://100.64.0.2:7411")
         );
         assert_eq!(peers[1].tags, vec!["tag:server"]);
+    }
+
+    #[test]
+    fn tailscale_status_handles_escapes_nulls_and_nested_unknowns() {
+        let sample = br#"{
+            "Version": "1.0",
+            "Unknown": {"nested": ["value", {"deep": true}], "escaped": "quote: \""},
+            "Peer": {
+                "nodekey:one": {
+                    "HostName": "work\u002dbox",
+                    "DNSName": null,
+                    "OS": "",
+                    "Online": true,
+                    "TailscaleIPs": ["fd7a:115c:a1e0::2", null, 100],
+                    "Tags": null,
+                    "CapMap": {"https": [], "nested": {"value": [1, 2, 3]}}
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_status(sample).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "work-box");
+        assert_eq!(peers[0].registry_name, "work-box");
+        assert_eq!(peers[0].dns_name, None);
+        assert_eq!(peers[0].os, None);
+        assert_eq!(peers[0].ips, vec!["fd7a:115c:a1e0::2"]);
+        assert_eq!(
+            peers[0].suggested_endpoint.as_deref(),
+            Some("tcp://fd7a:115c:a1e0::2:7411")
+        );
+        assert!(peers[0].tags.is_empty());
+    }
+
+    #[test]
+    fn tailscale_status_rejects_malformed_input() {
+        for sample in [
+            br#"{"Peer": {"nodekey:one": {"HostName": "broken""#.as_slice(),
+            br#"{"Peer": {}} trailing"#.as_slice(),
+            br#"{"Peer": {"nodekey:one": {"HostName": "bad\q"}}}"#.as_slice(),
+        ] {
+            assert!(parse_tailscale_status(sample).is_err());
+        }
+        assert!(
+            parse_tailscale_status(br#"{"Peer": {}}"#)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

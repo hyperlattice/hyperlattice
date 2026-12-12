@@ -41,20 +41,23 @@ fn tailscale_fixture(peers: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize) {
+fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize, usize) {
     let mut elapsed = 0_u128;
+    let mut allocations = 0_usize;
     let mut allocated = 0_usize;
     let mut peers_len = 0_usize;
     let mut compact_bytes = 0_usize;
     for _ in 0..iterations {
         let start = Instant::now();
-        let (peers, allocation) = {
+        let (peers, allocation, allocation_count) = {
             let region = Region::new(GLOBAL);
             let peers = parse_tailscale_status(black_box(bytes)).unwrap();
-            (peers, region.change().bytes_allocated)
+            let stats = region.change();
+            (peers, stats.bytes_allocated, stats.allocations)
         };
         elapsed += start.elapsed().as_nanos();
         allocated += allocation;
+        allocations += allocation_count;
         peers_len = peers.len();
         compact_bytes = serde_json::to_vec(&peers).unwrap().len();
         black_box(peers);
@@ -62,6 +65,7 @@ fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize) {
     (
         elapsed as f64 / iterations as f64,
         allocated / iterations,
+        allocations / iterations,
         peers_len,
         compact_bytes,
     )
@@ -92,10 +96,11 @@ fn main() {
             1_000 => 20,
             _ => 5,
         };
-        let (parse_ns, parse_allocated, parsed, compact_bytes) = parse_timed(&fixture, iterations);
+        let (parse_ns, parse_allocated, parse_allocations, parsed, compact_bytes) =
+            parse_timed(&fixture, iterations);
         let (value_ns, value_allocated) = value_parse_timed(&fixture, iterations);
         println!(
-            "parse peers={peers} raw_bytes={} parse_ns={parse_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x parse_allocated_bytes={parse_allocated} value_allocated_bytes={value_allocated} allocation_reduction={:.2}x parsed={parsed} compact_cache_bytes={compact_bytes} cache_size_reduction={:.2}x",
+            "parse peers={peers} raw_bytes={} parse_ns={parse_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x parse_allocated_bytes={parse_allocated} parse_allocations={parse_allocations} value_allocated_bytes={value_allocated} allocation_reduction={:.2}x parsed={parsed} compact_cache_bytes={compact_bytes} cache_size_reduction={:.2}x",
             fixture.len(),
             value_ns / parse_ns,
             value_allocated as f64 / parse_allocated.max(1) as f64,
