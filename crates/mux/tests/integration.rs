@@ -5933,7 +5933,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     spawn.argv = vec![
         "/bin/bash".into(),
         "-c".into(),
-        "printf stream-one; sleep 0.05; for i in $(seq 1 500); do printf x; done; printf stream-two".into(),
+        "printf stream-one; sleep 0.05; python3 -c \"import sys;sys.stdout.buffer.write(b'x'*500+b'stream-two');sys.stdout.flush()\"".into(),
     ];
     spawn.stream_output = true;
     let Response::CreatedSession(created) = client
@@ -5972,7 +5972,9 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
     }
     let text = String::from_utf8_lossy(&streamed);
     let one = text.find("stream-one").unwrap();
-    let two = text.find("stream-two").unwrap();
+    let two = text
+        .find("stream-two")
+        .unwrap_or_else(|| panic!("missing stream-two in {text:?}"));
     assert!(one < two, "stream output was out of order: {text:?}");
 }
 
@@ -6366,7 +6368,7 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
     spawn.argv = vec![
         "python3".into(),
         "-c".into(),
-        "import sys;sys.stdout.write('compressible mux stream line \\n'*1024);sys.stdout.write('COMPRESSED_STREAM_DONE\\n')".into(),
+        "import sys,time;data=(b'compressible mux stream line \\n'*1024)+b'COMPRESSED_STREAM_DONE\\n';size=2048;[(sys.stdout.buffer.write(data[i:i+size]),sys.stdout.buffer.flush(),time.sleep(.005)) for i in range(0,len(data),size)]".into(),
     ];
     spawn.keep_open = true;
     spawn.stream_output = true;
