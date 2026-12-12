@@ -41,22 +41,31 @@ fn tailscale_fixture(peers: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize, usize) {
+fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize, usize, usize) {
     let mut elapsed = 0_u128;
     let mut allocations = 0_usize;
     let mut allocated = 0_usize;
+    let mut live = 0_usize;
     let mut peers_len = 0_usize;
     let mut compact_bytes = 0_usize;
     for _ in 0..iterations {
         let start = Instant::now();
-        let (peers, allocation, allocation_count) = {
+        let (peers, allocation, live_bytes, allocation_count) = {
             let region = Region::new(GLOBAL);
             let peers = parse_tailscale_status(black_box(bytes)).unwrap();
             let stats = region.change();
-            (peers, stats.bytes_allocated, stats.allocations)
+            (
+                peers,
+                stats.bytes_allocated,
+                stats
+                    .bytes_allocated
+                    .saturating_sub(stats.bytes_deallocated),
+                stats.allocations,
+            )
         };
         elapsed += start.elapsed().as_nanos();
         allocated += allocation;
+        live += live_bytes;
         allocations += allocation_count;
         peers_len = peers.len();
         compact_bytes = bincode::serialize(&peers).unwrap().len();
@@ -65,50 +74,64 @@ fn parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize, us
     (
         elapsed as f64 / iterations as f64,
         allocated / iterations,
+        live / iterations,
         allocations / iterations,
         peers_len,
         compact_bytes,
     )
 }
 
-fn cache_decode_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize) {
+fn cache_decode_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize, usize) {
     let mut elapsed = 0_u128;
     let mut allocated = 0_usize;
+    let mut live = 0_usize;
     let mut allocations = 0_usize;
     for _ in 0..iterations {
         let start = Instant::now();
         let stats = {
             let region = Region::new(GLOBAL);
             let peers: Vec<TailscalePeer> = bincode::deserialize(black_box(bytes)).unwrap();
-            black_box(peers);
+            black_box(&peers);
             region.change()
         };
         elapsed += start.elapsed().as_nanos();
         allocated += stats.bytes_allocated;
+        live += stats
+            .bytes_allocated
+            .saturating_sub(stats.bytes_deallocated);
         allocations += stats.allocations;
     }
     (
         elapsed as f64 / iterations as f64,
         allocated / iterations,
+        live / iterations,
         allocations / iterations,
     )
 }
 
-fn value_parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize) {
+fn value_parse_timed(bytes: &[u8], iterations: usize) -> (f64, usize, usize) {
     let mut elapsed = 0_u128;
     let mut allocated = 0_usize;
+    let mut live = 0_usize;
     for _ in 0..iterations {
         let start = Instant::now();
-        let allocation = {
+        let stats = {
             let region = Region::new(GLOBAL);
             let value: serde_json::Value = serde_json::from_slice(black_box(bytes)).unwrap();
             black_box(&value);
-            region.change().bytes_allocated
+            region.change()
         };
         elapsed += start.elapsed().as_nanos();
-        allocated += allocation;
+        allocated += stats.bytes_allocated;
+        live += stats
+            .bytes_allocated
+            .saturating_sub(stats.bytes_deallocated);
     }
-    (elapsed as f64 / iterations as f64, allocated / iterations)
+    (
+        elapsed as f64 / iterations as f64,
+        allocated / iterations,
+        live / iterations,
+    )
 }
 
 fn main() {
@@ -119,17 +142,18 @@ fn main() {
             1_000 => 20,
             _ => 5,
         };
-        let (parse_ns, parse_allocated, parse_allocations, parsed, compact_bytes) =
+        let (parse_ns, parse_allocated, parse_live, parse_allocations, parsed, compact_bytes) =
             parse_timed(&fixture, iterations);
-        let (value_ns, value_allocated) = value_parse_timed(&fixture, iterations);
+        let (value_ns, value_allocated, value_live) = value_parse_timed(&fixture, iterations);
         let cache = bincode::serialize(&parse_tailscale_status(&fixture).unwrap()).unwrap();
-        let (cache_decode_ns, cache_allocated, cache_allocations) =
+        let (cache_decode_ns, cache_allocated, cache_live, cache_allocations) =
             cache_decode_timed(&cache, iterations);
         println!(
-            "parse peers={peers} raw_bytes={} parse_ns={parse_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x parse_allocated_bytes={parse_allocated} parse_allocations={parse_allocations} value_allocated_bytes={value_allocated} allocation_reduction={:.2}x parsed={parsed} compact_cache_bytes={compact_bytes} cache_decode_ns={cache_decode_ns:.0} cache_speedup={:.2}x cache_allocated_bytes={cache_allocated} cache_allocations={cache_allocations} cache_size_reduction={:.2}x",
+            "parse peers={peers} raw_bytes={} parse_ns={parse_ns:.0} value_ns={value_ns:.0} parse_speedup={:.2}x parse_allocated_bytes={parse_allocated} parse_live_bytes={parse_live} parse_allocations={parse_allocations} value_allocated_bytes={value_allocated} value_live_bytes={value_live} allocation_reduction={:.2}x live_memory_reduction={:.2}x parsed={parsed} compact_cache_bytes={compact_bytes} cache_decode_ns={cache_decode_ns:.0} cache_speedup={:.2}x cache_allocated_bytes={cache_allocated} cache_live_bytes={cache_live} cache_allocations={cache_allocations} cache_size_reduction={:.2}x",
             fixture.len(),
             value_ns / parse_ns,
             value_allocated as f64 / parse_allocated.max(1) as f64,
+            value_live as f64 / parse_live.max(1) as f64,
             parse_ns / cache_decode_ns.max(1.0),
             fixture.len() as f64 / compact_bytes.max(1) as f64,
         );
