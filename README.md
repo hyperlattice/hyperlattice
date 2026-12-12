@@ -140,10 +140,11 @@ For a Tailscale mesh, discover peers, register them for tokenless whois-authenti
 hyperlattice hosts discover
 hyperlattice hosts discover --add
 hyperlattice hosts discover --cached
+hyperlattice hosts discover --cache-max-age 5m
 hyperlattice nodes
 ```
 
-Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale.
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale and reports its capture age; `--cache-max-age 5m` reuses the cache only while it is fresh and otherwise refreshes it.
 
 ## Settings
 
