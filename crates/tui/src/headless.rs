@@ -101,6 +101,8 @@ enum JsonLine<'a> {
         branch: Option<&'a str>,
         cwd: &'a PathBuf,
         parent: Option<SessionId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_node: Option<&'a str>,
     },
     SessionBound {
         session: SessionId,
@@ -235,9 +237,15 @@ async fn execute(
     mut options: ExecOptions,
     outcome: &mut Outcome,
 ) -> Result<i32> {
+    let mut remote_node = None;
     let snapshot = timeout(Duration::from_secs(30), async {
         loop {
             match engine.events.recv().await {
+                Some(EngineEvent::RemoteNode {
+                    name,
+                    connected: true,
+                    ..
+                }) => remote_node = Some(name),
                 Some(EngineEvent::Snapshot(snapshot)) => return Ok(snapshot),
                 Some(_) => {}
                 None => bail!("engine stopped before startup completed"),
@@ -413,6 +421,11 @@ async fn execute(
             setting: SessionSetting::Effort(effort),
         })?;
     }
+    if !options.json
+        && let Some(remote_node) = remote_node.as_deref()
+    {
+        eprintln!("Running on remote Hyperlattice node {remote_node}");
+    }
     engine.commands.send(EngineCommand::Prompt {
         session,
         text: options.prompt,
@@ -425,6 +438,7 @@ async fn execute(
             branch: session_meta.branch.as_deref(),
             cwd: &session_meta.cwd,
             parent: session_meta.parent,
+            remote_node: remote_node.as_deref(),
         })?;
     }
 
@@ -805,7 +819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_ignores_remote_metadata_before_the_snapshot() {
+    async fn execute_accepts_remote_metadata_before_the_snapshot() {
         let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
         let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
         events_out
@@ -849,6 +863,33 @@ mod tests {
             !error.to_string().contains("startup"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn turn_started_json_includes_remote_node_only_when_remote() {
+        let cwd = PathBuf::from("/tmp/project");
+        let session = hl_core::SessionId::from_u128(7);
+        let remote = super::JsonLine::TurnStarted {
+            session,
+            worktree: false,
+            branch: None,
+            cwd: &cwd,
+            parent: None,
+            remote_node: Some("earth"),
+        };
+        let remote = serde_json::to_value(&remote).unwrap();
+        assert_eq!(remote["remote_node"], "earth");
+
+        let local = super::JsonLine::TurnStarted {
+            session,
+            worktree: false,
+            branch: None,
+            cwd: &cwd,
+            parent: None,
+            remote_node: None,
+        };
+        let local = serde_json::to_value(&local).unwrap();
+        assert!(local.get("remote_node").is_none());
     }
 
     #[test]
