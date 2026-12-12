@@ -114,8 +114,10 @@ impl From<&NodeStatus> for NodeAdvertisement {
                 .max_concurrency
                 .clamp(1, u32::MAX as usize) as u32,
             active_turns: status.load.active_turns.min(u32::MAX as usize) as u32,
-            cpu_load: status.load.cpu_load.unwrap_or(0.0),
-            memory_load: status.load.memory_load.unwrap_or(0.0),
+            // Missing system samples are not evidence of an idle node. Treat them
+            // as saturated tie-breakers rather than preferring nodes with no telemetry.
+            cpu_load: status.load.cpu_load.unwrap_or(1.0),
+            memory_load: status.load.memory_load.unwrap_or(1.0),
             observed_at: Utc::now(),
         }
     }
