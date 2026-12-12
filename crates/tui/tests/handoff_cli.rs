@@ -25,6 +25,15 @@ fn hyperlattice(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn hl_handoff(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_hl-handoff"))
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
     let temp = tempfile::tempdir().unwrap();
@@ -156,4 +165,50 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
         serde_json::from_slice(&std::fs::read(record_path).unwrap()).unwrap();
     assert_eq!(record["provider"], "claude");
     assert_eq!(record["native_id"], "native-1");
+}
+
+#[test]
+fn standalone_cli_creates_and_inspects_a_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+    git(&root, &["add", "tracked.txt"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.email=handoff@example.com",
+            "-c",
+            "user.name=handoff",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let package = temp.path().join("standalone.hlhandoff");
+    let output = hl_handoff(
+        &home,
+        &[
+            "create",
+            root.to_str().unwrap(),
+            package.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inspect = hl_handoff(&home, &["inspect", package.to_str().unwrap(), "--json"]);
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspected: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(inspected["manifest"]["workspace"]["branch"], "main");
 }

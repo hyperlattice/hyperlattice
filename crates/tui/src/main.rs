@@ -113,6 +113,49 @@ struct Args {
     command: Option<CliCommand>,
 }
 
+struct NodeWatchRawMode;
+
+fn enter_node_watch_raw_mode() -> Option<NodeWatchRawMode> {
+    if !stdin().is_terminal() || !stdout().is_terminal() {
+        return None;
+    }
+    crossterm::terminal::enable_raw_mode().ok()?;
+    Some(NodeWatchRawMode)
+}
+
+impl Drop for NodeWatchRawMode {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+fn node_watch_exit_event(event: &crossterm::event::Event) -> bool {
+    let crossterm::event::Event::Key(key) = event else {
+        return false;
+    };
+    if matches!(key.kind, crossterm::event::KeyEventKind::Release) {
+        return false;
+    }
+    match (key.code, key.modifiers) {
+        (crossterm::event::KeyCode::Esc, modifiers) if modifiers.is_empty() => true,
+        (crossterm::event::KeyCode::Char('q'), modifiers) if modifiers.is_empty() => true,
+        (crossterm::event::KeyCode::Char('Q'), crossterm::event::KeyModifiers::SHIFT) => true,
+        (crossterm::event::KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL) => true,
+        _ => false,
+    }
+}
+
+async fn next_node_watch_event(
+    events: Option<&mut crossterm::event::EventStream>,
+) -> Option<std::io::Result<crossterm::event::Event>> {
+    use futures_util::StreamExt as _;
+
+    match events {
+        Some(events) => events.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 struct NodeWatchScreen;
 
 fn enter_node_watch_screen() -> Result<NodeWatchScreen> {
@@ -157,7 +200,7 @@ fn node_watch_frame(text: &str, first_frame: bool, size: (usize, usize)) -> Stri
     frame.push_str("\x1b[H");
     for (index, line) in text.lines().take(height).enumerate() {
         if index > 0 {
-            frame.push('\n');
+            frame.push_str("\r\n");
         }
         frame.push_str("\x1b[2K");
         push_display_width_limited(&mut frame, line, width);
@@ -627,6 +670,17 @@ enum ClipboardCommand {
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
+    if matches!(&args.command, Some(CliCommand::Handoff { .. })) {
+        let paths = Paths::resolve(
+            args.config_dir.clone(),
+            args.data_dir.clone(),
+            args.home.clone(),
+        )?;
+        let Some(CliCommand::Handoff { command }) = args.command else {
+            unreachable!()
+        };
+        return hyperlattice::handoff_cli::run(&paths, command);
+    }
     if let Some(CliCommand::ExportAll { jobs, .. }) = &args.command {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(*jobs)
@@ -946,26 +1000,59 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
                 let mut interval = tokio::time::interval(interval);
                 let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+                let watch_raw_mode = enter_node_watch_raw_mode();
+                let mut watch_events = watch_raw_mode
+                    .as_ref()
+                    .map(|_| crossterm::event::EventStream::new());
                 let mut watch_screen = None;
                 let mut first_frame = true;
                 loop {
-                    tokio::select! {
-                        _ = &mut ctrl_c => return Ok(()),
-                        _ = interval.tick() => {}
+                    loop {
+                        tokio::select! {
+                            _ = &mut ctrl_c => return Ok(()),
+                            event = next_node_watch_event(watch_events.as_mut()) => {
+                                match event {
+                                    Some(Ok(event)) if node_watch_exit_event(&event) => return Ok(()),
+                                    Some(Ok(_)) => continue,
+                                    Some(Err(_)) | None => {
+                                        watch_events = None;
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ = interval.tick() => break,
+                        }
                     }
-                    let reports = tokio::select! {
-                        _ = &mut ctrl_c => return Ok(()),
-                        reports = hosts::refresh_nodes_cache(
-                            &paths,
-                            timeout,
-                            probe.jobs,
-                            !probe.no_autostart,
-                        ) => reports?,
+                    let refresh = hosts::refresh_nodes_cache(
+                        &paths,
+                        timeout,
+                        probe.jobs,
+                        !probe.no_autostart,
+                    );
+                    let mut refresh = std::pin::pin!(refresh);
+                    let reports = loop {
+                        tokio::select! {
+                            _ = &mut ctrl_c => return Ok(()),
+                            event = next_node_watch_event(watch_events.as_mut()) => {
+                                match event {
+                                    Some(Ok(event)) if node_watch_exit_event(&event) => return Ok(()),
+                                    Some(Ok(_)) => continue,
+                                    Some(Err(_)) | None => {
+                                        watch_events = None;
+                                        continue;
+                                    }
+                                }
+                            }
+                            reports = &mut refresh => break reports?,
+                        }
                     };
                     if watch_screen.is_none() {
                         watch_screen = Some(enter_node_watch_screen()?);
                     }
-                    let text = hosts::node_reports_text(&reports, false, probe.all)?;
+                    let mut text = hosts::node_reports_text(&reports, false, probe.all)?;
+                    if watch_events.is_some() {
+                        text.push_str("q/Esc quit\n");
+                    }
                     let frame = node_watch_frame(&text, first_frame, node_watch_terminal_size());
                     first_frame = false;
                     let mut stdout = stdout().lock();
@@ -4032,6 +4119,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn node_watch_exit_keys_are_explicit() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        for (code, modifiers) in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::NONE),
+            (KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(node_watch_exit_event(&Event::Key(KeyEvent::new(
+                code, modifiers
+            ))));
+        }
+        for (code, modifiers) in [
+            (KeyCode::Char('x'), KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::NONE),
+        ] {
+            assert!(!node_watch_exit_event(&Event::Key(KeyEvent::new(
+                code, modifiers
+            ))));
+        }
+    }
+
+    #[test]
     fn node_watch_frame_clears_every_rewritten_line() {
         assert_eq!(
             node_watch_frame("short\n", false, (80, 24)),
@@ -4039,7 +4151,7 @@ mod tests {
         );
         assert_eq!(
             node_watch_frame("one\ntwo\n", false, (80, 24)),
-            "\x1b[H\x1b[2Kone\n\x1b[2Ktwo\x1b[J"
+            "\x1b[H\x1b[2Kone\r\n\x1b[2Ktwo\x1b[J"
         );
         assert!(
             node_watch_frame("short\n", true, (80, 24)).starts_with("\x1b[2J\x1b[H\x1b[2Kshort")
@@ -4050,11 +4162,11 @@ mod tests {
     fn node_watch_frame_stays_inside_terminal_width_and_height() {
         assert_eq!(
             node_watch_frame("abcdef\na界bc\n", false, (4, 24)),
-            "\x1b[H\x1b[2Kabcd\n\x1b[2Ka界b\x1b[J"
+            "\x1b[H\x1b[2Kabcd\r\n\x1b[2Ka界b\x1b[J"
         );
         assert_eq!(
             node_watch_frame("one\ntwo\nthree\n", false, (80, 2)),
-            "\x1b[H\x1b[2Kone\n\x1b[2Ktwo\x1b[J"
+            "\x1b[H\x1b[2Kone\r\n\x1b[2Ktwo\x1b[J"
         );
     }
 

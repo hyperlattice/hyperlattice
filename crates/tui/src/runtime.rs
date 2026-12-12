@@ -2747,7 +2747,7 @@ fn create_and_transfer_handoff(
     let (destination, port) = hl_mux::client::ssh_endpoint_target(&endpoint.endpoint)
         .map_err(|error| error.to_string())?;
     let input = std::fs::File::open(&package).map_err(|error| error.to_string())?;
-    let remote_command = "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi";
+    let remote_command = "if command -v hl-handoff >/dev/null 2>&1; then hl-handoff receive --json; elif test -x \"$HOME/.local/bin/hl-handoff\"; then \"$HOME/.local/bin/hl-handoff\" receive --json; elif test -x /opt/homebrew/bin/hl-handoff; then /opt/homebrew/bin/hl-handoff receive --json; elif command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi";
     let mut command = hl_engine::process::blocking_command("ssh");
     command
         .arg("-o")

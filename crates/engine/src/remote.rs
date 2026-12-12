@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 17;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 18;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -3009,7 +3009,7 @@ fn format_transfer_size(bytes: u64) -> String {
 }
 
 fn handoff_receive_command() -> &'static str {
-    "if command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
+    "if command -v hl-handoff >/dev/null 2>&1; then hl-handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hl-handoff\"; then \"$HOME/.local/bin/hl-handoff\" receive --json --no-inbox; elif test -x /opt/homebrew/bin/hl-handoff; then /opt/homebrew/bin/hl-handoff receive --json --no-inbox; elif command -v hyperlattice >/dev/null 2>&1; then hyperlattice handoff receive --json --no-inbox; elif test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" handoff receive --json --no-inbox; elif test -x /opt/homebrew/bin/hyperlattice; then /opt/homebrew/bin/hyperlattice handoff receive --json --no-inbox; else echo 'hyperlattice is not installed on the receiving node' >&2; exit 127; fi"
 }
 
 async fn transfer_workspace_handoff(
@@ -4963,6 +4963,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "queued across replacement".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         hub.append_ordered_event(&EngineEvent::TurnQueue {
             session: old,
@@ -5627,6 +5628,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: text.into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let first = entry(1, "first");
         let second = entry(2, "second");
@@ -6684,6 +6686,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "queued on another client".into(),
             attachment_count: 2,
+            attachment_revision: 0,
         };
         engine_outbox
             .send(EngineEvent::TurnQueue {
@@ -6766,6 +6769,7 @@ mod tests {
             kind: hl_core::TurnQueueKind,
             text: String,
             attachment_count: usize,
+            attachment_revision: u32,
         }
 
         let id = hl_core::TurnQueueId::from_u128(9601);
@@ -6774,6 +6778,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "shared text".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         })
         .unwrap();
         let shared = bincode::serialize(&TurnQueueEntry {
@@ -6781,6 +6786,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "shared text".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         })
         .unwrap();
         assert_eq!(shared, legacy);
@@ -6833,6 +6839,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "small change".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let event = EngineEvent::TurnQueueChanges {
             session,
@@ -6846,6 +6853,7 @@ mod tests {
                 kind: hl_core::TurnQueueKind::Prompt,
                 text: format!("existing queue entry {index}").into(),
                 attachment_count: 0,
+                attachment_revision: 0,
             })
             .collect();
 
@@ -6872,6 +6880,7 @@ mod tests {
                 kind: hl_core::TurnQueueKind::Prompt,
                 text: text.into(),
                 attachment_count: 0,
+                attachment_revision: 0,
             }
         };
         let transient = entry(9851);
@@ -6910,6 +6919,7 @@ mod tests {
                 kind: hl_core::TurnQueueKind::Prompt,
                 text: format!("existing queue entry {index}").into(),
                 attachment_count: 0,
+                attachment_revision: 0,
             })
             .collect();
         let changes: Vec<_> = (0..256u128)
@@ -6929,6 +6939,7 @@ mod tests {
                         kind: hl_core::TurnQueueKind::Prompt,
                         text: text.into(),
                         attachment_count: 0,
+                        attachment_revision: 0,
                     },
                 }
             })
@@ -6951,6 +6962,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: format!("entry {index}").into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let first_change = TurnQueueChange::Enqueued { entry: entry(1) };
         let second_change = TurnQueueChange::Enqueued { entry: entry(2) };
@@ -6978,6 +6990,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: text.into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let first = entry(1, "first");
         let second = entry(2, "second");
@@ -7079,6 +7092,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "queued".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let frame = |seq: u64, event: EngineEvent| {
             Arc::new(JournalEntry::with_replay_class(
@@ -7215,6 +7229,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: text.into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let frame = |seq: u64, event: EngineEvent| {
             Arc::new(JournalEntry::new(

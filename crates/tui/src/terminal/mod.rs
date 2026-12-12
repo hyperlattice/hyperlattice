@@ -2739,12 +2739,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             let archived = usize::try_from(current - saved).unwrap_or(usize::MAX);
                             Some(restore.offset.saturating_add(archived))
                         });
-                        let generation_offset = generation_offset.filter(|offset| {
+                        let generation_offset = generation_offset.and_then(|offset| {
+                            if offset > parser.screen().scrollback_rows() {
+                                // The anchored row has already been evicted. Clamp to the
+                                // oldest retained row instead of scanning for an anchor that
+                                // can no longer exist.
+                                return Some(offset);
+                            }
                             viewport_anchor_matches_at_offset(
                                 parser.screen_mut(),
-                                *offset,
+                                offset,
                                 &restore.anchor,
                             )
+                            .then_some(offset)
                         });
                         let offset = generation_offset
                             .or_else(|| {
@@ -3912,6 +3919,68 @@ mod tests {
         assert_eq!(parser.screen().scrollback_generation(), 140);
         assert!(parser.callbacks().scrollback_generation_tracked);
         assert_eq!(parser.screen().scrollback(), 45);
+    }
+
+    #[test]
+    fn evicted_generation_target_clamps_without_losing_scrollback() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Terminal(Msg::RestoreShell(RestoredShell {
+                cwd: None,
+                host: None,
+                label: None,
+                manual_label: false,
+                mux_session: None,
+                mux_pane: None,
+                tab: Some(0),
+                new_tab: true,
+                active_in_tab: false,
+                active_tab: false,
+                tab_zoomed: false,
+                scrollback_offset: 50,
+                scrollback_rows: 60,
+                scrollback_generation: 100,
+                scrollback_anchor: vec![1, 2, 3],
+                defer_layout: false,
+            })),
+        );
+        let pane = state.terminal.active().unwrap().id;
+        state.terminal.by_id(pane).unwrap().scrollback = 60;
+        let bytes = (0..100)
+            .map(|line| format!("evicted line {line}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Resync {
+                pane,
+                bytes,
+                scrollback_complete: true,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::ScrollbackGeneration {
+                pane,
+                generation: 140,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Connection {
+                pane,
+                connection: PaneConnection::Live,
+            }),
+        );
+
+        let parser = state
+            .terminal
+            .by_id(pane)
+            .and_then(|pane| pane.parser.as_ref())
+            .unwrap();
+        assert_eq!(parser.screen().scrollback_rows(), 60);
+        assert_eq!(parser.screen().scrollback(), 60);
     }
 
     #[test]

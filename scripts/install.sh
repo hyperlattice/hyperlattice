@@ -276,6 +276,9 @@ if download_with_gh || { download "$base_url/$asset" "$tmp/$asset" && download "
     tar -xzf "$tmp/$asset" -C "$tmp"
     mkdir -p "$install_dir"
     cp "$tmp/hyperlattice" "$install_dir/hyperlattice"
+    if [ -f "$tmp/hl-handoff" ]; then
+        cp "$tmp/hl-handoff" "$install_dir/hl-handoff"
+    fi
     if [ -f "$tmp/hyperlattice-mux-server" ]; then
         cp "$tmp/hyperlattice-mux-server" "$install_dir/hyperlattice-mux-server"
     fi

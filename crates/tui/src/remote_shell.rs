@@ -427,6 +427,7 @@ pub(crate) fn open_remote_shell(
 }
 
 const REMOTE_CLIENT_POOL_CAPACITY: usize = 32;
+const AUTO_PROBE_CONCURRENCY: usize = REMOTE_CLIENT_POOL_CAPACITY;
 const REMOTE_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_CLIENT_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -726,7 +727,7 @@ fn auto_host_status_compatible(
 
 async fn probe_auto_host(
     target: crate::hosts::NodePlacementTarget,
-    requirements: Vec<String>,
+    requirements: &[String],
 ) -> AutoProbeOutcome {
     if let Some(error) = target.pre_error.clone() {
         return AutoProbeOutcome::Misconfigured {
@@ -747,7 +748,7 @@ async fn probe_auto_host(
             name: target.host.name.clone(),
         };
     };
-    if !dynamic_requirements_match(&status.os, &status.arch, &requirements) {
+    if !dynamic_requirements_match(&status.os, &status.arch, requirements) {
         return AutoProbeOutcome::Incompatible {
             name: target.host.name.clone(),
             os: status.os,
@@ -790,6 +791,15 @@ fn summarize_failure_list(values: &[String]) -> String {
     summary
 }
 
+fn automatic_placement_plan_command(requirements: &[String]) -> String {
+    let mut command = "hyperlattice nodes plan".to_owned();
+    for requirement in requirements {
+        command.push_str(" --require ");
+        command.push_str(&shell_words::quote(requirement));
+    }
+    command
+}
+
 fn automatic_placement_failure(
     requirements: &[String],
     incompatible: &[String],
@@ -797,6 +807,7 @@ fn automatic_placement_failure(
     misconfigured: &[String],
     unreachable: &[String],
 ) -> String {
+    let plan_command = automatic_placement_plan_command(requirements);
     let mut details = Vec::new();
     if !incompatible.is_empty() {
         details.push(format!(
@@ -823,18 +834,20 @@ fn automatic_placement_failure(
             requirements.join(" ")
         };
         return format!(
-            "no reachable host matches {}; {} (run `hyperlattice nodes plan` for a placement breakdown)",
+            "no reachable host matches {}; {} (run `{plan_command}` for a placement breakdown)",
             requirements,
             details.join("; ")
         );
     }
     if !unreachable.is_empty() {
         return format!(
-            "`--node auto` could not reach any static, registered, or discovered host ({}); run `hyperlattice nodes plan` for a placement breakdown",
+            "`--node auto` could not reach any static, registered, or discovered host ({}); run `{plan_command}` for a placement breakdown",
             summarize_failure_list(unreachable)
         );
     }
-    "`--node auto` could not reach any static, registered, or discovered host; run `hyperlattice nodes plan` for a placement breakdown".into()
+    format!(
+        "`--node auto` could not reach any static, registered, or discovered host; run `{plan_command}` for a placement breakdown"
+    )
 }
 
 struct AutoHostSelection {
@@ -960,7 +973,6 @@ async fn automatic_placement_inputs(
             "`--node auto` needs a static nodes.toml entry, a registered host, or Tailscale discovery; run `hyperlattice nodes init` or `hyperlattice hosts add <name> ssh://...`"
         );
     }
-
     let mut matched = Vec::new();
     let mut statically_filtered = Vec::new();
     for target in targets {
@@ -985,8 +997,6 @@ async fn probe_matched_auto_hosts(
     requirements: &[String],
 ) -> AutoProbeBatch {
     use futures_util::StreamExt as _;
-    use futures_util::stream::FuturesUnordered;
-
     let probed_hosts = inputs
         .matched
         .iter()
@@ -1003,21 +1013,17 @@ async fn probe_matched_auto_hosts(
             Some((target.host.name.clone(), limit))
         })
         .collect();
-    let mut pending: FuturesUnordered<_> = inputs
-        .matched
-        .into_iter()
-        .map(|target| probe_auto_host(target, requirements.to_vec()))
-        .collect();
+    let mut pending = futures_util::stream::iter(
+        inputs
+            .matched
+            .into_iter()
+            .map(|target| probe_auto_host(target, requirements)),
+    )
+    .buffer_unordered(AUTO_PROBE_CONCURRENCY);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut outcomes = Vec::new();
-    while !pending.is_empty() {
-        let Ok(probe) = tokio::time::timeout_at(deadline, pending.next()).await else {
-            break;
-        };
-        match probe {
-            Some(outcome) => outcomes.push(outcome),
-            None => break,
-        }
+    while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, pending.next()).await {
+        outcomes.push(outcome);
     }
     AutoProbeBatch {
         statically_filtered: inputs.statically_filtered,
@@ -2658,7 +2664,7 @@ mod tests {
             format!("arch:{}", std::env::consts::ARCH),
         ];
         assert!(static_requirement_mismatches(&target, &requirements).is_empty());
-        let outcome = probe_auto_host(target.clone(), requirements).await;
+        let outcome = probe_auto_host(target.clone(), &requirements).await;
         let AutoProbeOutcome::Candidate(name, _, client) = outcome else {
             panic!("static builder was not an automatic-placement candidate");
         };
@@ -2666,14 +2672,14 @@ mod tests {
 
         create_sleep_session(&client, "occupies-capacity").await;
         assert!(matches!(
-            probe_auto_host(target.clone(), Vec::new()).await,
+            probe_auto_host(target.clone(), &[]).await,
             AutoProbeOutcome::AtCapacity { .. }
         ));
 
         let mut broken = target.clone();
         broken.pre_error = Some("missing token env".into());
         assert!(matches!(
-            probe_auto_host(broken, Vec::new()).await,
+            probe_auto_host(broken, &[]).await,
             AutoProbeOutcome::Misconfigured { .. }
         ));
     }
@@ -3037,7 +3043,21 @@ mod tests {
         );
         assert_eq!(
             error,
-            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan` for a placement breakdown)"
+            "no reachable host matches tag:gpu; os/arch mismatch: builder(macos/aarch64); at capacity: gpu-one(8/8); misconfigured: broken(missing token env) (run `hyperlattice nodes plan --require tag:gpu` for a placement breakdown)"
+        );
+    }
+
+    #[test]
+    fn automatic_placement_plan_command_quotes_requirements_for_copying() {
+        let command = automatic_placement_plan_command(&[
+            "tag:gpu".into(),
+            "repo:owner/repo".into(),
+            "provider:two words".into(),
+            "tag:it's".into(),
+        ]);
+        assert_eq!(
+            command,
+            "hyperlattice nodes plan --require tag:gpu --require repo:owner/repo --require 'provider:two words' --require 'tag:it'\\''s'"
         );
     }
 

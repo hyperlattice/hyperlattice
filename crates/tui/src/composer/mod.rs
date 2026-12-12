@@ -179,13 +179,15 @@ struct Prompt {
 #[derive(Clone, Debug)]
 struct SharedPromptPayload {
     attachments: Vec<Attachment>,
+    attachment_revision: u32,
     expand_shortcuts: bool,
 }
 
 impl SharedPromptPayload {
-    fn new(prompt: &Prompt) -> Self {
+    fn new(prompt: &Prompt, attachment_revision: u32) -> Self {
         Self {
             attachments: prompt.attachments.clone(),
+            attachment_revision,
             expand_shortcuts: prompt.expand_shortcuts,
         }
     }
@@ -580,7 +582,7 @@ fn enqueue_prompt(
             let id = TurnQueueId::random();
             state
                 .pending_shared_payloads
-                .insert((session, id), SharedPromptPayload::new(&prompt));
+                .insert((session, id), SharedPromptPayload::new(&prompt, 0));
             state.owned_shared.insert((session, id));
             state
                 .shared_queues
@@ -591,6 +593,7 @@ fn enqueue_prompt(
                     kind: TurnQueueKind::Prompt,
                     text: prompt.text.as_str().into(),
                     attachment_count: prompt.attachments.len(),
+                    attachment_revision: 0,
                 });
             return vec![Action::QueuePrompt {
                 session,
@@ -1136,6 +1139,46 @@ fn shared_edit_conflict_action() -> Action {
     })
 }
 
+fn discard_stale_shared_payload(state: &mut State, key: QueuePayloadKey, revision: u32) {
+    if state
+        .shared_payloads
+        .get(&key)
+        .is_some_and(|payload| payload.attachment_revision != revision)
+    {
+        state.shared_payloads.remove(&key);
+    }
+    if state
+        .pending_shared_payloads
+        .get(&key)
+        .is_some_and(|payload| payload.attachment_revision != revision)
+    {
+        state.pending_shared_payloads.remove(&key);
+    }
+}
+
+fn discard_stale_shared_payloads(state: &mut State) {
+    let revisions: HashMap<QueuePayloadKey, u32> = state
+        .shared_queues
+        .iter()
+        .flat_map(|(session, entries)| {
+            entries
+                .iter()
+                .map(|entry| ((*session, entry.id), entry.attachment_revision))
+        })
+        .collect();
+    let fresh = |key: &QueuePayloadKey, payload: &SharedPromptPayload| {
+        revisions
+            .get(key)
+            .is_none_or(|revision| *revision == payload.attachment_revision)
+    };
+    state
+        .shared_payloads
+        .retain(|key, payload| fresh(key, payload));
+    state
+        .pending_shared_payloads
+        .retain(|key, payload| fresh(key, payload));
+}
+
 fn edit_shared_prompt_in_place(
     state: &mut State,
     session: SessionId,
@@ -1148,6 +1191,7 @@ fn edit_shared_prompt_in_place(
         })];
     }
     let key = (session, entry.id);
+    discard_stale_shared_payload(state, key, entry.attachment_revision);
     let payload = state
         .shared_payloads
         .get(&key)
@@ -3066,6 +3110,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.editing_shared = None;
             }
             state.shared_queues = queues;
+            discard_stale_shared_payloads(state);
             let ready: Vec<_> = state
                 .host_drain_pending
                 .iter()
@@ -3169,6 +3214,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         .collect::<HashSet<_>>(),
                 )
             };
+            discard_stale_shared_payloads(state);
             state
                 .shared_payloads
                 .retain(|key, _| key.0 != session || visible.contains(key));
@@ -3624,6 +3670,7 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
     if text.is_empty() {
         return notice("Edited queued prompts cannot be empty; Ctrl+C cancels the edit.");
     }
+    discard_stale_shared_payload(state, key, current_entry.attachment_revision);
     let attachment_change = {
         let original = state
             .shared_payloads
@@ -3657,6 +3704,8 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
         state.attachments.clear();
         return notice("No changes to the queued prompt.");
     }
+    let attachments_changed = matches!(attachment_change, QueuedAttachmentChange::Splice { .. });
+    let next_revision = current_entry.attachment_revision.wrapping_add(1);
     if let Some(entries) = state.shared_queues.get_mut(&owner)
         && let Some(entry) = entries.iter_mut().find(|entry| entry.id == id)
     {
@@ -3665,6 +3714,7 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
             QueuedAttachmentChange::Unchanged | QueuedAttachmentChange::Unsupported => {}
             QueuedAttachmentChange::Splice { remove, insert, .. } => {
                 entry.attachment_count = entry.attachment_count + insert.len() - remove;
+                entry.attachment_revision = next_revision;
             }
         }
     }
@@ -3675,14 +3725,23 @@ fn submit_shared_edit(state: &mut State, cx: &UpdateCx, input: &str) -> Option<V
         } => Some(attachments.clone()),
         _ => None,
     };
-    if let Some(attachments) = full_attachments {
-        if let Some(payload) = state.shared_payloads.get_mut(&key) {
-            payload.attachments = attachments;
+    if attachments_changed {
+        let payload = if state.shared_payloads.contains_key(&key) {
+            state.shared_payloads.get_mut(&key)
         } else {
+            state.pending_shared_payloads.get_mut(&key)
+        };
+        if let Some(payload) = payload {
+            payload.attachment_revision = next_revision;
+            if let Some(attachments) = full_attachments.clone() {
+                payload.attachments = attachments;
+            }
+        } else if let Some(attachments) = full_attachments {
             state.shared_payloads.insert(
                 key,
                 SharedPromptPayload {
                     attachments,
+                    attachment_revision: next_revision,
                     expand_shortcuts: true,
                 },
             );
@@ -6379,6 +6438,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: format!("entry {index}").into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         let first = entry(1);
         let second = entry(2);
@@ -6391,6 +6451,7 @@ mod tests {
             (session, direct.id),
             super::SharedPromptPayload {
                 attachments: Vec::new(),
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -6429,6 +6490,7 @@ mod tests {
             kind: hl_core::TurnQueueKind::Prompt,
             text: "queued with payload".into(),
             attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -6441,6 +6503,7 @@ mod tests {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 }],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7354,6 +7417,7 @@ mod tests {
             (old, shared_id),
             super::SharedPromptPayload {
                 attachments: Vec::new(),
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7361,6 +7425,7 @@ mod tests {
             (old, pending_id),
             super::SharedPromptPayload {
                 attachments: Vec::new(),
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7606,6 +7671,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "attached follow-up".into(),
             attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7618,6 +7684,7 @@ mod tests {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 }],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7667,6 +7734,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "attached follow-up".into(),
             attachment_count: 2,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7682,6 +7750,7 @@ mod tests {
                     },
                     Attachment::File(PathBuf::from("remove.txt")),
                 ],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7729,6 +7798,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "attached follow-up".into(),
             attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7741,6 +7811,7 @@ mod tests {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 }],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7779,6 +7850,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "remote follow-up".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7804,6 +7876,18 @@ mod tests {
             ),
             "expected only the added attachment in the splice command: {effects:?}"
         );
+        assert_eq!(
+            state.composer.shared_queues.get(&session).unwrap()[0].attachment_revision,
+            1
+        );
+        assert_eq!(
+            state
+                .composer
+                .shared_payloads
+                .get(&(session, entry.id))
+                .map(|payload| payload.attachment_revision),
+            Some(1)
+        );
 
         type_text(&mut state, "/queue-edit");
         press(&mut state, "enter");
@@ -7823,6 +7907,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "remote attached follow-up".into(),
             attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7866,6 +7951,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "remote attached follow-up".into(),
             attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7911,15 +7997,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_edit_with_incomplete_attachments_only_appends_without_hiding_remote_bytes() {
+    fn queue_edit_discards_payloads_stale_at_the_same_attachment_count() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
-            id: TurnQueueId::from_u128(97),
+            id: TurnQueueId::from_u128(96),
             kind: TurnQueueKind::Prompt,
-            text: "partially known follow-up".into(),
-            attachment_count: 2,
+            text: "replaceable attachment follow-up".into(),
+            attachment_count: 1,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7932,6 +8019,64 @@ mod tests {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 }],
+                attachment_revision: 0,
+                expand_shortcuts: true,
+            },
+        );
+        let mut replaced = entry.clone();
+        replaced.attachment_revision = 1;
+        update(
+            &mut state,
+            Action::Composer(Msg::TurnQueueChanges {
+                session,
+                changes: vec![hl_core::TurnQueueChange::Enqueued { entry: replaced }],
+            }),
+        );
+
+        assert!(
+            !state
+                .composer
+                .shared_payloads
+                .contains_key(&(session, entry.id)),
+            "stale attachment bytes should be dropped when authoritative state arrives"
+        );
+
+        type_text(&mut state, "/queue-edit");
+        press(&mut state, "enter");
+
+        assert!(
+            state.composer.attachments.is_empty(),
+            "same-count attachment replacements must not reuse stale bytes"
+        );
+        assert!(
+            render(&state).contains("hidden attachments are preserved and new ones are appended")
+        );
+    }
+
+    #[test]
+    fn queue_edit_with_incomplete_attachments_only_appends_without_hiding_remote_bytes() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(97),
+            kind: TurnQueueKind::Prompt,
+            text: "partially known follow-up".into(),
+            attachment_count: 2,
+            attachment_revision: 0,
+        };
+        state
+            .composer
+            .shared_queues
+            .insert(session, vec![entry.clone()]);
+        state.composer.shared_payloads.insert(
+            (session, entry.id),
+            super::SharedPromptPayload {
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -7971,6 +8116,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "partially known follow-up".into(),
             attachment_count: 2,
+            attachment_revision: 0,
         };
         state
             .composer
@@ -7983,6 +8129,7 @@ mod tests {
                     mime: "image/png".into(),
                     data: vec![1, 2, 3].into(),
                 }],
+                attachment_revision: 0,
                 expand_shortcuts: true,
             },
         );
@@ -8806,6 +8953,7 @@ mod tests {
             kind: TurnQueueKind::Prompt,
             text: "host-only follow-up".into(),
             attachment_count: 0,
+            attachment_revision: 0,
         };
 
         update(
