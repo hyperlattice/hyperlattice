@@ -94,14 +94,14 @@ hyperlattice orchestrate spawn build \
 Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
 
 ```sh
-hyperlattice daemon start
+hyperlattice daemon start --tag linux --max-concurrency 8
 hyperlattice daemon connect --node builder
 hyperlattice daemon place --provider codex
 hyperlattice daemon place --constraint tag:linux,repo:hyperlattice,quota:20
 hyperlattice exec "Build the workspace" --account codex-alt --node auto
 ```
 
-Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Provider-wide selections use the signed-in remote account with the most observed quota headroom, and `daemon place` reports that account in its score explanation. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
+Automatic `exec` placement includes the requested provider or exact account as a placement constraint. Provider-wide selections use the signed-in remote account with the most observed quota headroom, and `daemon place` reports that account in its score explanation. `--max-concurrency` controls how many scheduling slots a daemon advertises instead of the default CPU-derived capacity. Use `hyperlattice daemon --help` to see commands for peers, discovery, and handoff.
 
 Portable handoffs can also move the workspace state. In the TUI, `/handoff local` creates a fresh macOS worktree containing the current commit, dirty tracked files and untracked files, then imports the bounded transcript into a replacement chat. `/handoff <ssh-host>` sends the same package to a registered SSH node. The lower-level commands are:
 
