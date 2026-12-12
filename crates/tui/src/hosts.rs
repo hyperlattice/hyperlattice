@@ -1791,10 +1791,9 @@ async fn node_target_plan(
     }
 
     for host in load(paths)?.into_values() {
-        if targets
-            .iter()
-            .any(|target| target.name.eq_ignore_ascii_case(&host.name))
-        {
+        if targets.iter().any(|target| {
+            target.source == NodeSource::Static && target.name.eq_ignore_ascii_case(&host.name)
+        }) {
             warnings.push(format!(
                 "remote registry entry {} is shadowed by nodes.toml and was not probed separately",
                 host.name
@@ -2578,6 +2577,45 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[tokio::test]
+    async fn registry_entry_named_local_is_not_shadowed_by_builtin_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "local".to_owned(),
+            RemoteHost {
+                name: "local".into(),
+                endpoint: "ssh://localhost/127.0.0.1:7411".into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: None,
+                tailscale: false,
+            },
+        );
+        save(&paths, &hosts).unwrap();
+
+        let plan = node_target_plan(&paths, false, Some(false)).await.unwrap();
+        assert!(
+            plan.targets
+                .iter()
+                .any(|target| { target.name == "local" && target.source == NodeSource::Registry }),
+            "registry entry named local was not included in probe targets"
+        );
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("shadowed by nodes.toml")),
+            "builtin local incorrectly produced a nodes.toml shadow warning"
+        );
     }
 
     #[tokio::test]
