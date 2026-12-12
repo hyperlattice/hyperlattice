@@ -1158,6 +1158,7 @@ fn restorable_shells(tasks: Vec<shell::ShellTask>) -> Vec<shell::RestoredShell> 
             new_tab: false,
             active_in_tab: task.active_in_tab,
             active_tab: task.active_tab,
+            tab_zoomed: task.tab_zoomed,
         })
         .collect()
 }
@@ -1176,6 +1177,7 @@ fn encode_shell_layout(shells: &[shell::RestoredShell]) -> Option<Vec<u8>> {
                 "tab": shell.tab,
                 "active_in_tab": shell.active_in_tab,
                 "active_tab": shell.active_tab,
+                "tab_zoomed": shell.tab_zoomed,
             })
         })
         .collect::<Vec<_>>();
@@ -1295,6 +1297,7 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                             new_tab: false,
                             active_in_tab: false,
                             active_tab: false,
+                            tab_zoomed: false,
                         };
                     }
                     let label = layout_string(entry, "label", 256);
@@ -1313,6 +1316,7 @@ fn decode_shell_layout(bytes: &[u8]) -> Vec<shell::RestoredShell> {
                         new_tab: false,
                         active_in_tab: entry["active_in_tab"].as_bool().unwrap_or(false),
                         active_tab: entry["active_tab"].as_bool().unwrap_or(false),
+                        tab_zoomed: entry["tab_zoomed"].as_bool().unwrap_or(false),
                     }
                 })
                 .collect()
@@ -3297,6 +3301,7 @@ mod tests {
             new_tab: false,
             active_in_tab: false,
             active_tab: false,
+            tab_zoomed: false,
         };
         let marked = mark_restore_tab_boundaries(vec![
             shell(Some(0)),
@@ -3323,6 +3328,7 @@ mod tests {
             new_tab: false,
             active_in_tab,
             active_tab,
+            tab_zoomed: false,
         };
         let (ordered, active_tab) = order_restored_shells(vec![
             shell("first-tab-background", 0, false, false),
@@ -3359,6 +3365,7 @@ mod tests {
             tab: 0,
             active_in_tab: false,
             active_tab: false,
+            tab_zoomed: false,
         };
         let restored = restorable_shells(vec![
             task(1, None, false),
@@ -3388,6 +3395,7 @@ mod tests {
             new_tab: false,
             active_in_tab: false,
             active_tab: false,
+            tab_zoomed: false,
         };
         let bytes = encode_shell_layout(std::slice::from_ref(&restored)).unwrap();
         assert_eq!(decode_shell_layout(&bytes), vec![restored]);

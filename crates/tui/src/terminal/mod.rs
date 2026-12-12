@@ -49,6 +49,7 @@ pub struct ShellTask {
     pub tab: usize,
     pub active_in_tab: bool,
     pub active_tab: bool,
+    pub tab_zoomed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub struct RestoredShell {
     pub new_tab: bool,
     pub active_in_tab: bool,
     pub active_tab: bool,
+    pub tab_zoomed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +465,7 @@ pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
             tab: tab_index,
             active_in_tab: pane_index == tab.active,
             active_tab: tab_index == state.tab,
+            tab_zoomed: tab.zoomed,
         })
         .collect()
 }
@@ -2057,6 +2060,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     mux_identity,
                 );
             }
+            if restored.tab_zoomed
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+            {
+                tab.zoomed = true;
+            }
             if let Some(pane) = state.active() {
                 pane.manual_label = restored.manual_label;
                 if let Some(cwd) = restored.cwd {
@@ -2826,6 +2834,7 @@ mod tests {
                 new_tab: true,
                 active_in_tab: false,
                 active_tab: false,
+                tab_zoomed: false,
             })),
         );
         let spawn = effects.iter().find_map(|effect| match effect {
@@ -2873,7 +2882,7 @@ mod tests {
     #[test]
     fn restored_shells_reconstruct_tab_grouping() {
         let mut state = booted(100, 30);
-        let restored = |tab, new_tab| {
+        let restored = |tab, new_tab, tab_zoomed| {
             Action::Terminal(Msg::RestoreShell(RestoredShell {
                 cwd: None,
                 host: Some("builder".into()),
@@ -2885,15 +2894,18 @@ mod tests {
                 new_tab,
                 active_in_tab: false,
                 active_tab: false,
+                tab_zoomed,
             }))
         };
-        update(&mut state, restored(0, true));
-        update(&mut state, restored(0, false));
-        update(&mut state, restored(1, true));
+        update(&mut state, restored(0, true, true));
+        update(&mut state, restored(0, false, true));
+        update(&mut state, restored(1, true, false));
 
         assert_eq!(state.terminal.tabs.len(), 2);
         assert_eq!(state.terminal.tabs[0].panes.len(), 2);
         assert_eq!(state.terminal.tabs[1].panes.len(), 1);
+        assert!(state.terminal.tabs[0].zoomed);
+        assert!(!state.terminal.tabs[1].zoomed);
     }
 
     #[test]
@@ -2911,6 +2923,7 @@ mod tests {
                 new_tab,
                 active_in_tab,
                 active_tab,
+                tab_zoomed: false,
             }))
         };
         update(&mut state, restored(0, true, false, true));
