@@ -688,6 +688,33 @@ impl From<hl_mux::wire::NodeStatus> for AutoProbeStatus {
     }
 }
 
+async fn request_auto_host_status(client: &Arc<MuxClient>) -> Option<AutoProbeStatus> {
+    let request = if client.supports_capability(hl_mux::wire::CAPABILITY_NODE_STATUS) {
+        Request::NodeStatus
+    } else {
+        Request::ServerStatus
+    };
+    let response = tokio::time::timeout(Duration::from_secs(2), client.request(request)).await;
+    match response {
+        Ok(Ok(Response::NodeStatus(status))) => Some(AutoProbeStatus::from(status)),
+        Ok(Ok(Response::ServerStatus(status))) => Some(AutoProbeStatus::from(status)),
+        _ => None,
+    }
+}
+
+fn auto_host_status_compatible(
+    target: &crate::hosts::NodePlacementTarget,
+    status: &AutoProbeStatus,
+    requirements: &[String],
+) -> bool {
+    dynamic_requirements_match(&status.os, &status.arch, requirements)
+        && target
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.max_concurrency)
+            .is_none_or(|max| status.active_panes.unwrap_or(status.panes) < max)
+}
+
 async fn probe_auto_host(
     target: crate::hosts::NodePlacementTarget,
     requirements: Vec<String>,
@@ -705,21 +732,11 @@ async fn probe_auto_host(
             name: target.host.name.clone(),
         };
     };
-    let request = if client.supports_capability(hl_mux::wire::CAPABILITY_NODE_STATUS) {
-        Request::NodeStatus
-    } else {
-        Request::ServerStatus
-    };
     let started = std::time::Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(2), client.request(request)).await;
-    let status = match response {
-        Ok(Ok(Response::NodeStatus(status))) => AutoProbeStatus::from(status),
-        Ok(Ok(Response::ServerStatus(status))) => AutoProbeStatus::from(status),
-        _ => {
-            return AutoProbeOutcome::Unreachable {
-                name: target.host.name.clone(),
-            };
-        }
+    let Some(status) = request_auto_host_status(&client).await else {
+        return AutoProbeOutcome::Unreachable {
+            name: target.host.name.clone(),
+        };
     };
     if !dynamic_requirements_match(&status.os, &status.arch, &requirements) {
         return AutoProbeOutcome::Incompatible {
@@ -815,6 +832,66 @@ struct AutoHostSelection {
     name: String,
     score: AutoHostScore,
     client: Arc<MuxClient>,
+    cached: bool,
+}
+
+const AUTO_PLACEMENT_CACHE_MAX_AGE_SECONDS: i64 = 300;
+
+fn cached_auto_host_candidate<'a>(
+    paths: &Paths,
+    targets: &'a [crate::hosts::NodePlacementTarget],
+    requirements: &[String],
+) -> Option<(&'a crate::hosts::NodePlacementTarget, AutoHostScore)> {
+    let reports = hosts::read_node_cache(paths).ok()?;
+    let now = chrono::Utc::now();
+    let mut by_name = HashMap::<&str, &hosts::NodeReport>::new();
+    for report in &reports {
+        by_name.insert(report.name.as_str(), report);
+        for alias in &report.aliases {
+            by_name.insert(alias.as_str(), report);
+        }
+    }
+    let mut candidates = Vec::new();
+    for target in targets {
+        let report = target
+            .aliases
+            .iter()
+            .find_map(|alias| by_name.get(alias.as_str()))
+            .or_else(|| by_name.get(target.host.name.as_str()))
+            .copied()?;
+        if !report.probed_at.is_some_and(|probed_at| {
+            (now - probed_at).num_seconds() <= AUTO_PLACEMENT_CACHE_MAX_AGE_SECONDS
+        }) {
+            return None;
+        }
+        if target.pre_error.is_some() || !report.online {
+            continue;
+        }
+        let node = report.node.as_ref()?;
+        if !dynamic_requirements_match(&node.os, &node.arch, requirements) {
+            continue;
+        }
+        let active_panes = report.active_panes.or(report.panes)?;
+        if target
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.max_concurrency)
+            .is_some_and(|max| active_panes >= max)
+        {
+            continue;
+        }
+        candidates.push((
+            target,
+            AutoHostScore {
+                active_panes,
+                latency_micros: report
+                    .rtt_ms
+                    .map_or(u64::MAX, |rtt| (rtt * 1_000.0).min(u64::MAX as f64) as u64),
+                speculative: usize::from(target.speculative),
+            },
+        ));
+    }
+    candidates.into_iter().min_by_key(|(_, score)| *score)
 }
 
 async fn select_auto_host(
@@ -839,6 +916,27 @@ async fn select_auto_host(
             "no static, registered, or discovered host matches {}; declare capabilities in nodes.toml or use `hyperlattice hosts add --tag <tag> --repo <repo> ...`",
             requirements.join(" ")
         );
+    }
+    if let Some((target, _)) = cached_auto_host_candidate(paths, &targets, requirements)
+        && let Ok(Ok(client)) =
+            tokio::time::timeout(Duration::from_secs(4), connect_host_shared(&target.host)).await
+    {
+        let started = std::time::Instant::now();
+        if let Some(status) = request_auto_host_status(&client).await
+            && auto_host_status_compatible(target, &status, requirements)
+        {
+            let latency = started.elapsed();
+            return Ok(AutoHostSelection {
+                name: target.host.name.clone(),
+                score: AutoHostScore {
+                    active_panes: status.active_panes.unwrap_or(status.panes),
+                    speculative: usize::from(target.speculative),
+                    latency_micros: latency.as_micros().min(u128::from(u64::MAX)) as u64,
+                },
+                client,
+                cached: true,
+            });
+        }
     }
     let mut pending: FuturesUnordered<_> = targets
         .into_iter()
@@ -898,6 +996,7 @@ async fn select_auto_host(
         name: selected,
         score,
         client,
+        cached: false,
     })
 }
 
@@ -1669,10 +1768,15 @@ async fn remote_shell_task(
                 let _ = actions.send(Action::Notify(hl_core::Notice {
                     level: hl_core::NoticeLevel::Info,
                     text: format!(
-                        "Auto-selected remote host '{}' ({} active panes, {}ms).",
+                        "Auto-selected remote host '{}' ({} active panes, {}ms{}).",
                         selected.name,
                         selected.score.active_panes,
-                        selected.score.latency_micros / 1000
+                        selected.score.latency_micros / 1000,
+                        if selected.cached {
+                            ", cached probe"
+                        } else {
+                            ""
+                        }
                     ),
                 }));
                 warmed_auto_client = Some(selected.client);
@@ -1905,6 +2009,62 @@ mod tests {
     use hl_mux::server::{NodeOptions, run_server, run_server_with_node};
     use hl_mux::wire::{CreatedSession, SpawnRequest};
 
+    fn cached_node_report(name: &str, endpoint: &str, online: bool) -> crate::hosts::NodeReport {
+        crate::hosts::NodeReport {
+            name: name.into(),
+            aliases: Vec::new(),
+            endpoint: endpoint.into(),
+            source: crate::node_config::NodeSource::Registry,
+            auth_method: crate::node_config::NodeAuthMethod::Token,
+            declared: None,
+            speculative: false,
+            online,
+            node: online.then(|| Arc::new(hl_mux::model::NodeInfo::new(name))),
+            sessions: online.then_some(0),
+            panes: online.then_some(0),
+            active_panes: online.then_some(0),
+            memory_bytes: None,
+            rtt_ms: online.then_some(1.0),
+            error: (!online).then(|| "offline".into()),
+            cached: false,
+            probed_at: Some(chrono::Utc::now()),
+        }
+    }
+
+    async fn start_named_mux(
+        temp: &tempfile::TempDir,
+        directory: &str,
+        node_name: &str,
+        tags: Vec<String>,
+    ) -> (String, String) {
+        let root = temp.path().join(directory);
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::spawn(run_server_with_node(
+            root.clone(),
+            4096,
+            Default::default(),
+            NodeOptions {
+                name: Some(node_name.into()),
+                tags,
+            },
+        ));
+        let server_file = root.join("server.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test mux did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let server: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(server_file).unwrap()).unwrap();
+        (
+            server["endpoint"].as_str().unwrap().to_owned(),
+            server["token"].as_str().unwrap().to_owned(),
+        )
+    }
+
     #[test]
     fn auto_host_scoring_prefers_less_load_then_lower_latency() {
         let selected = best_auto_host(vec![
@@ -2114,6 +2274,152 @@ mod tests {
             probe_auto_host(broken, Vec::new()).await,
             AutoProbeOutcome::Misconfigured { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn auto_selection_uses_fresh_placement_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (endpoint, token) =
+            start_named_mux(&temp, "mux", "cached-builder", vec!["gpu".into()]).await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let hosts = vec![
+            crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: endpoint.clone(),
+                tags: vec!["gpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some(token),
+                tailscale: false,
+            },
+            crate::hosts::RemoteHost {
+                name: "stalled".into(),
+                endpoint: "tcp://192.0.2.1:7411".into(),
+                tags: vec!["gpu".into()],
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+        ];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        crate::hosts::write_node_cache(
+            &paths,
+            &[
+                cached_node_report("builder", &endpoint, true),
+                cached_node_report("stalled", "tcp://192.0.2.1:7411", false),
+            ],
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert_eq!(selection.name, "builder");
+        assert!(selection.cached);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cached selection took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark; run explicitly"]
+    async fn auto_selection_cached_placement_benchmark() {
+        let temp = tempfile::tempdir().unwrap();
+        let (endpoint, token) = start_named_mux(&temp, "mux", "bench-builder", Vec::new()).await;
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let stalled_endpoint = "tcp://192.0.2.1:7411";
+        let hosts = vec![
+            crate::hosts::RemoteHost {
+                name: "builder".into(),
+                endpoint: endpoint.clone(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some(token),
+                tailscale: false,
+            },
+            crate::hosts::RemoteHost {
+                name: "stalled".into(),
+                endpoint: stalled_endpoint.into(),
+                tags: Vec::new(),
+                repos: Vec::new(),
+                engine_endpoint: None,
+                token: Some("token".into()),
+                tailscale: false,
+            },
+        ];
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts).unwrap(),
+        )
+        .unwrap();
+        crate::hosts::write_node_cache(
+            &paths,
+            &[
+                cached_node_report("builder", &endpoint, true),
+                cached_node_report("stalled", stalled_endpoint, false),
+            ],
+        )
+        .unwrap();
+
+        let mut cached_ms = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let selection = select_auto_host(&paths, &[]).await.unwrap();
+            assert!(selection.cached);
+            cached_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::fs::remove_file(paths.data.join("node-cache.bin")).unwrap();
+        let started = std::time::Instant::now();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert!(!selection.cached);
+        let live_ms = started.elapsed().as_secs_f64() * 1000.0;
+        cached_ms.sort_by(|left, right| left.total_cmp(right));
+        let cached_median_ms = cached_ms[cached_ms.len() / 2];
+        eprintln!(
+            "placement-cache-bench degraded cached-median-ms={cached_median_ms:.3} live-ms={live_ms:.3} speedup={:.2}x",
+            live_ms / cached_median_ms
+        );
+
+        std::fs::write(
+            paths.config.join("hosts.json"),
+            serde_json::to_vec(&hosts[..1]).unwrap(),
+        )
+        .unwrap();
+        crate::hosts::write_node_cache(&paths, &[cached_node_report("builder", &endpoint, true)])
+            .unwrap();
+        let mut healthy_cached_ms = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let selection = select_auto_host(&paths, &[]).await.unwrap();
+            assert!(selection.cached);
+            healthy_cached_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::fs::remove_file(paths.data.join("node-cache.bin")).unwrap();
+        let started = std::time::Instant::now();
+        let selection = select_auto_host(&paths, &[]).await.unwrap();
+        assert!(!selection.cached);
+        let healthy_live_ms = started.elapsed().as_secs_f64() * 1000.0;
+        healthy_cached_ms.sort_by(|left, right| left.total_cmp(right));
+        let healthy_cached_median_ms = healthy_cached_ms[healthy_cached_ms.len() / 2];
+        eprintln!(
+            "placement-cache-bench healthy cached-median-ms={healthy_cached_median_ms:.3} live-ms={healthy_live_ms:.3} speedup={:.2}x",
+            healthy_live_ms / healthy_cached_median_ms
+        );
     }
 
     #[tokio::test]

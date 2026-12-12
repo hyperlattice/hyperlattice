@@ -1532,7 +1532,7 @@ fn write_cached_node_cache<T: Serialize + ?Sized>(paths: &Paths, cached: &T) -> 
     Ok(())
 }
 
-fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
+pub(crate) fn write_node_cache(paths: &Paths, reports: &[NodeReport]) -> Result<()> {
     write_cached_node_cache(paths, &CachedNodeReportSource::Nodes(reports))
 }
 
@@ -1543,7 +1543,7 @@ fn write_node_cache_from_host_sessions(
     write_cached_node_cache(paths, &CachedNodeReportSource::HostSessions(reports))
 }
 
-fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
+pub(crate) fn read_node_cache(paths: &Paths) -> Result<Vec<NodeReport>> {
     match std::fs::read(node_cache_file(paths)) {
         Ok(bytes) => decode_compressed_cache::<Vec<NodeReport>>(&bytes, NODE_CACHE_MAGIC),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
