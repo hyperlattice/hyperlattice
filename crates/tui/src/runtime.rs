@@ -2557,6 +2557,16 @@ struct HandoffRunResult {
     local_import: Option<(String, PathBuf, Vec<AgentEvent>)>,
 }
 
+fn format_transfer_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn compact_handoff_output(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
@@ -2700,10 +2710,10 @@ fn create_and_transfer_handoff(
             })?;
         return Ok(HandoffRunResult {
             message: format!(
-                "Handoff restored locally at {} on branch {} ({} bytes transferred in {} ms).",
+                "Handoff restored locally at {} on branch {} ({} transferred in {} ms).",
                 target.display(),
                 restored.branch,
-                summary.package_bytes,
+                format_transfer_size(summary.package_bytes),
                 started.elapsed().as_millis()
             ),
             local_import: Some(local_import),
@@ -2755,8 +2765,8 @@ fn create_and_transfer_handoff(
         .unwrap_or_else(|| format!(": {}", compact_handoff_output(&stdout)));
     Ok(HandoffRunResult {
         message: format!(
-            "Handoff transferred to {node}{detail} ({} bytes in {} ms).",
-            summary.package_bytes,
+            "Handoff transferred to {node}{detail} ({} in {} ms).",
+            format_transfer_size(summary.package_bytes),
             started.elapsed().as_millis()
         ),
         local_import: None,
@@ -4728,6 +4738,13 @@ mod prompt_stash_blob_tests {
             write_prompt_stash_blobs(&blobs, directory.path()).unwrap(),
             vec![relative]
         );
+    }
+
+    #[test]
+    fn handoff_transfer_sizes_are_human_readable() {
+        assert_eq!(format_transfer_size(512), "512 B");
+        assert_eq!(format_transfer_size(1536), "1.5 KiB");
+        assert_eq!(format_transfer_size(3 * 1024 * 1024), "3.0 MiB");
     }
 
     #[test]

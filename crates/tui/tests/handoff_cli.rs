@@ -97,6 +97,15 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
     assert_eq!(inspected["manifest"]["session"]["title"], "round trip");
     assert_eq!(inspected["manifest"]["session"]["provider"], "claude");
     assert_eq!(inspected["manifest"]["session"]["native_id"], "native-1");
+    let human = hyperlattice(&home, &["handoff", "inspect", package.to_str().unwrap()]);
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(human.contains("section: tracked.patch"), "{human}");
+    assert!(!human.contains(" bytes"), "{human}");
 
     let receiving_home = temp.path().join("receiving-home");
     let mut receive = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
