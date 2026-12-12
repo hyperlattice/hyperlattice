@@ -683,7 +683,7 @@ impl AcpClient {
                     if self.image_supported {
                         blocks.push(json!({
                             "type": "image",
-                            "data": STANDARD.encode(data),
+                            "data": STANDARD.encode(data.as_slice()),
                             "mimeType": mime
                         }));
                     }
@@ -2250,7 +2250,7 @@ mod tests {
                 attachments: vec![
                     Attachment::Image {
                         mime: "image/png".into(),
-                        data: vec![1, 2, 3],
+                        data: vec![1, 2, 3].into(),
                     },
                     Attachment::File(dir.path().join("main.rs")),
                 ],

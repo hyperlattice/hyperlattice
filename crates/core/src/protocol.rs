@@ -5,13 +5,16 @@ use crate::agent::{
 };
 use crate::capabilities::Capabilities;
 use crate::distributed::{NodeCapabilities, NodeLoad, NodeSessionSummary};
-use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId};
+use crate::ids::{AccountId, NodeId, ProjectId, RequestId, SessionId, TurnQueueId};
 use crate::orchestration::ContextUpdate;
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
 use crate::usage::{TokenSpend, UsageState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+// Bincode encodes enum variants by declaration index. Append new variants; never insert
+// them before existing variants in a released protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineCommand {
     AddProject {
@@ -224,6 +227,25 @@ pub enum EngineCommand {
         success: bool,
     },
     Shutdown,
+    QueuePrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    RemoveQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+    },
+    MoveQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+        position: usize,
+    },
+    SteerQueuedPrompt {
+        session: SessionId,
+        id: TurnQueueId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +278,7 @@ pub enum SessionSetting {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Attachment {
-    Image { mime: String, data: Vec<u8> },
+    Image { mime: String, data: Arc<Vec<u8>> },
     File(PathBuf),
 }
 
@@ -285,6 +307,8 @@ pub struct HistorySearchHit {
     pub snippet: Option<String>,
 }
 
+// Bincode encodes enum variants by declaration index. Append new variants; never insert
+// them before existing variants in a released protocol.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EngineEvent {
     Snapshot(Snapshot),
@@ -405,8 +429,83 @@ pub enum EngineEvent {
         #[serde(default)]
         load: Option<NodeLoad>,
     },
+    TurnQueue {
+        session: SessionId,
+        entries: Vec<TurnQueueEntry>,
+    },
+    TurnQueueChanges {
+        session: SessionId,
+        changes: Vec<TurnQueueChange>,
+    },
+    TurnQueueCancelled {
+        session: SessionId,
+        entries: Vec<TurnQueueEntry>,
+    },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnQueueKind {
+    Prompt,
+    Compact,
+    Review,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnQueueEntry {
+    pub id: TurnQueueId,
+    pub kind: TurnQueueKind,
+    pub text: Arc<str>,
+    pub attachment_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnQueueChange {
+    Enqueued {
+        entry: TurnQueueEntry,
+    },
+    Removed {
+        id: TurnQueueId,
+    },
+    Moved {
+        id: TurnQueueId,
+        position: usize,
+    },
+    /// Acknowledges a client-generated queue id that never became visible queue state.
+    Settled {
+        id: TurnQueueId,
+    },
+}
+
+pub fn apply_turn_queue_changes(entries: &mut Vec<TurnQueueEntry>, changes: &[TurnQueueChange]) {
+    for change in changes {
+        match change {
+            TurnQueueChange::Enqueued { entry } => {
+                if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id)
+                {
+                    *existing = entry.clone();
+                } else {
+                    entries.push(entry.clone());
+                }
+            }
+            TurnQueueChange::Removed { id } | TurnQueueChange::Settled { id } => {
+                if let Some(index) = entries.iter().position(|entry| entry.id == *id) {
+                    entries.remove(index);
+                }
+            }
+            TurnQueueChange::Moved { id, position } => {
+                if let Some(index) = entries.iter().position(|entry| entry.id == *id)
+                    && let Some(entry) = entries.get(index).cloned()
+                {
+                    entries.remove(index);
+                    entries.insert((*position).min(entries.len()), entry);
+                }
+            }
+        }
+    }
+}
+
+// Bincode encodes struct fields in declaration order without names. Compatibility-sensitive
+// additions belong at the end and still require a protocol/journal version decision.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
@@ -416,6 +515,8 @@ pub struct Snapshot {
     pub capabilities: Vec<(AccountId, Capabilities)>,
     #[serde(default)]
     pub workspace: Option<ProjectId>,
+    #[serde(default)]
+    pub turn_queues: Vec<(SessionId, Vec<TurnQueueEntry>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,4 +532,39 @@ pub enum NoticeLevel {
     Success,
     Warning,
     Error,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variant_index<T: Serialize>(value: &T) -> u32 {
+        let bytes = bincode::serialize(value).unwrap();
+        u32::from_le_bytes(bytes[..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn protocol_bincode_variant_indexes_remain_append_only() {
+        assert_eq!(
+            variant_index(&EngineCommand::SteerTurn {
+                session: SessionId::from_u128(1),
+                text: String::new(),
+                attachments: Vec::new(),
+            }),
+            22
+        );
+        assert_eq!(variant_index(&EngineCommand::Shutdown), 50);
+        assert_eq!(variant_index(&EngineEvent::TokenSpendComplete), 27);
+        assert_eq!(
+            variant_index(&EngineEvent::PeerNode {
+                node: NodeId::from_u128(1),
+                name: "node".into(),
+                connected: true,
+                sessions: Vec::new(),
+                capabilities: None,
+                load: None,
+            }),
+            31
+        );
+    }
 }

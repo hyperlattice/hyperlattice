@@ -35,6 +35,7 @@ fn main() {
         sessions,
         usage: Vec::new(),
         capabilities: Vec::new(),
+        turn_queues: Vec::new(),
         workspace: None,
     }));
     let session_ids: Vec<_> = model.sessions().map(|session| session.id).collect();
