@@ -302,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn placement_does_not_treat_unknown_system_load_as_idle() {
+        let mut unknown = node(0, 4, None);
+        unknown.name = NodeName::new("unknown-load");
+        let mut observed_idle = node(0, 4, Some(0.2));
+        observed_idle.node = NodeId::from_u128(2);
+        observed_idle.name = NodeName::new("observed-idle");
+        let nodes = [unknown, observed_idle];
+        let selected = place_node(&nodes, &PlacementConstraints::default()).unwrap();
+        assert_eq!(selected.name.0, "observed-idle");
+    }
+
+    #[test]
     fn placement_rejects_missing_constraints_and_full_nodes() {
         let mut missing = node(0, 4, None);
         missing.capabilities.tags.clear();
