@@ -97,7 +97,7 @@ pub struct PlacementConstraints {
     #[serde(default)]
     pub arch: Option<String>,
     #[serde(default)]
-    pub repository: Option<String>,
+    pub repositories: Vec<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -127,7 +127,9 @@ impl PlacementConstraints {
                 }
             }
             "repo" | "repository" | "project" => {
-                self.repository = Some(value);
+                if !self.repositories.iter().any(|repo| repo == &value) {
+                    self.repositories.push(value);
+                }
             }
             "os" => self.os = Some(value),
             "arch" => self.arch = Some(value),
@@ -157,7 +159,7 @@ impl PlacementConstraints {
     pub fn placement_request(&self) -> PlacementRequest {
         PlacementRequest {
             tags: self.tags.clone(),
-            repos: self.repository.iter().cloned().collect(),
+            repos: self.repositories.clone(),
             os: self.os.clone(),
             arch: self.arch.clone(),
             account: self.account.clone(),
@@ -179,10 +181,10 @@ impl NodeCapabilities {
                 .arch
                 .as_ref()
                 .is_none_or(|arch| self.arch.eq_ignore_ascii_case(arch))
-            && constraints.repository.as_ref().is_none_or(|repository| {
+            && constraints.repositories.iter().all(|repository| {
                 self.repositories
                     .iter()
-                    .any(|candidate| candidate == repository)
+                    .any(|candidate| candidate.eq_ignore_ascii_case(repository))
             })
             && constraints
                 .provider
@@ -268,7 +270,7 @@ mod tests {
             tags: vec!["heavy".into()],
             os: Some("linux".into()),
             arch: None,
-            repository: Some("hyperlattice".into()),
+            repositories: vec!["hyperlattice".into()],
             provider: Some("codex".into()),
             account: None,
             min_quota_headroom_pct: None,
@@ -410,14 +412,32 @@ mod tests {
     }
 
     #[test]
+    fn placement_requires_every_repository_constraint() {
+        let mut complete = node(1, 4, None);
+        complete.name = NodeName::new("complete");
+        complete.capabilities.repositories = vec!["hyperlattice".into(), "lensing".into()];
+        let mut partial = node(0, 4, None);
+        partial.node = NodeId::from_u128(2);
+        partial.name = NodeName::new("partial");
+        let constraints = PlacementConstraints {
+            repositories: vec!["hyperlattice".into(), "lensing".into()],
+            ..PlacementConstraints::default()
+        };
+        let nodes = [partial, complete];
+        let selected = place_node(&nodes, &constraints).unwrap();
+        assert_eq!(selected.name.0, "complete");
+    }
+
+    #[test]
     fn placement_requirement_parser_accepts_operator_constraints() {
         let mut constraints = PlacementConstraints::default();
         constraints.parse_requirement("tag:linux").unwrap();
         constraints.parse_requirement("repo:hyperlattice").unwrap();
+        constraints.parse_requirement("repo:lensing").unwrap();
         constraints.parse_requirement("account:codex-main").unwrap();
         constraints.parse_requirement("quota:25%").unwrap();
         assert_eq!(constraints.tags, ["linux"]);
-        assert_eq!(constraints.repository.as_deref(), Some("hyperlattice"));
+        assert_eq!(constraints.repositories, ["hyperlattice", "lensing"]);
         assert_eq!(constraints.account.as_deref(), Some("codex-main"));
         assert_eq!(constraints.min_quota_headroom_pct, Some(25.0));
     }
