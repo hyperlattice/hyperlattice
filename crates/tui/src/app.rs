@@ -15,7 +15,7 @@ use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
     ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionMeta,
-    SessionSetting, SessionStatus, StopReason, fold_search_text, folded_search_range,
+    SessionSetting, SessionStatus, StopReason, TurnQueueId, fold_search_text, folded_search_range,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -70,6 +70,12 @@ pub enum Action {
     },
     SubmitPrompt {
         session: SessionId,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    QueuePrompt {
+        session: SessionId,
+        id: TurnQueueId,
         text: String,
         attachments: Vec<Attachment>,
     },
@@ -387,6 +393,7 @@ pub struct AppState {
     focus_after_permission: Option<Focus>,
     submitted_resolutions: HashMap<(SessionId, RequestId), SubmittedResolution>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
+    pending_prompt_echoes: HashMap<SessionId, VecDeque<String>>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
@@ -486,6 +493,7 @@ impl AppState {
             focus_after_permission: None,
             submitted_resolutions: HashMap::new(),
             last_prompts: std::collections::HashMap::new(),
+            pending_prompt_echoes: HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
             resume_picker_cache: RefCell::new(None),
@@ -1206,6 +1214,35 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             }
             actions
         }
+        Action::QueuePrompt {
+            session,
+            id,
+            text,
+            attachments,
+        } => {
+            let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            state
+                .last_prompts
+                .insert(session, (text.clone(), attachments.clone()));
+            effects.push(Effect::Engine(EngineCommand::QueuePrompt {
+                session,
+                id,
+                text: text.clone(),
+                attachments: attachments.clone(),
+            }));
+            for worker in orchestrated {
+                state
+                    .last_prompts
+                    .insert(worker, (text.clone(), attachments.clone()));
+                effects.push(Effect::Engine(EngineCommand::QueuePrompt {
+                    session: worker,
+                    id,
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                }));
+            }
+            Vec::new()
+        }
         Action::SubmitPrompt {
             session,
             text,
@@ -1221,6 +1258,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 .entry(session)
                 .or_default()
                 .push_user(&text);
+            state
+                .pending_prompt_echoes
+                .entry(session)
+                .or_default()
+                .push_back(text.clone());
             state.model.status.insert(session, SessionStatus::Running);
             effects.push(Effect::Engine(EngineCommand::Prompt {
                 session,
@@ -1237,6 +1279,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     .entry(worker)
                     .or_default()
                     .push_user(&text);
+                state
+                    .pending_prompt_echoes
+                    .entry(worker)
+                    .or_default()
+                    .push_back(text.clone());
                 state.model.status.insert(worker, SessionStatus::Running);
                 effects.push(Effect::Engine(EngineCommand::Prompt {
                     session: worker,
@@ -1258,12 +1305,6 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
-            state
-                .model
-                .transcripts
-                .entry(session)
-                .or_default()
-                .push_user(&text);
             effects.push(Effect::Engine(EngineCommand::SteerTurn {
                 session,
                 text,
@@ -1808,6 +1849,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => None,
     };
     match &event {
+        EngineEvent::Snapshot(snapshot) => {
+            for (session, entries) in &snapshot.turn_queues {
+                follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
+                    session: *session,
+                    entries: entries.clone(),
+                }));
+            }
+        }
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
             follow_ups.push(Action::Effect(Effect::Launch(launch.clone())));
@@ -1950,6 +1999,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     ));
                 }
             }
+        }
+        EngineEvent::TurnQueue { session, entries } => {
+            follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
+                session: *session,
+                entries: entries.clone(),
+            }));
+        }
+        EngineEvent::TurnQueueChanges { session, changes } => {
+            follow_ups.push(Action::Composer(composer::Msg::TurnQueueChanges {
+                session: *session,
+                changes: changes.clone(),
+            }));
+        }
+        EngineEvent::TurnQueueCancelled { session, entries } => {
+            follow_ups.push(Action::Composer(composer::Msg::TurnQueueCancelled {
+                session: *session,
+                entries: entries.clone(),
+            }));
         }
         EngineEvent::SessionStatus {
             session,
@@ -2134,6 +2201,44 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             EngineEvent::SessionRemoved(_) | EngineEvent::SessionReplaced { .. }
         )
         || matches!(&event, EngineEvent::SessionUpserted(meta) if meta.archived);
+    match &event {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::TurnEnded(_) | AgentEvent::Error(_),
+        } => {
+            state.pending_prompt_echoes.remove(session);
+        }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Idle | SessionStatus::Failed,
+        } => {
+            state.pending_prompt_echoes.remove(session);
+        }
+        _ => {}
+    }
+    let suppress_prompt_echo = match &event {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::UserMessage(text),
+        } => {
+            let mut suppress = false;
+            if let Some(pending) = state.pending_prompt_echoes.get_mut(session)
+                && pending.front() == Some(text)
+            {
+                pending.pop_front();
+                suppress = true;
+            }
+            if state
+                .pending_prompt_echoes
+                .get(session)
+                .is_some_and(VecDeque::is_empty)
+            {
+                state.pending_prompt_echoes.remove(session);
+            }
+            suppress
+        }
+        _ => false,
+    };
     let pending_handoff_history = match &event {
         EngineEvent::History {
             session, complete, ..
@@ -2154,7 +2259,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .then(|| (*session, error.clone())),
         _ => None,
     };
-    state.model.apply(event);
+    if !suppress_prompt_echo {
+        state.model.apply(event);
+    }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
         && let Some(meta) = state.model.session(pending.session).cloned()
@@ -4085,12 +4192,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     "Wait for the current turn and queued prompts before retrying.",
                 )];
             }
-            let Some(latest) = state
+            let transcript_latest = state
                 .model
                 .transcripts
                 .get(&session)
-                .and_then(|transcript| transcript.user_messages().next())
-            else {
+                .and_then(|transcript| transcript.user_messages().next());
+            let Some(latest) = transcript_latest.or_else(|| {
+                state
+                    .last_prompts
+                    .get(&session)
+                    .map(|(text, _)| text.as_str())
+            }) else {
                 return vec![notice(NoticeLevel::Info, "No earlier prompt to retry.")];
             };
             let (text, attachments) = state
@@ -6244,7 +6356,7 @@ mod tests {
         let session = state.model.active.unwrap();
         let attachment = Attachment::Image {
             mime: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: vec![1, 2, 3].into(),
         };
         update(
             &mut state,
@@ -6352,7 +6464,18 @@ mod tests {
             })]
         );
         type_text(&mut state, "second");
-        assert_eq!(press(&mut state, "tab"), Vec::new());
+        let effects = press(&mut state, "tab");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::QueuePrompt {
+                    session: queued_session,
+                    text,
+                    ..
+                })] if *queued_session == session && text == "second"
+            ),
+            "unexpected queue effects: {effects:?}"
+        );
         assert_eq!(composer::queued(&state.composer, session), 1);
 
         let effects = update(
@@ -6362,14 +6485,7 @@ mod tests {
                 event: AgentEvent::TurnEnded(StopReason::EndTurn),
             }),
         );
-        assert_eq!(
-            effects,
-            vec![Effect::Engine(EngineCommand::Prompt {
-                session,
-                text: "second".into(),
-                attachments: Vec::new(),
-            })]
-        );
+        assert!(effects.is_empty(), "unexpected effects: {effects:?}");
     }
 
     #[test]

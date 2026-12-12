@@ -17,3 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+bincode.workspace = true

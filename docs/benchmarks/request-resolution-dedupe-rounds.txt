@@ -1,0 +1,56 @@
+# Three release runs of `cargo run -q -p hl-engine --release --example request_resolution_bench 2048 50000`
+# Duplicate-resolution rows are the follow-up measurement; earlier rows repeat the current shared representation for comparison.
+
+run 1
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_resolved_retained entries=2048 live_bytes=315408 bytes_per_entry=154.01
+question_resolved_retained entries=2048 live_bytes=315328 bytes_per_entry=153.97
+permission_track rounds=50000 avg_ns=79.0 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=89.3 alloc_bytes_per_op=0.00
+permission_resolution rounds=50000 avg_ns=68.8 alloc_bytes_per_op=0.00
+permission_duplicate_resolution rounds=50000 avg_ns=70.1 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=78.4 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=96.9 alloc_bytes_per_op=0.00
+question_resolution rounds=50000 avg_ns=67.9 alloc_bytes_per_op=0.00
+question_duplicate_resolution rounds=50000 avg_ns=68.0 alloc_bytes_per_op=0.00
+remote_permission clients=2 rounds=128 p50_us=64.49 p95_us=220.71 mean_us=84.32
+remote_question clients=2 rounds=128 p50_us=74.57 p95_us=108.59 mean_us=89.31
+remote_permission clients=8 rounds=64 p50_us=94.09 p95_us=289.33 mean_us=124.65
+remote_question clients=8 rounds=64 p50_us=92.03 p95_us=118.70 mean_us=98.46
+
+run 2
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_resolved_retained entries=2048 live_bytes=315408 bytes_per_entry=154.01
+question_resolved_retained entries=2048 live_bytes=315328 bytes_per_entry=153.97
+permission_track rounds=50000 avg_ns=91.9 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=94.9 alloc_bytes_per_op=0.00
+permission_resolution rounds=50000 avg_ns=75.3 alloc_bytes_per_op=0.00
+permission_duplicate_resolution rounds=50000 avg_ns=74.5 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=80.4 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=100.1 alloc_bytes_per_op=0.00
+question_resolution rounds=50000 avg_ns=71.4 alloc_bytes_per_op=0.00
+question_duplicate_resolution rounds=50000 avg_ns=70.5 alloc_bytes_per_op=0.00
+remote_permission clients=2 rounds=128 p50_us=61.05 p95_us=220.77 mean_us=76.68
+remote_question clients=2 rounds=128 p50_us=64.63 p95_us=111.72 mean_us=89.52
+remote_permission clients=8 rounds=64 p50_us=97.70 p95_us=394.67 mean_us=152.91
+remote_question clients=8 rounds=64 p50_us=101.63 p95_us=309.56 mean_us=149.64
+
+run 3
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_resolved_retained entries=2048 live_bytes=315408 bytes_per_entry=154.01
+question_resolved_retained entries=2048 live_bytes=315328 bytes_per_entry=153.97
+permission_track rounds=50000 avg_ns=87.8 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=99.4 alloc_bytes_per_op=0.00
+permission_resolution rounds=50000 avg_ns=79.3 alloc_bytes_per_op=0.00
+permission_duplicate_resolution rounds=50000 avg_ns=79.7 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=80.6 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=122.8 alloc_bytes_per_op=0.00
+question_resolution rounds=50000 avg_ns=77.4 alloc_bytes_per_op=0.00
+question_duplicate_resolution rounds=50000 avg_ns=84.8 alloc_bytes_per_op=0.00
+remote_permission clients=2 rounds=128 p50_us=60.82 p95_us=83.10 mean_us=66.79
+remote_question clients=2 rounds=128 p50_us=67.30 p95_us=105.25 mean_us=82.68
+remote_permission clients=8 rounds=64 p50_us=90.24 p95_us=106.46 mean_us=93.85
+remote_question clients=8 rounds=64 p50_us=90.35 p95_us=113.36 mean_us=97.40

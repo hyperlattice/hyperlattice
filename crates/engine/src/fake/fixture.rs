@@ -364,6 +364,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             sessions,
             usage,
             capabilities,
+            turn_queues: Vec::new(),
             workspace: None,
         },
         histories,

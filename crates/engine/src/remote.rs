@@ -4,7 +4,8 @@ use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
     NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
-    SessionId, SessionMeta, SessionStatus, UsageState,
+    SessionId, SessionMeta, SessionStatus, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    UsageState, apply_turn_queue_changes,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -22,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 11;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 12;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -34,7 +35,7 @@ const ZSTD_COMPRESSION_THRESHOLD: usize = 4096;
 const JOURNAL_EVENT_LIMIT: usize = 4096;
 const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
-const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN1";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN2";
 const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const CLIENT_QUEUE: usize = 4096;
 const CLIENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -409,9 +410,103 @@ where
     Ok(bincode::deserialize(payload)?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReplayStateKey {
+    TokenUsage(SessionId),
+    SessionStatus(SessionId),
+    TurnQueue(SessionId),
+    SessionConfig(SessionId),
+    SessionGoal(SessionId),
+    PromptCommands(SessionId),
+    Capabilities(AccountId),
+    Usage(AccountId),
+    TokenSpend(AccountId),
+    McpStatus(AccountId),
+}
+
+fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
+    match event {
+        EngineEvent::TokenUsage { session, .. } => Some(ReplayStateKey::TokenUsage(*session)),
+        EngineEvent::SessionStatus { session, .. } => Some(ReplayStateKey::SessionStatus(*session)),
+        EngineEvent::TurnQueue { session, .. } => Some(ReplayStateKey::TurnQueue(*session)),
+        EngineEvent::SessionConfig { session, .. } => Some(ReplayStateKey::SessionConfig(*session)),
+        EngineEvent::SessionGoal { session, .. } => Some(ReplayStateKey::SessionGoal(*session)),
+        EngineEvent::PromptCommands { session, .. } => {
+            Some(ReplayStateKey::PromptCommands(*session))
+        }
+        EngineEvent::Capabilities { account, .. } => Some(ReplayStateKey::Capabilities(*account)),
+        EngineEvent::Usage { account, .. } => Some(ReplayStateKey::Usage(*account)),
+        EngineEvent::TokenSpend { account, .. } => Some(ReplayStateKey::TokenSpend(*account)),
+        EngineEvent::McpStatus { account, .. } => Some(ReplayStateKey::McpStatus(*account)),
+        _ => None,
+    }
+}
+
+fn compact_replay(entries: Vec<Arc<JournalEntry>>) -> Vec<Arc<JournalEntry>> {
+    let mut newer = HashSet::new();
+    let mut keep = vec![true; entries.len()];
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if let ReplayClass::State(key) = entry.replay_class()
+            && !newer.insert(key)
+        {
+            keep[index] = false;
+        }
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayClass {
+    State(ReplayStateKey),
+    TurnQueueChanges(SessionId),
+    Other,
+}
+
+fn replay_class(event: &EngineEvent) -> ReplayClass {
+    match event {
+        EngineEvent::TurnQueueChanges { session, .. } => ReplayClass::TurnQueueChanges(*session),
+        event => replay_state_key(event)
+            .map(ReplayClass::State)
+            .unwrap_or(ReplayClass::Other),
+    }
+}
+
 struct JournalEntry {
     seq: u64,
     frame: Arc<Vec<u8>>,
+    replay_class: OnceLock<ReplayClass>,
+}
+
+impl JournalEntry {
+    fn new(seq: u64, frame: Arc<Vec<u8>>) -> Self {
+        Self {
+            seq,
+            frame,
+            replay_class: OnceLock::new(),
+        }
+    }
+
+    fn with_replay_class(seq: u64, frame: Arc<Vec<u8>>, class: ReplayClass) -> Self {
+        let entry = Self::new(seq, frame);
+        let _ = entry.replay_class.set(class);
+        entry
+    }
+
+    fn replay_class(&self) -> ReplayClass {
+        *self.replay_class.get_or_init(|| {
+            decode_encoded_frame::<EngineServerFrame>(&self.frame)
+                .ok()
+                .map(|frame| match frame {
+                    EngineServerFrame::Event { event, .. } => replay_class(&event),
+                    _ => ReplayClass::Other,
+                })
+                .unwrap_or(ReplayClass::Other)
+        })
+    }
 }
 
 struct JournalStorage {
@@ -536,6 +631,124 @@ struct Journal {
     storage: Option<JournalStorage>,
 }
 
+fn compact_incremental_queue_replay(
+    entries: Vec<Arc<JournalEntry>>,
+    current_queues: &HashMap<SessionId, Vec<TurnQueueEntry>>,
+) -> Result<Vec<Arc<JournalEntry>>> {
+    fn event(entry: &JournalEntry) -> Option<EngineEvent> {
+        decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+            .ok()
+            .and_then(|frame| match frame {
+                EngineServerFrame::Event { event, .. } => Some(event),
+                _ => None,
+            })
+    }
+
+    let mut final_positions: HashMap<SessionId, usize> = HashMap::new();
+    let mut visible_sessions: HashSet<SessionId> = HashSet::new();
+    let mut settlements: HashMap<SessionId, (usize, Vec<TurnQueueChange>)> = HashMap::new();
+    let mut settled_ids: HashMap<SessionId, HashSet<TurnQueueId>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let session = match entry.replay_class() {
+            ReplayClass::TurnQueueChanges(session) => Some(session),
+            ReplayClass::State(ReplayStateKey::TurnQueue(session)) => Some(session),
+            _ => None,
+        };
+        let Some(session) = session else {
+            continue;
+        };
+        final_positions.insert(session, index);
+        match event(entry) {
+            Some(EngineEvent::TurnQueue { entries, .. }) => {
+                if !entries.is_empty() {
+                    visible_sessions.insert(session);
+                }
+            }
+            Some(EngineEvent::TurnQueueChanges { changes, .. }) => {
+                for change in changes {
+                    match change {
+                        TurnQueueChange::Enqueued { .. }
+                        | TurnQueueChange::Removed { .. }
+                        | TurnQueueChange::Moved { .. } => {
+                            visible_sessions.insert(session);
+                        }
+                        TurnQueueChange::Settled { id } => {
+                            if settled_ids.entry(session).or_default().insert(id) {
+                                settlements
+                                    .entry(session)
+                                    .or_insert_with(|| (index, Vec::new()))
+                                    .1
+                                    .push(TurnQueueChange::Settled { id });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (session, queue) in current_queues {
+        if !queue.is_empty() {
+            visible_sessions.insert(*session);
+        }
+    }
+    if final_positions.is_empty() {
+        return Ok(entries);
+    }
+
+    let mut compacted = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let session = match entry.replay_class() {
+            ReplayClass::TurnQueueChanges(session) => Some(session),
+            ReplayClass::State(ReplayStateKey::TurnQueue(session)) => Some(session),
+            _ => None,
+        };
+        let Some(session) = session else {
+            compacted.push(entry);
+            continue;
+        };
+        if let Some((first, acknowledgements)) = settlements.get(&session)
+            && *first == index
+        {
+            let event = EngineEvent::TurnQueueChanges {
+                session,
+                changes: acknowledgements.clone(),
+            };
+            let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event {
+                seq: entry.seq,
+                event: &event,
+            })?);
+            compacted.push(Arc::new(JournalEntry::with_replay_class(
+                entry.seq,
+                frame,
+                ReplayClass::TurnQueueChanges(session),
+            )));
+        }
+        if final_positions.get(&session) != Some(&index) {
+            continue;
+        }
+        if matches!(entry.replay_class(), ReplayClass::TurnQueueChanges(_)) {
+            if !visible_sessions.contains(&session) {
+                continue;
+            }
+            let entries = current_queues.get(&session).cloned().unwrap_or_default();
+            let event = EngineEvent::TurnQueue { session, entries };
+            let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event {
+                seq: entry.seq,
+                event: &event,
+            })?);
+            compacted.push(Arc::new(JournalEntry::with_replay_class(
+                entry.seq,
+                frame,
+                ReplayClass::State(ReplayStateKey::TurnQueue(session)),
+            )));
+        } else {
+            compacted.push(entry);
+        }
+    }
+    Ok(compacted)
+}
+
 impl Journal {
     fn load(path: &Path) -> Result<Self> {
         let mut storage = JournalStorage::open(path)?;
@@ -575,13 +788,7 @@ impl Journal {
                 return Err(error.into());
             }
             last_seq = seq;
-            journal.push_in_memory(
-                Arc::new(JournalEntry {
-                    seq,
-                    frame: Arc::new(frame),
-                }),
-                false,
-            );
+            journal.push_in_memory(Arc::new(JournalEntry::new(seq, Arc::new(frame))), false);
             valid_len = storage.file.stream_position()?;
         }
         if valid_len != storage.len {
@@ -672,20 +879,22 @@ impl Journal {
 
     fn replay(&self, after_seq: Option<u64>) -> Vec<Arc<JournalEntry>> {
         let Some(after_seq) = after_seq else {
-            return self.entries.iter().cloned().collect();
+            return compact_replay(self.entries.iter().cloned().collect());
         };
         let contiguous = self
             .entries
             .front()
             .is_some_and(|first| first.seq <= after_seq.saturating_add(1));
         if !contiguous {
-            return self.entries.iter().cloned().collect();
+            return compact_replay(self.entries.iter().cloned().collect());
         }
-        self.entries
-            .iter()
-            .filter(|entry| entry.seq > after_seq)
-            .cloned()
-            .collect()
+        compact_replay(
+            self.entries
+                .iter()
+                .filter(|entry| entry.seq > after_seq)
+                .cloned()
+                .collect(),
+        )
     }
 
     fn latest_seq(&self) -> u64 {
@@ -815,6 +1024,12 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
             },
         )
         | (
+            EngineEvent::TurnQueue { session: first, .. },
+            EngineEvent::TurnQueue {
+                session: second, ..
+            },
+        )
+        | (
             EngineEvent::SessionConfig { session: first, .. },
             EngineEvent::SessionConfig {
                 session: second, ..
@@ -903,6 +1118,110 @@ fn coalesce_delta_events(current: &mut EngineEvent, next: &EngineEvent) -> bool 
     true
 }
 
+// Settlements acknowledge client-generated ids that never became visible queue state. When a
+// compacted batch becomes a full state, emit those ids separately so originators can release
+// optimistic payload state. Transient enqueue/remove pairs inside the batch need the same
+// treatment because their enqueue operations disappear from the compacted representation.
+fn compact_turn_queue_batch_with_state(
+    event: &EngineEvent,
+    initial_entries: &[TurnQueueEntry],
+) -> Vec<EngineEvent> {
+    let EngineEvent::TurnQueueChanges { session, changes } = event else {
+        return vec![event.clone()];
+    };
+    let mut entries = initial_entries.to_vec();
+    apply_turn_queue_changes(&mut entries, changes);
+    let full = EngineEvent::TurnQueue {
+        session: *session,
+        entries: entries.clone(),
+    };
+    let initial_ids: HashSet<TurnQueueId> = initial_entries.iter().map(|entry| entry.id).collect();
+    let final_ids: HashSet<TurnQueueId> = entries.iter().map(|entry| entry.id).collect();
+    let mut acknowledged = HashSet::new();
+    let acknowledgements: Vec<_> = changes
+        .iter()
+        .filter_map(|change| match change {
+            TurnQueueChange::Settled { id }
+                if !final_ids.contains(id) && acknowledged.insert(*id) =>
+            {
+                Some(TurnQueueChange::Settled { id: *id })
+            }
+            TurnQueueChange::Removed { id }
+                if !initial_ids.contains(id)
+                    && !final_ids.contains(id)
+                    && acknowledged.insert(*id) =>
+            {
+                Some(TurnQueueChange::Settled { id: *id })
+            }
+            _ => None,
+        })
+        .collect();
+    let settlement = (!acknowledgements.is_empty()).then_some(EngineEvent::TurnQueueChanges {
+        session: *session,
+        changes: acknowledgements,
+    });
+    let incremental_len = bincode::serialized_size(event).unwrap_or(u64::MAX);
+    let full_len = bincode::serialized_size(&full).unwrap_or(u64::MAX)
+        + settlement.as_ref().map_or(0, |event| {
+            bincode::serialized_size(event).unwrap_or(u64::MAX)
+        });
+    if full_len < incremental_len {
+        let mut events: Vec<_> = settlement.into_iter().collect();
+        events.push(full);
+        events
+    } else {
+        vec![event.clone()]
+    }
+}
+
+fn compact_turn_queue_batch(hub: &Hub, event: &EngineEvent) -> Vec<EngineEvent> {
+    let EngineEvent::TurnQueueChanges { session, .. } = event else {
+        return vec![event.clone()];
+    };
+    let initial = hub
+        .turn_queues
+        .read()
+        .unwrap()
+        .get(session)
+        .cloned()
+        .unwrap_or_default();
+    compact_turn_queue_batch_with_state(event, &initial)
+}
+
+fn append_coalesced_event(hub: &Hub, event: &EngineEvent) {
+    let _order = hub.append_order.lock().unwrap();
+    for event in compact_turn_queue_batch(hub, event) {
+        let seq = hub.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = hub.append_event(seq, &event) {
+            eprintln!("could not encode remote engine event: {error}");
+        }
+    }
+}
+
+fn coalesce_turn_queue_changes(current: &mut EngineEvent, next: &EngineEvent) -> bool {
+    let EngineEvent::TurnQueueChanges {
+        session,
+        changes: current_changes,
+    } = current
+    else {
+        return false;
+    };
+    let EngineEvent::TurnQueueChanges {
+        session: next_session,
+        changes,
+    } = next
+    else {
+        return false;
+    };
+    if *session != *next_session
+        || current_changes.len().saturating_add(changes.len()) > EVENT_COALESCE_LIMIT
+    {
+        return false;
+    }
+    current_changes.extend(changes.iter().cloned());
+    true
+}
+
 type PendingRequestKey = (SessionId, RequestId);
 
 const MAX_PENDING_REQUESTS: usize = 4096;
@@ -915,6 +1234,7 @@ fn request_token_hash(text: &str) -> u128 {
 enum PendingRequest {
     Permission { options: Box<[u128]> },
     Question { headers: Box<[u128]> },
+    Resolved { broadcast: bool },
 }
 
 #[doc(hidden)]
@@ -924,7 +1244,59 @@ pub struct RequestResolver {
 }
 
 impl RequestResolver {
-    pub fn track_event(&mut self, event: &EngineEvent) {
+    fn make_room_for_request(&mut self, session: SessionId, request: &RequestId) {
+        if self.pending.len() >= MAX_PENDING_REQUESTS
+            && !self.pending.contains_key(&(session, request.clone()))
+        {
+            self.pending
+                .retain(|_, pending| !matches!(pending, PendingRequest::Resolved { .. }));
+        }
+    }
+
+    fn track_request(
+        &mut self,
+        session: SessionId,
+        request: &RequestId,
+        pending: impl FnOnce() -> PendingRequest,
+    ) {
+        self.make_room_for_request(session, request);
+        if self.pending.len() < MAX_PENDING_REQUESTS
+            || self.pending.contains_key(&(session, request.clone()))
+        {
+            self.pending
+                .entry((session, request.clone()))
+                .or_insert_with(pending);
+        }
+    }
+
+    fn record_resolution(&mut self, session: SessionId, request: &RequestId) -> bool {
+        self.make_room_for_request(session, request);
+        let full = self.pending.len() >= MAX_PENDING_REQUESTS;
+        match self.pending.entry((session, request.clone())) {
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                PendingRequest::Resolved { broadcast } => {
+                    if *broadcast {
+                        false
+                    } else {
+                        *broadcast = true;
+                        true
+                    }
+                }
+                pending => {
+                    *pending = PendingRequest::Resolved { broadcast: true };
+                    true
+                }
+            },
+            Entry::Vacant(entry) => {
+                if !full {
+                    entry.insert(PendingRequest::Resolved { broadcast: true });
+                }
+                true
+            }
+        }
+    }
+
+    pub fn track_event(&mut self, event: &EngineEvent) -> bool {
         match event {
             EngineEvent::SessionRemoved(session)
             | EngineEvent::SessionReverted { session, .. }
@@ -933,51 +1305,38 @@ impl RequestResolver {
             _ => {}
         }
         let EngineEvent::Agent { session, event } = event else {
-            return;
+            return true;
         };
         match event {
             AgentEvent::PermissionRequest { id, options, .. } => {
-                if options.is_empty() {
-                    return;
-                }
-                if self.pending.len() < MAX_PENDING_REQUESTS
-                    || self.pending.contains_key(&(*session, id.clone()))
-                {
-                    self.pending
-                        .entry((*session, id.clone()))
-                        .or_insert_with(|| PendingRequest::Permission {
-                            options: options
-                                .iter()
-                                .map(|option| request_token_hash(&option.id))
-                                .collect(),
-                        });
+                if !options.is_empty() {
+                    self.track_request(*session, id, || PendingRequest::Permission {
+                        options: options
+                            .iter()
+                            .map(|option| request_token_hash(&option.id))
+                            .collect(),
+                    });
                 }
             }
             AgentEvent::QuestionRequest { id, questions, .. } => {
-                if questions.is_empty() {
-                    return;
-                }
-                if self.pending.len() < MAX_PENDING_REQUESTS
-                    || self.pending.contains_key(&(*session, id.clone()))
-                {
-                    self.pending
-                        .entry((*session, id.clone()))
-                        .or_insert_with(|| PendingRequest::Question {
-                            headers: questions
-                                .iter()
-                                .map(|question| request_token_hash(&question.header))
-                                .collect(),
-                        });
+                if !questions.is_empty() {
+                    self.track_request(*session, id, || PendingRequest::Question {
+                        headers: questions
+                            .iter()
+                            .map(|question| request_token_hash(&question.header))
+                            .collect(),
+                    });
                 }
             }
             AgentEvent::PermissionResolved { id, .. } | AgentEvent::QuestionResolved { id, .. } => {
-                self.pending.remove(&(*session, id.clone()));
+                return self.record_resolution(*session, id);
             }
             AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => {
                 self.clear_session(*session);
             }
             _ => {}
         }
+        true
     }
 
     pub fn accept_permission_response(
@@ -988,7 +1347,7 @@ impl RequestResolver {
     ) -> bool {
         let key = (session, request.clone());
         match self.pending.entry(key) {
-            Entry::Occupied(entry)
+            Entry::Occupied(mut entry)
                 if !option.is_empty()
                     && matches!(
                         entry.get(),
@@ -996,7 +1355,7 @@ impl RequestResolver {
                             if options.contains(&request_token_hash(option))
                     ) =>
             {
-                entry.remove();
+                entry.insert(PendingRequest::Resolved { broadcast: false });
                 true
             }
             _ => false,
@@ -1011,7 +1370,7 @@ impl RequestResolver {
     ) -> bool {
         let key = (session, request.clone());
         match self.pending.entry(key) {
-            Entry::Occupied(entry)
+            Entry::Occupied(mut entry)
                 if match entry.get() {
                     PendingRequest::Question { headers } => {
                         answers.len() == headers.len()
@@ -1025,7 +1384,7 @@ impl RequestResolver {
                     _ => false,
                 } =>
             {
-                entry.remove();
+                entry.insert(PendingRequest::Resolved { broadcast: false });
                 true
             }
             _ => false,
@@ -1033,7 +1392,10 @@ impl RequestResolver {
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending
+            .values()
+            .filter(|pending| !matches!(pending, PendingRequest::Resolved { .. }))
+            .count()
     }
 
     fn clear_session(&mut self, session: SessionId) {
@@ -1056,6 +1418,7 @@ struct Hub {
     pending_requests: RwLock<RequestResolver>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
     session_native: RwLock<HashMap<SessionId, String>>,
@@ -1079,8 +1442,8 @@ impl Hub {
         self.append_event(seq, event)
     }
 
-    fn track_request_event(&self, event: &EngineEvent) {
-        self.pending_requests.write().unwrap().track_event(event);
+    fn track_request_event(&self, event: &EngineEvent) -> bool {
+        self.pending_requests.write().unwrap().track_event(event)
     }
 
     fn accept_permission_response(
@@ -1108,7 +1471,9 @@ impl Hub {
     }
 
     fn append_event(&self, seq: u64, event: &EngineEvent) -> Result<()> {
-        self.track_request_event(event);
+        if !self.track_request_event(event) {
+            return Ok(());
+        }
         match event {
             EngineEvent::Snapshot(snapshot) => {
                 *self.sessions.write().unwrap() =
@@ -1131,6 +1496,7 @@ impl Hub {
                     .map(|project| (project.id, project.clone()))
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
+                *self.turn_queues.write().unwrap() = snapshot.turn_queues.iter().cloned().collect();
                 *self.workspace.write().unwrap() = snapshot.workspace;
                 self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
@@ -1192,8 +1558,33 @@ impl Hub {
                     .unwrap()
                     .insert(*session, *status);
             }
+            EngineEvent::TurnQueue { session, entries } => {
+                if entries.is_empty() {
+                    self.turn_queues.write().unwrap().remove(session);
+                } else {
+                    self.turn_queues
+                        .write()
+                        .unwrap()
+                        .insert(*session, entries.clone());
+                }
+            }
+            EngineEvent::TurnQueueChanges { session, changes } => {
+                let mut queues = self.turn_queues.write().unwrap();
+                let empty = {
+                    let entries = queues.entry(*session).or_default();
+                    apply_turn_queue_changes(entries, changes);
+                    entries.is_empty()
+                };
+                if empty {
+                    queues.remove(session);
+                }
+            }
+            EngineEvent::TurnQueueCancelled { session, .. } => {
+                self.turn_queues.write().unwrap().remove(session);
+            }
             EngineEvent::SessionRemoved(session) => {
                 self.session_status.write().unwrap().remove(session);
+                self.turn_queues.write().unwrap().remove(session);
                 self.sessions.write().unwrap().remove(session);
                 self.session_meta.write().unwrap().remove(session);
                 self.session_native.write().unwrap().remove(session);
@@ -1217,13 +1608,18 @@ impl Hub {
                 metas.remove(old);
                 metas.insert(new.id, new.clone());
                 self.session_native.write().unwrap().remove(old);
+                self.turn_queues.write().unwrap().remove(old);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
             }
             _ => {}
         }
         let frame = Arc::new(encode_frame(&EngineServerFrameRef::Event { seq, event })?);
-        let entry = Arc::new(JournalEntry { seq, frame });
+        let entry = Arc::new(JournalEntry::with_replay_class(
+            seq,
+            frame,
+            replay_class(event),
+        ));
         self.journal
             .write()
             .unwrap()
@@ -1360,12 +1756,21 @@ impl Hub {
             .map(|(account, capabilities)| (*account, capabilities.clone()))
             .collect();
         capabilities.sort_by_key(|(account, _)| *account);
+        let mut turn_queues: Vec<_> = self
+            .turn_queues
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(session, entries)| (*session, entries.clone()))
+            .collect();
+        turn_queues.sort_by_key(|(session, _)| *session);
         hl_core::Snapshot {
             accounts,
             projects,
             sessions,
             usage,
             capabilities,
+            turn_queues,
             workspace: *self.workspace.read().unwrap(),
         }
     }
@@ -1374,7 +1779,10 @@ impl Hub {
         let journal = self.journal.read().unwrap();
         let journal_reset = after_seq.is_some_and(|after_seq| after_seq > journal.latest_seq());
         let effective_after = if journal_reset { None } else { after_seq };
-        let mut replay = journal.replay(effective_after);
+        let mut replay = compact_incremental_queue_replay(
+            journal.replay(effective_after),
+            &self.turn_queues.read().unwrap(),
+        )?;
         let missing_state_base = self.snapshot_ready.load(Ordering::Relaxed)
             && match effective_after {
                 Some(after_seq) => journal
@@ -1414,7 +1822,7 @@ impl Hub {
                     seq,
                     event: &event,
                 })?);
-                recovered.push(Arc::new(JournalEntry { seq, frame }));
+                recovered.push(Arc::new(JournalEntry::new(seq, frame)));
             }
             recovered.extend(replay);
             replay = recovered;
@@ -1528,6 +1936,7 @@ async fn serve_remote_engine_inner(
             ..local_capabilities()
         }),
         session_status: RwLock::new(HashMap::new()),
+        turn_queues: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
         session_native: RwLock::new(HashMap::new()),
@@ -1563,17 +1972,15 @@ async fn serve_remote_engine_inner(
                     event = next;
                     continue;
                 }
-                if coalesce_delta_events(&mut event, &next) {
+                if coalesce_turn_queue_changes(&mut event, &next)
+                    || coalesce_delta_events(&mut event, &next)
+                {
                     continue;
                 }
-                if let Err(error) = forward_hub.append_ordered_event(&event) {
-                    eprintln!("could not encode remote engine event: {error}");
-                }
+                append_coalesced_event(&forward_hub, &event);
                 event = next;
             }
-            if let Err(error) = forward_hub.append_ordered_event(&event) {
-                eprintln!("could not encode remote engine event: {error}");
-            }
+            append_coalesced_event(&forward_hub, &event);
         }
     });
     spawn_peer_manager(&hub, extras.peers, peers_root.as_deref());
@@ -3551,6 +3958,7 @@ mod tests {
             pending_requests: RwLock::new(RequestResolver::default()),
             capabilities: RwLock::new(local_capabilities()),
             session_status: RwLock::new(HashMap::new()),
+            turn_queues: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashSet::new()),
             session_meta: RwLock::new(HashMap::new()),
             session_native: RwLock::new(HashMap::new()),
@@ -3694,6 +4102,22 @@ mod tests {
         assert!(!superseded_by_next(&first, &status));
     }
 
+    #[test]
+    fn full_queue_state_does_not_supersede_incremental_acknowledgements() {
+        let session = SessionId::from_u128(9906);
+        let changes = EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![TurnQueueChange::Settled {
+                id: hl_core::TurnQueueId::from_u128(9907),
+            }],
+        };
+        let full = EngineEvent::TurnQueue {
+            session,
+            entries: Vec::new(),
+        };
+        assert!(!superseded_by_next(&changes, &full));
+    }
+
     #[tokio::test]
     async fn frame_queue_enforces_and_releases_byte_budget() {
         let (sender, mut receiver) = frame_queue(8);
@@ -3744,10 +4168,7 @@ mod tests {
         for seq in 1..=4 {
             journal
                 .push(
-                    Arc::new(JournalEntry {
-                        seq,
-                        frame: Arc::new(vec![seq as u8]),
-                    }),
+                    Arc::new(JournalEntry::new(seq, Arc::new(vec![seq as u8]))),
                     false,
                 )
                 .unwrap();
@@ -3762,10 +4183,7 @@ mod tests {
         let mut journal = Journal::default();
         for seq in [1, 2, 7] {
             journal.push_in_memory(
-                Arc::new(JournalEntry {
-                    seq,
-                    frame: Arc::new(vec![seq as u8]),
-                }),
+                Arc::new(JournalEntry::new(seq, Arc::new(vec![seq as u8]))),
                 false,
             );
         }
@@ -3779,10 +4197,7 @@ mod tests {
         for seq in 3..=4 {
             journal
                 .push(
-                    Arc::new(JournalEntry {
-                        seq,
-                        frame: Arc::new(vec![seq as u8]),
-                    }),
+                    Arc::new(JournalEntry::new(seq, Arc::new(vec![seq as u8]))),
                     false,
                 )
                 .unwrap();
@@ -3899,6 +4314,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_clients_replay_incremental_queue_work_as_one_full_state() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let token = "token".to_owned();
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            token.clone(),
+            NodeId::from_u128(10),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        tokio::task::yield_now().await;
+        let connect = |name: &'static str| {
+            connect_remote(RemoteClientOptions {
+                endpoint: endpoint.clone(),
+                token: token.clone(),
+                client: name.into(),
+            })
+        };
+        let mut first_client = connect("first");
+        engine_outbox
+            .send(EngineEvent::Snapshot(Snapshot::default()))
+            .unwrap();
+        assert!(receive_snapshot(&mut first_client).await);
+        let session = SessionId::from_u128(99);
+        let entry = |index: u128, text: &str| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: text.into(),
+            attachment_count: 0,
+        };
+        let first = entry(1, "first");
+        let second = entry(2, "second");
+        engine_outbox
+            .send(EngineEvent::TurnQueue {
+                session,
+                entries: vec![first.clone()],
+            })
+            .unwrap();
+        engine_outbox
+            .send(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![TurnQueueChange::Enqueued {
+                    entry: second.clone(),
+                }],
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = first_client.events.recv().await {
+                if matches!(event, EngineEvent::TurnQueueChanges { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut late = connect("late");
+        assert!(receive_snapshot(&mut late).await);
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = late.events.recv().await {
+                if matches!(
+                    event,
+                    EngineEvent::TurnQueue { .. } | EngineEvent::TurnQueueChanges { .. }
+                ) {
+                    return event;
+                }
+            }
+            panic!("late client did not receive queue state")
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueue { entries, .. }
+                if entries == vec![first, second]
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn remote_engine_rejects_an_invalid_token() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -3923,6 +4426,18 @@ mod tests {
     }
 
     #[test]
+    fn version_one_journals_are_discarded_on_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        std::fs::write(&path, b"HLENJRN1legacy-incompatible-frames").unwrap();
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 0);
+        assert!(journal.entries.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), JOURNAL_MAGIC);
+    }
+
+    #[test]
     fn persistent_journal_reloads_sequences_and_snapshots_replace_state() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.journal");
@@ -3937,13 +4452,7 @@ mod tests {
         };
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(
-                Arc::new(JournalEntry {
-                    seq: 1,
-                    frame: frame(1),
-                }),
-                false,
-            )
+            .push(Arc::new(JournalEntry::new(1, frame(1))), false)
             .unwrap();
         drop(journal);
 
@@ -3951,13 +4460,7 @@ mod tests {
         assert_eq!(journal.latest_seq(), 1);
         assert_eq!(journal.replay(None).len(), 1);
         journal
-            .push(
-                Arc::new(JournalEntry {
-                    seq: 2,
-                    frame: frame(2),
-                }),
-                true,
-            )
+            .push(Arc::new(JournalEntry::new(2, frame(2))), true)
             .unwrap();
         drop(journal);
 
@@ -4039,13 +4542,7 @@ mod tests {
             (5, EngineEvent::SessionRemoved(SessionId::from_u128(78))),
         ] {
             journal
-                .push(
-                    Arc::new(JournalEntry {
-                        seq,
-                        frame: frame(seq, event),
-                    }),
-                    false,
-                )
+                .push(Arc::new(JournalEntry::new(seq, frame(seq, event))), false)
                 .unwrap();
         }
         drop(journal);
@@ -4084,7 +4581,7 @@ mod tests {
         let frame = Arc::new(encode_frame(&EngineServerFrame::Event { seq: 1, event }).unwrap());
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry { seq: 1, frame }), false)
+            .push(Arc::new(JournalEntry::new(1, frame)), false)
             .unwrap();
         drop(journal);
 
@@ -4251,6 +4748,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: Some(project.id),
             }))
             .unwrap();
@@ -4258,6 +4756,18 @@ mod tests {
             .send(EngineEvent::SessionStatus {
                 session: session.id,
                 status: SessionStatus::Running,
+            })
+            .unwrap();
+        let queue_entry = TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(49),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued on another client".into(),
+            attachment_count: 2,
+        };
+        engine_outbox
+            .send(EngineEvent::TurnQueue {
+                session: session.id,
+                entries: vec![queue_entry.clone()],
             })
             .unwrap();
         for index in 0..4097 {
@@ -4311,7 +4821,8 @@ mod tests {
             panic!("expected a synthesized snapshot after journal eviction");
         };
         assert_eq!(snapshot.projects, vec![project]);
-        assert_eq!(snapshot.sessions, vec![session]);
+        assert_eq!(snapshot.sessions, vec![session.clone()]);
+        assert_eq!(snapshot.turn_queues, vec![(session.id, vec![queue_entry])]);
         let payload = read_frame(&mut stream).await.unwrap().unwrap();
         let EngineServerFrame::Event { seq, event } =
             decode_frame::<EngineServerFrame>(&payload).unwrap()
@@ -4332,8 +4843,490 @@ mod tests {
         else {
             panic!("expected the retained journal after the snapshot");
         };
-        assert_eq!(seq, 4);
+        assert_eq!(seq, 5);
         server.abort();
+    }
+
+    #[test]
+    fn shared_entry_text_keeps_the_string_wire_encoding() {
+        #[derive(serde::Serialize)]
+        struct LegacyTurnQueueEntry {
+            id: hl_core::TurnQueueId,
+            kind: hl_core::TurnQueueKind,
+            text: String,
+            attachment_count: usize,
+        }
+
+        let id = hl_core::TurnQueueId::from_u128(9601);
+        let legacy = bincode::serialize(&LegacyTurnQueueEntry {
+            id,
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "shared text".into(),
+            attachment_count: 0,
+        })
+        .unwrap();
+        let shared = bincode::serialize(&TurnQueueEntry {
+            id,
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "shared text".into(),
+            attachment_count: 0,
+        })
+        .unwrap();
+        assert_eq!(shared, legacy);
+    }
+
+    #[test]
+    fn shared_image_bytes_keep_the_vec_wire_encoding() {
+        #[derive(serde::Serialize)]
+        enum LegacyAttachment {
+            Image {
+                mime: String,
+                data: Vec<u8>,
+            },
+            #[allow(dead_code)]
+            File(std::path::PathBuf),
+        }
+
+        let legacy = bincode::serialize(&LegacyAttachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3],
+        })
+        .unwrap();
+        let shared = bincode::serialize(&hl_core::Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        })
+        .unwrap();
+        assert_eq!(shared, legacy);
+    }
+
+    #[test]
+    fn settled_ids_stay_incremental_so_clients_receive_their_acknowledgement() {
+        let session = SessionId::from_u128(96);
+        let id = hl_core::TurnQueueId::from_u128(9601);
+        let event = EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![TurnQueueChange::Settled { id }],
+        };
+
+        let compacted = compact_turn_queue_batch_with_state(&event, &[]);
+        assert_eq!(compacted.len(), 1);
+        assert!(matches!(compacted[0], EngineEvent::TurnQueueChanges { .. }));
+    }
+
+    #[test]
+    fn small_turn_queue_change_batches_stay_incremental() {
+        let session = SessionId::from_u128(97);
+        let entry = TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(9701),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "small change".into(),
+            attachment_count: 0,
+        };
+        let event = EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![TurnQueueChange::Enqueued {
+                entry: entry.clone(),
+            }],
+        };
+        let initial: Vec<_> = (0..8)
+            .map(|index| TurnQueueEntry {
+                id: hl_core::TurnQueueId::from_u128(100 + index),
+                kind: hl_core::TurnQueueKind::Prompt,
+                text: format!("existing queue entry {index}").into(),
+                attachment_count: 0,
+            })
+            .collect();
+
+        let compacted = compact_turn_queue_batch_with_state(&event, &initial);
+        assert_eq!(compacted.len(), 1);
+        assert!(matches!(compacted[0], EngineEvent::TurnQueueChanges { .. }));
+    }
+
+    #[test]
+    fn compacted_batches_keep_settlement_ids_for_entries_that_never_became_visible() {
+        let session = SessionId::from_u128(9850);
+        let entry = |index: u128| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: format!("transient entry {index}").into(),
+            attachment_count: 0,
+        };
+        let transient = entry(9851);
+        let changes = (0..48)
+            .flat_map(|index| {
+                let entry = entry(9851 + index);
+                [
+                    TurnQueueChange::Enqueued {
+                        entry: entry.clone(),
+                    },
+                    TurnQueueChange::Removed { id: entry.id },
+                ]
+            })
+            .collect();
+        let event = EngineEvent::TurnQueueChanges { session, changes };
+
+        let compacted = compact_turn_queue_batch_with_state(&event, &[]);
+        assert_eq!(compacted.len(), 2);
+        assert!(matches!(compacted[1], EngineEvent::TurnQueue { .. }));
+        let EngineEvent::TurnQueueChanges { changes, .. } = &compacted[0] else {
+            panic!("settlement removals were not preserved")
+        };
+        assert_eq!(changes.len(), 48);
+        assert!(changes.iter().any(|change| matches!(
+            change,
+            TurnQueueChange::Settled { id } if *id == transient.id
+        )));
+    }
+
+    #[test]
+    fn large_turn_queue_change_batches_convert_to_the_smaller_full_state() {
+        let session = SessionId::from_u128(98);
+        let initial: Vec<_> = (0..2)
+            .map(|index| TurnQueueEntry {
+                id: hl_core::TurnQueueId::from_u128(index),
+                kind: hl_core::TurnQueueKind::Prompt,
+                text: format!("existing queue entry {index}").into(),
+                attachment_count: 0,
+            })
+            .collect();
+        let changes: Vec<_> = (0..64)
+            .map(|index| TurnQueueChange::Enqueued {
+                entry: TurnQueueEntry {
+                    id: hl_core::TurnQueueId::from_u128(9800 + index),
+                    kind: hl_core::TurnQueueKind::Prompt,
+                    text: format!("new queue entry {index}").into(),
+                    attachment_count: 0,
+                },
+            })
+            .collect();
+        let event = EngineEvent::TurnQueueChanges { session, changes };
+
+        let compacted = compact_turn_queue_batch_with_state(&event, &initial);
+        assert_eq!(compacted.len(), 1);
+        let EngineEvent::TurnQueue { entries, .. } = &compacted[0] else {
+            panic!("large batch did not convert to a full queue state")
+        };
+        assert_eq!(entries.len(), 66);
+    }
+
+    #[test]
+    fn adjacent_turn_queue_changes_coalesce_in_order() {
+        let session = SessionId::from_u128(94);
+        let entry = |index: u128| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: format!("entry {index}").into(),
+            attachment_count: 0,
+        };
+        let first_change = TurnQueueChange::Enqueued { entry: entry(1) };
+        let second_change = TurnQueueChange::Enqueued { entry: entry(2) };
+        let mut first = EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![first_change.clone()],
+        };
+        let next = EngineEvent::TurnQueueChanges {
+            session,
+            changes: vec![second_change.clone()],
+        };
+
+        assert!(coalesce_turn_queue_changes(&mut first, &next));
+        let EngineEvent::TurnQueueChanges { changes, .. } = first else {
+            unreachable!()
+        };
+        assert_eq!(changes, vec![first_change, second_change]);
+    }
+
+    #[test]
+    fn incremental_replay_compacts_to_the_current_queue_state() {
+        let session = SessionId::from_u128(95);
+        let entry = |index: u128, text: &str| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: text.into(),
+            attachment_count: 0,
+        };
+        let first = entry(1, "first");
+        let second = entry(2, "second");
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(JournalEntry::with_replay_class(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+                ),
+                replay_class(&event),
+            ))
+        };
+        let entries = vec![
+            frame(
+                1,
+                EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Enqueued {
+                        entry: first.clone(),
+                    }],
+                },
+            ),
+            frame(
+                2,
+                EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Enqueued {
+                        entry: second.clone(),
+                    }],
+                },
+            ),
+            frame(
+                3,
+                EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Moved {
+                        id: first.id,
+                        position: 1,
+                    }],
+                },
+            ),
+        ];
+        let current = HashMap::from([(session, vec![second.clone(), first.clone()])]);
+
+        let compacted = compact_incremental_queue_replay(entries, &current).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].seq, 3);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueue { entries, .. }
+                if entries == vec![second, first]
+        ));
+    }
+
+    #[test]
+    fn replay_compaction_replays_empty_state_for_entries_enqueued_before_the_window() {
+        let session = SessionId::from_u128(9909);
+        let removed = hl_core::TurnQueueId::from_u128(9910);
+        let frame = Arc::new(JournalEntry::with_replay_class(
+            7,
+            Arc::new(
+                encode_frame(&EngineServerFrameRef::Event {
+                    seq: 7,
+                    event: &EngineEvent::TurnQueueChanges {
+                        session,
+                        changes: vec![TurnQueueChange::Removed { id: removed }],
+                    },
+                })
+                .unwrap(),
+            ),
+            ReplayClass::TurnQueueChanges(session),
+        ));
+
+        let compacted = compact_incremental_queue_replay(vec![frame], &HashMap::new()).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].seq, 7);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueue { entries, .. } if entries.is_empty()
+        ));
+    }
+
+    #[test]
+    fn replay_compaction_preserves_direct_dispatch_acknowledgements() {
+        let session = SessionId::from_u128(9901);
+        let direct = hl_core::TurnQueueId::from_u128(9902);
+        let queued = TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(9903),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: "queued".into(),
+            attachment_count: 0,
+        };
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(JournalEntry::with_replay_class(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+                ),
+                replay_class(&event),
+            ))
+        };
+        let entries = vec![
+            frame(
+                1,
+                EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Settled { id: direct }],
+                },
+            ),
+            frame(
+                2,
+                EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Enqueued {
+                        entry: queued.clone(),
+                    }],
+                },
+            ),
+        ];
+        let current = HashMap::from([(session, vec![queued.clone()])]);
+
+        let compacted = compact_incremental_queue_replay(entries, &current).unwrap();
+        assert_eq!(compacted.len(), 2);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueueChanges { changes, .. }
+                if changes == vec![TurnQueueChange::Settled { id: direct }]
+        ));
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[1].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueue { entries, .. } if entries == vec![queued]
+        ));
+    }
+
+    #[test]
+    fn replay_compaction_aggregates_duplicate_direct_dispatch_acknowledgements() {
+        let session = SessionId::from_u128(9906);
+        let first = hl_core::TurnQueueId::from_u128(9907);
+        let second = hl_core::TurnQueueId::from_u128(9908);
+        let frame = |seq: u64, id| {
+            Arc::new(JournalEntry::with_replay_class(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event {
+                        seq,
+                        event: &EngineEvent::TurnQueueChanges {
+                            session,
+                            changes: vec![TurnQueueChange::Settled { id }],
+                        },
+                    })
+                    .unwrap(),
+                ),
+                ReplayClass::TurnQueueChanges(session),
+            ))
+        };
+        let entries = vec![frame(1, first), frame(2, second), frame(3, first)];
+
+        let compacted = compact_incremental_queue_replay(entries, &HashMap::new()).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].seq, 1);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueueChanges { changes, .. }
+                if changes
+                    == vec![
+                        TurnQueueChange::Settled { id: first },
+                        TurnQueueChange::Settled { id: second },
+                    ]
+        ));
+    }
+
+    #[test]
+    fn a_final_direct_dispatch_acknowledgement_is_not_replaced_by_full_state() {
+        let session = SessionId::from_u128(9904);
+        let direct = hl_core::TurnQueueId::from_u128(9905);
+        let frame = Arc::new(JournalEntry::with_replay_class(
+            1,
+            Arc::new(
+                encode_frame(&EngineServerFrameRef::Event {
+                    seq: 1,
+                    event: &EngineEvent::TurnQueueChanges {
+                        session,
+                        changes: vec![TurnQueueChange::Settled { id: direct }],
+                    },
+                })
+                .unwrap(),
+            ),
+            ReplayClass::TurnQueueChanges(session),
+        ));
+
+        let compacted = compact_incremental_queue_replay(vec![frame], &HashMap::new()).unwrap();
+        assert_eq!(compacted.len(), 1);
+        let EngineServerFrame::Event { event, .. } =
+            decode_encoded_frame(&compacted[0].frame).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            event,
+            EngineEvent::TurnQueueChanges { changes, .. }
+                if changes == vec![TurnQueueChange::Settled { id: direct }]
+        ));
+    }
+
+    #[test]
+    fn replay_compaction_keeps_cancellation_and_the_latest_queue_state() {
+        let session = SessionId::from_u128(93);
+        let entry = |index: u128, text: &str| TurnQueueEntry {
+            id: hl_core::TurnQueueId::from_u128(index),
+            kind: hl_core::TurnQueueKind::Prompt,
+            text: text.into(),
+            attachment_count: 0,
+        };
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(JournalEntry::new(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+                ),
+            ))
+        };
+        let first = entry(1, "first");
+        let second = entry(2, "second");
+        let entries = vec![
+            frame(
+                1,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![first.clone()],
+                },
+            ),
+            frame(
+                2,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![first.clone(), second.clone()],
+                },
+            ),
+            frame(
+                3,
+                EngineEvent::TurnQueueCancelled {
+                    session,
+                    entries: vec![first, second],
+                },
+            ),
+            frame(
+                4,
+                EngineEvent::TurnQueue {
+                    session,
+                    entries: vec![entry(3, "replacement")],
+                },
+            ),
+        ];
+
+        let compacted = compact_replay(entries);
+        let seqs: Vec<_> = compacted.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs, vec![3, 4]);
     }
 
     #[test]
@@ -4497,7 +5490,7 @@ mod tests {
         );
         let mut journal = Journal::load(&path).unwrap();
         journal
-            .push(Arc::new(JournalEntry { seq: 41, frame }), false)
+            .push(Arc::new(JournalEntry::new(41, frame)), false)
             .unwrap();
         drop(journal);
 
@@ -4620,6 +5613,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();
@@ -4762,6 +5756,7 @@ mod tests {
                 sessions: Vec::new(),
                 usage: vec![(target_account.id, UsageState::Fresh(Vec::new()))],
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();
@@ -4871,6 +5866,7 @@ mod tests {
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
                 capabilities: Vec::new(),
+                turn_queues: Vec::new(),
                 workspace: None,
             }))
             .unwrap();
@@ -5566,6 +6562,69 @@ mod tests {
     }
 
     #[test]
+    fn request_resolver_broadcasts_a_resolution_only_once() {
+        let session = hl_core::SessionId::from_u128(80);
+        let request = RequestId::new("resolver-first-win");
+        let mut resolver = RequestResolver::default();
+        assert!(resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionRequest {
+                id: request.clone(),
+                tool_call: None,
+                title: "Run".into(),
+                detail: None,
+                options: vec![hl_core::PermissionOption {
+                    id: "allow-once".into(),
+                    label: "Allow once".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+        }));
+        assert!(resolver.accept_permission_response(session, &request, "allow-once"));
+        let resolution = EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionResolved {
+                id: request,
+                option: "allow-once".into(),
+            },
+        };
+        assert!(resolver.track_event(&resolution));
+        assert!(!resolver.track_event(&resolution));
+        assert!(!resolver.track_event(&resolution));
+    }
+
+    #[test]
+    fn request_resolver_evicts_resolved_entries_before_pending_requests() {
+        let session = hl_core::SessionId::from_u128(81);
+        let mut resolver = RequestResolver::default();
+        let resolved = RequestId::new("resolver-eviction-resolved");
+        assert!(resolver.track_event(&EngineEvent::Agent {
+            session,
+            event: AgentEvent::PermissionResolved {
+                id: resolved,
+                option: "allow-once".into(),
+            },
+        }));
+        for index in 0..MAX_PENDING_REQUESTS {
+            resolver.track_event(&EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new(format!("resolver-eviction-{index}")),
+                    tool_call: None,
+                    title: "Run".into(),
+                    detail: None,
+                    options: vec![hl_core::PermissionOption {
+                        id: "allow-once".into(),
+                        label: "Allow once".into(),
+                        kind: hl_core::PermissionKind::AllowOnce,
+                    }],
+                },
+            });
+        }
+        assert_eq!(resolver.pending_len(), MAX_PENDING_REQUESTS);
+    }
+
+    #[test]
     fn request_resolver_drops_prompts_when_session_history_is_invalidated() {
         let session = hl_core::SessionId::from_u128(79);
         for terminal in [
@@ -6102,7 +7161,7 @@ mod tests {
                 encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
             );
             journal
-                .push(Arc::new(JournalEntry { seq, frame }), false)
+                .push(Arc::new(JournalEntry::new(seq, frame)), false)
                 .unwrap();
         }
         let encode_elapsed = encode_start.elapsed();
@@ -6130,10 +7189,7 @@ mod tests {
         for seq in 1..=4096 {
             persistent
                 .push(
-                    Arc::new(JournalEntry {
-                        seq,
-                        frame: Arc::clone(&persistent_frame),
-                    }),
+                    Arc::new(JournalEntry::new(seq, Arc::clone(&persistent_frame))),
                     false,
                 )
                 .unwrap();

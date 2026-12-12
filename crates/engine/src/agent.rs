@@ -143,6 +143,7 @@ pub(crate) struct LaunchSpec {
     pub warm: bool,
 }
 
+#[derive(Clone)]
 pub(crate) enum SessionControl {
     Prompt {
         text: String,

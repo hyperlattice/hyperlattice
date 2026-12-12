@@ -544,7 +544,7 @@ pub fn read() -> Result<Clip, String> {
                 .map_err(|error| error.to_string())?;
             Ok(Clip::Image(Attachment::Image {
                 mime: "image/png".into(),
-                data,
+                data: data.into(),
             }))
         }
         Err(error) => Err(error.to_string()),

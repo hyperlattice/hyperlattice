@@ -81,7 +81,7 @@ fn prompt_stash_blob_digest_matches(relative: &Path, bytes: &[u8]) -> bool {
 }
 
 fn write_prompt_stash_blobs(
-    blobs: &HashMap<PathBuf, Vec<u8>>,
+    blobs: &HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
     data: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let mut persisted = Vec::new();
@@ -1060,7 +1060,7 @@ async fn event_loop(
                             match read_prompt_stash_image(&root, image) {
                                 Some(data) => images.push(hl_core::Attachment::Image {
                                     mime: image.mime.clone(),
-                                    data,
+                                    data: data.into(),
                                 }),
                                 None => missing += 1,
                             }
@@ -4688,7 +4688,7 @@ mod prompt_stash_blob_tests {
         let relative = PathBuf::from("prompt-stash-images")
             .join(format!("{}.png", composer::hex_digest(&bytes)));
         let mut blobs = HashMap::new();
-        blobs.insert(relative.clone(), bytes);
+        blobs.insert(relative.clone(), bytes.into());
         let persisted = write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
         assert_eq!(persisted, vec![relative.clone()]);
         assert_eq!(
@@ -4711,7 +4711,7 @@ mod prompt_stash_blob_tests {
             "prompt-stash-images/nested/blob.png",
         ] {
             blobs.clear();
-            blobs.insert(PathBuf::from(path), vec![1]);
+            blobs.insert(PathBuf::from(path), vec![1].into());
             assert!(write_prompt_stash_blobs(&blobs, directory.path()).is_err());
         }
     }
@@ -4723,7 +4723,7 @@ mod prompt_stash_blob_tests {
         let relative = PathBuf::from("prompt-stash-images")
             .join(format!("{}.png", composer::hex_digest(&bytes)));
         let mut blobs = HashMap::new();
-        blobs.insert(relative.clone(), bytes.clone());
+        blobs.insert(relative.clone(), bytes.clone().into());
         write_prompt_stash_blobs(&blobs, directory.path()).unwrap();
 
         std::fs::write(directory.path().join(&relative), [0, 0, 0]).unwrap();
