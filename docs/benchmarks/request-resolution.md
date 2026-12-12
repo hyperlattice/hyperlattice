@@ -101,16 +101,16 @@ Median-of-three release runs:
 
 The retained marker is a deliberate bounded memory trade-off: roughly 154 B per resolved request until eviction, compared with 202.01 B for a pending permission and 185.97 B for a pending question. In exchange, duplicate events no longer grow the journal or cause every attached client to re-render an already resolved prompt. End-to-end loopback latency remained noise-level unchanged: permission p50 was 61.05 µs with two clients and 94.09 µs with eight clients; question p50 was 67.30 µs with two clients and 92.03 µs with eight clients.
 
-Transcript duplicate application is constant-time because resolved events use the existing request-position index and exact duplicate resolutions no-op before incrementing the UI revision. A differing authoritative resolution still replaces the optimistic local answer so all clients converge on the winning response. Across start/middle/end positions and 100-50,000 item transcripts, duplicate application medians stayed within 10.0-13.0 ns. The pending-prompt fast path uses compact per-kind open counts. This measurement uses transcripts without an open prompt—the common redraw state—and rotates across four independent transcript instances to reduce loop-hoisting and cache artifacts:
+Transcript duplicate application is constant-time because resolved events use the existing request-position index and exact duplicate resolutions no-op before incrementing the UI revision. A differing authoritative resolution still replaces the optimistic local answer so all clients converge on the winning response. The transcript path now performs one indexed lookup in the answer helper rather than a duplicate-detection lookup followed by a second mutation lookup. Across start/middle/end positions and 100-50,000 item transcripts, median production event application stayed within 19.5-20.9 ns even when the harness conservatively reopened the prompt before every iteration; exact duplicate application stayed within 17.3-21.7 ns. The pending-prompt fast path uses compact per-kind open counts. This measurement uses transcripts without an open prompt—the common redraw state—and rotates across four independent transcript instances to reduce loop-hoisting and cache artifacts:
 
 | transcript items | legacy reverse scan | open-count fast path | speedup |
 | ---: | ---: | ---: | ---: |
-| 100 | 78.7 ns | 1.58 ns | 48.8x |
-| 1,000 | 981.3 ns | 1.57 ns | 622.3x |
-| 10,000 | 26,612.1 ns | 1.65 ns | 15,960.9x |
-| 50,000 | 163,781.1 ns | 2.15 ns | 75,388.3x |
+| 100 | 80.5 ns | 1.63 ns | 48.5x |
+| 1,000 | 932.6 ns | 1.62 ns | 573.5x |
+| 10,000 | 34,902.0 ns | 1.69 ns | 20,562.4x |
+| 50,000 | 201,418.6 ns | 2.10 ns | 95,913.6x |
 
-These are operation-level UX costs, not a claim that the whole interface is literally 75,000x better. They mean a no-op duplicate or redraw with no open prompt no longer scans tens of thousands of transcript items; the fast path is effectively constant-time. The older prompt-resolution table above still covers first-resolution lookup. Raw follow-up daemon output is in `request-resolution-dedupe-rounds.txt`; raw and median transcript output is in `request-resolution-transcript-followup.json`.
+These are operation-level UX costs, not a claim that the whole interface is literally 95,000x better. They mean a no-op duplicate or redraw with no open prompt no longer scans tens of thousands of transcript items; the fast path is effectively constant-time. Raw follow-up daemon output is in `request-resolution-dedupe-rounds.txt`; raw and median transcript output is in `request-resolution-transcript-followup.json`.
 
 ## Restart resilience
 

@@ -254,40 +254,14 @@ impl Transcript {
         }
     }
 
-    fn duplicate_resolution(&self, event: &AgentEvent) -> bool {
-        match event {
-            AgentEvent::PermissionResolved { id, option } => {
-                if let Some(index) = self.request_positions.get(id).copied()
-                    && let Some(Item::Permission(prompt)) = self.items.get(index)
-                    && prompt.id == *id
-                {
-                    return prompt.answer.as_deref() == Some(option.as_str());
-                }
-                self.items.iter().rev().any(|item| {
-                    matches!(item, Item::Permission(prompt) if prompt.id == *id && prompt.answer.as_deref() == Some(option.as_str()))
-                })
-            }
-            AgentEvent::QuestionResolved { id, answers } => {
-                if let Some(index) = self.request_positions.get(id).copied()
-                    && let Some(Item::Question(prompt)) = self.items.get(index)
-                    && prompt.id == *id
-                {
-                    return prompt.answers.as_ref() == Some(answers);
-                }
-                self.items.iter().rev().any(|item| {
-                    matches!(item, Item::Question(prompt) if prompt.id == *id && prompt.answers.as_ref() == Some(answers))
-                })
-            }
-            _ => false,
-        }
-    }
-
     pub fn apply(&mut self, event: &AgentEvent) {
-        if self.duplicate_resolution(event) {
-            return;
-        }
         self.track_prompt_event(event);
-        self.revision += 1;
+        if !matches!(
+            event,
+            AgentEvent::PermissionResolved { .. } | AgentEvent::QuestionResolved { .. }
+        ) {
+            self.revision += 1;
+        }
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
             AgentEvent::TextItemStarted => {}
@@ -409,9 +383,6 @@ impl Transcript {
     }
 
     pub fn apply_owned(&mut self, event: AgentEvent) {
-        if self.duplicate_resolution(&event) {
-            return;
-        }
         self.track_prompt_event(&event);
         match event {
             AgentEvent::ToolCall(call) => {
@@ -3145,6 +3116,18 @@ mod tests {
                 };
                 let started = Instant::now();
                 for _ in 0..iterations {
+                    if let Some(index) = transcript.request_positions.get(&request).copied()
+                        && let Some(Item::Question(prompt)) = transcript.items.get_mut(index)
+                    {
+                        prompt.answers = None;
+                    }
+                    std::hint::black_box(&mut transcript).apply(&duplicate);
+                }
+                std::hint::black_box(&mut transcript);
+                let indexed_apply_ns = started.elapsed().as_nanos() as f64 / iterations as f64;
+
+                let started = Instant::now();
+                for _ in 0..iterations {
                     std::hint::black_box(&mut transcript).apply(&duplicate);
                 }
                 std::hint::black_box(&mut transcript);
@@ -3170,6 +3153,7 @@ mod tests {
                     "forward_scan_ns_per_resolution": forward_ns,
                     "reverse_scan_ns_per_resolution": reverse_ns,
                     "indexed_lookup_ns_per_resolution": indexed_ns,
+                    "indexed_apply_ns_per_resolution": indexed_apply_ns,
                     "duplicate_resolution_ns": duplicate_ns,
                     "forward_to_indexed_speedup": forward_ns / indexed_ns,
                     "reverse_to_indexed_speedup": reverse_ns / indexed_ns,
@@ -3205,7 +3189,7 @@ mod tests {
         }
         let report = serde_json::json!({
             "workload": "apply a shared question-resolution event to a transcript",
-            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup is the production request-position map",
+            "note": "forward_scan is the pre-optimization production algorithm; reverse_scan is the best simpler early-exit alternative; positions cover worst, middle, and best cases to avoid overfitting; indexed_lookup uses the production indexed answer helper; indexed_apply conservatively includes reopening the prompt before each complete event application",
             "rows": rows,
             "pending_lookup_rows": pending_rows,
         });
