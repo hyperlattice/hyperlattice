@@ -250,6 +250,7 @@ pub enum EngineCommand {
         session: SessionId,
         id: TurnQueueId,
         text: String,
+        /// `None` preserves the queued prompt's current attachments; `Some` replaces them.
         attachments: Option<Vec<Attachment>>,
     },
 }
@@ -466,6 +467,7 @@ pub struct TurnQueueEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnQueueChange {
+    /// Inserts a missing entry or replaces an existing entry with the same id in place.
     Enqueued {
         entry: TurnQueueEntry,
     },
