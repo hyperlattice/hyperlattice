@@ -38,15 +38,19 @@ const JOURNAL_EVENT_LIMIT: usize = 4096;
 const JOURNAL_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const JOURNAL_COMPACT_BYTES: u64 = (JOURNAL_BYTE_LIMIT * 2) as u64;
 const JOURNAL_MAGIC_V2: &[u8; 8] = b"HLENJRN2";
-const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN3";
-// V3 records extend V2's sequence/length header with archive membership flags
-// and three reserved bytes. The flags let compaction archive critical frames
-// without making them part of the ordinary replay window after a reload.
+const JOURNAL_MAGIC_V3: &[u8; 8] = b"HLENJRN3";
+const JOURNAL_MAGIC: &[u8; 8] = b"HLENJRN4";
+// V4 records extend V2's sequence/length header with archive membership flags,
+// a compact critical-class tag, and two reserved bytes. The flags let compaction
+// archive critical frames without making them part of the ordinary replay window
+// after a reload; the tag lets ordinary frames skip decode-time classification.
 const JOURNAL_RECORD_ORDINARY: u8 = 1;
 const JOURNAL_RECORD_CRITICAL: u8 = 2;
 const JOURNAL_RECORD_BASE: u8 = 4;
 const JOURNAL_RECORD_HEADER_BYTES: usize = 16;
 const JOURNAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const JOURNAL_LOAD_BATCH_BYTES: usize = 1024 * 1024;
+const JOURNAL_LOAD_BATCH_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const JOURNAL_CRITICAL_BYTE_LIMIT: usize = JOURNAL_BYTE_LIMIT / 4;
 const CLIENT_QUEUE: usize = 4096;
 const CLIENT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -514,6 +518,16 @@ enum ReplayClass {
     Other,
 }
 
+fn encoded_frame_replay_class(frame: &[u8]) -> ReplayClass {
+    decode_encoded_frame::<EngineServerFrame>(frame)
+        .ok()
+        .map(|frame| match frame {
+            EngineServerFrame::Event { event, .. } => replay_class(&event),
+            _ => ReplayClass::Other,
+        })
+        .unwrap_or(ReplayClass::Other)
+}
+
 fn replay_class(event: &EngineEvent) -> ReplayClass {
     let critical = critical_journal_action(event);
     if critical != CriticalJournalAction::None {
@@ -531,6 +545,7 @@ struct JournalEntry {
     seq: u64,
     frame: Arc<Vec<u8>>,
     replay_class: OnceLock<ReplayClass>,
+    critical_action: OnceLock<CriticalJournalAction>,
 }
 
 impl JournalEntry {
@@ -539,25 +554,44 @@ impl JournalEntry {
             seq,
             frame,
             replay_class: OnceLock::new(),
+            critical_action: OnceLock::new(),
         }
     }
 
     fn with_replay_class(seq: u64, frame: Arc<Vec<u8>>, class: ReplayClass) -> Self {
         let entry = Self::new(seq, frame);
         let _ = entry.replay_class.set(class);
+        let critical_action = match class {
+            ReplayClass::Critical(action) => action,
+            _ => CriticalJournalAction::None,
+        };
+        let _ = entry.critical_action.set(critical_action);
+        entry
+    }
+
+    fn with_critical_action(
+        seq: u64,
+        frame: Arc<Vec<u8>>,
+        critical_action: CriticalJournalAction,
+    ) -> Self {
+        let entry = Self::new(seq, frame);
+        let _ = entry.critical_action.set(critical_action);
         entry
     }
 
     fn replay_class(&self) -> ReplayClass {
-        *self.replay_class.get_or_init(|| {
-            decode_encoded_frame::<EngineServerFrame>(&self.frame)
-                .ok()
-                .map(|frame| match frame {
-                    EngineServerFrame::Event { event, .. } => replay_class(&event),
-                    _ => ReplayClass::Other,
-                })
-                .unwrap_or(ReplayClass::Other)
-        })
+        *self
+            .replay_class
+            .get_or_init(|| encoded_frame_replay_class(&self.frame))
+    }
+
+    fn critical_action(&self) -> CriticalJournalAction {
+        *self
+            .critical_action
+            .get_or_init(|| match encoded_frame_replay_class(&self.frame) {
+                ReplayClass::Critical(action) => action,
+                _ => CriticalJournalAction::None,
+            })
     }
 }
 
@@ -565,6 +599,7 @@ impl JournalEntry {
 enum JournalStorageFormat {
     V2,
     V3,
+    V4,
 }
 
 struct JournalRecord {
@@ -605,7 +640,7 @@ impl JournalStorage {
             path: path.to_path_buf(),
             len,
             file,
-            format: JournalStorageFormat::V3,
+            format: JournalStorageFormat::V4,
             pending: Vec::new(),
         })
     }
@@ -615,7 +650,7 @@ impl JournalStorage {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(JOURNAL_MAGIC)?;
         self.len = JOURNAL_MAGIC.len() as u64;
-        self.format = JournalStorageFormat::V3;
+        self.format = JournalStorageFormat::V4;
         self.pending.clear();
         Ok(())
     }
@@ -644,11 +679,22 @@ impl JournalStorage {
         self.write_header()
     }
 
-    fn append(&mut self, seq: u64, frame: &[u8], flags: u8) -> std::io::Result<()> {
+    fn append(
+        &mut self,
+        seq: u64,
+        frame: &[u8],
+        flags: u8,
+        critical_action: CriticalJournalAction,
+    ) -> std::io::Result<()> {
         self.pending.extend_from_slice(&seq.to_le_bytes());
         self.pending
             .extend_from_slice(&(frame.len() as u32).to_le_bytes());
-        let header_bytes = if self.format == JournalStorageFormat::V3 {
+        let header_bytes = if self.format == JournalStorageFormat::V4 {
+            self.pending.push(flags);
+            self.pending.push(critical_journal_tag(critical_action));
+            self.pending.extend_from_slice(&[0; 2]);
+            JOURNAL_RECORD_HEADER_BYTES
+        } else if self.format == JournalStorageFormat::V3 {
             self.pending.push(flags);
             self.pending.extend_from_slice(&[0; 3]);
             JOURNAL_RECORD_HEADER_BYTES
@@ -679,7 +725,12 @@ impl JournalStorage {
             for record in records {
                 tmp_file.write_all(&record.entry.seq.to_le_bytes())?;
                 tmp_file.write_all(&(record.entry.frame.len() as u32).to_le_bytes())?;
-                tmp_file.write_all(&[record.flags, 0, 0, 0])?;
+                tmp_file.write_all(&[
+                    record.flags,
+                    critical_journal_tag(record.entry.critical_action()),
+                    0,
+                    0,
+                ])?;
                 tmp_file.write_all(&record.entry.frame)?;
             }
             tmp_file.sync_all()?;
@@ -692,7 +743,7 @@ impl JournalStorage {
         std::fs::rename(&tmp, &self.path)?;
         let (file, _) = Self::open_file(&self.path)?;
         self.file = file;
-        self.format = JournalStorageFormat::V3;
+        self.format = JournalStorageFormat::V4;
         self.len = JOURNAL_MAGIC.len() as u64
             + records
                 .iter()
@@ -734,6 +785,15 @@ enum CriticalJournalAction {
     TrackBase,
     Track(SessionId),
     Clear(SessionId),
+}
+
+fn critical_journal_tag(action: CriticalJournalAction) -> u8 {
+    match action {
+        CriticalJournalAction::None => 0,
+        CriticalJournalAction::TrackBase => 1,
+        CriticalJournalAction::Track(_) => 2,
+        CriticalJournalAction::Clear(_) => 3,
+    }
 }
 
 fn critical_journal_action(event: &EngineEvent) -> CriticalJournalAction {
@@ -893,6 +953,30 @@ fn compact_incremental_queue_replay(
 }
 
 impl Journal {
+    fn classify_loaded_entries(loaded: &mut Vec<(u64, Arc<Vec<u8>>)>, journal: &mut Journal) {
+        let classes: Vec<_> = if loaded.len() >= 32 {
+            use rayon::prelude::*;
+            loaded
+                .par_iter()
+                .map(|(_, frame)| encoded_frame_replay_class(frame))
+                .collect()
+        } else {
+            loaded
+                .iter()
+                .map(|(_, frame)| encoded_frame_replay_class(frame))
+                .collect()
+        };
+        for ((seq, frame), class) in loaded.drain(..).zip(classes) {
+            let entry = Arc::new(JournalEntry::with_replay_class(seq, frame, class));
+            let critical_action = match class {
+                ReplayClass::Critical(action) => action,
+                _ => CriticalJournalAction::None,
+            };
+            let replaces_state = critical_action == CriticalJournalAction::TrackBase;
+            journal.push_in_memory(entry, replaces_state, critical_action);
+        }
+    }
+
     fn load(path: &Path) -> Result<Self> {
         let mut storage = JournalStorage::open(path)?;
         if storage.len == 0 {
@@ -908,26 +992,36 @@ impl Journal {
             bytes: 0,
             storage: None,
         };
-        let mut magic = [0_u8; 8];
         storage.file.seek(SeekFrom::Start(0))?;
-        if storage.file.read_exact(&mut magic).is_err()
-            || (magic != *JOURNAL_MAGIC && magic != *JOURNAL_MAGIC_V2)
-        {
+        let mut reader = std::io::BufReader::with_capacity(256 * 1024, &mut storage.file);
+        let mut magic = [0_u8; 8];
+        let has_magic = reader.read_exact(&mut magic).is_ok();
+        let format = if has_magic && magic == *JOURNAL_MAGIC {
+            JournalStorageFormat::V4
+        } else if has_magic && magic == *JOURNAL_MAGIC_V3 {
+            JournalStorageFormat::V3
+        } else if has_magic && magic == *JOURNAL_MAGIC_V2 {
+            JournalStorageFormat::V2
+        } else {
+            drop(reader);
             storage.write_header()?;
-        }
-        if magic == *JOURNAL_MAGIC_V2 {
-            storage.format = JournalStorageFormat::V2;
-        }
+            journal.storage = Some(storage);
+            return Ok(journal);
+        };
+        storage.format = format;
         let mut valid_len = JOURNAL_MAGIC.len() as u64;
         let mut last_seq = 0;
+        let mut loaded = Vec::new();
+        let mut loaded_bytes = 0_usize;
+        let mut loaded_decompressed_bytes = 0_usize;
         loop {
             let mut header = [0_u8; JOURNAL_RECORD_HEADER_BYTES];
-            let header_bytes = if storage.format == JournalStorageFormat::V3 {
-                JOURNAL_RECORD_HEADER_BYTES
-            } else {
+            let header_bytes = if storage.format == JournalStorageFormat::V2 {
                 12
+            } else {
+                JOURNAL_RECORD_HEADER_BYTES
             };
-            if let Err(error) = storage.file.read_exact(&mut header[..header_bytes]) {
+            if let Err(error) = reader.read_exact(&mut header[..header_bytes]) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
@@ -938,58 +1032,93 @@ impl Journal {
             if !(5..=MAX_REMOTE_FRAME + 4).contains(&len) || seq <= last_seq {
                 break;
             }
-            let stored_flags = if storage.format == JournalStorageFormat::V3 {
+            let (stored_flags, stored_tag) = if storage.format == JournalStorageFormat::V2 {
+                (0, 0)
+            } else {
                 let flags = header[12];
+                let tag = if storage.format == JournalStorageFormat::V4 {
+                    header[13]
+                } else {
+                    0
+                };
+                let reserved_valid = if storage.format == JournalStorageFormat::V4 {
+                    tag <= 3 && header[14..JOURNAL_RECORD_HEADER_BYTES] == [0; 2]
+                } else {
+                    header[13..JOURNAL_RECORD_HEADER_BYTES] == [0; 3]
+                };
                 if flags == 0
                     || flags
                         & !(JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
                         != 0
-                    || header[13..JOURNAL_RECORD_HEADER_BYTES] != [0; 3]
+                    || !reserved_valid
                 {
                     break;
                 }
-                flags
-            } else {
-                0
+                (flags, tag)
             };
             let mut frame = vec![0_u8; len];
-            if let Err(error) = storage.file.read_exact(&mut frame) {
+            if let Err(error) = reader.read_exact(&mut frame) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
                 }
                 return Err(error.into());
             }
-            last_seq = seq;
+
+            if storage.format == JournalStorageFormat::V2 {
+                last_seq = seq;
+                valid_len += header_bytes as u64 + len as u64;
+                loaded_bytes += len;
+                loaded_decompressed_bytes += frame_decompressed_len(&frame).unwrap_or(len);
+                loaded.push((seq, Arc::new(frame)));
+                if loaded_bytes >= JOURNAL_LOAD_BATCH_BYTES
+                    || loaded_decompressed_bytes >= JOURNAL_LOAD_BATCH_DECOMPRESSED_BYTES
+                {
+                    Self::classify_loaded_entries(&mut loaded, &mut journal);
+                    loaded_bytes = 0;
+                    loaded_decompressed_bytes = 0;
+                }
+                continue;
+            }
+
             let frame = Arc::new(frame);
-            let entry = Arc::new(JournalEntry::new(seq, frame));
-            let critical_action = match entry.replay_class() {
-                ReplayClass::Critical(action) => action,
-                _ => CriticalJournalAction::None,
+            let entry = if storage.format == JournalStorageFormat::V4 && stored_tag == 0 {
+                Arc::new(JournalEntry::with_critical_action(
+                    seq,
+                    frame,
+                    CriticalJournalAction::None,
+                ))
+            } else {
+                let class = encoded_frame_replay_class(&frame);
+                Arc::new(JournalEntry::with_replay_class(seq, frame, class))
             };
+            let critical_action = entry.critical_action();
+            if storage.format == JournalStorageFormat::V4
+                && critical_journal_tag(critical_action) != stored_tag
+            {
+                break;
+            }
             let expected_archive_flags = match critical_action {
                 CriticalJournalAction::TrackBase => JOURNAL_RECORD_BASE,
                 CriticalJournalAction::Track(_) => JOURNAL_RECORD_CRITICAL,
                 CriticalJournalAction::Clear(_) | CriticalJournalAction::None => 0,
             };
-            let flags = if storage.format == JournalStorageFormat::V3 {
-                if stored_flags & (JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
-                    != expected_archive_flags
-                {
-                    break;
-                }
-                stored_flags
-            } else {
-                JOURNAL_RECORD_ORDINARY | expected_archive_flags
-            };
+            if stored_flags & (JOURNAL_RECORD_CRITICAL | JOURNAL_RECORD_BASE)
+                != expected_archive_flags
+            {
+                break;
+            }
+            last_seq = seq;
+            valid_len += header_bytes as u64 + len as u64;
             let replaces_state = critical_action == CriticalJournalAction::TrackBase;
             journal.push_record_in_memory(
                 entry,
                 replaces_state,
                 critical_action,
-                flags & JOURNAL_RECORD_ORDINARY != 0,
+                stored_flags & JOURNAL_RECORD_ORDINARY != 0,
             );
-            valid_len = storage.file.stream_position()?;
         }
+        drop(reader);
+        Self::classify_loaded_entries(&mut loaded, &mut journal);
         if valid_len != storage.len {
             storage.file.set_len(valid_len)?;
             storage.len = valid_len;
@@ -1174,6 +1303,7 @@ impl Journal {
                 entry.seq,
                 &entry.frame,
                 JOURNAL_RECORD_ORDINARY | archive_flags,
+                critical_action,
             )?;
             if replaces_state || flush {
                 storage.flush()?;
@@ -6264,6 +6394,84 @@ mod tests {
     }
 
     #[test]
+    fn version_three_journals_still_load_and_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(95);
+        let request_event = journal_test_question(session, "v3-question");
+        let first = journal_test_frame(1, request_event.clone());
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(JOURNAL_MAGIC_V3).unwrap();
+            file.write_all(&first.seq.to_le_bytes()).unwrap();
+            file.write_all(&(first.frame.len() as u32).to_le_bytes())
+                .unwrap();
+            file.write_all(&[JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL, 0, 0, 0])
+                .unwrap();
+            file.write_all(&first.frame).unwrap();
+        }
+
+        let mut journal = Journal::load(&path).unwrap();
+        assert_eq!(
+            journal.storage.as_ref().unwrap().format,
+            JournalStorageFormat::V3
+        );
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 1)
+        );
+        journal
+            .push_with_flush(
+                journal_test_frame(2, EngineEvent::SessionRemoved(session)),
+                false,
+                true,
+                CriticalJournalAction::Clear(session),
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert!(journal.get(1).is_some());
+        assert!(journal.get(2).is_some());
+        assert!(journal.critical_entries.is_empty());
+    }
+
+    #[test]
+    fn persistent_journal_reloads_critical_session_clears() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(93);
+        let request_event = journal_test_question(session, "cleared-after-reload");
+        let clear_event = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        };
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push_with_flush(
+                journal_test_frame(1, request_event.clone()),
+                false,
+                false,
+                critical_journal_action(&request_event),
+            )
+            .unwrap();
+        journal
+            .push_with_flush(
+                journal_test_frame(2, clear_event.clone()),
+                false,
+                false,
+                critical_journal_action(&clear_event),
+            )
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(replay_request_resolver(&journal).pending_len(), 0);
+    }
+
+    #[test]
     fn compacted_journal_reload_preserves_the_ordinary_window_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.journal");
@@ -9636,7 +9844,14 @@ mod tests {
                 encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
             );
             journal
-                .push(Arc::new(JournalEntry::new(seq, frame)), false)
+                .push(
+                    Arc::new(JournalEntry::with_replay_class(
+                        seq,
+                        frame,
+                        ReplayClass::Other,
+                    )),
+                    false,
+                )
                 .unwrap();
         }
         let encode_elapsed = encode_start.elapsed();
@@ -9653,29 +9868,60 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let mut persistent = Journal::load(&temp.path().join("events.journal")).unwrap();
-        let persistent_frame = Arc::new(
-            encode_frame(&EngineServerFrameRef::Event {
-                seq: 1,
-                event: &event,
+        let persistent_frames: Vec<_> = (1..=4096)
+            .map(|seq| {
+                Arc::new(encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap())
             })
-            .unwrap(),
-        );
+            .collect();
         let persistent_start = Instant::now();
-        for seq in 1..=4096 {
+        for (index, frame) in persistent_frames.iter().enumerate() {
             persistent
                 .push(
-                    Arc::new(JournalEntry::new(seq, Arc::clone(&persistent_frame))),
+                    Arc::new(JournalEntry::with_replay_class(
+                        index as u64 + 1,
+                        Arc::clone(frame),
+                        ReplayClass::Other,
+                    )),
                     false,
                 )
                 .unwrap();
         }
         let persistent_append_elapsed = persistent_start.elapsed();
         drop(persistent);
+        let persistent_stats_before = GLOBAL.stats();
         let persistent_load_start = Instant::now();
         let reloaded = Journal::load(&temp.path().join("events.journal")).unwrap();
         let persistent_load_elapsed = persistent_load_start.elapsed();
+        let persistent_stats_after = GLOBAL.stats();
+        let persistent_load_allocated_bytes =
+            persistent_stats_after.bytes_allocated - persistent_stats_before.bytes_allocated;
         let reloaded_entries = reloaded.entries.len();
         drop(reloaded);
+
+        let legacy_path = temp.path().join("events-v3.journal");
+        let mut legacy_bytes = Vec::with_capacity(
+            8 + persistent_frames
+                .iter()
+                .map(|frame| frame.len() + JOURNAL_RECORD_HEADER_BYTES)
+                .sum::<usize>(),
+        );
+        legacy_bytes.extend_from_slice(JOURNAL_MAGIC_V3);
+        for (index, frame) in persistent_frames.iter().enumerate() {
+            legacy_bytes.extend_from_slice(&(index as u64 + 1).to_le_bytes());
+            legacy_bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            legacy_bytes.extend_from_slice(&[JOURNAL_RECORD_ORDINARY, 0, 0, 0]);
+            legacy_bytes.extend_from_slice(frame);
+        }
+        std::fs::write(&legacy_path, legacy_bytes).unwrap();
+        let legacy_stats_before = GLOBAL.stats();
+        let legacy_load_start = Instant::now();
+        let legacy_reloaded = Journal::load(&legacy_path).unwrap();
+        let legacy_load_elapsed = legacy_load_start.elapsed();
+        let legacy_stats_after = GLOBAL.stats();
+        let legacy_load_allocated_bytes =
+            legacy_stats_after.bytes_allocated - legacy_stats_before.bytes_allocated;
+        let legacy_entries = legacy_reloaded.entries.len();
+        drop(legacy_reloaded);
 
         let mut arbitration = Journal::default();
         let snapshot = EngineEvent::Snapshot(Snapshot::default());
@@ -9700,7 +9946,11 @@ mod tests {
         for seq in 3..=4098 {
             arbitration
                 .push(
-                    Arc::new(JournalEntry::new(seq, Arc::clone(&compressed_frame))),
+                    Arc::new(JournalEntry::with_replay_class(
+                        seq,
+                        Arc::clone(&compressed_frame),
+                        ReplayClass::Other,
+                    )),
                     false,
                 )
                 .unwrap();
@@ -9723,10 +9973,14 @@ mod tests {
 
         let mut critical = Journal::load(&temp.path().join("critical-events.journal")).unwrap();
         let critical_start = Instant::now();
-        for seq in 1..=4096 {
+        for (index, frame) in persistent_frames.iter().enumerate() {
             critical
                 .push_with_flush(
-                    Arc::new(JournalEntry::new(seq, Arc::clone(&persistent_frame))),
+                    Arc::new(JournalEntry::with_replay_class(
+                        index as u64 + 1,
+                        Arc::clone(frame),
+                        ReplayClass::Other,
+                    )),
                     false,
                     true,
                     CriticalJournalAction::None,
@@ -9754,6 +10008,12 @@ mod tests {
             "persistent_appends_per_second": 4096.0 / persistent_append_elapsed.as_secs_f64().max(0.000001),
             "persistent_load_ms": persistent_load_elapsed.as_secs_f64() * 1000.0,
             "persistent_load_entries": reloaded_entries,
+            "persistent_load_allocated_bytes": persistent_load_allocated_bytes,
+            "legacy_persistent_load_ms": legacy_load_elapsed.as_secs_f64() * 1000.0,
+            "legacy_persistent_load_entries": legacy_entries,
+            "legacy_persistent_load_allocated_bytes": legacy_load_allocated_bytes,
+            "persistent_load_speedup": legacy_load_elapsed.as_secs_f64() / persistent_load_elapsed.as_secs_f64().max(0.000001),
+            "persistent_load_allocation_reduction": legacy_load_allocated_bytes as f64 / persistent_load_allocated_bytes.max(1) as f64,
             "arbitration_retained_events": arbitration_full.len(),
             "arbitration_retained_scan_us": arbitration_full_elapsed.as_micros(),
             "arbitration_retained_request_after_eviction": arbitration_retained_request,
