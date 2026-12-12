@@ -446,6 +446,7 @@ dependencies = [
  "itoa",
  "rustversion",
  "ryu",
+ "serde",
  "static_assertions",
 ]
 
@@ -1354,6 +1355,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "compact_str",
  "crossterm",
  "dirs",
  "eyre",

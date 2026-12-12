@@ -46,7 +46,8 @@ pub struct NodeSessionSummary {
 pub struct NodeAccountStatus {
     pub slug: String,
     pub provider: String,
-    pub quota_headroom_pct: f32,
+    #[serde(default)]
+    pub quota_headroom_pct: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -320,12 +321,12 @@ mod tests {
             crate::NodeAccountStatus {
                 slug: "codex-main".into(),
                 provider: "codex".into(),
-                quota_headroom_pct: 80.0,
+                quota_headroom_pct: Some(80.0),
             },
             crate::NodeAccountStatus {
                 slug: "codex-alt".into(),
                 provider: "codex".into(),
-                quota_headroom_pct: 10.0,
+                quota_headroom_pct: Some(10.0),
             },
         ];
         let constraints = PlacementConstraints {
@@ -339,6 +340,61 @@ mod tests {
             ..constraints
         };
         assert!(place_node(&[node], &constraints).is_none());
+    }
+
+    #[test]
+    fn placement_distinguishes_unknown_usage_from_zero_headroom() {
+        let mut node = node(0, 4, None);
+        node.load.accounts = vec![
+            crate::NodeAccountStatus {
+                slug: "codex-exhausted".into(),
+                provider: "codex".into(),
+                quota_headroom_pct: Some(0.0),
+            },
+            crate::NodeAccountStatus {
+                slug: "claude-unknown".into(),
+                provider: "claude".into(),
+                quota_headroom_pct: None,
+            },
+        ];
+
+        let exact_exhausted = PlacementConstraints {
+            account: Some("codex-exhausted".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &exact_exhausted).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..exact_exhausted
+        };
+        assert!(place_node(&[node.clone()], &positive_quota).is_none());
+
+        let unknown_provider = PlacementConstraints {
+            provider: Some("claude".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &unknown_provider).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..unknown_provider
+        };
+        assert!(place_node(&[node], &positive_quota).is_none());
+    }
+
+    #[test]
+    fn placement_preserves_zero_provider_headroom() {
+        let mut node = node(0, 4, None);
+        node.load.provider_headroom.insert("codex".into(), 0.0);
+        let provider = PlacementConstraints {
+            provider: Some("codex".into()),
+            ..PlacementConstraints::default()
+        };
+        assert!(place_node(&[node.clone()], &provider).is_some());
+        let positive_quota = PlacementConstraints {
+            min_quota_headroom_pct: Some(1.0),
+            ..provider
+        };
+        assert!(place_node(&[node], &positive_quota).is_none());
     }
 
     #[test]

@@ -83,9 +83,9 @@ Workers can also be placed on the best federated daemon node. Constraints are re
 
 ```sh
 hyperlattice orchestrate spawn build \
+  --provider codex \
   --node auto \
-  --constraint tag:linux,repo:hyperlattice \
-  --constraint provider:codex,quota:20 \
+  --constraint tag:linux,repo:hyperlattice,quota:20 \
   --prompt "Build the workspace"
 ```
 
@@ -137,10 +137,11 @@ For a Tailscale mesh, discover peers, register them for tokenless whois-authenti
 ```sh
 hyperlattice hosts discover
 hyperlattice hosts discover --add
+hyperlattice hosts discover --cached
 hyperlattice nodes
 ```
 
-Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`.
+Discovered registrations use `tcp://<tailscale-ip>:7411`; the remote daemon must enable Tailscale whois authentication. Node probe results are cached so offline inspection remains fast with `hyperlattice nodes --cached`. Repeat inspection can use `hyperlattice hosts discover --cached`, which reads an owner-only binary cache instead of invoking Tailscale.
 
 ## Settings
 

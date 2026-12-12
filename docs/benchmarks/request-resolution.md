@@ -1,48 +1,95 @@
 # Shared request-resolution benchmarks
 
 Date: 2026-12-12  
-Branch: `atomic-request-resolution`  
-Command: `cargo run -q -p hl-engine --release --example request_resolution_bench 2048 50000`
+Branch: `misplacedorange/atomic-request-resolution`
+Commands:
+
+```
+cargo run -q -p hl-engine --release --example request_resolution_bench 2048 50000
+cargo test -p hyperlattice --release transcript::tests::benchmark_atomic_resolution_application -- --ignored --nocapture
+```
 
 ## Method
 
-The benchmark has two parts:
+The benchmark has three parts:
 
 1. **Resolver cost:** exact production `RequestResolver` operations outside the network stack. The representative permission prompt has three options; the representative question has two questions. Live memory is requested allocation bytes still live after 2,048 independently pending requests. Operation cost uses 50,000 insert/validate/remove rounds. `stats_alloc` reports requested bytes, not RSS.
-2. **Client-visible latency:** a real loopback remote-engine daemon with real framed client connections. Two clients race valid responses; the measurement starts before the responses are sent and ends when every attached client has received the winning resolution. Permission rounds use 128 measurements with two clients and 64 with eight clients after up to 16 warmup rounds; question rounds use the same shape. This includes command forwarding, validation, journaling, fan-out, and client decode.
+2. **Resolution cloning:** 1,024 retained clones of a request ID plus question answers. The `deep` measurement models the previous `String` plus `Vec<(String, String)>` representation; the `shared` measurement uses the production `RequestId` plus `QuestionAnswers` representation. Live bytes are incremental requested heap bytes per clone and exclude the original shared payload.
+3. **Client-visible latency:** a real loopback remote-engine daemon with real framed client connections. Two clients race valid responses; the measurement starts before the responses are sent and ends when every attached client has received the winning resolution. Permission rounds use 128 measurements with two clients and 64 with eight clients after up to 16 warmup rounds; question rounds use the same shape. This includes command forwarding, validation, journaling, fan-out, and client decode.
 
-The pre-feature daemon had no question-resolution broadcast at all, so there is no meaningful end-to-end baseline latency. The baseline below is the first implementation in this PR, which stored full option/header strings in per-request `HashSet<String>` values. The optimized implementation stores compact 128-bit token hashes in boxed slices and removes entries through a single map entry operation. Those representation changes are input-shape independent rather than tuned to one benchmark fixture.
+The pre-feature daemon had no question-resolution broadcast at all, so there is no meaningful end-to-end baseline latency. The first implementation stored full option/header strings in per-request `HashSet<String>` values. The hash representation stores compact 128-bit token hashes in boxed slices and removes entries through a single map entry operation. The current representation keeps those hashes and additionally shares request IDs and question-answer payloads with `Arc` allocations. These representation changes are input-shape independent rather than tuned to one benchmark fixture.
 
 ## Memory and resolver cost
 
-| measurement | first implementation | optimized | improvement |
-| --- | ---: | ---: | ---: |
-| live bytes per pending permission | 363.47 | 198.47 | 1.83x lower |
-| live bytes per pending question | 348.47 | 180.47 | 1.93x lower |
-| permission track latency | 193.3 ns | 95.6 ns | 2.02x faster |
-| question track latency | 154.0 ns | 90.5 ns | 1.70x faster |
-| permission accept latency | 205.9 ns | 115.4 ns | 1.78x faster |
-| question accept latency | 199.2 ns | 130.4 ns | 1.53x faster |
-| permission track allocation traffic | 170.79 B/op | 69.78 B/op | 2.45x lower |
-| question track allocation traffic | 155.79 B/op | 51.78 B/op | 3.01x lower |
+Median-of-three release runs:
 
-Accept operations still allocate about 20 bytes per call because the current exact key type clones the request ID before removal. That cost is below 0.2% of the measured loopback client-visible latency, so it was not optimized further with a more complex raw-entry map.
+| measurement | first implementation | hash representation | current shared representation | first-to-current change |
+| --- | ---: | ---: | ---: | ---: |
+| live bytes per pending permission | 363.47 | 198.47 | 202.01 | 1.80x lower |
+| live bytes per pending question | 348.47 | 180.47 | 185.97 | 1.87x lower |
+| permission track latency | 193.3 ns | 95.6 ns | 77.6 ns | 2.49x faster |
+| question track latency | 154.0 ns | 90.5 ns | 74.3 ns | 2.07x faster |
+| permission accept latency | 205.9 ns | 115.4 ns | 100.7 ns | 2.04x faster |
+| question accept latency | 199.2 ns | 130.4 ns | 104.6 ns | 1.90x faster |
+| permission track allocation traffic | 170.79 B/op | 69.78 B/op | 48 B/op | 3.56x lower |
+| question track allocation traffic | 155.79 B/op | 51.78 B/op | 32 B/op | 4.87x lower |
+| permission/question accept allocation traffic | about 20 B/op | about 20 B/op | 0 B/op | eliminated |
+
+The shared `Arc<str>` request-ID key adds 1.8-3.0% live bytes to isolated pending entries because each allocation carries shared ownership metadata. That small fixed cost is traded for zero allocation when validating/removing entries and for zero-copy request/resolution clones.
+
+## Resolution cloning
+
+Median-of-three release runs:
+
+| payload shape | shared clone | deep clone | speedup | shared incremental heap | deep incremental heap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| one 16-byte answer | 14.4 ns | 87.9 ns | 6.06x | 0 B/clone | 112 B/clone |
+| one 80-byte answer | 14.3 ns | 79.7 ns | 5.56x | 0 B/clone | 178 B/clone |
+| eight 80-byte answers | 14.3 ns | 814.9 ns | 56.87x | 0 B/clone | 1,205 B/clone |
+| eight 1,024-byte answers | 14.3 ns | 3,426.7 ns | 230.27x | 0 B/clone | 8,755 B/clone |
+
+The shared representation keeps the same serialized shape as the prior `String`/`Vec` representation; this is covered by a bincode/JSON compatibility test. The zero-byte rows mean that cloning an existing resolution performs no additional payload heap allocation, not that the original payload is free.
+
+## Transcript application
+
+Question resolutions are applied to a transcript through a request-position index instead of scanning the transcript. The comparison uses the same already-shared answer payload for every algorithm, so it isolates lookup cost. `forward scan` is the pre-optimization production algorithm, which scanned the whole transcript without an early exit. `reverse early exit` is the best simpler alternative rather than the old production behavior; it is included so the favorable end position is not hidden. Positions cover worst, middle, and best cases:
+
+| transcript items | question position | forward scan | reverse early exit | indexed lookup | forward/indexed | reverse/indexed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | start | 55.5 ns | 40.5 ns | 17.4 ns | 3.18x | 2.32x |
+| 100 | middle | 55.5 ns | 19.7 ns | 17.0 ns | 3.26x | 1.16x |
+| 100 | end | 52.6 ns | 11.0 ns | 17.0 ns | 3.09x | 0.65x |
+| 1,000 | start | 374.7 ns | 350.1 ns | 17.3 ns | 21.65x | 20.23x |
+| 1,000 | middle | 453.1 ns | 144.6 ns | 19.0 ns | 23.81x | 7.60x |
+| 1,000 | end | 528.8 ns | 10.8 ns | 17.0 ns | 31.10x | 0.63x |
+| 10,000 | start | 3,975.4 ns | 3,359.3 ns | 17.2 ns | 230.77x | 195.00x |
+| 10,000 | middle | 4,534.5 ns | 1,623.4 ns | 17.1 ns | 265.52x | 95.06x |
+| 10,000 | end | 4,982.1 ns | 10.8 ns | 17.1 ns | 291.24x | 0.63x |
+| 50,000 | start | 112,587.9 ns | 144,464.3 ns | 18.1 ns | 6,204.04x | 7,960.56x |
+| 50,000 | middle | 112,707.6 ns | 20,093.7 ns | 18.4 ns | 6,129.58x | 1,092.79x |
+| 50,000 | end | 113,766.6 ns | 11.1 ns | 17.6 ns | 6,455.76x | 0.63x |
+
+The production baseline scans every item even when the prompt is the final transcript item, so the index is 3.09x faster even in that smallest favorable case and 6,455.76x faster at 50,000 items. A simple reverse scan with early exit would be about 6 ns faster than the index when the prompt is still at the end, but remains linear in the distance from the end and costs 144.5 µs in the 50,000-item worst case. The index instead stays bounded at roughly 17-19 ns. This comparison intentionally shows both where indexing helps most and where a simpler scan would already win by a few nanoseconds.
 
 ## Client-visible resolution latency
 
 Median-of-three release runs, with per-run round counts above:
 
-| workload | 2 clients p50 | 8 clients p50 |
-| --- | ---: | ---: |
-| permission race | 65.22 µs | 88.83 µs |
-| question race | 70.81 µs | 103.70 µs |
+| workload | hash representation 2 clients p50 | current 2 clients p50 | hash representation 8 clients p50 | current 8 clients p50 |
+| --- | ---: | ---: | ---: | ---: |
+| permission race | 65.22 µs | 66.01 µs | 88.83 µs | 89.52 µs |
+| question race | 70.81 µs | 68.20 µs | 103.70 µs | 101.34 µs |
 
-Across the three runs, two-client p50 stayed within 63.50-72.03 µs and eight-client p50 stayed within 88.81-110.44 µs. p95 values ranged from 94.83-380.54 µs because this in-process multi-threaded loopback benchmark includes Tokio scheduling tail latency; remote-network deployments will be dominated by the network rather than this floor.
+Across the three current runs, two-client p50 stayed within 65.76-72.43 µs and eight-client p50 stayed within 86.97-103.35 µs. p95 values ranged from 111.65-323.70 µs because this in-process multi-threaded loopback benchmark includes Tokio scheduling tail latency; remote-network deployments will be dominated by the network rather than this floor. These end-to-end differences should be treated as noise-level rather than as evidence that resolver nanoseconds dominate user-visible latency.
 
-Every benchmark round also verifies that exactly one response reaches the engine and that all clients receive the same winning resolution. Raw output is in `request-resolution-rounds.txt`.
+Every benchmark round also verifies that exactly one response reaches the engine and that all clients receive the same winning resolution. Raw daemon output is in `request-resolution-rounds.txt`; raw transcript output is in `request-resolution-transcript.json`.
+
+## Restart resilience
+
+Pending request state is rebuilt by replaying the persistent daemon journal when a remote engine restarts. A restarted daemon can therefore still validate and arbitrate a response to a question that was requested before the restart. This is best-effort for prompts still present in the bounded journal window rather than a second unbounded state journal. It is covered by both an in-memory journal replay test and a loopback daemon restart test.
 
 Event appends are ordered by a daemon-wide sequencer lock before entering the journal, so client-generated resolution events cannot overtake concurrently produced engine events or make the sequence-indexed journal unsorted.
 
 ## Remaining bottleneck
 
-The resolver itself now costs roughly 0.1 µs per operation, while client-visible loopback resolution is roughly 65-104 µs. The remaining latency is almost entirely asynchronous command ingress, event journaling, TCP fan-out, and task scheduling—not the arbitration data structure. Further reducing resolver nanoseconds would be benchmark overfitting without user-visible benefit. A meaningful next optimization would batch or coalesce outbound daemon frames across clients, but that should be benchmarked against a multi-machine deployment rather than only loopback.
+The resolver itself now costs roughly 0.1 µs per operation and accept operations perform no payload allocation, while client-visible loopback resolution is roughly 60-100 µs. The remaining latency is almost entirely asynchronous command ingress, event journaling, TCP fan-out, and task scheduling—not the arbitration data structure. Further reducing resolver nanoseconds would be benchmark overfitting without user-visible benefit. A meaningful next optimization would batch or coalesce outbound daemon frames across clients, but that should be benchmarked against a multi-machine deployment rather than only loopback.

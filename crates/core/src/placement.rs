@@ -96,7 +96,7 @@ impl From<&NodeStatus> for NodeAdvertisement {
                 accounts.push(NodeAccountCapability {
                     slug: account.slug.clone(),
                     provider: account.provider.clone(),
-                    usage: Some(usage_for_headroom(account.quota_headroom_pct)),
+                    usage: account.quota_headroom_pct.map(usage_for_headroom),
                 });
             }
         }
@@ -122,9 +122,6 @@ impl From<&NodeStatus> for NodeAdvertisement {
 }
 
 fn usage_for_headroom(headroom: f32) -> UsageState {
-    if headroom <= 0.0 {
-        return UsageState::SignedOut;
-    }
     UsageState::Fresh(vec![UsageWindow {
         label: "advertised".into(),
         used_pct: (100.0 - headroom).clamp(0.0, 100.0),
@@ -1010,8 +1007,14 @@ impl NodeIndex {
         if node.active_turns >= node.max_concurrency {
             return false;
         }
+        let (account, provider) = self.request_keys(request);
+        if account.is_some()
+            && provider.is_some()
+            && !has_account(&self.account_data, node, account, provider)
+        {
+            return false;
+        }
         if let Some(required) = request.min_quota_headroom_pct {
-            let (account, provider) = self.request_keys(request);
             return best_quota(&self.account_data, node, account, provider)
                 .is_some_and(|headroom| headroom >= required);
         }
@@ -1067,16 +1070,29 @@ impl NodeIndex {
             ));
         }
         let (account_key, provider_key) = self.request_keys(request);
-        if request.account.is_some() && !has_account(&self.account_data, node, account_key, None) {
+        let account_matches = has_account(&self.account_data, node, account_key, None);
+        let provider_matches = has_account(&self.account_data, node, None, provider_key);
+        if request.account.is_some() && !account_matches {
             reasons.push(format!(
                 "missing account:{}",
                 request.account.as_deref().unwrap_or_default()
             ));
         }
-        if request.provider.is_some() && !has_account(&self.account_data, node, None, provider_key)
-        {
+        if request.provider.is_some() && !provider_matches {
             reasons.push(format!(
                 "missing provider:{}",
+                request.provider.as_deref().unwrap_or_default()
+            ));
+        }
+        if request.account.is_some()
+            && request.provider.is_some()
+            && account_matches
+            && provider_matches
+            && !has_account(&self.account_data, node, account_key, provider_key)
+        {
+            reasons.push(format!(
+                "account:{} is not paired with provider:{}",
+                request.account.as_deref().unwrap_or_default(),
                 request.provider.as_deref().unwrap_or_default()
             ));
         }
@@ -1354,6 +1370,26 @@ mod tests {
         request.parse_requirement("account:main").unwrap();
         request.parse_requirement("provider:codex").unwrap();
         assert_eq!(index.select(&request), Some(1));
+    }
+
+    #[test]
+    fn exact_account_provider_pairs_must_come_from_the_same_account() {
+        let mut mixed = node("mixed");
+        mixed.accounts.push(account("main", "claude", 0.0));
+        mixed.accounts.push(account("other", "codex", 0.0));
+        let nodes = vec![mixed];
+        let index = NodeIndex::build(&nodes).unwrap();
+        let mut request = PlacementRequest::default();
+        request.parse_requirement("account:main").unwrap();
+        request.parse_requirement("provider:codex").unwrap();
+        assert_eq!(index.select(&request), None);
+        let outcome = index.place(&request);
+        assert!(
+            outcome.rejections[0]
+                .reasons
+                .iter()
+                .any(|reason| reason == "account:main is not paired with provider:codex")
+        );
     }
 
     #[test]

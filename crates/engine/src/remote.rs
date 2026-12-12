@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 10;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 11;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -693,6 +693,18 @@ impl Journal {
     }
 }
 
+fn replay_request_resolver(journal: &Journal) -> RequestResolver {
+    let mut resolver = RequestResolver::default();
+    for entry in &journal.entries {
+        if let Ok(EngineServerFrame::Event { event, .. }) =
+            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        {
+            resolver.track_event(&event);
+        }
+    }
+    resolver
+}
+
 fn executable_in_path(binary: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|directory| {
@@ -848,18 +860,20 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
     }
 }
 
-fn usage_headroom(state: &UsageState) -> f32 {
+fn usage_headroom(state: &UsageState) -> Option<f32> {
     let windows = state.windows();
     if windows.is_empty() {
         return match state {
-            UsageState::SignedOut => 0.0,
-            _ => 50.0,
+            UsageState::SignedOut => Some(0.0),
+            _ => None,
         };
     }
-    windows
-        .iter()
-        .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
-        .fold(100.0, f32::min)
+    Some(
+        windows
+            .iter()
+            .map(|window| (100.0_f32 - window.used_pct).clamp(0.0, 100.0))
+            .fold(100.0, f32::min),
+    )
 }
 
 fn delta_event(event: &EngineEvent) -> Option<(SessionId, bool, &str)> {
@@ -1306,16 +1320,18 @@ impl Hub {
         let mut account_statuses = Vec::new();
         for account in accounts.into_values() {
             let provider = account.provider.slug().to_owned();
-            let headroom = usage.get(&account.id).map(usage_headroom).unwrap_or(0.0);
+            let headroom = usage.get(&account.id).and_then(usage_headroom);
             account_statuses.push(hl_core::NodeAccountStatus {
                 slug: account.slug(),
                 provider: provider.clone(),
                 quota_headroom_pct: headroom,
             });
-            provider_headroom
-                .entry(provider)
-                .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
-                .or_insert(headroom);
+            if let Some(headroom) = headroom {
+                provider_headroom
+                    .entry(provider)
+                    .and_modify(|existing: &mut f32| *existing = existing.max(headroom))
+                    .or_insert(headroom);
+            }
         }
         account_statuses.sort_by(|left, right| left.slug.cmp(&right.slug));
         NodeLoad {
@@ -1507,6 +1523,7 @@ async fn serve_remote_engine_inner(
         Journal::default()
     };
     let next_seq = journal.latest_seq().saturating_add(1).max(1);
+    let pending_requests = replay_request_resolver(&journal);
     let (broadcast, _) = broadcast::channel(CLIENT_QUEUE);
     let hub = Arc::new(Hub {
         token,
@@ -1519,7 +1536,7 @@ async fn serve_remote_engine_inner(
         broadcast,
         commands: engine.commands.clone(),
         processed_commands: RwLock::new(HashMap::new()),
-        pending_requests: RwLock::new(RequestResolver::default()),
+        pending_requests: RwLock::new(pending_requests),
         capabilities: RwLock::new(NodeCapabilities {
             tags: extras.node_tags,
             ..local_capabilities()
@@ -3488,8 +3505,8 @@ mod tests {
                 resets_at: None,
             },
         ]);
-        assert_eq!(usage_headroom(&usage), 30.0);
-        assert_eq!(usage_headroom(&UsageState::SignedOut), 0.0);
+        assert_eq!(usage_headroom(&usage), Some(30.0));
+        assert_eq!(usage_headroom(&UsageState::SignedOut), Some(0.0));
     }
 
     #[test]
@@ -3817,6 +3834,187 @@ mod tests {
         assert_eq!(journal.latest_seq(), 2);
         assert_eq!(journal.replay(None).len(), 1);
         assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[test]
+    fn request_resolver_rebuilds_pending_requests_from_the_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(77);
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(encode_frame(&EngineServerFrame::Event { seq, event }).unwrap())
+        };
+        let mut journal = Journal::load(&path).unwrap();
+        for (seq, event) in [
+            (
+                1,
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::PermissionRequest {
+                        id: RequestId::new("restart-permission"),
+                        tool_call: None,
+                        title: "Run tests".into(),
+                        detail: None,
+                        options: vec![hl_core::PermissionOption {
+                            id: "allow-once".into(),
+                            label: "Allow".into(),
+                            kind: hl_core::PermissionKind::AllowOnce,
+                        }],
+                    },
+                },
+            ),
+            (
+                2,
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::QuestionRequest {
+                        id: RequestId::new("restart-question"),
+                        title: "Pick".into(),
+                        questions: vec![hl_core::AgentQuestion {
+                            header: "Strategy".into(),
+                            question: "Which strategy?".into(),
+                            options: Vec::new(),
+                            multi_select: false,
+                        }],
+                    },
+                },
+            ),
+            (
+                3,
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::PermissionResolved {
+                        id: RequestId::new("restart-permission"),
+                        option: "allow-once".into(),
+                    },
+                },
+            ),
+            (
+                4,
+                EngineEvent::Agent {
+                    session: SessionId::from_u128(78),
+                    event: AgentEvent::QuestionRequest {
+                        id: RequestId::new("removed-session-question"),
+                        title: "Pick".into(),
+                        questions: vec![hl_core::AgentQuestion {
+                            header: "Removed".into(),
+                            question: "Which strategy?".into(),
+                            options: Vec::new(),
+                            multi_select: false,
+                        }],
+                    },
+                },
+            ),
+            (5, EngineEvent::SessionRemoved(SessionId::from_u128(78))),
+        ] {
+            journal
+                .push(
+                    Arc::new(JournalEntry {
+                        seq,
+                        frame: frame(seq, event),
+                    }),
+                    false,
+                )
+                .unwrap();
+        }
+        drop(journal);
+
+        let journal = Journal::load(&path).unwrap();
+        let mut resolver = replay_request_resolver(&journal);
+        assert_eq!(resolver.pending_len(), 1);
+        let answers = vec![("Strategy".to_owned(), "Linear".to_owned())];
+        assert!(resolver.accept_question_response(
+            session,
+            &RequestId::new("restart-question"),
+            &answers,
+        ));
+        assert_eq!(resolver.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn restarted_remote_engine_accepts_a_replayed_question_response() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(78);
+        let request = RequestId::new("restart-question-response");
+        let event = EngineEvent::Agent {
+            session,
+            event: AgentEvent::QuestionRequest {
+                id: request.clone(),
+                title: "Pick".into(),
+                questions: vec![hl_core::AgentQuestion {
+                    header: "Strategy".into(),
+                    question: "Which strategy?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+            },
+        };
+        let frame = Arc::new(encode_frame(&EngineServerFrame::Event { seq: 1, event }).unwrap());
+        let mut journal = Journal::load(&path).unwrap();
+        journal
+            .push(Arc::new(JournalEntry { seq: 1, frame }), false)
+            .unwrap();
+        drop(journal);
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let (server_commands, mut engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine_inner(
+            listener,
+            "token".into(),
+            NodeId::from_u128(83),
+            "restart-requests".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+            RemoteServerExtras {
+                journal_path: Some(path),
+                ..RemoteServerExtras::default()
+            },
+        ));
+        tokio::task::yield_now().await;
+        let (mut client, _hello) =
+            connect_and_hello(&endpoint, "token", "restart", "restart-client", None)
+                .await
+                .unwrap();
+        assert!(matches!(
+            next_server_event(&mut client).await,
+            EngineEvent::Agent {
+                event: AgentEvent::QuestionRequest { .. },
+                ..
+            }
+        ));
+
+        write_frame(
+            &mut client,
+            &EngineClientFrame::Command {
+                id: 7,
+                command: EngineCommand::RespondQuestion {
+                    session,
+                    request: request.clone(),
+                    answers: vec![("Strategy".into(), "Linear".into())].into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), engine_inbox.recv()).await,
+            Ok(Some(EngineCommand::RespondQuestion { .. }))
+        ));
+        assert!(matches!(
+            next_server_event(&mut client).await,
+            EngineEvent::Agent {
+                event: AgentEvent::QuestionResolved { id, .. },
+                ..
+            } if id == request
+        ));
+        server.abort();
     }
 
     #[tokio::test]
@@ -4278,7 +4476,15 @@ mod tests {
         };
         engine_outbox
             .send(EngineEvent::Snapshot(hl_core::Snapshot {
-                accounts: Vec::new(),
+                accounts: vec![Account {
+                    id: AccountId::from_u128(45),
+                    provider: ProviderId::Claude,
+                    label: "personal".into(),
+                    identity: None,
+                    profile: hl_core::Profile::Isolated("/tmp/profile".into()),
+                    login: Vec::new(),
+                    removable: false,
+                }],
                 projects: vec![project],
                 sessions: vec![session.clone()],
                 usage: Vec::new(),
@@ -5499,7 +5705,7 @@ mod tests {
                 command: EngineCommand::RespondQuestion {
                     session,
                     request: request.clone(),
-                    answers: vec![("Wrong header".into(), "invalid".into())],
+                    answers: vec![("Wrong header".into(), "invalid".into())].into(),
                 },
             },
         )
@@ -5518,7 +5724,7 @@ mod tests {
                 command: EngineCommand::RespondQuestion {
                     session,
                     request: request.clone(),
-                    answers: vec![("Strategy".into(), "Exponential".into())],
+                    answers: vec![("Strategy".into(), "Exponential".into())].into(),
                 },
             },
         )
@@ -5531,7 +5737,7 @@ mod tests {
                 command: EngineCommand::RespondQuestion {
                     session,
                     request: request.clone(),
-                    answers: vec![("Strategy".into(), "Linear".into())],
+                    answers: vec![("Strategy".into(), "Linear".into())].into(),
                 },
             },
         )
@@ -5550,8 +5756,9 @@ mod tests {
             panic!("forwarded command was not a question response");
         };
         assert!(
-            winning_answers == vec![("Strategy".to_owned(), "Exponential".to_owned())]
-                || winning_answers == vec![("Strategy".to_owned(), "Linear".to_owned())]
+            winning_answers.len() == 1
+                && (winning_answers[0] == ("Strategy".to_owned(), "Exponential".to_owned())
+                    || winning_answers[0] == ("Strategy".to_owned(), "Linear".to_owned()))
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(150), engine_inbox.recv())
@@ -5847,5 +6054,53 @@ mod tests {
         let binary = bincode::serialize(&event).unwrap();
         let json = serde_json::to_vec(&event).unwrap();
         assert!(binary.len() < json.len());
+    }
+
+    #[test]
+    fn shared_question_resolution_types_keep_their_wire_shapes() {
+        let answers_vec = vec![("Strategy".to_owned(), "Linear".to_owned())];
+        let answers: hl_core::QuestionAnswers = answers_vec.clone().into();
+        assert_eq!(
+            bincode::serialize(&answers_vec).unwrap(),
+            bincode::serialize(&answers).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&answers_vec).unwrap(),
+            serde_json::to_vec(&answers).unwrap()
+        );
+
+        let request_text = "question-1".to_owned();
+        let request = RequestId::new("question-1");
+        assert_eq!(
+            bincode::serialize(&request_text).unwrap(),
+            bincode::serialize(&request.0).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&request_text).unwrap(),
+            serde_json::to_vec(&request.0).unwrap()
+        );
+
+        let frame = EngineServerFrame::Event {
+            seq: 1,
+            event: EngineEvent::Agent {
+                session: SessionId::from_u128(1),
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers,
+                },
+            },
+        };
+        let decoded: EngineServerFrame =
+            decode_encoded_frame(&encode_frame(&frame).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            EngineServerFrame::Event {
+                event: EngineEvent::Agent {
+                    event: AgentEvent::QuestionResolved { .. },
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }

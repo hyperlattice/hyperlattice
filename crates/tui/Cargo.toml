@@ -17,6 +17,7 @@ chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 eyre.workspace = true
+compact_str.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures-util.workspace = true

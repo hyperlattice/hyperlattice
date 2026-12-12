@@ -1,6 +1,6 @@
 use hl_core::{
     AgentEvent, AgentQuestion, EngineCommand, EngineEvent, PermissionKind, PermissionOption,
-    QuestionOption, RequestId, SessionId,
+    QuestionAnswers, QuestionOption, RequestId, SessionId,
 };
 use hl_engine::EngineHandle;
 use hl_engine::remote::{
@@ -107,6 +107,58 @@ fn measure_live(kind: &str, entries: usize, permission: bool) {
         "{kind}_pending entries={entries} live_bytes={live} bytes_per_entry={:.2}",
         live as f64 / entries as f64
     );
+}
+
+fn measure_resolution_sharing() {
+    for (scenario, questions, answer_bytes) in [
+        ("single-short", 1, 16),
+        ("single-typical", 1, 80),
+        ("wide-typical", 8, 80),
+        ("wide-large", 8, 1024),
+    ] {
+        let shared_answers: QuestionAnswers = (0..questions)
+            .map(|index| {
+                (
+                    format!("Question {index}"),
+                    format!("answer {index} {}", "x".repeat(answer_bytes)),
+                )
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let request = RequestId::new(format!("bench-resolution-{scenario}"));
+        let legacy_request = request.to_string();
+        let legacy_answers = shared_answers.to_vec();
+        const CLONES: usize = 1024;
+
+        let mut shared_clones = Vec::with_capacity(CLONES);
+        let before = live_bytes(GLOBAL.stats());
+        let started = Instant::now();
+        for _ in 0..CLONES {
+            shared_clones.push((request.clone(), shared_answers.clone()));
+        }
+        let shared_ns = started.elapsed().as_nanos();
+        let shared_live = live_bytes(GLOBAL.stats()) - before;
+        drop(shared_clones);
+
+        let mut deep_clones = Vec::with_capacity(CLONES);
+        let before = live_bytes(GLOBAL.stats());
+        let started = Instant::now();
+        for _ in 0..CLONES {
+            deep_clones.push((legacy_request.clone(), legacy_answers.clone()));
+        }
+        let deep_ns = started.elapsed().as_nanos();
+        let deep_live = live_bytes(GLOBAL.stats()) - before;
+        drop(deep_clones);
+
+        println!(
+            "resolution_clone scenario={scenario} clones={CLONES} shared_avg_ns={:.1} deep_avg_ns={:.1} speedup={:.2} shared_live_bytes_per_clone={:.2} deep_live_bytes_per_clone={:.2}",
+            shared_ns as f64 / CLONES as f64,
+            deep_ns as f64 / CLONES as f64,
+            deep_ns as f64 / shared_ns.max(1) as f64,
+            shared_live as f64 / CLONES as f64,
+            deep_live as f64 / CLONES as f64,
+        );
+    }
 }
 
 fn measure_ops(kind: &str, rounds: usize, permission: bool) {
@@ -330,7 +382,7 @@ async fn remote_resolution_round(
             .send(EngineCommand::RespondQuestion {
                 session,
                 request: request.clone(),
-                answers: question_answers(),
+                answers: question_answers().into(),
             })
             .unwrap();
         clients[1]
@@ -338,7 +390,7 @@ async fn remote_resolution_round(
             .send(EngineCommand::RespondQuestion {
                 session,
                 request: request.clone(),
-                answers: alternate,
+                answers: alternate.into(),
             })
             .unwrap();
     }
@@ -436,6 +488,7 @@ fn main() {
     measure_live("question", entries, false);
     measure_ops("permission", rounds, true);
     measure_ops("question", rounds, false);
+    measure_resolution_sharing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

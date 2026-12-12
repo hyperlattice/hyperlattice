@@ -99,6 +99,13 @@ impl<'a> ScrollbackRow<'a> {
         self.row.write_plain_contents_bytes(contents, width)
     }
 
+    /// Returns the byte length of a plain row without writing it, or `None`
+    /// when the row needs styled rendering.
+    #[must_use]
+    pub fn plain_contents_len(&self, width: u16) -> Option<usize> {
+        self.row.plain_contents_len(width)
+    }
+
     /// Returns whether the row soft-wraps into the next row.
     #[must_use]
     pub fn wrapped(&self) -> bool {
@@ -756,6 +763,15 @@ impl Screen {
         self.grid().visible_row(row).is_none_or(|row| {
             row.write_plain_contents_bytes(contents, width)
         })
+    }
+
+    /// Returns the byte length of a visible plain row without writing it.
+    /// Missing rows are empty. Returns `None` when the row needs styled rendering.
+    #[must_use]
+    pub fn plain_row_contents_len(&self, row: u16, width: u16) -> Option<usize> {
+        self.grid()
+            .visible_row(row)
+            .map_or(Some(0), |row| row.plain_contents_len(width))
     }
 
     /// Returns the cells in a visible row.

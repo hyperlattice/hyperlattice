@@ -41,3 +41,51 @@ remote_permission clients=2 rounds=128 p50_us=68.29 p95_us=362.51 mean_us=100.95
 remote_question clients=2 rounds=128 p50_us=70.81 p95_us=341.84 mean_us=104.74
 remote_permission clients=8 rounds=64 p50_us=88.81 p95_us=121.84 mean_us=107.73
 remote_question clients=8 rounds=64 p50_us=99.78 p95_us=313.55 mean_us=148.43
+
+shared-payload ordered run 1
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_track rounds=50000 avg_ns=79.5 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=100.7 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=75.2 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=107.9 alloc_bytes_per_op=0.00
+resolution_clone scenario=single-short clones=1024 shared_avg_ns=14.4 deep_avg_ns=92.3 speedup=6.40 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=112.00
+resolution_clone scenario=single-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=79.7 speedup=5.56 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=178.00
+resolution_clone scenario=wide-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=903.4 speedup=62.99 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=1205.00
+resolution_clone scenario=wide-large clones=1024 shared_avg_ns=15.6 deep_avg_ns=3426.7 speedup=220.34 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=8755.00
+remote_permission clients=2 rounds=128 p50_us=65.76 p95_us=293.34 mean_us=98.54
+remote_question clients=2 rounds=128 p50_us=72.43 p95_us=277.80 mean_us=103.04
+remote_permission clients=8 rounds=64 p50_us=89.52 p95_us=313.03 mean_us=140.18
+remote_question clients=8 rounds=64 p50_us=101.34 p95_us=302.47 mean_us=135.92
+
+shared-payload ordered run 2
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_track rounds=50000 avg_ns=76.7 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=98.4 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=72.5 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=101.4 alloc_bytes_per_op=0.00
+resolution_clone scenario=single-short clones=1024 shared_avg_ns=14.4 deep_avg_ns=80.5 speedup=5.60 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=112.00
+resolution_clone scenario=single-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=77.3 speedup=5.39 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=178.00
+resolution_clone scenario=wide-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=814.9 speedup=56.87 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=1205.00
+resolution_clone scenario=wide-large clones=1024 shared_avg_ns=14.3 deep_avg_ns=3303.0 speedup=230.27 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=8755.00
+remote_permission clients=2 rounds=128 p50_us=68.68 p95_us=323.70 mean_us=104.23
+remote_question clients=2 rounds=128 p50_us=66.94 p95_us=223.02 mean_us=81.33
+remote_permission clients=8 rounds=64 p50_us=86.97 p95_us=111.65 mean_us=96.74
+remote_question clients=8 rounds=64 p50_us=103.35 p95_us=308.08 mean_us=139.41
+
+shared-payload ordered run 3
+permission_pending entries=2048 live_bytes=413712 bytes_per_entry=202.01
+question_pending entries=2048 live_bytes=380864 bytes_per_entry=185.97
+permission_track rounds=50000 avg_ns=77.6 alloc_bytes_per_op=48.00
+permission_accept rounds=50000 avg_ns=101.3 alloc_bytes_per_op=0.00
+question_track rounds=50000 avg_ns=74.3 alloc_bytes_per_op=32.00
+question_accept rounds=50000 avg_ns=104.6 alloc_bytes_per_op=0.00
+resolution_clone scenario=single-short clones=1024 shared_avg_ns=14.5 deep_avg_ns=87.9 speedup=6.06 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=112.00
+resolution_clone scenario=single-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=79.8 speedup=5.57 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=178.00
+resolution_clone scenario=wide-typical clones=1024 shared_avg_ns=14.3 deep_avg_ns=808.7 speedup=56.38 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=1205.00
+resolution_clone scenario=wide-large clones=1024 shared_avg_ns=14.3 deep_avg_ns=3456.1 speedup=241.10 shared_live_bytes_per_clone=0.00 deep_live_bytes_per_clone=8755.00
+remote_permission clients=2 rounds=128 p50_us=66.01 p95_us=277.26 mean_us=90.96
+remote_question clients=2 rounds=128 p50_us=68.20 p95_us=233.84 mean_us=90.31
+remote_permission clients=8 rounds=64 p50_us=91.47 p95_us=275.37 mean_us=121.88
+remote_question clients=8 rounds=64 p50_us=95.45 p95_us=252.15 mean_us=117.98
