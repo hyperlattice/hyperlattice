@@ -1169,8 +1169,7 @@ fn compact_turn_queue_batch_with_state(
             .map_or(usize::MAX, |frame| frame.len())
     };
     let incremental_len = encoded_len(event);
-    let full_len = encoded_len(&full)
-        .saturating_add(settlement.as_ref().map_or(0, |event| encoded_len(event)));
+    let full_len = encoded_len(&full).saturating_add(settlement.as_ref().map_or(0, encoded_len));
     if full_len < incremental_len {
         let mut events: Vec<_> = settlement.into_iter().collect();
         events.push(full);
@@ -5018,9 +5017,9 @@ mod tests {
                 attachment_count: 0,
             })
             .collect();
-        let changes: Vec<_> = (0..256)
+        let changes: Vec<_> = (0..256u128)
             .map(|index| {
-                let mut seed = (index as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut seed = index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
                 let text = (0..192)
                     .map(|_| {
                         seed ^= seed << 13;
