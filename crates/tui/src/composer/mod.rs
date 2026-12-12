@@ -2504,6 +2504,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 if let Some(prompt) = state.shared_payloads.get(&entry.id) {
                     prompts.push(prompt.clone());
+                } else if entry.kind == TurnQueueKind::Prompt {
+                    prompts.push(Prompt {
+                        text: entry.text.to_string(),
+                        attachments: Vec::new(),
+                        expand_shortcuts: false,
+                    });
                 }
                 state.shared_payloads.remove(&entry.id);
             }
@@ -2536,6 +2542,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     if let Some(prompt) = state.shared_payloads.remove(&entry.id) {
                         cancelled.push(prompt);
+                    } else if entry.kind == TurnQueueKind::Prompt {
+                        cancelled.push(Prompt {
+                            text: entry.text.to_string(),
+                            attachments: Vec::new(),
+                            expand_shortcuts: false,
+                        });
                     }
                 }
             }
@@ -4814,7 +4826,7 @@ mod tests {
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{
         AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionId,
-        SessionSetting, SessionStatus, StopReason, TurnQueueEntry,
+        SessionSetting, SessionStatus, StopReason, TurnQueueEntry, TurnQueueId, TurnQueueKind,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
     use std::path::PathBuf;
@@ -6933,6 +6945,31 @@ mod tests {
             vec![Attachment::File(session.cwd.join("src/auth.rs")), image]
         );
         assert!(render(&state).contains("1 queued"));
+    }
+
+    #[test]
+    fn cancellation_restores_shared_prompt_text_without_a_local_payload() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let entry = TurnQueueEntry {
+            id: TurnQueueId::from_u128(9901),
+            kind: TurnQueueKind::Prompt,
+            text: "host-only follow-up".into(),
+            attachment_count: 0,
+        };
+
+        update(
+            &mut state,
+            Action::Composer(Msg::TurnQueueCancelled {
+                session,
+                entries: vec![entry],
+            }),
+        );
+        update(&mut state, Action::Composer(Msg::TurnCancelled(session)));
+
+        assert!(render(&state).contains("host-only follow-up"));
+        assert!(state.composer.attachments.is_empty());
+        assert!(state.composer.suppress_input_shortcuts);
     }
 
     #[test]
