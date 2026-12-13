@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::i18n::{self, Key};
 use crate::theme::Role;
 use crate::ui;
 use hl_core::{
@@ -565,18 +566,22 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 } else if !q.custom[q.step].is_empty() {
                     format!(" {}. Other: {}", other_index + 1, q.custom[q.step])
                 } else {
-                    format!(" {}. Other (type custom answer)", other_index + 1)
+                    format!(
+                        " {}. {}",
+                        other_index + 1,
+                        i18n::t(cx.language, Key::DialogOtherCustomPrompt)
+                    )
                 };
                 buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
                 buf.set_stringn(inner.x, y, label, width, style);
             }
             if inner.height > 1 {
                 let hint = if q.typing_other {
-                    "Enter confirm custom answer  ·  Esc back"
+                    i18n::t(cx.language, Key::DialogConfirmCustomAnswer)
                 } else if question.multi_select {
-                    "Space toggle  ·  Enter confirm  ·  Tab next  ·  Esc dismiss"
+                    i18n::t(cx.language, Key::DialogQuestionMultiHint)
                 } else {
-                    "1-9 or Enter select  ·  Arrows move  ·  Esc dismiss"
+                    i18n::t(cx.language, Key::DialogQuestionSingleHint)
                 };
                 buf.set_stringn(
                     inner.x,
@@ -632,9 +637,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 }
             } else {
                 let choices = [
-                    "1. Approve plan and start building",
-                    "2. Approve plan and auto-accept edits",
-                    "3. Revise plan with feedback",
+                    format!("1. {}", i18n::t(cx.language, Key::DialogPlanApproveBuild)),
+                    format!(
+                        "2. {}",
+                        i18n::t(cx.language, Key::DialogPlanApproveAutoAccept)
+                    ),
+                    format!("3. {}", i18n::t(cx.language, Key::DialogPlanRevisePrompt)),
                 ];
                 for (idx, label) in choices.iter().enumerate() {
                     if y >= inner.bottom().saturating_sub(1) {
@@ -646,15 +654,15 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         cx.theme.fg(Role::Text)
                     };
                     buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
-                    buf.set_stringn(inner.x + 1, y, *label, width.saturating_sub(1), style);
+                    buf.set_stringn(inner.x + 1, y, label, width.saturating_sub(1), style);
                     y += 1;
                 }
             }
             if inner.height > 1 {
                 let hint = if p.revising {
-                    "Enter send revision  ·  Esc back"
+                    i18n::t(cx.language, Key::DialogPlanSendRevisionHint)
                 } else {
-                    "1-3 or Enter choose  ·  Arrows move  ·  Esc dismiss"
+                    i18n::t(cx.language, Key::DialogPlanChoiceHint)
                 };
                 buf.set_stringn(
                     inner.x,

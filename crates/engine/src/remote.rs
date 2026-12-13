@@ -1528,7 +1528,7 @@ fn system_cpu_load() -> Option<f32> {
 
 #[cfg(all(not(target_os = "linux"), target_family = "unix"))]
 fn system_cpu_load() -> Option<f32> {
-    let load = sysinfo::System::load_average();
+    let load = sysinfo::System::load_average().ok()?;
     normalized_load_average(
         load.one,
         std::thread::available_parallelism()
@@ -1561,7 +1561,7 @@ fn system_memory() -> Option<(u64, f32)> {
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory() -> Option<(u64, f32)> {
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_memory();
     let total = system.total_memory();
     let available = system.available_memory();

@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::Command;
+use crate::i18n::{self, Key, Language};
 use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
@@ -18,7 +19,6 @@ pub enum Msg {
 }
 
 const SIDEBAR_TOGGLE: &str = "≡";
-const CHAT_TOGGLE: &str = "+ Chat";
 const GAP: u16 = 2;
 const SPAWN_COMMAND: &str = "terminal.spawn";
 
@@ -49,10 +49,18 @@ fn usage_meter(model: &Model, theme: &Theme, show_remaining: bool) -> Option<Lin
     (!spans.is_empty()).then(|| Line::from(spans))
 }
 
-fn split_hint(_layout: &Layout, _keymap: &Keymap, theme: &Theme) -> Option<Line<'static>> {
+fn split_hint(
+    _layout: &Layout,
+    _keymap: &Keymap,
+    theme: &Theme,
+    lang: Language,
+) -> Option<Line<'static>> {
     Some(Line::from(vec![
         Span::styled("/spawn", theme.fg(Role::Accent)),
-        Span::styled(" to add a pane", theme.fg(Role::TextFaint)),
+        Span::styled(
+            i18n::t(lang, Key::HeaderAddPaneHint),
+            theme.fg(Role::TextFaint),
+        ),
     ]))
 }
 
@@ -73,12 +81,13 @@ fn right_items(
     theme: &Theme,
     area: Rect,
     show_remaining: bool,
+    lang: Language,
 ) -> Vec<Item> {
     let mut lines: Vec<(Line<'static>, &'static str)> = attention_meter(model, theme)
         .map(|line| (line, "session.nextAttention"))
         .into_iter()
         .chain(usage_meter(model, theme, show_remaining).map(|line| (line, "usage.open")))
-        .chain(split_hint(layout, keymap, theme).map(|line| (line, SPAWN_COMMAND)))
+        .chain(split_hint(layout, keymap, theme, lang).map(|line| (line, SPAWN_COMMAND)))
         .collect();
     let total = |lines: &[(Line<'static>, &'static str)]| {
         lines
@@ -109,7 +118,14 @@ fn right_items(
         .collect()
 }
 
-fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: u16) -> Vec<Item> {
+fn left_items(
+    model: &Model,
+    layout: &Layout,
+    theme: &Theme,
+    area: Rect,
+    limit: u16,
+    lang: Language,
+) -> Vec<Item> {
     let mut items = Vec::new();
     let mut x = area.x + 1;
     let mut add =
@@ -140,7 +156,7 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
     }
     if !layout.chat_shown {
         add(
-            CHAT_TOGGLE.into(),
+            i18n::t(lang, Key::HeaderChatToggle).into(),
             Role::Accent,
             false,
             Some("chat.toggle"),
@@ -248,13 +264,14 @@ fn items(
     keymap: &Keymap,
     theme: &Theme,
     show_remaining: bool,
+    lang: Language,
 ) -> Vec<Item> {
     let area = Rect::new(layout.header.x, layout.header.y, layout.header.width, 1);
-    let right = right_items(model, layout, keymap, theme, area, show_remaining);
+    let right = right_items(model, layout, keymap, theme, area, show_remaining, lang);
     let limit = right
         .first()
         .map_or(area.right(), |item| item.rect.x.saturating_sub(GAP));
-    let mut all = left_items(model, layout, theme, area, limit);
+    let mut all = left_items(model, layout, theme, area, limit, lang);
     all.extend(right);
     all
 }
@@ -269,6 +286,7 @@ pub fn update(Msg::Mouse(mouse): Msg, cx: &UpdateCx) -> Vec<Action> {
         cx.keymap,
         cx.theme,
         cx.usage_show_remaining,
+        cx.language,
     )
     .into_iter()
     .find(|item| ui::contains(item.rect, mouse.column, mouse.row))
@@ -286,6 +304,7 @@ pub fn view(cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         cx.keymap,
         cx.theme,
         cx.usage_show_remaining,
+        cx.language,
     ) {
         buf.set_line(item.rect.x, item.rect.y, &item.line, item.rect.width);
     }
