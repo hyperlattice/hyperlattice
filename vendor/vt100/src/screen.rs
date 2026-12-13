@@ -407,6 +407,11 @@ impl Screen {
         self.grid.set_scrollback_generation(generation);
     }
 
+    /// Moves retained primary scrollback and populated visible rows into `dest`.
+    pub fn take_scrollback_into(&mut self, dest: &mut Self) {
+        self.grid.take_scrollback_into(&mut dest.grid);
+    }
+
     /// Returns the text contents of the terminal logically between two cells.
     /// This will include the remainder of the starting row after `start_col`,
     /// followed by the entire contents of the rows between `start_row` and

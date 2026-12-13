@@ -1625,6 +1625,7 @@ fn project_repository_labels(project: &Project) -> BTreeSet<String> {
     if !project.name.trim().is_empty() {
         labels.insert(project.name.clone());
     }
+    // Git resolves worktree and global settings, including URL rewrites.
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(&project.root)
@@ -2382,11 +2383,9 @@ impl Hub {
 
     fn refresh_capabilities(&self) {
         self.refresh_providers();
-        let mut repositories: Vec<_> = self
-            .projects
-            .read()
-            .unwrap()
-            .values()
+        let projects: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        let mut repositories: Vec<_> = projects
+            .iter()
             .flat_map(project_repository_labels)
             .collect();
         repositories.sort();
@@ -7700,6 +7699,59 @@ mod tests {
     }
 
     #[test]
+    fn repository_labels_use_effective_git_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .arg(root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let git_dir = root.join(".git");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            config,
+            r#"
+[extensions]
+    worktreeConfig = true
+[remote "upstream"] # fetch
+    url = https://example.org/team/alpha.git
+[remote "mirror"] url = https://example.org/team/mirror.git"#
+        )
+        .unwrap();
+        drop(config);
+        std::fs::write(
+            git_dir.join("config.worktree"),
+            r#"[remote "local"]
+    url = https://example.org/team/local.git
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let real = root.join("git-data");
+            std::fs::rename(&git_dir, &real).unwrap();
+            std::os::unix::fs::symlink(real, git_dir).unwrap();
+        }
+        let labels = project_repository_labels(&Project {
+            id: ProjectId::from_u128(99),
+            root: root.to_path_buf(),
+            name: "checkout".into(),
+        });
+        for name in ["team/alpha", "team/mirror", "team/local"] {
+            assert!(labels.contains(name), "{labels:?}");
+        }
+    }
+
+    #[test]
     fn project_repository_labels_include_git_remotes() {
         let temp = tempfile::tempdir().unwrap();
         let init = std::process::Command::new("git")
@@ -7721,6 +7773,19 @@ mod tests {
             .output()
             .unwrap();
         assert!(remote.status.success());
+        let push = std::process::Command::new("git")
+            .arg("-C")
+            .arg(temp.path())
+            .args([
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://example.org/fork/beta.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(push.status.success());
         let labels = project_repository_labels(&Project {
             id: ProjectId::from_u128(99),
             root: temp.path().to_path_buf(),
@@ -7729,6 +7794,8 @@ mod tests {
         assert!(labels.contains("worktree-random"));
         assert!(labels.contains("hyperlattice/hyperlattice"));
         assert!(labels.contains("hyperlattice"));
+        assert!(labels.contains("fork/beta"));
+        assert!(labels.contains("beta"));
     }
 
     #[test]

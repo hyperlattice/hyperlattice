@@ -223,6 +223,7 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
     Some((ends, stable_len.min(text.len())))
 }
 
+#[cfg(test)]
 fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
     let (ends, _) = scan_markdown_blocks(text)?;
     let mut start = 0;
@@ -269,12 +270,14 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
     rows
 }
 
-fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
-    let Some(blocks) = safe_markdown_blocks(text) else {
-        return markdown_item_rows(state, text, theme, width);
-    };
+fn markdown_blocks_from_slices(
+    state: &State,
+    blocks: &[&str],
+    theme: &Theme,
+    width: u16,
+) -> Vec<Row> {
     let mut rows = Vec::new();
-    for block in blocks {
+    for &block in blocks {
         let mut identities: Vec<(*const u8, Arc<str>)> = Vec::new();
         for cached in cached_markdown_block(state, block, theme, width).iter() {
             let mut row = cached.clone();
@@ -297,19 +300,59 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
     rows
 }
 
+#[cfg(test)]
+fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let Some(blocks) = safe_markdown_blocks(text) else {
+        return markdown_item_rows(state, text, theme, width);
+    };
+    if blocks.len() > CACHE_ENTRIES && state.markdown_block_cache.borrow().is_empty() {
+        return markdown_item_rows(state, text, theme, width);
+    }
+    markdown_blocks_from_slices(state, &blocks, theme, width)
+}
+
 fn markdown_append_rows(
     state: &State,
     text: &str,
     theme: &Theme,
     width: u16,
     previous: Option<super::MarkdownEntry>,
+    streaming: bool,
 ) -> (Vec<Row>, usize, usize) {
     let previous = previous.filter(|entry| text.starts_with(entry.source.as_ref()));
+    if previous.is_none()
+        && !streaming
+        && (text.len() > 8 * 1024 || state.markdown_block_cache.borrow().is_empty())
+    {
+        return (markdown_item_rows(state, text, theme, width), 0, 0);
+    }
     let scan_start = previous.as_ref().map_or(0, |entry| entry.stable_len);
-    let Some((_, suffix_stable_len)) = scan_markdown_blocks(&text[scan_start..]) else {
+    let suffix = &text[scan_start..];
+    let Some((suffix_ends, suffix_stable_len)) = scan_markdown_blocks(suffix) else {
         return (markdown_item_rows(state, text, theme, width), 0, 0);
     };
     let stable_len = scan_start + suffix_stable_len;
+    let mut stable_blocks = Vec::new();
+    let mut unstable_blocks = Vec::new();
+    let mut block_start = 0;
+    for end in suffix_ends {
+        if end <= suffix_stable_len {
+            stable_blocks.push(&suffix[block_start..end]);
+        } else if block_start < suffix_stable_len {
+            stable_blocks.push(&suffix[block_start..suffix_stable_len]);
+            unstable_blocks.push(&suffix[suffix_stable_len..end]);
+        } else {
+            unstable_blocks.push(&suffix[block_start..end]);
+        }
+        block_start = end;
+    }
+    let render_blocks = |blocks: &[&str], slice: &str| {
+        if blocks.len() > CACHE_ENTRIES && state.markdown_block_cache.borrow().is_empty() {
+            markdown_item_rows(state, slice, theme, width)
+        } else {
+            markdown_blocks_from_slices(state, blocks, theme, width)
+        }
+    };
     let mut rows = if let Some(entry) = previous {
         let previous_stable = entry.stable_len.min(stable_len);
         let stable_rows = entry.stable_rows;
@@ -321,25 +364,20 @@ fn markdown_append_rows(
             Err(rows) => rows.iter().take(stable_rows).cloned().collect(),
         };
         if stable_len > previous_stable {
-            rows.extend(markdown_block_rows(
-                state,
+            rows.extend(render_blocks(
+                &stable_blocks,
                 &text[previous_stable..stable_len],
-                theme,
-                width,
             ));
         }
         rows
+    } else if !stable_blocks.is_empty() {
+        render_blocks(&stable_blocks, &text[..stable_len])
     } else {
-        markdown_block_rows(state, &text[..stable_len], theme, width)
+        Vec::new()
     };
     let stable_rows = rows.len();
-    if stable_len < text.len() {
-        rows.extend(markdown_block_rows(
-            state,
-            &text[stable_len..],
-            theme,
-            width,
-        ));
+    if stable_len < text.len() && !unstable_blocks.is_empty() {
+        rows.extend(render_blocks(&unstable_blocks, &text[stable_len..]));
     }
     (rows, stable_len, stable_rows)
 }
@@ -376,7 +414,8 @@ fn markdown_rows(
         }
     }
     let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
-    let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
+    let (rows, stable_len, stable_rows) =
+        markdown_append_rows(state, text, theme, width, previous, streaming);
     let rows = Arc::new(rows);
     state.markdown_cache.borrow_mut().insert(
         key,
@@ -491,7 +530,7 @@ fn prewarm_assistant_rows(
         .map(|(index, text)| {
             let worker = State::default();
             let (rows, stable_len, stable_rows) =
-                markdown_append_rows(&worker, text, theme, width, None);
+                markdown_append_rows(&worker, text, theme, width, None, false);
             (*index, rows, stable_len, stable_rows)
         })
         .collect();
@@ -1000,8 +1039,107 @@ fn plain(rows: &mut Vec<Row>, text: &str, style: Style, width: u16) {
     }
 }
 
+fn push_ascii_wrapped(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: usize) {
+    let spans = &line.spans;
+    let total_spans = spans.len();
+    let mut start_span = 0usize;
+    let mut start_off = 0usize;
+    while start_span < total_spans {
+        while start_span < total_spans && start_off >= spans[start_span].content.len() {
+            start_span += 1;
+            start_off = 0;
+        }
+        if start_span >= total_spans {
+            break;
+        }
+        let mut cur_span = start_span;
+        let mut cur_off = start_off;
+        let mut used = 0usize;
+        let mut last_space: Option<(usize, usize)> = None;
+        while cur_span < total_spans && used < width {
+            let bytes = spans[cur_span].content.as_bytes();
+            let take = (bytes.len() - cur_off).min(width - used);
+            let slice = &bytes[cur_off..cur_off + take];
+            if let Some(pos) = memchr::memrchr(b' ', slice)
+                && used + pos > 0
+            {
+                last_space = Some((cur_span, cur_off + pos));
+            }
+            used += take;
+            cur_off += take;
+            if cur_off == bytes.len() {
+                cur_span += 1;
+                cur_off = 0;
+            }
+        }
+        while cur_span < total_spans && cur_off >= spans[cur_span].content.len() {
+            cur_span += 1;
+            cur_off = 0;
+        }
+        let (end_span, end_off) = if cur_span < total_spans {
+            if let Some((sp_span, sp_off)) = last_space {
+                (sp_span, sp_off + 1)
+            } else {
+                (cur_span, cur_off)
+            }
+        } else {
+            (cur_span, cur_off)
+        };
+        let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(end_span - start_span + 1);
+        let mut s = start_span;
+        let mut o = start_off;
+        while s < end_span || (s == end_span && o < end_off) {
+            let content = spans[s].content.as_ref();
+            let stop = if s == end_span {
+                end_off
+            } else {
+                content.len()
+            };
+            if o < stop {
+                let piece = &content[o..stop];
+                let style = spans[s].style;
+                match out_spans.last_mut() {
+                    Some(prev) if prev.style == style => prev.content.to_mut().push_str(piece),
+                    _ => out_spans.push(Span::styled(piece.to_owned(), style)),
+                }
+            }
+            if s == end_span {
+                break;
+            }
+            s += 1;
+            o = 0;
+        }
+        rows.push(Row {
+            line: Arc::new(Line::from(out_spans).style(line.style)),
+            fold,
+            user_marker: false,
+            copy: None,
+        });
+        start_span = end_span;
+        start_off = end_off;
+    }
+}
+
 fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16) {
     let width = usize::from(width.max(1));
+    let printable_ascii = line
+        .spans
+        .iter()
+        .all(|span| span.content.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+    if printable_ascii {
+        let total: usize = line.spans.iter().map(|span| span.content.len()).sum();
+        if total <= width {
+            rows.push(Row {
+                line: Arc::new(line),
+                fold,
+                user_marker: false,
+                copy: None,
+            });
+            return;
+        }
+        push_ascii_wrapped(rows, line, fold, width);
+        return;
+    }
     if line.width() <= width {
         rows.push(Row {
             line: Arc::new(line),
@@ -1011,18 +1149,21 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
         });
         return;
     }
-    let cells: Vec<(char, Style)> = line
+    let cells: Vec<(char, usize, Style)> = line
         .spans
         .iter()
-        .flat_map(|span| span.content.chars().map(|c| (c, span.style)))
-        .filter(|(c, _)| c.width().unwrap_or(0) <= width)
+        .flat_map(|span| {
+            span.content
+                .chars()
+                .map(|c| (c, c.width().unwrap_or(0), span.style))
+        })
+        .filter(|&(_, w, _)| w <= width)
         .collect();
     let mut start = 0;
     while start < cells.len() {
         let mut used = 0;
         let mut end = start;
-        while let Some((c, _)) = cells.get(end) {
-            let cell = c.width().unwrap_or(0);
+        while let Some(&(_, cell, _)) = cells.get(end) {
             if used + cell > width {
                 break;
             }
@@ -1032,13 +1173,13 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
         if end < cells.len()
             && let Some(space) = cells[start..end]
                 .iter()
-                .rposition(|(c, _)| *c == ' ')
+                .rposition(|(c, _, _)| *c == ' ')
                 .filter(|&space| space > 0)
         {
             end = start + space + 1;
         }
         let mut spans: Vec<Span<'static>> = Vec::new();
-        for &(c, style) in &cells[start..end] {
+        for &(c, _, style) in &cells[start..end] {
             match spans.last_mut() {
                 Some(span) if span.style == style => span.content.to_mut().push(c),
                 _ => spans.push(Span::styled(c.to_string(), style)),
@@ -1588,15 +1729,22 @@ fn markdown(
                 finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
-                let parts: Vec<_> = text.split('\n').collect();
-                for (index, part) in parts.iter().enumerate() {
-                    if index > 0 {
-                        finish_line(&mut lines, &mut line, &mut raw);
-                    }
-                    let trailing_newline =
-                        index + 1 == parts.len() && part.is_empty() && text.ends_with('\n');
-                    if !trailing_newline {
-                        line.push(Span::styled((*part).to_owned(), current));
+                if memchr::memchr(b'\n', text.as_bytes()).is_none() {
+                    line.push(Span::styled(text.into_string(), current));
+                } else {
+                    let ends_with_newline = text.ends_with('\n');
+                    let mut parts = text.split('\n').peekable();
+                    let mut index = 0usize;
+                    while let Some(part) = parts.next() {
+                        if index > 0 {
+                            finish_line(&mut lines, &mut line, &mut raw);
+                        }
+                        let trailing_newline =
+                            parts.peek().is_none() && part.is_empty() && ends_with_newline;
+                        if !trailing_newline {
+                            line.push(Span::styled(part.to_owned(), current));
+                        }
+                        index += 1;
                     }
                 }
             }
