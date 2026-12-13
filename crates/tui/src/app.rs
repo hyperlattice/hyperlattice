@@ -1,5 +1,6 @@
 use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
+use crate::i18n::Language;
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::{Attention, HISTORY_SYNC_CHUNK, Model};
@@ -136,6 +137,7 @@ pub enum Action {
         prefs: Box<Prefs>,
     },
     SetUsageShowRemaining(bool),
+    SetLanguage(Language),
     SessionImported {
         title: String,
         cwd: PathBuf,
@@ -268,6 +270,7 @@ pub struct UpdateCx<'a> {
     pub history_complete: &'a HashSet<SessionId>,
     pub history_loading: &'a HashSet<SessionId>,
     pub usage_show_remaining: bool,
+    pub language: Language,
 }
 
 pub struct ViewCx<'a> {
@@ -280,6 +283,7 @@ pub struct ViewCx<'a> {
     pub focus: Focus,
     pub active: Option<SessionId>,
     pub usage_show_remaining: bool,
+    pub language: Language,
 }
 
 macro_rules! active_lookups {
@@ -408,6 +412,7 @@ pub struct AppState {
     pub help: help::State,
     pub tree: tree::State,
     usage_show_remaining: bool,
+    language: Language,
     target: Option<terminal::PaneId>,
     main_session: Option<SessionId>,
     idle_transcript: transcript::State,
@@ -458,6 +463,7 @@ macro_rules! cx {
             history_complete: &$state.history_complete,
             history_loading: &$state.history_loading,
             usage_show_remaining: $state.usage_show_remaining,
+            language: $state.language,
         }
     };
 }
@@ -508,6 +514,7 @@ impl AppState {
             help: help::State::default(),
             tree: tree::State::default(),
             usage_show_remaining: options.prefs.usage_show_remaining,
+            language: options.prefs.language,
             target: None,
             main_session: None,
             idle_transcript,
@@ -556,6 +563,7 @@ impl AppState {
             status_title: self.status_title,
             auto_verify: self.auto_verify.clone(),
             usage_show_remaining: self.usage_show_remaining,
+            language: self.language,
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -1533,6 +1541,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.chat_open = prefs.chat_open;
             state.status_title = prefs.status_title;
             state.usage_show_remaining = prefs.usage_show_remaining;
+            state.language = prefs.language;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
@@ -1600,6 +1609,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::SetUsageShowRemaining(show_remaining) => {
             state.usage_show_remaining = show_remaining;
+            Vec::new()
+        }
+        Action::SetLanguage(language) => {
+            state.language = language;
             Vec::new()
         }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
@@ -5772,6 +5785,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         focus: state.focus,
         active: state.model.active,
         usage_show_remaining: state.usage_show_remaining,
+        language: state.language,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));

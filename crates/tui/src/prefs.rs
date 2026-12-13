@@ -1,3 +1,4 @@
+use crate::i18n::Language;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,7 @@ pub struct Prefs {
     pub recent_chat_filters: Vec<String>,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
+    pub language: Language,
     pub default_account: Option<AccountId>,
     pub vim_mode: bool,
     pub show_thinking: bool,
@@ -139,6 +141,7 @@ impl Default for Prefs {
             recent_chat_filters: Vec::new(),
             last_session: None,
             theme: None,
+            language: Language::default(),
             default_account: None,
             vim_mode: false,
             show_thinking: true,
@@ -242,6 +245,7 @@ mod tests {
             recent_chat_filters: vec!["pricing".into(), "deploy".into()],
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
+            language: Language::Japanese,
             default_account: Some(AccountId::from_u128(3)),
             vim_mode: true,
             show_thinking: false,

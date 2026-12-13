@@ -1,5 +1,6 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::i18n::{self, Key};
 use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
 use crate::prefs::{Prefs, SnoozeAttention};
@@ -794,7 +795,7 @@ fn first_visible(cursor: usize, height: u16) -> usize {
 const NEW_BUTTON: &str = "+";
 const COLLAPSE_BUTTON: &str = "«";
 const FULL_CHROME_HEIGHT: u16 = 16;
-const LINKS: [(&str, &str, Option<&str>); 1] = [("≡ Settings", "settings.open", None)];
+const LINKS: [(Key, &str, Option<&str>); 1] = [(Key::SidebarSettingsLink, "settings.open", None)];
 
 fn content(sidebar: Rect) -> Rect {
     Rect::new(
@@ -1490,9 +1491,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             theme.fg(Role::TextMuted)
         };
         let label = if state.by_account {
-            " Accounts".to_owned()
+            i18n::t(cx.language, Key::SidebarAccounts).to_owned()
         } else {
-            " Chats".to_owned()
+            i18n::t(cx.language, Key::SidebarChats).to_owned()
         };
         let label = if state.filter.is_empty() {
             label
@@ -1515,11 +1516,11 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
         }
     }
-    for (y, (label, _, _)) in (links.y..links.bottom()).zip(LINKS) {
+    for (y, (label_key, _, _)) in (links.y..links.bottom()).zip(LINKS) {
         buf.set_stringn(
             links.x,
             y,
-            format!(" {label}"),
+            format!(" {}", i18n::t(cx.language, label_key)),
             usize::from(links.width),
             theme.fg(Role::TextMuted),
         );
@@ -1550,7 +1551,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             tree.x,
             tree.y,
-            " No matching chats",
+            i18n::t(cx.language, Key::SidebarNoMatchingChats),
             usize::from(tree.width),
             theme.fg(Role::TextMuted),
         );
@@ -1562,7 +1563,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             tree.x + 1,
             tree.y,
-            "No chats match",
+            i18n::t(cx.language, Key::SidebarNoChatsMatch),
             width.saturating_sub(1),
             theme.fg(Role::TextMuted),
         );
@@ -1751,7 +1752,13 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let theme = cx.theme;
     let width = usize::from(area.width);
-    buf.set_stringn(area.x, area.y, " Usage", width, theme.fg(Role::TextMuted));
+    buf.set_stringn(
+        area.x,
+        area.y,
+        i18n::t(cx.language, Key::SidebarUsage),
+        width,
+        theme.fg(Role::TextMuted),
+    );
     let week: u64 = cx.model.spend.values().map(|spend| spend.week).sum();
     if week > 0 {
         let total = format!("{} this week", ui::tokens(week));
