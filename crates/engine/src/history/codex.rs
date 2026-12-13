@@ -73,15 +73,39 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ThreadNameEntry {
+    id: Option<String>,
+    thread_name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    payload: Option<HeaderPayload>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    role: Option<String>,
+    content: Option<Value>,
+}
+
 fn thread_names(home: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();
     scan_header(&home.join("session_index.jsonl"), |line| {
-        if let Ok(entry) = serde_json::from_str::<Value>(line)
-            && let Some(name) = entry["thread_name"].as_str().map(str::trim)
-            && let Some(id) = entry["id"].as_str()
+        if let Ok(entry) = sonic_rs::from_slice::<ThreadNameEntry>(line.as_bytes())
+            && let Some(name) = entry.thread_name.as_deref().map(str::trim)
+            && let Some(id) = entry.id
             && !name.is_empty()
         {
-            names.insert(id.to_owned(), name.to_owned());
+            names.insert(id, name.to_owned());
         }
         true
     });
@@ -96,26 +120,29 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     scan_header(path, |line| {
         read += 1;
         let relevant = line.contains("\"session_meta\"")
-            || line.contains("\"turn_context\"")
-            || line.contains("\"response_item\"")
-            || !line.contains("\"type\"");
-        if relevant && let Ok(entry) = serde_json::from_str::<Value>(line) {
-            let payload = &entry["payload"];
-            match entry["type"].as_str() {
+            || (cwd.is_none() && line.contains("\"turn_context\""))
+            || (title.is_none() && line.contains("\"response_item\"") && line.contains("\"user\""))
+            || (id.is_none() && !line.contains("\"type\""));
+        if relevant && let Ok(entry) = sonic_rs::from_slice::<HeaderEntry>(line.as_bytes()) {
+            match entry.kind.as_deref() {
                 Some("session_meta") => {
-                    id = payload["id"].as_str().map(str::to_owned);
-                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                    if let Some(payload) = entry.payload {
+                        id = payload.id;
+                        cwd = payload.cwd.map(PathBuf::from);
+                    }
                 }
-                None if id.is_none() => id = entry["id"].as_str().map(str::to_owned),
+                None if id.is_none() => id = entry.id,
                 Some("turn_context") if cwd.is_none() => {
-                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                    cwd = entry.payload.and_then(|p| p.cwd).map(PathBuf::from);
                 }
-                Some("response_item")
-                    if title.is_none()
-                        && payload["type"] == "message"
-                        && payload["role"] == "user" =>
-                {
-                    title = title_from(&text_of(&payload["content"]));
+                Some("response_item") if title.is_none() => {
+                    if let Some(payload) = entry.payload
+                        && payload.kind.as_deref() == Some("message")
+                        && payload.role.as_deref() == Some("user")
+                        && let Some(content) = payload.content
+                    {
+                        title = title_from(&text_of(&content));
+                    }
                 }
                 _ => {}
             }

@@ -5,6 +5,7 @@ use crate::prefs::{CommandUse, Prefs};
 use crate::settings::Page;
 use crate::theme::Role;
 use crate::ui;
+use hl_core::{ProjectId, SessionId};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 use ratatui::buffer::Buffer;
@@ -77,10 +78,9 @@ fn record(state: &mut State, command: &Command) -> bool {
 
 fn recency(recent: &[CommandUse]) -> impl Fn(&Entry) -> (std::cmp::Reverse<u32>, usize) + '_ {
     move |entry| {
-        if entry.command.arg.is_none()
-            && let Some(index) = recent
-                .iter()
-                .position(|used| used.command == entry.command.id)
+        if let EntryAction::Command(command) = &entry.action
+            && command.arg.is_none()
+            && let Some(index) = recent.iter().position(|used| used.command == command.id)
         {
             return (std::cmp::Reverse(recent[index].count), index);
         }
@@ -115,22 +115,64 @@ const UNLISTED: [&str; 7] = [
 ];
 
 #[derive(Clone, Debug)]
+enum EntryAction {
+    Command(Command),
+    Project(ProjectId),
+    Session(SessionId),
+    Settings(&'static str),
+}
+
+impl EntryAction {
+    fn command_id(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.id,
+            Self::Project(_) => "project.select",
+            Self::Session(_) => "session.select",
+            Self::Settings(_) => "settings.open",
+        }
+    }
+
+    fn to_command(&self) -> Command {
+        match self {
+            Self::Command(command) => command.clone(),
+            Self::Project(id) => Command::with_arg("project.select", id.to_string()),
+            Self::Session(id) => Command::with_arg("session.select", id.to_string()),
+            Self::Settings(page) => Command::with_arg("settings.open", *page),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EntrySearch {
+    None,
+    Text(Arc<str>),
+    /// Logically `"{detail} {label}"` without allocating a combined string.
+    DetailAndLabel,
+}
+
+#[derive(Clone, Debug)]
 struct Entry {
     label: String,
     detail: Arc<str>,
-    search: Option<Arc<str>>,
-    command: Command,
+    search: EntrySearch,
+    action: EntryAction,
     order: usize,
+}
+
+impl Entry {
+    fn command(&self) -> Command {
+        self.action.to_command()
+    }
 }
 
 #[derive(Clone, Debug)]
 struct MatchList {
-    entries: Arc<Vec<Arc<Entry>>>,
+    entries: Arc<Vec<Entry>>,
     indices: Arc<Vec<usize>>,
 }
 
 impl MatchList {
-    fn new(entries: Arc<Vec<Arc<Entry>>>, indices: Vec<usize>) -> Self {
+    fn new(entries: Arc<Vec<Entry>>, indices: Vec<usize>) -> Self {
         Self {
             entries,
             indices: Arc::new(indices),
@@ -145,11 +187,11 @@ impl MatchList {
         self.indices.is_empty()
     }
 
-    fn get(&self, index: usize) -> Option<&Arc<Entry>> {
+    fn get(&self, index: usize) -> Option<&Entry> {
         self.indices.get(index).map(|index| &self.entries[*index])
     }
 
-    fn iter(&self) -> impl Iterator<Item = &Arc<Entry>> {
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.indices.iter().map(|index| &self.entries[*index])
     }
 }
@@ -159,22 +201,21 @@ struct EntryCache {
     commands: u64,
     sessions: u64,
     uses: u64,
-    entries: Arc<Vec<Arc<Entry>>>,
+    entries: Arc<Vec<Entry>>,
     query: String,
     fuzzy: bool,
     matches: MatchList,
 }
 
-fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let query = query.as_bytes();
-    let (&first, rest) = query.split_first()?;
+fn position_ascii_case_insensitive_bytes(
+    bytes: &[u8],
+    query: &[u8],
+    first_lower: u8,
+    first_upper: u8,
+) -> Option<usize> {
+    let rest = &query[1..];
     let mut offset = 0;
-    while let Some(found) = memchr::memchr2(
-        first.to_ascii_lowercase(),
-        first.to_ascii_uppercase(),
-        &bytes[offset..],
-    ) {
+    while let Some(found) = memchr::memchr2(first_lower, first_upper, &bytes[offset..]) {
         let at = offset + found;
         if bytes.len() - at < query.len() {
             return None;
@@ -187,19 +228,58 @@ fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
     None
 }
 
-fn direct_rank(entry: &Entry, query: &str) -> Option<u32> {
+fn position_ascii_case_insensitive_detail_and_label(
+    detail: &str,
+    label: &str,
+    query: &[u8],
+    first_lower: u8,
+    first_upper: u8,
+) -> Option<usize> {
+    if let Some(pos) =
+        position_ascii_case_insensitive_bytes(detail.as_bytes(), query, first_lower, first_upper)
+    {
+        return Some(pos);
+    }
+    let detail_bytes = detail.as_bytes();
+    let label_bytes = label.as_bytes();
+    let total_len = detail_bytes.len() + 1 + label_bytes.len();
+    if query.len() > total_len {
+        return None;
+    }
+    let min_start = detail_bytes.len().saturating_sub(query.len() - 1);
+    let max_start = detail_bytes.len().min(total_len - query.len());
+    for start in min_start..=max_start {
+        let p_len = detail_bytes.len() - start;
+        if query[p_len] == b' '
+            && detail_bytes[start..].eq_ignore_ascii_case(&query[..p_len])
+            && label_bytes[..query.len() - p_len - 1].eq_ignore_ascii_case(&query[p_len + 1..])
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn direct_rank(entry: &Entry, query: &[u8], first_lower: u8, first_upper: u8) -> Option<u32> {
     let positioned = |text: &str, base: u32| {
-        position_ascii_case_insensitive(text, query).map(|position| base - position.min(999) as u32)
+        position_ascii_case_insensitive_bytes(text.as_bytes(), query, first_lower, first_upper)
+            .map(|position| base - position.min(999) as u32)
     };
     positioned(&entry.label, 5_000)
-        .or_else(|| {
-            entry
-                .search
-                .as_deref()
-                .and_then(|text| positioned(text, 4_000))
+        .or_else(|| match &entry.search {
+            EntrySearch::None => None,
+            EntrySearch::Text(text) => positioned(text, 4_000),
+            EntrySearch::DetailAndLabel => position_ascii_case_insensitive_detail_and_label(
+                &entry.detail,
+                &entry.label,
+                query,
+                first_lower,
+                first_upper,
+            )
+            .map(|position| 4_000 - position.min(999) as u32),
         })
         .or_else(|| positioned(&entry.detail, 3_000))
-        .or_else(|| positioned(&entry.command.id, 2_000))
+        .or_else(|| positioned(entry.action.command_id(), 2_000))
 }
 
 fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
@@ -228,82 +308,78 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         let empty_detail: Arc<str> = Arc::from("");
         let project_detail: Arc<str> = Arc::from("Project");
         let settings_detail: Arc<str> = Arc::from("Settings");
-        let commands = registry
-            .specs()
+        let specs = registry.specs();
+        let projects = model.projects_newest_first();
+        let mut entries = Vec::with_capacity(
+            specs.len() + projects.len() + model.sessions.len() + Page::ALL.len(),
+        );
+        for spec in specs
             .iter()
             .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
-            .map(|spec| Entry {
+        {
+            let order = entries.len();
+            entries.push(Entry {
                 label: spec.title.clone(),
                 detail: Arc::clone(&empty_detail),
-                search: None,
-                command: Command::new(&spec.id),
-                order: 0,
+                search: EntrySearch::None,
+                action: EntryAction::Command(Command::new(&spec.id)),
+                order,
             });
-        let projects = model
-            .projects_newest_first()
-            .into_iter()
-            .map(|project| Entry {
-                search: Some(Arc::from(format!("Project {}", project.name))),
+        }
+        for project in projects {
+            let order = entries.len();
+            entries.push(Entry {
+                search: EntrySearch::DetailAndLabel,
                 label: project.name.clone(),
                 detail: Arc::clone(&project_detail),
-                command: Command::with_arg("project.select", project.id.to_string()),
-                order: 0,
+                action: EntryAction::Project(project.id),
+                order,
             });
-        let sessions = model
-            .sessions_by_project_newest_first()
-            .into_iter()
-            .flat_map(|(project, sessions)| {
+        }
+        model.visit_session_groups_matching(
+            |_| true,
+            |project, session_indices| {
                 let detail: Arc<str> = Arc::from(format!("Session / {}", project.name));
-                let search_prefix = format!("Session / {} ", project.name);
-                sessions.into_iter().map(move |session| {
+                for &session_index in session_indices {
+                    let session = model.session_at(session_index);
                     let tags = model.session_tags(session.id);
-                    let mut meta = Vec::new();
-                    if !tags.is_empty() {
-                        meta.push(crate::model::format_tags(tags));
-                    }
-                    if let Some(note) = model.session_note(session.id) {
-                        meta.push(note.to_owned());
-                    }
-                    let meta = meta.join("  ·  ");
-                    let detail = if meta.is_empty() {
-                        Arc::clone(&detail)
+                    let note = model.session_note(session.id);
+                    let (entry_detail, search) = if tags.is_empty() && note.is_none() {
+                        (Arc::clone(&detail), EntrySearch::DetailAndLabel)
                     } else {
-                        Arc::from(format!("{detail}  {meta}"))
+                        let meta = match (tags.is_empty(), note) {
+                            (false, Some(note)) => {
+                                format!("{}  ·  {note}", crate::model::format_tags(tags))
+                            }
+                            (false, None) => crate::model::format_tags(tags),
+                            (true, Some(note)) => note.to_owned(),
+                            (true, None) => unreachable!(),
+                        };
+                        let search = Arc::from(format!("{detail} {} {meta}", session.title));
+                        let entry_detail = Arc::from(format!("{detail}  {meta}"));
+                        (entry_detail, EntrySearch::Text(search))
                     };
-                    let search = if meta.is_empty() {
-                        Arc::from(format!("{}{}", search_prefix, session.title))
-                    } else {
-                        Arc::from(format!("{}{} {}", search_prefix, session.title, meta))
-                    };
-                    Entry {
-                        search: Some(search),
+                    let order = entries.len();
+                    entries.push(Entry {
+                        search,
                         label: session.title.clone(),
-                        detail,
-                        command: Command::with_arg("session.select", session.id.to_string()),
-                        order: 0,
-                    }
-                })
-            });
-        let settings = Page::ALL
-            .into_iter()
-            .filter(|page| *page != Page::Accounts)
-            .map(|page| Entry {
-                search: Some(Arc::from(format!("Settings {}", page.title()))),
+                        detail: entry_detail,
+                        action: EntryAction::Session(session.id),
+                        order,
+                    });
+                }
+            },
+        );
+        for page in Page::ALL.into_iter().filter(|page| *page != Page::Accounts) {
+            let order = entries.len();
+            entries.push(Entry {
+                search: EntrySearch::DetailAndLabel,
                 label: page.title().into(),
                 detail: Arc::clone(&settings_detail),
-                command: Command::with_arg("settings.open", page.id()),
-                order: 0,
+                action: EntryAction::Settings(page.id()),
+                order,
             });
-        let entries: Vec<_> = commands
-            .chain(projects)
-            .chain(sessions)
-            .chain(settings)
-            .enumerate()
-            .map(|(order, mut entry)| {
-                entry.order = order;
-                Arc::new(entry)
-            })
-            .collect();
+        }
         let entries = Arc::new(entries);
         let matches = MatchList::new(Arc::clone(&entries), Vec::new());
         (entries, String::new(), true, matches)
@@ -337,63 +413,106 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         && !previous_query.is_empty()
         && state.query.len() > previous_query.len()
         && state.query.starts_with(&previous_query);
-    let identity;
-    let base = if incremental {
-        &previous_matches
-    } else {
-        identity = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
-        &identity
-    };
-    let query = state.query.clone();
-    let direct = plain_fuzzy && query.len() >= 2;
+    let query_bytes = state.query.as_bytes();
+    let direct = plain_fuzzy && query_bytes.len() >= 2;
     let small = entries.len() <= u32::MAX as usize;
-    let mut keys: Vec<u64> = if direct && small {
-        base.iter()
-            .filter_map(|entry| {
-                direct_rank(entry, &query).map(|rank| packed_key(rank, entry.order))
-            })
-            .collect()
+    let (mut keys, mut matches): (Vec<u64>, Vec<(u32, usize)>) = if direct {
+        let first_lower = query_bytes[0].to_ascii_lowercase();
+        let first_upper = query_bytes[0].to_ascii_uppercase();
+        if small {
+            let keys = if incremental {
+                previous_matches
+                    .iter()
+                    .filter_map(|entry| {
+                        direct_rank(entry, query_bytes, first_lower, first_upper)
+                            .map(|rank| packed_key(rank, entry.order))
+                    })
+                    .collect()
+            } else {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        direct_rank(entry, query_bytes, first_lower, first_upper)
+                            .map(|rank| packed_key(rank, entry.order))
+                    })
+                    .collect()
+            };
+            (keys, Vec::new())
+        } else {
+            let matches = if incremental {
+                previous_matches
+                    .iter()
+                    .filter_map(|entry| {
+                        direct_rank(entry, query_bytes, first_lower, first_upper)
+                            .map(|rank| (rank, entry.order))
+                    })
+                    .collect()
+            } else {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        direct_rank(entry, query_bytes, first_lower, first_upper)
+                            .map(|rank| (rank, entry.order))
+                    })
+                    .collect()
+            };
+            (Vec::new(), matches)
+        }
     } else {
-        Vec::new()
-    };
-    let mut matches: Vec<(u32, usize)> = if direct && !small {
-        base.iter()
-            .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
-            .collect()
-    } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let mut fuzzy = false;
     if keys.is_empty() && matches.is_empty() {
         fuzzy = true;
-        let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
-            let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
-            let rank = score(&entry.label)
-                .or_else(|| score(&entry.command.id))
-                .or_else(|| entry.search.as_deref().and_then(score))?;
+        let score = |entry: &Entry, matcher: &mut Matcher, chars: &mut Vec<char>| {
+            let rank = pattern
+                .score(Utf32Str::new(&entry.label, chars), matcher)
+                .or_else(|| pattern.score(Utf32Str::new(entry.action.command_id(), chars), matcher))
+                .or_else(|| match &entry.search {
+                    EntrySearch::None => None,
+                    EntrySearch::Text(text) => pattern.score(Utf32Str::new(text, chars), matcher),
+                    EntrySearch::DetailAndLabel => {
+                        chars.clear();
+                        chars.extend(entry.detail.chars());
+                        chars.push(' ');
+                        chars.extend(entry.label.chars());
+                        pattern.score(Utf32Str::Unicode(chars), matcher)
+                    }
+                })?;
             Some((rank, entry.order))
         };
-        let fuzzy_identity;
-        let fuzzy_base = if incremental && previous_fuzzy {
-            base
-        } else {
-            fuzzy_identity = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
-            &fuzzy_identity
-        };
-        let scored: Vec<(u32, usize)> = if fuzzy_base.len() >= 512 {
-            fuzzy_base
-                .indices
+        let scored: Vec<(u32, usize)> = if incremental && previous_fuzzy {
+            if previous_matches.len() >= 512 {
+                previous_matches
+                    .indices
+                    .par_iter()
+                    .map_init(
+                        || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
+                        |(matcher, chars), index| score(&entries[*index], matcher, chars),
+                    )
+                    .flatten()
+                    .collect()
+            } else {
+                let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+                let mut chars = Vec::new();
+                previous_matches
+                    .iter()
+                    .filter_map(|entry| score(entry, &mut matcher, &mut chars))
+                    .collect()
+            }
+        } else if entries.len() >= 512 {
+            entries
                 .par_iter()
                 .map_init(
                     || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
-                    |(matcher, chars), index| score(&fuzzy_base.entries[*index], matcher, chars),
+                    |(matcher, chars), entry| score(entry, matcher, chars),
                 )
                 .flatten()
                 .collect()
         } else {
             let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
             let mut chars = Vec::new();
-            fuzzy_base
+            entries
                 .iter()
                 .filter_map(|entry| score(entry, &mut matcher, &mut chars))
                 .collect()
@@ -471,7 +590,7 @@ fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
         return Vec::new();
     };
     state.open = false;
-    let command = entry.command.clone();
+    let command = entry.command();
     if record(state, &command) {
         vec![Action::Effect(Effect::SavePrefs), Action::Command(command)]
     } else {
@@ -578,7 +697,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         } else {
             Cow::Owned(
                 cx.keymap
-                    .key_for(&entry.command.id)
+                    .key_for(entry.action.command_id())
                     .map_or_else(String::new, |key| key.to_string()),
             )
         };
@@ -772,7 +891,7 @@ mod tests {
         typed.query = "!github".into();
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         let fresh = State {
             query: "!github".into(),
@@ -780,7 +899,7 @@ mod tests {
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         assert_eq!(typed, fresh);
     }
@@ -797,7 +916,7 @@ mod tests {
         typed.query = " & ae".into();
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         let fresh = State {
             query: " & ae".into(),
@@ -805,7 +924,7 @@ mod tests {
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         assert!(!fresh.is_empty());
         assert_eq!(typed, fresh);
@@ -828,7 +947,7 @@ mod tests {
         }
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         let fresh = State {
             query: "café-κόσμος-v2-κόσμος".into(),
@@ -836,7 +955,7 @@ mod tests {
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         assert_eq!(typed, fresh);
     }
@@ -853,7 +972,7 @@ mod tests {
         typed.query = "session".into();
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         let fresh = State {
             query: "session".into(),
@@ -861,7 +980,7 @@ mod tests {
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
-            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .map(|entry| (entry.label.clone(), entry.command()))
             .collect();
         assert_eq!(typed, fresh);
     }
@@ -906,7 +1025,7 @@ mod tests {
         typed.query = "session".into();
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
-            .map(|entry| entry.command.clone())
+            .map(|entry| entry.command())
             .collect();
         let fresh = State {
             query: "session".into(),
@@ -914,7 +1033,7 @@ mod tests {
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
-            .map(|entry| entry.command.clone())
+            .map(|entry| entry.command())
             .collect();
         assert!(fresh.len() >= 600);
         assert_eq!(typed, fresh);
@@ -928,13 +1047,14 @@ mod tests {
         let mut commands = HashSet::new();
         for entry in entries.iter() {
             assert!(labels.insert(entry.label.clone()), "{}", entry.label);
-            assert!(commands.insert(entry.command.clone()), "{}", entry.label);
+            assert!(commands.insert(entry.command()), "{}", entry.label);
         }
         let account_screens = entries
             .iter()
             .filter(|entry| {
+                let command = entry.command();
                 matches!(
-                    (entry.command.id.as_str(), entry.command.arg.as_deref()),
+                    (command.id.as_str(), command.arg.as_deref()),
                     ("usage.open" | "accounts.open", _)
                         | ("accounts.signIn", None)
                         | ("settings.open", Some("accounts"))
