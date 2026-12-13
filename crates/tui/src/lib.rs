@@ -14,6 +14,7 @@ pub(crate) mod header;
 pub mod headless;
 pub(crate) mod help;
 pub mod hosts;
+pub mod i18n;
 pub(crate) mod inspector;
 pub(crate) mod keymap;
 pub(crate) mod layout;

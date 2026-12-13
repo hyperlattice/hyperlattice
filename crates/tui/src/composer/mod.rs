@@ -5371,6 +5371,8 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("memories", "inspector.memory"),
     ("status", "usage.open"),
     ("theme", "settings.open"),
+    ("language", "settings.open"),
+    ("lang", "settings.open"),
     ("keybindings", "settings.open"),
     ("keymap", "settings.open"),
     ("config", "settings.open"),
@@ -5396,6 +5398,7 @@ fn builtin_slash_entry(
     let spec = registry.get(id)?;
     let command = match name {
         "theme" => Command::with_arg(id, "theme"),
+        "language" | "lang" => Command::with_arg(id, "language"),
         "keybindings" | "keymap" => Command::with_arg(id, "keybindings"),
         _ => Command::new(id),
     };

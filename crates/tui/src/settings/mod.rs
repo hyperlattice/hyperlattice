@@ -2,6 +2,7 @@ mod usage;
 
 use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::i18n::{self, Key, Language};
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{model::Model, theme::Role, ui};
@@ -16,16 +17,18 @@ pub enum Page {
     Accounts,
     Providers,
     Theme,
+    Language,
     Keybindings,
     Defaults,
     Nodes,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Accounts,
         Self::Providers,
         Self::Theme,
+        Self::Language,
         Self::Keybindings,
         Self::Defaults,
         Self::Nodes,
@@ -36,6 +39,7 @@ impl Page {
             Self::Accounts => "accounts",
             Self::Providers => "providers",
             Self::Theme => "theme",
+            Self::Language => "language",
             Self::Keybindings => "keybindings",
             Self::Defaults => "defaults",
             Self::Nodes => "nodes",
@@ -43,13 +47,18 @@ impl Page {
     }
 
     pub fn title(self) -> &'static str {
+        self.title_for(Language::English)
+    }
+
+    pub fn title_for(self, lang: Language) -> &'static str {
         match self {
-            Page::Accounts => usage::TITLE,
-            Page::Providers => "Providers",
-            Page::Theme => "Theme",
-            Page::Keybindings => "Keybindings",
-            Page::Defaults => "Default account",
-            Page::Nodes => "Nodes",
+            Page::Accounts => i18n::t(lang, Key::SettingsAccountsTitle),
+            Page::Providers => i18n::t(lang, Key::SettingsProvidersTitle),
+            Page::Theme => i18n::t(lang, Key::SettingsThemeTitle),
+            Page::Language => i18n::t(lang, Key::SettingsLanguageTitle),
+            Page::Keybindings => i18n::t(lang, Key::SettingsKeybindingsTitle),
+            Page::Defaults => i18n::t(lang, Key::SettingsDefaultsTitle),
+            Page::Nodes => i18n::t(lang, Key::SettingsNodesTitle),
         }
     }
 }
@@ -112,6 +121,10 @@ fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
             .iter()
             .position(|name| name.as_str() == cx.theme.name.as_ref())
             .unwrap_or(0),
+        Page::Language => Language::ALL
+            .iter()
+            .position(|lang| *lang == cx.language)
+            .unwrap_or(0),
         Page::Defaults => cx
             .model
             .session_accounts()
@@ -164,6 +177,11 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             .map(|name| Action::Effect(Effect::LoadTheme(name.clone())))
             .into_iter()
             .collect(),
+        Some(Page::Language) => Language::ALL
+            .get(state.cursor)
+            .copied()
+            .map(|lang| vec![Action::SetLanguage(lang), Action::Effect(Effect::SavePrefs)])
+            .unwrap_or_default(),
         Some(Page::Defaults) => {
             state.default_account = state
                 .cursor
@@ -189,7 +207,7 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             Vec::new()
         }
         Some(Page::Nodes) => {
-            let rows = node_rows(cx.model);
+            let rows = node_rows(cx.model, cx.language);
             let Some(row) = rows.get(state.cursor) else {
                 return Vec::new();
             };
@@ -219,10 +237,10 @@ struct NodeRow {
     session: Option<hl_core::SessionId>,
 }
 
-fn node_rows(model: &Model) -> Vec<NodeRow> {
+fn node_rows(model: &Model, lang: Language) -> Vec<NodeRow> {
     if model.remote_peers.is_empty() {
         return vec![NodeRow {
-            line: "No federated peers".into(),
+            line: i18n::t(lang, Key::SettingsNoFederatedPeers).into(),
             peer: None,
             connected: false,
             session: None,
@@ -232,9 +250,9 @@ fn node_rows(model: &Model) -> Vec<NodeRow> {
     for peer in model.remote_peers.values() {
         let mut parts = vec![
             if peer.connected {
-                "online".into()
+                i18n::t(lang, Key::SettingsOnline).into()
             } else {
-                "offline".into()
+                i18n::t(lang, Key::SettingsOffline).into()
             },
             format!("{} chats", peer.sessions.len()),
         ];
@@ -268,8 +286,11 @@ fn node_rows(model: &Model) -> Vec<NodeRow> {
     rows
 }
 
-fn node_lines(model: &Model) -> Vec<String> {
-    node_rows(model).into_iter().map(|row| row.line).collect()
+fn node_lines(model: &Model, lang: Language) -> Vec<String> {
+    node_rows(model, lang)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 fn count(page: Page, cx: &UpdateCx) -> usize {
@@ -277,9 +298,10 @@ fn count(page: Page, cx: &UpdateCx) -> usize {
         Page::Accounts => usage::accounts(cx.model).len() + 2,
         Page::Providers => ProviderId::ALL.len(),
         Page::Theme => cx.themes.len(),
+        Page::Language => Language::ALL.len(),
         Page::Keybindings => cx.keymap.bindings().len(),
         Page::Defaults => cx.model.session_accounts().count() + 1,
-        Page::Nodes => node_lines(cx.model).len(),
+        Page::Nodes => node_lines(cx.model, cx.language).len(),
     }
 }
 
@@ -429,6 +451,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 }
 
 fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
+    let lang = cx.language;
     match page {
         Page::Accounts => Vec::new(),
         Page::Providers => ProviderId::ALL
@@ -437,7 +460,7 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
                 let version = state
                     .versions
                     .get(&provider)
-                    .map_or("Checking…", String::as_str);
+                    .map_or(i18n::t(lang, Key::SettingsChecking), String::as_str);
                 format!("{}  ·  {version}", provider.name())
             })
             .collect(),
@@ -446,9 +469,20 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
             .iter()
             .map(|name| {
                 if name.as_str() == cx.theme.name.as_ref() {
-                    format!("{name}  ·  Active")
+                    format!("{name}  ·  {}", i18n::t(lang, Key::SettingsActive))
                 } else {
                     name.clone()
+                }
+            })
+            .collect(),
+        Page::Language => Language::ALL
+            .iter()
+            .map(|item| {
+                let label = item.display_name();
+                if *item == lang {
+                    format!("{label}  ·  {}", i18n::t(lang, Key::SettingsActive))
+                } else {
+                    label
                 }
             })
             .collect(),
@@ -470,21 +504,24 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
                 )
             })
             .collect(),
-        Page::Nodes => node_lines(cx.model),
-        Page::Defaults => std::iter::once((None, "No preferred account".to_owned()))
-            .chain(
-                cx.model
-                    .session_accounts()
-                    .map(|account| (Some(account.id), account.display_name())),
-            )
-            .map(|(id, label)| {
-                if id == state.default_account {
-                    format!("{label}  ·  Default")
-                } else {
-                    label
-                }
-            })
-            .collect(),
+        Page::Nodes => node_lines(cx.model, lang),
+        Page::Defaults => std::iter::once((
+            None,
+            i18n::t(lang, Key::SettingsNoPreferredAccount).to_owned(),
+        ))
+        .chain(
+            cx.model
+                .session_accounts()
+                .map(|account| (Some(account.id), account.display_name())),
+        )
+        .map(|(id, label)| {
+            if id == state.default_account {
+                format!("{label}  ·  {}", i18n::t(lang, Key::SettingsDefault))
+            } else {
+                label
+            }
+        })
+        .collect(),
     }
 }
 
@@ -495,15 +532,17 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     if page == Page::Accounts {
         return usage::view(state.cursor, cx.usage_show_remaining, cx, area, buf);
     }
-    let Some(inner) = ui::panel(area, buf, page.title(), cx.theme) else {
+    let Some(inner) = ui::panel(area, buf, page.title_for(cx.language), cx.theme) else {
         return;
     };
     let area = body(inner);
     let hint = match page {
-        Page::Theme | Page::Defaults => "Enter apply   ·   Tab next page   ·   Esc close",
-        Page::Keybindings => "Enter rebind   ·   Tab next page   ·   Esc close",
-        Page::Nodes => "Enter open   ·   d discover   ·   Tab next page   ·   Esc close",
-        _ => "Tab next page   ·   Esc close",
+        Page::Theme | Page::Language | Page::Defaults => {
+            i18n::t(cx.language, Key::SettingsHintApply)
+        }
+        Page::Keybindings => i18n::t(cx.language, Key::SettingsHintRebind),
+        Page::Nodes => i18n::t(cx.language, Key::SettingsHintNodes),
+        _ => i18n::t(cx.language, Key::SettingsHintDefault),
     };
     buf.set_stringn(
         inner.x,
@@ -877,5 +916,31 @@ mod tests {
             node_connect_command("earth", Some(hl_core::SessionId::from_u128(2))),
             "hyperlattice daemon connect --node earth --session 00000000-0000-0000-0000-000000000002"
         );
+    }
+
+    #[test]
+    fn language_page_switches_tui_language_and_persists_pref() {
+        let mut state = booted(110, 30);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "language")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Language"), "{screen}");
+        assert!(screen.contains("Español (Spanish)"), "{screen}");
+
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::SavePrefs), "{effects:?}");
+        assert_eq!(state.prefs().language, crate::i18n::Language::Spanish);
+
+        let screen = render(&state);
+        assert!(screen.contains("Idioma"), "{screen}");
+        assert!(screen.contains("Español (Spanish)  ·  Activo"), "{screen}");
+
+        press(&mut state, "esc");
+        update(&mut state, Action::Command(Command::new("help.open")));
+        let help_screen = render(&state);
+        assert!(help_screen.contains("Atajos de teclado"), "{help_screen}");
     }
 }
