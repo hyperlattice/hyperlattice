@@ -1497,6 +1497,23 @@ impl Row {
         }
     }
 
+    pub fn has_contents(&self) -> bool {
+        match &self.storage {
+            RowStorage::Fresh(_) => false,
+            RowStorage::Plain(bytes) => {
+                bytes[..plain_logical_len(bytes, self.dirty, self.fresh_len)]
+                    .iter()
+                    .any(|&byte| byte != 0 && byte != b' ')
+            }
+            RowStorage::StyledPlain { bytes, .. } if !self.dirty => {
+                bytes.iter().any(|&byte| byte != 0 && byte != b' ')
+            }
+            _ => self
+                .cells()
+                .any(|cell| cell.has_contents() && cell.contents() != " "),
+        }
+    }
+
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
         let plain_bytes = match &self.storage {
             RowStorage::Plain(bytes) => {

@@ -56,6 +56,27 @@ pub(super) fn scan(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct HeaderEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    cwd: Option<String>,
+    #[serde(rename = "customTitle")]
+    custom_title: Option<String>,
+    #[serde(rename = "aiTitle")]
+    ai_title: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<bool>,
+    #[serde(rename = "isMeta")]
+    is_meta: Option<bool>,
+    message: Option<HeaderMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderMessage {
+    content: Option<Value>,
+}
+
 fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut cwd = None;
     let mut custom = None;
@@ -65,19 +86,21 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         let wanted = (cwd.is_none() && line.contains("\"cwd\""))
             || contains_any_marker(line, &["\"custom-title\"", "\"ai-title\""])
             || (first.is_none() && line.contains("\"user\""));
-        if wanted && let Ok(entry) = serde_json::from_str::<Value>(line) {
+        if wanted && let Ok(entry) = sonic_rs::from_slice::<HeaderEntry>(line.as_bytes()) {
             if cwd.is_none() {
-                cwd = entry["cwd"].as_str().map(PathBuf::from);
+                cwd = entry.cwd.map(PathBuf::from);
             }
-            match entry["type"].as_str() {
-                Some("custom-title") => custom = entry["customTitle"].as_str().map(str::to_owned),
-                Some("ai-title") => generated = entry["aiTitle"].as_str().map(str::to_owned),
+            match entry.kind.as_deref() {
+                Some("custom-title") => custom = entry.custom_title,
+                Some("ai-title") => generated = entry.ai_title,
                 Some("user")
                     if first.is_none()
-                        && entry["isSidechain"] != true
-                        && entry["isMeta"] != true =>
+                        && entry.is_sidechain != Some(true)
+                        && entry.is_meta != Some(true) =>
                 {
-                    first = title_from(&user_blocks(&entry["message"]["content"]));
+                    if let Some(content) = entry.message.and_then(|message| message.content) {
+                        first = title_from(&user_blocks(&content));
+                    }
                 }
                 _ => {}
             }

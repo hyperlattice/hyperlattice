@@ -25,10 +25,14 @@ const RECENT_FILTER_LIMIT: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
 
 fn project_pref_contains(set: &HashSet<ProjectId>, project: &hl_core::Project) -> bool {
-    set.contains(&project.id) || set.contains(&history::legacy_project_id(&project.root))
+    !set.is_empty()
+        && (set.contains(&project.id) || set.contains(&history::legacy_project_id(&project.root)))
 }
 
 fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project) {
+    if set.is_empty() {
+        return;
+    }
     set.remove(&project.id);
     set.remove(&history::legacy_project_id(&project.root));
 }
@@ -253,6 +257,25 @@ fn filter_case(value: &str) -> String {
     fold_search_text(value).replace('ς', "σ")
 }
 
+fn visit_visible_project_groups(
+    state: &State,
+    model: &Model,
+    mut visit: impl FnMut(&hl_core::Project, &[usize]),
+) {
+    if state.pinned_projects.is_empty() {
+        model.visit_session_groups_matching(|id| project_visible(state, id), visit);
+        return;
+    }
+    model.visit_session_groups_matching(
+        |id| project_visible(state, id) && state.pinned_projects.contains(&id),
+        &mut visit,
+    );
+    model.visit_session_groups_matching(
+        |id| project_visible(state, id) && !state.pinned_projects.contains(&id),
+        &mut visit,
+    );
+}
+
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let query = filter_case(state.filter.trim());
     let text_filtering = !query.is_empty();
@@ -290,65 +313,76 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    let groups = visible_project_groups(state, model);
-    rows.reserve(
-        groups
-            .iter()
-            .map(|(_, sessions)| 1 + sessions.len().min(INITIAL_SESSIONS + 1))
-            .sum(),
-    );
-    for (project, sessions) in groups {
+    let mut estimated = 0usize;
+    visit_visible_project_groups(state, model, |_, sessions| {
+        estimated += 1 + sessions.len().min(INITIAL_SESSIONS + 1);
+    });
+    rows.reserve(estimated);
+    visit_visible_project_groups(state, model, |project, session_indices| {
         if filtering {
-            let matching: Vec<_> = sessions
-                .into_iter()
-                .filter(|session| matches(session))
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
+            let start = rows.len();
             rows.push(Row::Project(project.id));
-            rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
-            continue;
+            for &idx in session_indices {
+                let session = model.session_at(idx);
+                if matches(session) {
+                    rows.push(Row::Session(session.id));
+                }
+            }
+            if rows.len() == start + 1 {
+                rows.pop();
+            }
+            return;
         }
         rows.push(Row::Project(project.id));
         if project_pref_contains(&state.collapsed, project) {
-            continue;
+            return;
         }
-        if state.pinned.is_empty()
-            && !state.snoozed.is_empty()
-            && !state.expanded.contains(&project.id)
-        {
+        if state.pinned.is_empty() {
+            let expanded = project_pref_contains(&state.expanded, project);
+            if state.snoozed.is_empty() {
+                let show_more = session_indices.len() > INITIAL_SESSIONS && !expanded;
+                let limit = if show_more {
+                    INITIAL_SESSIONS
+                } else {
+                    session_indices.len()
+                };
+                for &idx in &session_indices[..limit] {
+                    rows.push(Row::Session(model.session_at(idx).id));
+                }
+                if show_more {
+                    rows.push(Row::More(project.id));
+                }
+                return;
+            }
+            let mut visible = 0usize;
             let mut has_more = false;
-            for (visible, session) in sessions
-                .into_iter()
-                .filter(|session| !state.snoozed.contains_key(&session.id))
-                .enumerate()
-            {
-                if visible == INITIAL_SESSIONS {
+            for &idx in session_indices {
+                let id = model.session_at(idx).id;
+                if state.snoozed.contains_key(&id) {
+                    continue;
+                }
+                if !expanded && visible == INITIAL_SESSIONS {
                     has_more = true;
                     break;
                 }
-                rows.push(Row::Session(session.id));
+                rows.push(Row::Session(id));
+                visible += 1;
             }
             if has_more {
                 rows.push(Row::More(project.id));
             }
-            continue;
+            return;
         }
-        let mut sessions = sessions;
-        if !state.snoozed.is_empty() {
-            sessions.retain(|session| !state.snoozed.contains_key(&session.id));
-        }
-        let (sessions, pinned) = if state.pinned.is_empty() {
-            (sessions, 0)
-        } else {
-            let sessions = pinned_first(state, sessions);
-            let pinned = sessions
-                .iter()
-                .take_while(|session| state.pinned.contains(&session.id))
-                .count();
-            (sessions, pinned)
-        };
+        let mut sessions: Vec<&hl_core::SessionMeta> = session_indices
+            .iter()
+            .map(|&idx| model.session_at(idx))
+            .filter(|session| state.snoozed.is_empty() || !state.snoozed.contains_key(&session.id))
+            .collect();
+        sessions = pinned_first(state, sessions);
+        let pinned = sessions
+            .iter()
+            .take_while(|session| state.pinned.contains(&session.id))
+            .count();
         let initial = pinned.max(INITIAL_SESSIONS);
         let show_more =
             sessions.len() > initial && !project_pref_contains(&state.expanded, project);
@@ -362,7 +396,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         if show_more {
             rows.push(Row::More(project.id));
         }
-    }
+    });
     rows
 }
 

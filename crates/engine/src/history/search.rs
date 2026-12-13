@@ -4,10 +4,18 @@ use hl_core::{
     AgentEvent, HistorySearchHit, SessionId, ToolContent, fold_search_text,
     original_span_for_folded_match,
 };
+use memchr::memmem::Finder;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::LazyLock;
+use xxhash_rust::xxh3::Xxh3;
+
+static CODEX_MARKER: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"\"response_item\""));
+static CLAUDE_USER_MARKER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"user\""));
+static CLAUDE_ASSISTANT_MARKER: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"\"assistant\""));
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
@@ -33,16 +41,27 @@ enum Revision {
     File {
         fingerprint: FileFingerprint,
         offset: u64,
-        prefix_hash: [u8; 32],
+        prefix_hash: u128,
     },
     Activity(DateTime<Utc>),
     Missing,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Text {
     original: String,
     folded: String,
+    ascii: bool,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            original: String::new(),
+            folded: String::new(),
+            ascii: true,
+        }
+    }
 }
 
 impl Text {
@@ -59,6 +78,7 @@ impl Text {
             self.folded.push('\n');
             self.folded[start..].make_ascii_lowercase();
         } else {
+            self.ascii = false;
             self.folded.push_str(&fold_search_text(text));
             self.folded.push('\n');
         }
@@ -68,6 +88,7 @@ impl Text {
         if self.original.is_empty() {
             *self = other;
         } else {
+            self.ascii &= other.ascii;
             self.original.push_str(&other.original);
             self.folded.push_str(&other.folded);
         }
@@ -336,12 +357,12 @@ fn read_history(
     path: &std::path::Path,
     found: &Found,
     fingerprint: FileFingerprint,
-    prefix: Option<(u64, [u8; 32])>,
+    prefix: Option<(u64, u128)>,
     stats: &mut RefreshStats,
 ) -> Option<Doc> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut buffer = vec![0; 64 * 1024];
-    let mut digest = Sha256::new();
+    let mut digest = Xxh3::new();
     let mut position = 0;
     if let Some((offset, expected)) = prefix {
         if offset > fingerprint.len {
@@ -354,7 +375,7 @@ fn read_history(
             position += count as u64;
             stats.bytes_read += count as u64;
         }
-        if digest.clone().finalize()[..] != expected {
+        if digest.digest128() != expected {
             return None;
         }
     }
@@ -393,7 +414,7 @@ fn read_history(
     doc.revision = Revision::File {
         fingerprint,
         offset,
-        prefix_hash: committed_digest.finalize().into(),
+        prefix_hash: committed_digest.digest128(),
     };
     Some(doc)
 }
@@ -402,26 +423,23 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
     if line.is_empty() || line.len() > MAX_HISTORY_LINE_BYTES {
         return;
     }
-    let markers: &[&str] = match source {
-        Source::Codex(_) => &["\"response_item\""],
-        Source::Claude(_) => &["\"user\"", "\"assistant\""],
-        Source::Devin { .. } | Source::Cursor { .. } => return,
-    };
-    let Ok(line) = std::str::from_utf8(line) else {
-        return;
-    };
-    if !markers.iter().any(|marker| line.contains(marker)) {
-        return;
-    }
     let builder = match source {
         Source::Codex(_) => {
-            let Ok(entry): Result<codex::Record, _> = serde_json::from_str(line) else {
+            if CODEX_MARKER.find(line).is_none() {
+                return;
+            }
+            let Ok(entry): Result<codex::Record, _> = sonic_rs::from_slice(line) else {
                 return;
             };
             codex::build(std::iter::once(entry))
         }
         Source::Claude(_) => {
-            let Ok(entry): Result<claude::Record, _> = serde_json::from_str(line) else {
+            if CLAUDE_USER_MARKER.find(line).is_none()
+                && CLAUDE_ASSISTANT_MARKER.find(line).is_none()
+            {
+                return;
+            }
+            let Ok(entry): Result<claude::Record, _> = sonic_rs::from_slice(line) else {
                 return;
             };
             claude::build(std::iter::once(entry))
@@ -478,13 +496,25 @@ enum Requirement {
     Phrase(Vec<String>),
 }
 
+enum CompiledRequirement {
+    Term {
+        finder: Finder<'static>,
+        len: usize,
+    },
+    Phrase {
+        first_finder: Finder<'static>,
+        first_len: usize,
+        rest: Vec<String>,
+    },
+}
+
 struct Matcher {
-    requirements: Vec<Requirement>,
-    exact_unquoted: Option<String>,
+    requirements: Vec<CompiledRequirement>,
+    exact_unquoted: Option<(Finder<'static>, usize)>,
 }
 
 fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
-    let (start, stop) = if indexed.original.is_ascii() {
+    let (start, stop) = if indexed.ascii {
         (at, end)
     } else {
         original_span_for_folded_match(&indexed.original, at, end).unwrap_or((at, end))
@@ -494,12 +524,40 @@ fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
 
 impl Matcher {
     fn new(query: &str) -> Self {
-        let requirements = parse_requirements(query);
-        let exact_unquoted = (requirements.len() > 1
-            && requirements
+        let parsed = parse_requirements(query);
+        let exact_unquoted = (parsed.len() > 1
+            && parsed
                 .iter()
                 .all(|requirement| matches!(requirement, Requirement::Term(_))))
-        .then(|| fold_search_text(query.trim()));
+        .then(|| {
+            let folded = fold_search_text(query.trim());
+            let len = folded.len();
+            (Finder::new(folded.as_bytes()).into_owned(), len)
+        });
+        let requirements = parsed
+            .into_iter()
+            .filter_map(|req| match req {
+                Requirement::Term(term) => {
+                    let len = term.len();
+                    Some(CompiledRequirement::Term {
+                        finder: Finder::new(term.as_bytes()).into_owned(),
+                        len,
+                    })
+                }
+                Requirement::Phrase(mut words) => {
+                    if words.is_empty() {
+                        return None;
+                    }
+                    let first = words.remove(0);
+                    let first_len = first.len();
+                    Some(CompiledRequirement::Phrase {
+                        first_finder: Finder::new(first.as_bytes()).into_owned(),
+                        first_len,
+                        rest: words,
+                    })
+                }
+            })
+            .collect();
         Self {
             requirements,
             exact_unquoted,
@@ -524,10 +582,10 @@ impl Matcher {
                 return None;
             }
         }
-        if let Some(exact) = &self.exact_unquoted {
+        if let Some((finder, len)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
-                if let Some(at) = memchr::memmem::find(text.folded.as_bytes(), exact.as_bytes()) {
-                    candidate = Some((text, at, at + exact.len()));
+                if let Some(at) = finder.find(text.folded.as_bytes()) {
+                    candidate = Some((text, at, at + *len));
                     break;
                 }
             }
@@ -594,28 +652,36 @@ fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
     current.clear();
 }
 
-fn find_requirement(text: &str, requirement: &Requirement) -> Option<(usize, usize)> {
+fn find_requirement(text: &str, requirement: &CompiledRequirement) -> Option<(usize, usize)> {
     match requirement {
-        Requirement::Term(term) => {
-            memchr::memmem::find(text.as_bytes(), term.as_bytes()).map(|at| (at, at + term.len()))
+        CompiledRequirement::Term { finder, len } => {
+            finder.find(text.as_bytes()).map(|at| (at, at + *len))
         }
-        Requirement::Phrase(words) => find_phrase(text, words),
+        CompiledRequirement::Phrase {
+            first_finder,
+            first_len,
+            rest,
+        } => find_phrase(text, first_finder, *first_len, rest),
     }
 }
 
-fn find_phrase(text: &str, words: &[String]) -> Option<(usize, usize)> {
-    let first = words.first()?;
+fn find_phrase(
+    text: &str,
+    first_finder: &Finder<'_>,
+    first_len: usize,
+    rest: &[String],
+) -> Option<(usize, usize)> {
     let mut offset = 0;
-    while let Some(relative) = memchr::memmem::find(&text.as_bytes()[offset..], first.as_bytes()) {
+    while let Some(relative) = first_finder.find(&text.as_bytes()[offset..]) {
         let start = offset + relative;
         if !word_boundary_before(text, start) {
-            offset = start + first.len().max(1);
+            offset = start + first_len.max(1);
             continue;
         }
-        let mut end = start + first.len();
+        let mut end = start + first_len;
         let mut matched = word_boundary_after(text, end);
         if matched {
-            for word in &words[1..] {
+            for word in rest {
                 end = skip_non_word(text, end);
                 if !text[end..].starts_with(word.as_str()) {
                     matched = false;
@@ -631,7 +697,7 @@ fn find_phrase(text: &str, words: &[String]) -> Option<(usize, usize)> {
         if matched {
             return Some((start, end));
         }
-        offset = start + first.len().max(1);
+        offset = start + first_len.max(1);
     }
     None
 }

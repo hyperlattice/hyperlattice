@@ -56,7 +56,9 @@ pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Rang
 }
 
 pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>) {
-    if !text.contains("\\[") && !text.contains("\\(") && !text.contains("$$") {
+    if memchr::memchr2(b'\\', b'$', text.as_bytes()).is_none()
+        || (!text.contains("\\[") && !text.contains("\\(") && !text.contains("$$"))
+    {
         return (Cow::Borrowed(text), Vec::new(), Vec::new());
     }
     let code: Vec<Range<usize>> = Markdown::new(text)
