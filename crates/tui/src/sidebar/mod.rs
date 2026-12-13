@@ -148,21 +148,15 @@ fn pinned_first<'a>(
     pinned
 }
 
-fn pinned_projects_first<'a>(
+fn visible_project_groups<'a>(
     state: &State,
-    projects: impl IntoIterator<Item = &'a hl_core::Project>,
-) -> Vec<&'a hl_core::Project> {
-    let mut pinned = Vec::new();
-    let mut rest = Vec::new();
-    for project in projects {
-        if state.pinned_projects.contains(&project.id) {
-            pinned.push(project);
-        } else {
-            rest.push(project);
-        }
+    model: &'a Model,
+) -> Vec<(&'a hl_core::Project, Vec<&'a hl_core::SessionMeta>)> {
+    let mut groups = model.session_groups_matching(|id| project_visible(state, id));
+    if !state.pinned_projects.is_empty() {
+        groups.sort_by_key(|(project, _)| !state.pinned_projects.contains(&project.id));
     }
-    pinned.extend(rest);
-    pinned
+    groups
 }
 
 fn project_visible(state: &State, project: ProjectId) -> bool {
@@ -238,32 +232,20 @@ fn sessions_in_order_filtered(
         }
         let grouped: HashSet<_> = ordered.iter().copied().collect();
         ordered.extend(
-            pinned_projects_first(
-                state,
-                model
-                    .projects_newest_first()
-                    .into_iter()
-                    .filter(|project| project_visible(state, project.id)),
-            )
-            .into_iter()
-            .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
-            .map(|session| session.id)
-            .filter(|session| keep(*session) && !grouped.contains(session)),
+            visible_project_groups(state, model)
+                .into_iter()
+                .flat_map(|(_, sessions)| pinned_first(state, sessions))
+                .map(|session| session.id)
+                .filter(|session| keep(*session) && !grouped.contains(session)),
         );
         return ordered;
     }
-    pinned_projects_first(
-        state,
-        model
-            .projects_newest_first()
-            .into_iter()
-            .filter(|project| project_visible(state, project.id)),
-    )
-    .into_iter()
-    .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
-    .map(|session| session.id)
-    .filter(|session| keep(*session))
-    .collect()
+    visible_project_groups(state, model)
+        .into_iter()
+        .flat_map(|(_, sessions)| pinned_first(state, sessions))
+        .map(|session| session.id)
+        .filter(|session| keep(*session))
+        .collect()
 }
 
 fn filter_case(value: &str) -> String {
@@ -307,16 +289,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    let groups: Vec<_> = pinned_projects_first(
-        state,
-        model
-            .projects_newest_first()
-            .into_iter()
-            .filter(|project| project_visible(state, project.id)),
-    )
-    .into_iter()
-    .map(|project| (project, model.sessions_of(project.id)))
-    .collect();
+    let groups = visible_project_groups(state, model);
     rows.reserve(
         groups
             .iter()

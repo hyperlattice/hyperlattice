@@ -3730,6 +3730,45 @@ mod tests {
     }
 
     #[test]
+    fn zen_can_reveal_large_intermediate_replies_again() {
+        let mut state = booted(120, 40);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        for turn in 0..2 {
+            for event in [
+                AgentEvent::UserMessage(format!("build {turn}")),
+                AgentEvent::TextDelta(format!(
+                    "{}\n\nintermediate {turn}",
+                    "progress ".repeat(6000)
+                )),
+                AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new(format!("check-{turn}")),
+                    kind: hl_core::ToolKind::Execute,
+                    title: "check".into(),
+                    status: hl_core::ToolStatus::Completed,
+                    content: Vec::new(),
+                }),
+                AgentEvent::TextDelta(format!("finished {turn}")),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ] {
+                dispatch(
+                    &mut state,
+                    Action::Engine(EngineEvent::Agent { session, event }),
+                );
+            }
+        }
+        for mode in ["zen", "show", "zen"] {
+            dispatch(
+                &mut state,
+                Action::Command(Command::with_arg("transcript.workVisibility", mode)),
+            );
+            let screen = render(&state);
+            assert!(screen.contains("finished 1"));
+            assert_eq!(screen.contains("intermediate 1"), mode == "show");
+        }
+    }
+
+    #[test]
     fn hidden_work_after_a_turn_keeps_incremental_cache_rows() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+1");

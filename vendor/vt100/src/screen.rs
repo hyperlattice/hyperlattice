@@ -90,6 +90,11 @@ pub struct ScrollbackRow<'a> {
 }
 
 impl<'a> ScrollbackRow<'a> {
+    /// Appends the selected columns as plain text, without a line ending.
+    pub fn write_contents(&self, contents: &mut String, start: u16, width: u16) {
+        self.row.write_contents(contents, start, width, false);
+    }
+
     /// Returns the row's cells.
     pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + '_ {
         self.row.cells()

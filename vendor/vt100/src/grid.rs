@@ -301,6 +301,9 @@ impl Grid {
     }
 
     pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
+        if self.scrollback.len() == self.scrollback_row_count {
+            return self.scrollback.get(index);
+        }
         let mut remaining = index;
         for row in &self.scrollback {
             let count = row.scrollback_run_len();

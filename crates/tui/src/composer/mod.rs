@@ -2936,7 +2936,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(query) = mention_query(state, row, start) =>
         {
             let path = PathBuf::from(&value);
-            if !path.is_absolute() {
+            if !path.has_root() {
                 state
                     .attachments
                     .push(Attachment::File(session.cwd.join(path)));

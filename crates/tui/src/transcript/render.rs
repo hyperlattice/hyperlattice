@@ -71,10 +71,10 @@ fn trim_markdown_block_cache(cache: &mut HashMap<String, Vec<MarkdownBlockVarian
                 variants
                     .iter()
                     .enumerate()
-                    .map(move |(index, variant)| (text.clone(), index, variant.2, variant.3))
+                    .map(move |(index, variant)| (text, index, variant.2, variant.3))
             })
             .min_by_key(|(_, _, _, tick)| *tick)
-            .map(|(text, index, cost, _)| (text, index, cost))
+            .map(|(text, index, cost, _)| (text.clone(), index, cost))
         else {
             break;
         };
@@ -460,6 +460,7 @@ fn prewarm_assistant_rows(
     width: u16,
     skip: usize,
     stable_items: usize,
+    hidden: Option<&hashbrown::HashSet<usize>>,
 ) -> HashMap<usize, super::MarkdownEntry> {
     let jobs: Vec<(usize, &str)> = transcript.items[skip..]
         .iter()
@@ -470,7 +471,8 @@ fn prewarm_assistant_rows(
                 return None;
             };
             let streaming = index + 1 == transcript.items.len() && index >= stable_items;
-            if streaming || text.len() < 4 * 1024 {
+            if streaming || text.len() < 4 * 1024 || hidden.is_some_and(|set| set.contains(&index))
+            {
                 return None;
             }
             let cached = state
@@ -573,9 +575,17 @@ pub(super) fn rows(
         .cleared_from
         .min(transcript.items.len())
         .max(start_item);
-    let prewarmed = prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
     let zen_intermediate = (state.work_visibility == WorkVisibility::Zen)
         .then(|| zen_intermediate_assistants(transcript, skip));
+    let prewarmed = prewarm_assistant_rows(
+        state,
+        transcript,
+        theme,
+        width,
+        skip,
+        stable_items,
+        zen_intermediate.as_ref(),
+    );
     let mut items = transcript.items[skip..]
         .iter()
         .enumerate()

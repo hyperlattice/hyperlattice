@@ -3510,7 +3510,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let file = std::fs::File::open(&path).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::new(60, 500_000_000))
             .unwrap();
         drop(file);

@@ -379,10 +379,8 @@ fn worktree_option_creates_a_branch_scoped_session() {
     assert_eq!(lines[0]["worktree"], true);
     assert_eq!(lines[0]["branch"], "agent/token-refresh");
     assert!(
-        lines[0]["cwd"]
-            .as_str()
-            .unwrap()
-            .contains(".worktrees/agent-token-refresh"),
+        std::path::Path::new(lines[0]["cwd"].as_str().unwrap())
+            .ends_with(".worktrees/agent-token-refresh"),
         "{:?}",
         lines[0]
     );

@@ -15,8 +15,38 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
-type PendingInputs = Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>;
+type Pending<T> = Mutex<HashMap<u64, oneshot::Sender<T>>>;
+type PendingRequests = Arc<Pending<Result<Response, String>>>;
+type PendingInputs = Arc<Pending<bool>>;
+
+// The reader removes completed replies. The waiting future owns cleanup if
+// it is cancelled, times out, or fails before a reply arrives.
+struct PendingReply<'a, T> {
+    pending: &'a Pending<T>,
+    id: u64,
+    receiver: oneshot::Receiver<T>,
+}
+
+impl<'a, T> PendingReply<'a, T> {
+    fn register(pending: &'a Pending<T>, id: u64) -> Self {
+        let (sender, receiver) = oneshot::channel();
+        pending.lock().unwrap().insert(id, sender);
+        Self {
+            pending,
+            id,
+            receiver,
+        }
+    }
+}
+
+impl<T> Drop for PendingReply<'_, T> {
+    fn drop(&mut self) {
+        if !self.receiver.is_terminated() {
+            self.pending.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
 type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
 type TransportWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -960,8 +990,6 @@ impl MuxClient {
 
     pub async fn request(&self, op: Request) -> Result<Response> {
         let request_id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
-        self.pending.lock().unwrap().insert(request_id, sender);
         let binary_node_status = matches!(op, Request::NodeStatus)
             && self.supports_capability(wire::CAPABILITY_STATUS_BINARY);
         let compact_node_status = binary_node_status
@@ -972,11 +1000,12 @@ impl MuxClient {
         } else {
             Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?
         };
+        let mut reply = PendingReply::register(&self.pending, request_id);
         {
             let mut writer = self.writer.lock().await;
             wire::write_frame(&mut *writer, &frame).await?;
         }
-        receiver
+        (&mut reply.receiver)
             .await
             .map_err(|_| eyre!("mux response task stopped"))?
             .map_err(|error| eyre!(error))
@@ -1017,8 +1046,6 @@ impl MuxClient {
             if payload.len() + 5 > wire::MAX_FRAME {
                 bail!("mux input frame is too large");
             }
-            let (sender, receiver) = oneshot::channel();
-            self.pending_inputs.lock().unwrap().insert(sequence, sender);
             let frame = Frame {
                 kind: if compressed.is_some() {
                     wire::FRAME_INPUT_V2_LZ4
@@ -1034,30 +1061,18 @@ impl MuxClient {
                     Err(error) => Err(error),
                 }
             };
-            let written = match ack_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, write)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "mux input write timed out",
-                        ))
-                    }),
-                None => write.await,
-            };
-            if let Err(error) = written {
-                self.pending_inputs.lock().unwrap().remove(&sequence);
-                return Err(error.into());
-            }
             if let Some(timeout) = ack_timeout {
-                match tokio::time::timeout(timeout, receiver).await {
+                let mut reply = PendingReply::register(&self.pending_inputs, sequence);
+                tokio::time::timeout(timeout, write).await.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "mux input write timed out")
+                })??;
+                match tokio::time::timeout(timeout, &mut reply.receiver).await {
                     Ok(Ok(true)) => {}
                     Ok(Ok(false)) => return Err(InputDeliveryError::Rejected.into()),
-                    _ => {
-                        self.pending_inputs.lock().unwrap().remove(&sequence);
-                        return Err(InputDeliveryError::Unacknowledged.into());
-                    }
+                    _ => return Err(InputDeliveryError::Unacknowledged.into()),
                 }
+            } else {
+                write.await?;
             }
             return Ok(());
         }
@@ -1761,8 +1776,94 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
 mod tests {
     use super::{
         OutputChunk, OutputHub, connection_info_token, parse_ssh_endpoint, parse_ssh_proxy_token,
-        ssh_proxy_listen, write_private_file,
+        ssh_proxy_listen,
     };
+
+    #[tokio::test]
+    async fn only_live_waiters_retain_mux_replies() {
+        use super::{MuxClient, Transport};
+        use crate::{model::PaneId, wire};
+        use std::time::Duration;
+
+        let (client, mut server) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(client);
+        let hello = wire::Frame::json(
+            wire::FRAME_HELLO_OK,
+            &wire::HelloOk {
+                protocol: crate::model::PROTOCOL_VERSION,
+                server: "test".into(),
+                capabilities: vec![wire::CAPABILITY_INPUT_V2.into()],
+            },
+        )
+        .unwrap();
+        wire::write_frame(&mut server, &hello).await.unwrap();
+        let client = MuxClient::connect_transport(
+            Transport {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                _child: None,
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+        let next = async |server: &mut tokio::io::DuplexStream| {
+            wire::read_frame(server).await.unwrap().unwrap()
+        };
+        assert_eq!(next(&mut server).await.kind, wire::FRAME_HELLO);
+        let pane = PaneId::new();
+        client.input(&pane, b"x").await.unwrap();
+        let input = next(&mut server).await;
+        assert_eq!(wire::decode_input_v2(&input.payload).unwrap().2, b"x"[..]);
+        assert!(client.pending_inputs.lock().unwrap().is_empty());
+
+        tokio::select! {
+            result = client.request(wire::Request::Ping) => panic!("unexpected {result:?}"),
+            request = next(&mut server) => assert_eq!(request.kind, wire::FRAME_REQUEST),
+        }
+        assert!(client.pending.lock().unwrap().is_empty());
+
+        let error = client
+            .input_reliable(&pane, b"timeout", Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<super::InputDeliveryError>(),
+            Some(&super::InputDeliveryError::Unacknowledged)
+        );
+        let expired = next(&mut server).await;
+        let (_, expired_seq, _) = wire::decode_input_v2(&expired.payload).unwrap();
+        assert!(client.pending_inputs.lock().unwrap().is_empty());
+
+        let reliable = client.input_reliable(&pane, b"y", Duration::from_secs(2));
+        let ack = async {
+            let frame = next(&mut server).await;
+            let (_, sequence, bytes) = wire::decode_input_v2(&frame.payload).unwrap();
+            assert_eq!(bytes, b"y"[..]);
+            // A late rejection for the expired input must not reject this send.
+            wire::write_frame(
+                &mut server,
+                &wire::Frame {
+                    kind: wire::FRAME_INPUT_NACK,
+                    payload: wire::encode_input_ack(expired_seq),
+                },
+            )
+            .await
+            .unwrap();
+            wire::write_frame(
+                &mut server,
+                &wire::Frame {
+                    kind: wire::FRAME_INPUT_ACK,
+                    payload: wire::encode_input_ack(sequence),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(reliable, ack);
+        result.unwrap();
+        assert!(client.pending_inputs.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn output_subscriptions_filter_by_pane() {
@@ -1854,7 +1955,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("private.json");
-        write_private_file(&path, b"secret").unwrap();
+        super::write_private_file(&path, b"secret").unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

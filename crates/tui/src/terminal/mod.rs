@@ -1531,9 +1531,9 @@ fn copyable_text(
     {
         let screen = &*screen;
         if include_scrollback {
-            for row in 0..screen.scrollback_rows() {
-                screen.write_scrollback_row_contents(&mut text, row, 0, width);
-                if !screen.scrollback_row_wrapped(row) {
+            for row in screen.scrollback_row_views() {
+                row.write_contents(&mut text, 0, width);
+                if !row.wrapped() {
                     text.push('\n');
                 }
             }

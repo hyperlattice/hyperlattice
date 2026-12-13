@@ -124,6 +124,20 @@ fn sessions_searches_transcript_contents() {
 }
 
 #[test]
+fn limited_snippets_are_the_newest_matching_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    // Five fixture sessions match. The newest session overall does not.
+    let output = sessions(
+        dir.path(),
+        &["--json", "--search", "the", "--snippets", "--limit", "1"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["session"], "00000000-0000-0000-0000-000000000c01");
+    assert_eq!(row["snippet"], "add retry to the token refresh");
+}
+
+#[test]
 fn sessions_rejects_blank_searches_and_invalid_job_counts() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &["--search", " "]);

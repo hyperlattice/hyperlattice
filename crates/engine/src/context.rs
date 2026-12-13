@@ -2294,6 +2294,124 @@ mod tests {
     }
 
     #[test]
+    fn cursors_above_the_sqlite_row_id_range_do_not_replay_old_events() {
+        let (_dir, mut store) = store();
+        store
+            .set_entry(scope(), "build/job", "ready", None)
+            .unwrap();
+        store.set_entry(scope(), "manual", "ready", None).unwrap();
+        let keys = vec!["manual".to_owned()];
+        let prefixes = vec!["build/".to_owned()];
+        assert!(
+            store
+                .entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, u64::MAX, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .coalesced_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &keys,
+                    &prefixes,
+                    u64::MAX,
+                    10
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .count_coalesced_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &keys,
+                    &prefixes,
+                    u64::MAX
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn prefix_pages_preserve_order_across_sparse_and_broad_filters() {
+        let (_dir, mut store) = store();
+        for index in (0..110).rev() {
+            store
+                .set_entry(scope(), &format!("任务/{index:03}"), "value", None)
+                .unwrap();
+        }
+        store.set_entry(scope(), "other", "skip", None).unwrap();
+        store.set_entry(scope(), "任务/030", "new", None).unwrap();
+        store.set_entry(scope(), "manual", "keep", None).unwrap();
+        let keys = vec!["任务/001".to_owned(), "manual".to_owned()];
+        let prefixes = vec![
+            "任务/0".to_owned(),
+            "任务/".to_owned(),
+            "任务/00".to_owned(),
+        ];
+        for coalesced in [false, true] {
+            let mut cursor = 7;
+            let mut seen = Vec::new();
+            loop {
+                let page = if coalesced {
+                    store.coalesced_entry_updates_since_keys_and_prefixes(
+                        scope(),
+                        &keys,
+                        &prefixes,
+                        cursor,
+                        9,
+                    )
+                } else {
+                    store.entry_updates_since_keys_and_prefixes(
+                        scope(),
+                        &keys,
+                        &prefixes,
+                        cursor,
+                        9,
+                    )
+                }
+                .unwrap();
+                let Some(last) = page.last() else { break };
+                assert!(last.sequence > cursor && page.len() <= 9);
+                cursor = last.sequence;
+                seen.extend(page.iter().map(|event| event.sequence));
+            }
+            let mut expected: Vec<_> = (8..=110).filter(|id| !coalesced || *id != 80).collect();
+            expected.extend([112, 113]);
+            assert_eq!(seen, expected);
+            let count = if coalesced {
+                store.count_coalesced_entry_updates_since_keys_and_prefixes(
+                    scope(),
+                    &keys,
+                    &prefixes,
+                    7,
+                )
+            } else {
+                store.count_entry_updates_since_keys_and_prefixes(scope(), &keys, &prefixes, 7)
+            }
+            .unwrap();
+            assert_eq!(count, seen.len() as u64);
+        }
+        let page = store
+            .entry_updates_since_prefix(scope(), "任务/030", 0, 2)
+            .unwrap();
+        assert_eq!([page[0].sequence, page[1].sequence], [80, 112]);
+        assert!(
+            store
+                .entry_updates_since_prefix(scope(), "任务/", 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn multi_prefix_filtered_updates_merge_without_duplicate_events() {
         let (_dir, mut store) = store();
         for (key, value) in [

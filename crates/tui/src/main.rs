@@ -1311,11 +1311,11 @@ async fn run_cli(mut args: Args) -> Result<()> {
             }
             let mut match_counts = std::collections::HashMap::new();
             let mut search_hits = std::collections::HashMap::new();
-            if let Some(query) = search {
+            if let Some(query) = search.as_ref() {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let cache_key = session_search_cache_key(&query, &sessions, args.engine);
+                let cache_key = session_search_cache_key(query, &sessions, args.engine);
                 if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
                     match_counts = cached;
                 } else {
@@ -1345,40 +1345,44 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     write_session_search_cache(&paths.data, &cache_key, &match_counts);
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
-                if snippets && !sessions.is_empty() {
-                    let mut pending: std::collections::HashSet<_> =
-                        sessions.iter().map(|session| session.id).collect();
-                    engine.commands.send(EngineCommand::LoadHistoryBatch {
-                        sessions: pending.iter().copied().collect(),
-                        tool_content: true,
-                    })?;
-                    while !pending.is_empty() {
-                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::History {
-                                session, events, ..
-                            })) => {
-                                pending.remove(&session);
-                                let title_match =
-                                    sessions.iter().find(|meta| meta.id == session).is_some_and(
-                                        |meta| fold_search_text(&meta.title).contains(&query),
-                                    );
-                                let snippet = transcript_snippet(&events, &query);
-                                search_hits.insert(session, (title_match, snippet));
-                            }
-                            Ok(Some(EngineEvent::HistoryError { session, error }))
-                                if pending.contains(&session) =>
-                            {
-                                bail!("failed to load history for {session}: {error}");
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => bail!("engine stopped while loading search snippets"),
-                            Err(_) => bail!("loading search snippets timed out"),
-                        }
-                    }
-                }
             }
             if let Some(limit) = limit {
                 sessions.truncate(limit);
+            }
+            if snippets
+                && !sessions.is_empty()
+                && let Some(query) = search.as_deref()
+            {
+                let mut pending: std::collections::HashMap<_, _> = sessions
+                    .iter()
+                    .map(|session| (session.id, &session.title))
+                    .collect();
+                engine.commands.send(EngineCommand::LoadHistoryBatch {
+                    sessions: pending.keys().copied().collect(),
+                    tool_content: true,
+                })?;
+                while !pending.is_empty() {
+                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                        Ok(Some(EngineEvent::History {
+                            session, events, ..
+                        })) => {
+                            let Some(title) = pending.remove(&session) else {
+                                continue;
+                            };
+                            let title_match = fold_search_text(title).contains(query);
+                            let snippet = transcript_snippet(&events, query);
+                            search_hits.insert(session, (title_match, snippet));
+                        }
+                        Ok(Some(EngineEvent::HistoryError { session, error }))
+                            if pending.contains_key(&session) =>
+                        {
+                            bail!("failed to load history for {session}: {error}");
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => bail!("engine stopped while loading search snippets"),
+                        Err(_) => bail!("loading search snippets timed out"),
+                    }
+                }
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let accounts: std::collections::HashMap<_, _> = snapshot
