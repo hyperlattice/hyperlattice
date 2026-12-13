@@ -254,6 +254,8 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         screen.send(b"settings theme\r");
         screen.wait_for("smoke  ·  Active")?;
         screen.send(b"\x1b[A\r");
+        screen.wait_for("nord  ·  Active")?;
+        screen.send(b"\x1b[A\r");
         screen.wait_for("light  ·  Active")?;
         screen.escape();
         screen.wait_until("the settings overlay closes", |text| {
