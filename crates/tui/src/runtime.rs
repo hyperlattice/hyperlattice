@@ -632,8 +632,8 @@ async fn event_loop(
         immediate_redraw |= needed && input_action;
         immediate_echo |= needed && echo_action;
         for _ in 0..MAX_BATCH {
-            match inbox.try_recv() {
-                Ok(action) => {
+            match pending.pop_front().or_else(|| inbox.try_recv().ok()) {
+                Some(action) => {
                     let input_action = input_driven(&action);
                     let echo_action = echo_driven(&action);
                     layout_urgent |= is_urgent_layout_action(&action);
@@ -644,50 +644,13 @@ async fn event_loop(
                     immediate_redraw |= needed && input_action;
                     immediate_echo |= needed && echo_action;
                 }
-                Err(_) => break,
+                None => break,
             }
         }
         layout_urgent |= (state.focus == crate::app::Focus::Terminal) != prev_terminal_focus;
-        if pending_restore.is_none() {
+        let layout_ready = prepare_shell_restore(state, &mut pending_restore, &mut pending);
+        if layout_ready {
             layout_persister.maybe_persist(paths, state, layout_urgent);
-        } else if app::chat_session_settled(state)
-            && let Some(saved_layout) = pending_restore.take()
-        {
-            let restored_shells = saved_layout.shells;
-            let restored_splits = saved_layout.splits;
-            let terminal_focus = saved_layout.terminal_focus;
-            let restore_tab_base = shell::tab_count(&state.terminal);
-            let split_tabs = restored_splits
-                .iter()
-                .map(|(tab, _)| *tab)
-                .collect::<std::collections::HashSet<_>>();
-            let has_split_layout = !split_tabs.is_empty();
-            let mut restored_shells = restored_shells;
-            for shell in &mut restored_shells {
-                shell.defer_layout = shell.tab.is_some_and(|tab| split_tabs.contains(&tab));
-            }
-            let (ordered, active_tab) = order_restored_shells(restored_shells);
-            let restored = mark_restore_tab_boundaries(ordered);
-            let restored_splits = restore_tab_splits(&restored, restored_splits, restore_tab_base);
-            for restored in restored {
-                let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
-            }
-            if has_split_layout {
-                let _ = actions.send(Action::Terminal(shell::Msg::RestoreTabSplits(
-                    restored_splits,
-                )));
-            }
-            if let Some(active_tab) = active_tab {
-                let _ = actions.send(Action::Command(crate::commands::Command::with_arg(
-                    "terminal.selectTab",
-                    (restore_tab_base + active_tab + 1).to_string(),
-                )));
-            }
-            let _ = actions.send(Action::Focus(if terminal_focus {
-                crate::app::Focus::Terminal
-            } else {
-                crate::app::Focus::Composer
-            }));
         }
         for effect in effects {
             let failure = match effect {
@@ -697,7 +660,7 @@ async fn event_loop(
                     .err()
                     .map(|error| error.to_string()),
                 Effect::Quit => {
-                    if pending_restore.is_none() {
+                    if layout_ready {
                         layout_persister.flush_sync(paths, state).await;
                     }
                     let _ = engine.send(EngineCommand::Shutdown);
@@ -1685,6 +1648,58 @@ struct SavedShellLayout {
     splits: Vec<(usize, shell::RestoredSplit)>,
     terminal_focus: bool,
     bytes: Vec<u8>,
+}
+
+// Restore actions run first in subsequent batches. Keep the saved layout intact
+// through the batch that queues them, even if it also contains Quit.
+fn prepare_shell_restore(
+    state: &AppState,
+    pending_restore: &mut Option<SavedShellLayout>,
+    pending: &mut VecDeque<Action>,
+) -> bool {
+    if pending_restore.is_none() {
+        return pending.is_empty();
+    }
+    if app::chat_session_settled(state)
+        && let Some(saved_layout) = pending_restore.take()
+    {
+        let restored_shells = saved_layout.shells;
+        let restored_splits = saved_layout.splits;
+        let terminal_focus = saved_layout.terminal_focus;
+        let restore_tab_base = shell::tab_count(&state.terminal);
+        let split_tabs = restored_splits
+            .iter()
+            .map(|(tab, _)| *tab)
+            .collect::<std::collections::HashSet<_>>();
+        let has_split_layout = !split_tabs.is_empty();
+        let mut restored_shells = restored_shells;
+        for shell in &mut restored_shells {
+            shell.defer_layout = shell.tab.is_some_and(|tab| split_tabs.contains(&tab));
+        }
+        let (ordered, active_tab) = order_restored_shells(restored_shells);
+        let restored = mark_restore_tab_boundaries(ordered);
+        let restored_splits = restore_tab_splits(&restored, restored_splits, restore_tab_base);
+        for restored in restored {
+            pending.push_back(Action::Terminal(shell::Msg::RestoreShell(restored)));
+        }
+        if has_split_layout {
+            pending.push_back(Action::Terminal(shell::Msg::RestoreTabSplits(
+                restored_splits,
+            )));
+        }
+        if let Some(active_tab) = active_tab {
+            pending.push_back(Action::Command(crate::commands::Command::with_arg(
+                "terminal.selectTab",
+                (restore_tab_base + active_tab + 1).to_string(),
+            )));
+        }
+        pending.push_back(Action::Focus(if terminal_focus {
+            crate::app::Focus::Terminal
+        } else {
+            crate::app::Focus::Composer
+        }));
+    }
+    false
 }
 
 fn read_shell_layout(paths: &Paths) -> Option<SavedShellLayout> {
@@ -4015,6 +4030,26 @@ mod tests {
         );
         assert_eq!(restored[1].host.as_deref(), Some("builder"));
         assert_eq!(restored[2].host.as_deref(), Some("builder@7f3a"));
+    }
+
+    #[test]
+    fn quit_cannot_save_over_queued_shell_restoration() {
+        let mut state = testing::booted(80, 24);
+        let mut saved = Some(SavedShellLayout {
+            shells: Vec::new(),
+            splits: Vec::new(),
+            terminal_focus: true,
+            bytes: Vec::new(),
+        });
+        let mut pending = VecDeque::new();
+        assert!(!prepare_shell_restore(&state, &mut saved, &mut pending));
+        assert!(saved.is_none());
+        assert!(!pending.is_empty());
+        assert!(!prepare_shell_restore(&state, &mut saved, &mut pending));
+        while let Some(action) = pending.pop_front() {
+            app::update(&mut state, action);
+        }
+        assert!(prepare_shell_restore(&state, &mut saved, &mut pending));
     }
 
     #[tokio::test]
