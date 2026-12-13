@@ -1422,6 +1422,7 @@ const LAYOUT_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
 
 struct ShellLayoutPersister {
     last_queued: Option<Vec<u8>>,
+    last_write_ok: tokio::sync::watch::Receiver<bool>,
     last_check: Option<Instant>,
     tx: tokio::sync::watch::Sender<Option<(PathBuf, Vec<u8>)>>,
     worker: tokio::task::JoinHandle<()>,
@@ -1430,30 +1431,23 @@ struct ShellLayoutPersister {
 impl ShellLayoutPersister {
     fn new(initial: Option<Vec<u8>>) -> Self {
         let (tx, mut rx) = tokio::sync::watch::channel::<Option<(PathBuf, Vec<u8>)>>(None);
+        let (result, last_write_ok) = tokio::sync::watch::channel(true);
         let worker = tokio::spawn(async move {
+            // changed() drains the final unseen value before reporting closure.
             while rx.changed().await.is_ok() {
                 let next = rx.borrow_and_update().clone();
                 if let Some((path, bytes)) = next {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = persist_shell_layout_bytes(&path, &bytes);
+                    let written = tokio::task::spawn_blocking(move || {
+                        persist_shell_layout_bytes(&path, &bytes)
                     })
                     .await;
+                    result.send_replace(matches!(written, Ok(Ok(()))));
                 }
-            }
-            let final_next = if rx.has_changed().unwrap_or(false) {
-                rx.borrow_and_update().clone()
-            } else {
-                None
-            };
-            if let Some((path, bytes)) = final_next {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = persist_shell_layout_bytes(&path, &bytes);
-                })
-                .await;
             }
         });
         Self {
             last_queued: initial,
+            last_write_ok,
             last_check: None,
             tx,
             worker,
@@ -1475,7 +1469,7 @@ impl ShellLayoutPersister {
         let Some(bytes) = encode_current_shell_layout(state) else {
             return;
         };
-        if self.last_queued.as_deref() == Some(bytes.as_slice()) {
+        if self.last_queued.as_deref() == Some(bytes.as_slice()) && *self.last_write_ok.borrow() {
             return;
         }
         let Some(path) = shell_layout_path(paths) else {
@@ -1488,19 +1482,20 @@ impl ShellLayoutPersister {
     async fn flush_sync(self, paths: &Paths, state: &AppState) {
         let Self {
             last_queued,
+            last_write_ok,
             tx,
             worker,
             ..
         } = self;
         drop(tx);
-        let _ = worker.await;
+        let drained = worker.await.is_ok();
         if shell::layout_restore_pending(&state.terminal) {
             return;
         }
         let Some(bytes) = encode_current_shell_layout(state) else {
             return;
         };
-        if last_queued.as_deref() == Some(bytes.as_slice()) {
+        if drained && *last_write_ok.borrow() && last_queued.as_deref() == Some(bytes.as_slice()) {
             return;
         }
         let Some(path) = shell_layout_path(paths) else {
@@ -4020,6 +4015,40 @@ mod tests {
         );
         assert_eq!(restored[1].host.as_deref(), Some("builder"));
         assert_eq!(restored[2].host.as_deref(), Some("builder@7f3a"));
+    }
+
+    #[tokio::test]
+    async fn unchanged_layout_retries_after_a_failed_write() {
+        let state = testing::booted(80, 24);
+        let expected = encode_current_shell_layout(&state).unwrap();
+        for retry_before_exit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                config: dir.path().join("config"),
+                data: dir.path().join("data"),
+            };
+            let path = shell_layout_path(&paths).unwrap();
+            std::fs::write(&paths.data, b"block directory creation").unwrap();
+            let mut persister = ShellLayoutPersister::new(None);
+            persister.maybe_persist(&paths, &state, true);
+            persister.last_write_ok.changed().await.unwrap();
+            assert!(!*persister.last_write_ok.borrow());
+            std::fs::remove_file(&paths.data).unwrap();
+
+            if retry_before_exit {
+                persister.maybe_persist(&paths, &state, true);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    persister.last_write_ok.changed(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+            }
+            persister.flush_sync(&paths, &state).await;
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        }
     }
 
     #[test]

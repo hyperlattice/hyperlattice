@@ -1694,6 +1694,9 @@ fn parse_git_config_remote_urls(config: &str) -> FastGitConfig {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        if key.trim().eq_ignore_ascii_case("pushurl") {
+            return FastGitConfig::Fallback;
+        }
         if !key.trim().eq_ignore_ascii_case("url") {
             continue;
         }
@@ -7828,6 +7831,19 @@ mod tests {
             .output()
             .unwrap();
         assert!(remote.status.success());
+        let push = std::process::Command::new("git")
+            .arg("-C")
+            .arg(temp.path())
+            .args([
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://example.org/fork/beta.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(push.status.success());
         let labels = project_repository_labels(&Project {
             id: ProjectId::from_u128(99),
             root: temp.path().to_path_buf(),
@@ -7836,6 +7852,8 @@ mod tests {
         assert!(labels.contains("worktree-random"));
         assert!(labels.contains("hyperlattice/hyperlattice"));
         assert!(labels.contains("hyperlattice"));
+        assert!(labels.contains("fork/beta"));
+        assert!(labels.contains("beta"));
     }
 
     #[test]
