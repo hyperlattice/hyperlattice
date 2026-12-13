@@ -539,7 +539,8 @@ async fn event_loop(
         });
     }
     let mut pending_restore = read_shell_layout(paths);
-    let mut last_layout = pending_restore.as_ref().map(|saved| saved.bytes.clone());
+    let mut layout_persister =
+        ShellLayoutPersister::new(pending_restore.as_ref().map(|saved| saved.bytes.clone()));
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -578,7 +579,12 @@ async fn event_loop(
             if pending.is_empty() {
                 match timeout(wait, inbox.recv()).await {
                     Ok(Some(action)) => pending.push_back(action),
-                    Ok(None) => return Ok(()),
+                    Ok(None) => {
+                        if pending_restore.is_none() {
+                            layout_persister.flush_sync(paths, state).await;
+                        }
+                        return Ok(());
+                    }
                     Err(_) => {}
                 }
             }
@@ -607,12 +613,18 @@ async fn event_loop(
             action
         } else {
             let Some(action) = inbox.recv().await else {
+                if pending_restore.is_none() {
+                    layout_persister.flush_sync(paths, state).await;
+                }
                 return Ok(());
             };
             action
         };
+        let mut layout_urgent = false;
+        let prev_terminal_focus = state.focus == crate::app::Focus::Terminal;
         let input_action = input_driven(&action);
         let echo_action = echo_driven(&action);
+        layout_urgent |= is_urgent_layout_action(&action);
         retire_shell_action(&mut shells, &action);
         let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
@@ -624,6 +636,7 @@ async fn event_loop(
                 Ok(action) => {
                     let input_action = input_driven(&action);
                     let echo_action = echo_driven(&action);
+                    layout_urgent |= is_urgent_layout_action(&action);
                     retire_shell_action(&mut shells, &action);
                     let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
@@ -634,8 +647,9 @@ async fn event_loop(
                 Err(_) => break,
             }
         }
+        layout_urgent |= (state.focus == crate::app::Focus::Terminal) != prev_terminal_focus;
         if pending_restore.is_none() {
-            write_shell_layout(paths, state, &mut last_layout);
+            layout_persister.maybe_persist(paths, state, layout_urgent);
         } else if app::chat_session_settled(state)
             && let Some(saved_layout) = pending_restore.take()
         {
@@ -683,6 +697,9 @@ async fn event_loop(
                     .err()
                     .map(|error| error.to_string()),
                 Effect::Quit => {
+                    if pending_restore.is_none() {
+                        layout_persister.flush_sync(paths, state).await;
+                    }
                     let _ = engine.send(EngineCommand::Shutdown);
                     return Ok(());
                 }
@@ -1401,36 +1418,130 @@ fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::
         .collect()
 }
 
-fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
-    if shell::layout_restore_pending(&state.terminal) {
-        return;
+const LAYOUT_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+
+struct ShellLayoutPersister {
+    last_queued: Option<Vec<u8>>,
+    last_check: Option<Instant>,
+    tx: tokio::sync::watch::Sender<Option<(PathBuf, Vec<u8>)>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl ShellLayoutPersister {
+    fn new(initial: Option<Vec<u8>>) -> Self {
+        let (tx, mut rx) = tokio::sync::watch::channel::<Option<(PathBuf, Vec<u8>)>>(None);
+        let worker = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let next = rx.borrow_and_update().clone();
+                if let Some((path, bytes)) = next {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = persist_shell_layout_bytes(&path, &bytes);
+                    })
+                    .await;
+                }
+            }
+            let final_next = if rx.has_changed().unwrap_or(false) {
+                rx.borrow_and_update().clone()
+            } else {
+                None
+            };
+            if let Some((path, bytes)) = final_next {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = persist_shell_layout_bytes(&path, &bytes);
+                })
+                .await;
+            }
+        });
+        Self {
+            last_queued: initial,
+            last_check: None,
+            tx,
+            worker,
+        }
     }
+
+    fn maybe_persist(&mut self, paths: &Paths, state: &AppState, urgent: bool) {
+        if shell::layout_restore_pending(&state.terminal) {
+            return;
+        }
+        if !urgent
+            && self
+                .last_check
+                .is_some_and(|at| at.elapsed() < LAYOUT_PERSIST_INTERVAL)
+        {
+            return;
+        }
+        self.last_check = Some(Instant::now());
+        let Some(bytes) = encode_current_shell_layout(state) else {
+            return;
+        };
+        if self.last_queued.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        let Some(path) = shell_layout_path(paths) else {
+            return;
+        };
+        self.last_queued = Some(bytes.clone());
+        let _ = self.tx.send(Some((path, bytes)));
+    }
+
+    async fn flush_sync(self, paths: &Paths, state: &AppState) {
+        let Self {
+            last_queued,
+            tx,
+            worker,
+            ..
+        } = self;
+        drop(tx);
+        let _ = worker.await;
+        if shell::layout_restore_pending(&state.terminal) {
+            return;
+        }
+        let Some(bytes) = encode_current_shell_layout(state) else {
+            return;
+        };
+        if last_queued.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        let Some(path) = shell_layout_path(paths) else {
+            return;
+        };
+        let _ = persist_shell_layout_bytes(&path, &bytes);
+    }
+}
+
+fn is_urgent_layout_action(action: &Action) -> bool {
+    match action {
+        Action::Command(_) | Action::Focus(_) => true,
+        Action::Terminal(msg) => !matches!(
+            msg,
+            shell::Msg::Output { .. }
+                | shell::Msg::Key(_)
+                | shell::Msg::Mouse(_)
+                | shell::Msg::Paste(_)
+        ),
+        _ => false,
+    }
+}
+
+fn encode_current_shell_layout(state: &AppState) -> Option<Vec<u8>> {
     let shells = restorable_shells(shell::shell_tasks(&state.terminal));
     let splits = shell::shell_split_layouts(&state.terminal);
     let terminal_focus = state.focus == crate::app::Focus::Terminal;
-    let Some(bytes) = encode_shell_layout(&shells, &splits, terminal_focus) else {
-        return;
-    };
-    if last.as_deref() == Some(bytes.as_slice()) {
-        return;
-    }
-    let Some(path) = shell_layout_path(paths) else {
-        return;
-    };
+    encode_shell_layout(&shells, &splits, terminal_focus)
+}
+
+fn persist_shell_layout_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some(parent) = path.parent() else {
-        return;
+        return Ok(());
     };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let persisted = tempfile::NamedTempFile::new_in(parent).and_then(|mut temporary| {
-        temporary.write_all(&bytes)?;
+    std::fs::create_dir_all(parent)?;
+    tempfile::NamedTempFile::new_in(parent).and_then(|mut temporary| {
+        temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|error| error.error)
-    });
-    if persisted.is_ok() {
-        *last = Some(bytes);
-    }
+        temporary.persist(path).map_err(|error| error.error)
+    })?;
+    Ok(())
 }
 
 fn layout_string(value: &serde_json::Value, key: &str, max_len: usize) -> Option<String> {

@@ -1620,10 +1620,119 @@ fn repository_labels_from_remote_url(url: &str) -> BTreeSet<String> {
     labels
 }
 
+fn find_git_config_path(root: &Path) -> Option<PathBuf> {
+    let mut current = Some(root);
+    while let Some(dir) = current {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            current = dir.parent();
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+            let path = PathBuf::from(gitdir);
+            if path.is_absolute() {
+                path
+            } else {
+                dir.join(path)
+            }
+        } else {
+            return None;
+        };
+        let commondir_path = git_dir.join("commondir");
+        if let Ok(common) = std::fs::read_to_string(&commondir_path) {
+            let common = common.trim();
+            if !common.is_empty() {
+                let common_path = PathBuf::from(common);
+                let resolved = if common_path.is_absolute() {
+                    common_path
+                } else {
+                    git_dir.join(common_path)
+                };
+                return Some(resolved.join("config"));
+            }
+        }
+        return Some(git_dir.join("config"));
+    }
+    None
+}
+
+enum FastGitConfig {
+    Urls(Vec<String>),
+    Fallback,
+}
+
+fn parse_git_config_remote_urls(config: &str) -> FastGitConfig {
+    let mut urls = Vec::new();
+    let mut in_remote = false;
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            let section = header
+                .split(|ch: char| ch.is_ascii_whitespace() || ch == '.')
+                .next()
+                .unwrap_or("");
+            if section.eq_ignore_ascii_case("include")
+                || section.eq_ignore_ascii_case("includeif")
+                || section.eq_ignore_ascii_case("url")
+            {
+                return FastGitConfig::Fallback;
+            }
+            in_remote = section.eq_ignore_ascii_case("remote");
+            continue;
+        }
+        if !in_remote {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let value = value.trim();
+        if value.contains('\\') {
+            return FastGitConfig::Fallback;
+        }
+        let url = if let Some(inner) = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            inner
+        } else if value.contains('"') || value.contains('#') || value.contains(';') {
+            return FastGitConfig::Fallback;
+        } else {
+            value
+        };
+        if !url.is_empty() {
+            urls.push(url.to_owned());
+        }
+    }
+    FastGitConfig::Urls(urls)
+}
+
 fn project_repository_labels(project: &Project) -> BTreeSet<String> {
     let mut labels = BTreeSet::new();
     if !project.name.trim().is_empty() {
         labels.insert(project.name.clone());
+    }
+    let Some(config_path) = find_git_config_path(&project.root) else {
+        return labels;
+    };
+    if let Ok(config) = std::fs::read_to_string(&config_path)
+        && let FastGitConfig::Urls(urls) = parse_git_config_remote_urls(&config)
+    {
+        for url in urls {
+            labels.extend(repository_labels_from_remote_url(&url));
+        }
+        return labels;
     }
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -2382,11 +2491,9 @@ impl Hub {
 
     fn refresh_capabilities(&self) {
         self.refresh_providers();
-        let mut repositories: Vec<_> = self
-            .projects
-            .read()
-            .unwrap()
-            .values()
+        let projects: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        let mut repositories: Vec<_> = projects
+            .iter()
             .flat_map(project_repository_labels)
             .collect();
         repositories.sort();

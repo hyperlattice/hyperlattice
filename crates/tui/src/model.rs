@@ -281,6 +281,7 @@ struct SessionOrder {
     revision: u64,
     projects: Vec<usize>,
     groups: Vec<(usize, Vec<usize>)>,
+    project_pos: Vec<usize>,
 }
 
 fn history_durable(event: &AgentEvent) -> bool {
@@ -1652,55 +1653,65 @@ impl Model {
         {
             let order_mut = Rc::make_mut(&mut order);
             order_mut.revision = self.session_order_revision;
-            self.move_in_order(order_mut, index, old.as_ref());
+            let lookup = self.lookup();
+            self.move_in_order(order_mut, &lookup, index, old.as_ref());
             *self.session_order_cache.0.borrow_mut() = Some(order);
         }
     }
 
-    fn move_in_order(&self, order: &mut SessionOrder, index: usize, old: Option<&SessionMeta>) {
-        let group_of = |order: &SessionOrder, project: ProjectId| {
-            let project = self.projects.iter().position(|known| known.id == project)?;
-            order
-                .groups
-                .iter()
-                .position(|&(candidate, _)| candidate == project)
-        };
+    fn move_in_order(
+        &self,
+        order: &mut SessionOrder,
+        lookup: &Lookup,
+        index: usize,
+        old: Option<&SessionMeta>,
+    ) {
         let mut touched = Vec::with_capacity(2);
         if let Some(old) = old.filter(|old| !old.archived)
-            && let Some(group) = group_of(order, old.project)
+            && let Some(&project_idx) = lookup.projects.get(&old.project)
+            && let Some(&group) = order.project_pos.get(project_idx)
         {
             order.groups[group].1.retain(|&known| known != index);
-            touched.push(order.groups[group].0);
+            touched.push(project_idx);
         }
         let session = &self.sessions[index];
         if !session.archived
-            && let Some(group) = group_of(order, session.project)
+            && let Some(&project_idx) = lookup.projects.get(&session.project)
+            && let Some(&group) = order.project_pos.get(project_idx)
         {
             let sessions = &mut order.groups[group].1;
             let at = sessions.partition_point(|&other| {
                 self.session_cmp(other, index) == std::cmp::Ordering::Less
             });
             sessions.insert(at, index);
-            touched.push(order.groups[group].0);
+            touched.push(project_idx);
         }
         touched.dedup();
         let mut moved = Vec::with_capacity(touched.len());
         for project in touched {
-            if let Some(from) = order
-                .groups
-                .iter()
-                .position(|&(candidate, _)| candidate == project)
+            if let Some(&from) = order.project_pos.get(project)
+                && from < order.groups.len()
+                && order.groups[from].0 == project
             {
-                moved.push(order.groups.remove(from));
+                let group = order.groups.remove(from);
+                order.projects.remove(from);
+                for (pos, &(proj, _)) in order.groups[from..].iter().enumerate() {
+                    order.project_pos[proj] = from + pos;
+                }
+                moved.push(group);
             }
         }
         for group in moved {
             let at = order.groups.partition_point(|other| {
                 self.project_cmp(other, &group) == std::cmp::Ordering::Less
             });
+            let proj = group.0;
             order.groups.insert(at, group);
+            order.projects.insert(at, proj);
+            for (pos, &(p, _)) in order.groups[at..].iter().enumerate() {
+                order.project_pos[p] = at + pos;
+            }
         }
-        order.projects = order.groups.iter().map(|&(project, _)| project).collect();
     }
 
     fn session_cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
@@ -1772,11 +1783,16 @@ impl Model {
             })
             .collect();
         groups.sort_unstable_by(|a, b| self.project_cmp(a, b));
-        let projects = groups.iter().map(|&(project, _)| project).collect();
+        let projects: Vec<usize> = groups.iter().map(|&(project, _)| project).collect();
+        let mut project_pos = vec![0; self.projects.len()];
+        for (pos, &project) in projects.iter().enumerate() {
+            project_pos[project] = pos;
+        }
         let order = Rc::new(SessionOrder {
             revision: self.session_order_revision,
             projects,
             groups,
+            project_pos,
         });
         *self.session_order_cache.0.borrow_mut() = Some(Rc::clone(&order));
         order
@@ -1792,6 +1808,24 @@ impl Model {
 
     pub fn sessions_by_project_newest_first(&self) -> Vec<(&Project, Vec<&SessionMeta>)> {
         self.session_groups_matching(|_| true)
+    }
+
+    pub(crate) fn session_at(&self, index: usize) -> &SessionMeta {
+        &self.sessions[index]
+    }
+
+    pub(crate) fn visit_session_groups_matching(
+        &self,
+        include: impl Fn(ProjectId) -> bool,
+        mut visit: impl FnMut(&Project, &[usize]),
+    ) {
+        let order = self.session_order();
+        for &(project, ref sessions) in &order.groups {
+            let project = &self.projects[project];
+            if include(project.id) {
+                visit(project, sessions);
+            }
+        }
     }
 
     pub fn session_groups_matching(

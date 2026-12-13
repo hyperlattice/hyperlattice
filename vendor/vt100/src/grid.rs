@@ -94,6 +94,45 @@ impl Grid {
         }
     }
 
+    pub fn take_scrollback_into(&mut self, dest: &mut Self) {
+        if dest.scrollback_len == 0 {
+            return;
+        }
+        dest.scrollback = std::mem::take(&mut self.scrollback);
+        dest.scrollback_row_count = std::mem::take(&mut self.scrollback_row_count);
+        dest.scrollback_generation = self.scrollback_generation;
+        self.scrollback_offset = 0;
+
+        let last_populated = self
+            .rows
+            .iter()
+            .rposition(|slot| slot.as_ref().is_some_and(|row| row.has_contents()));
+        if let Some(last) = last_populated {
+            for slot in self.rows.drain(..=last) {
+                let mut row = slot
+                    .map(|row| *row)
+                    .unwrap_or_else(|| self.blank_row.clone());
+                if dest.size.cols != self.size.cols {
+                    row.wrap(false);
+                    row.resize(dest.size.cols, crate::Cell::new());
+                }
+                dest.archive_resized_row(row);
+            }
+        }
+        while dest.scrollback_row_count > dest.scrollback_len {
+            dest.scrollback_row_count -= 1;
+            let evict_entry = {
+                let front = dest.scrollback.front_mut().unwrap();
+                front.shrink_scrollback_run();
+                front.scrollback_run_len() == 0
+            };
+            if evict_entry {
+                dest.scrollback.pop_front();
+            }
+        }
+        dest.scrollback_offset = 0;
+    }
+
     pub fn set_size(&mut self, size: Size) {
         if size.cols != self.size.cols {
             for row in &mut self.rows {

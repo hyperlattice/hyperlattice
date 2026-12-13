@@ -1500,19 +1500,13 @@ fn replacement_parser_preserving_scrollback(
     cols: u16,
     scrollback: usize,
 ) -> vt100::Parser<Replies> {
-    let preserved = existing
-        .filter(|_| scrollback > 0)
-        .map(|parser| copyable_text(parser, cols, true))
-        .unwrap_or_default();
     let mut parser = vt100::Parser::new_with_callbacks(rows, cols, scrollback, Replies::default());
-    if !preserved.trim().is_empty() {
-        let mut bytes = preserved.replace('\n', "\r\n").into_bytes();
-        if !bytes.ends_with(b"\n") {
-            bytes.extend_from_slice(b"\r\n");
-        }
-        bytes.resize(bytes.len() + usize::from(rows) + 2, b'\n');
-        parser.process(&bytes);
-        parser.process(b"\x1b[H");
+    if scrollback > 0
+        && let Some(existing) = existing
+    {
+        existing
+            .screen_mut()
+            .take_scrollback_into(parser.screen_mut());
     }
     parser
 }
