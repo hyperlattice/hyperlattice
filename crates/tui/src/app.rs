@@ -1024,7 +1024,14 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
     ]
     .into_iter()
-    .map(|(id, title)| CommandSpec::new(id, title))
+    .map(|(id, title)| {
+        let spec = CommandSpec::new(id, title);
+        if matches!(id, "session.select" | "project.select") {
+            spec.requires_argument()
+        } else {
+            spec
+        }
+    })
     .collect::<Vec<_>>();
     commands
         .push(CommandSpec::new("session.start", "Session: start with an initial prompt").hidden());

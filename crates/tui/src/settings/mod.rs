@@ -316,9 +316,23 @@ fn keybinding_rows(
     specs: &[CommandSpec],
     filter: &str,
 ) -> Vec<KeybindingRow> {
+    let mut unconditional_keys = HashSet::new();
+    let mut shadowed = HashSet::new();
+    for (index, binding) in bindings.iter().enumerate().rev() {
+        if unconditional_keys.contains(&binding.key) {
+            shadowed.insert(index);
+        }
+        if binding.when.is_none() {
+            unconditional_keys.insert(binding.key);
+        }
+    }
+
     let mut bound = HashSet::new();
     let mut rows = Vec::new();
-    for binding in bindings {
+    for (index, binding) in bindings.iter().enumerate() {
+        if shadowed.contains(&index) {
+            continue;
+        }
         bound.insert(binding.command.id.as_str());
         let title = specs
             .iter()
@@ -334,7 +348,9 @@ fn keybinding_rows(
     rows.extend(
         specs
             .iter()
-            .filter(|spec| spec.listed && !bound.contains(spec.id.as_str()))
+            .filter(|spec| {
+                spec.listed && !spec.argument_required && !bound.contains(spec.id.as_str())
+            })
             .map(|spec| KeybindingRow {
                 key: None,
                 command: Command::new(spec.id.clone()),
@@ -465,10 +481,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 | ratatui::crossterm::event::KeyModifiers::SUPER,
                         ) =>
                 {
-                    if c != '/' || !state.keybinding_filter.is_empty() {
-                        state.keybinding_filter.push(c);
-                        state.cursor = 0;
-                    }
+                    state.keybinding_filter.push(c);
+                    state.cursor = 0;
                 }
                 KeyCode::Char('d') if page == Page::Nodes => {
                     state.open = None;
@@ -703,6 +717,7 @@ mod tests {
     use super::node_connect_command;
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
+    use crate::keymap::{Binding, KeyCombo};
     use crate::terminal::Operation;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
@@ -715,6 +730,10 @@ mod tests {
             Action::Command(Command::with_arg("settings.open", "keybindings")),
         );
         assert!(render(&state).contains("Keybindings"));
+
+        type_text(&mut state, "/");
+        assert!(render(&state).contains("Filter: /"));
+        press(&mut state, "esc");
 
         type_text(&mut state, "display");
         let screen = render(&state);
@@ -731,6 +750,20 @@ mod tests {
             .unwrap_or_else(|| panic!("no archive row in {screen}"));
         assert!(archive_row.contains("Unassigned"), "{archive_row}");
         assert!(!screen.contains("app.quit"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "attach");
+        let screen = render(&state);
+        assert!(!screen.contains("composer.attach"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "queue");
+        let screen = render(&state);
+        assert!(!screen.contains("composer.queueMove"), "{screen}");
+        assert!(!screen.contains("composer.queueRemove"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "archive");
         press(&mut state, "enter");
         assert!(render(&state).contains("Rebind session.archive"));
         press(&mut state, "ctrl+u");
@@ -741,6 +774,28 @@ mod tests {
             Effect::SaveKeybinding { key, command, .. }
                 if key == "f9" && command == "session.archive"
         )));
+    }
+
+    #[test]
+    fn keybindings_treat_fully_shadowed_commands_as_unassigned() {
+        let mut state = booted(120, 35);
+        state.keymap.push(Binding {
+            key: KeyCombo::parse("alt+p").unwrap(),
+            command: Command::new("session.archive"),
+            when: None,
+        });
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "keybindings")),
+        );
+
+        type_text(&mut state, "composer.model");
+        let screen = render(&state);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("composer.model") && !line.contains("Filter:"))
+            .unwrap_or_else(|| panic!("no composer.model row in {screen}"));
+        assert!(row.contains("Unassigned"), "{row}");
     }
 
     #[test]
