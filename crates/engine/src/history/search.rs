@@ -99,30 +99,22 @@ impl Default for TextMetadata {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Text {
     original: String,
     folded: String,
     metadata: Option<Box<TextMetadata>>,
-    ascii: bool,
-}
-
-impl Default for Text {
-    fn default() -> Self {
-        Self {
-            original: String::new(),
-            folded: String::new(),
-            metadata: None,
-            ascii: true,
-        }
-    }
 }
 
 impl Text {
+    // `folded` stays empty until the first non-ASCII push materializes it.
+    fn ascii(&self) -> bool {
+        self.folded.is_empty()
+    }
+
     fn materialize_folded(&mut self) {
-        if self.ascii {
+        if self.ascii() {
             self.folded = fold_search_text(&self.original);
-            self.ascii = false;
         }
     }
 
@@ -131,10 +123,12 @@ impl Text {
         if text.is_empty() {
             return;
         }
-        if self.ascii && !text.is_ascii() {
+        let text_ascii = text.is_ascii();
+        let was_ascii = self.ascii();
+        if was_ascii && !text_ascii {
             self.materialize_folded();
         }
-        let folded = (!self.ascii).then(|| fold_search_text(text));
+        let folded = (!was_ascii || !text_ascii).then(|| fold_search_text(text));
         if self.metadata.is_some() {
             self.scan_metadata(folded.as_deref().unwrap_or(text));
             self.mark_byte(b'\n');
@@ -151,7 +145,7 @@ impl Text {
         if self.metadata.is_some() {
             return;
         }
-        let text = if self.ascii {
+        let text = if self.ascii() {
             &self.original
         } else {
             &self.folded
@@ -191,7 +185,7 @@ impl Text {
                 other.ensure_metadata();
             }
             let merge_metadata = self.metadata.is_some() && other.metadata.is_some();
-            if !other.ascii {
+            if !other.ascii() {
                 self.materialize_folded();
             }
             self.original.push_str(&other.original);
@@ -224,9 +218,9 @@ impl Text {
             } else {
                 self.clear_metadata();
             }
-            if self.ascii {
-                debug_assert!(other.ascii);
-            } else if other.ascii {
+            if self.ascii() {
+                debug_assert!(other.ascii());
+            } else if other.ascii() {
                 let start = self.folded.len();
                 self.folded.push_str(&other.original);
                 self.folded[start..].make_ascii_lowercase();
@@ -757,7 +751,7 @@ struct Matcher {
 }
 
 fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
-    let (start, stop) = if indexed.ascii {
+    let (start, stop) = if indexed.ascii() {
         (at, end)
     } else {
         original_span_for_folded_match(&indexed.original, at, end).unwrap_or((at, end))
@@ -832,7 +826,7 @@ impl Matcher {
         }
         if let Some((needle, finder, len, ascii)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
-                let at = if text.ascii {
+                let at = if text.ascii() {
                     find_ascii_case_insensitive(
                         &text.original,
                         needle,
@@ -993,7 +987,7 @@ fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
 }
 
 fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Option<(usize, usize)> {
-    if !text.ascii {
+    if !text.ascii() {
         return find_requirement(&text.folded, requirement);
     }
     match requirement {
