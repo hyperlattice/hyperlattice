@@ -774,6 +774,7 @@ impl Model {
                 self.refresh_attention(session);
             }
             EngineEvent::SessionCleared { session } => {
+                self.prompt_suggestions.remove(&session);
                 self.transcripts.insert(session, Transcript::default());
                 self.history_cursors.remove(&session);
                 self.history_base_seqs.remove(&session);
@@ -2177,7 +2178,12 @@ mod tests {
             |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")
         ));
 
+        model.apply(EngineEvent::PromptSuggestion {
+            session: id,
+            suggestion: Some("stale follow-up".into()),
+        });
         model.apply(EngineEvent::SessionCleared { session: id });
+        assert!(!model.prompt_suggestions.contains_key(&id));
         model.apply(history(vec![AgentEvent::UserMessage("fresh".into())]));
         assert!(
             model.transcripts[&id]
