@@ -11,7 +11,7 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,latestReviews,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,updatedAt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -126,7 +126,6 @@ pub(crate) struct PullRequest {
     pub review: Option<String>,
     pub checks: Checks,
     pub head_sha: Option<String>,
-    pub approved_by: Vec<String>,
     pub updated: Option<DateTime<Utc>>,
 }
 
@@ -183,25 +182,6 @@ impl PullRequest {
             review: text("reviewDecision").map(|text| text.to_ascii_uppercase()),
             checks,
             head_sha: text("headRefOid"),
-            approved_by: value
-                .get("latestReviews")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|review| {
-                    review
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .is_some_and(|state| state.eq_ignore_ascii_case("APPROVED"))
-                })
-                .filter_map(|review| {
-                    review
-                        .get("author")
-                        .and_then(|author| author.get("login"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect(),
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
@@ -307,7 +287,7 @@ impl Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    Found(Box<PullRequest>),
+    Found(PullRequest),
     Missing { branch: String },
     Unavailable(Problem),
 }
@@ -397,7 +377,7 @@ impl Client {
         };
         if output.status.success() {
             return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
-                Ok(pull_request) => Lookup::Found(Box::new(pull_request)),
+                Ok(pull_request) => Lookup::Found(pull_request),
                 Err(message) => Lookup::Unavailable(Problem::Failed(message)),
             };
         }
@@ -497,6 +477,93 @@ impl Client {
         }
     }
 
+    pub async fn approved_at_head(
+        &self,
+        cwd: &Path,
+        pull_request: &PullRequest,
+        login: &str,
+    ) -> Result<bool, Problem> {
+        if !cwd.is_dir() {
+            return Err(Problem::MissingDirectory(cwd.to_owned()));
+        }
+        let Some(head_sha) = pull_request.head_sha.as_deref() else {
+            return Err(Problem::Failed(
+                "the pull request head commit is unavailable; refresh its status first".into(),
+            ));
+        };
+        let endpoint = format!(
+            "repos/{{owner}}/{{repo}}/pulls/{}/reviews?per_page=100",
+            pull_request.number
+        );
+        let mut args = vec!["api"];
+        if let Some(hostname) = api_hostname(&pull_request.url) {
+            args.push("--hostname");
+            args.push(hostname);
+        }
+        args.extend([&endpoint, "--paginate", "--slurp"]);
+        let mut command = hl_engine::process::command(&self.gh);
+        command
+            .current_dir(cwd)
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => return Err(Problem::TimedOut),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::GhMissing);
+            }
+            Ok(Err(error)) => {
+                return Err(Problem::Failed(format!("Could not run gh: {error}")));
+            }
+            Ok(Ok(output)) => output,
+        };
+        if !output.status.success() {
+            return Err(api_failure(&output.stderr));
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+            Problem::Failed(format!(
+                "gh returned unreadable pull request reviews: {error}"
+            ))
+        })?;
+        let Some(entries) = value.as_array() else {
+            return Err(Problem::Failed(
+                "gh returned unexpected pull request reviews".into(),
+            ));
+        };
+        let latest = entries
+            .iter()
+            .flat_map(|page| {
+                page.as_array()
+                    .map_or_else(|| Vec::from([page]), |reviews| reviews.iter().collect())
+            })
+            .filter(|review| {
+                review
+                    .get("user")
+                    .and_then(|user| user.get("login"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|author| author.eq_ignore_ascii_case(login))
+            })
+            .max_by_key(|review| {
+                review
+                    .get("submitted_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            });
+        Ok(latest.is_some_and(|review| {
+            review
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|state| state.eq_ignore_ascii_case("APPROVED"))
+                && review
+                    .get("commit_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|commit| commit.eq_ignore_ascii_case(head_sha))
+        }))
+    }
+
     async fn current_branch(&self, cwd: &Path) -> Result<String, Problem> {
         let output = self
             .git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -576,7 +643,7 @@ fn classify_failure(branch: String, stderr: &str) -> Lookup {
 
 pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice> {
     let pull_request = match lookup {
-        Lookup::Found(pull_request) => *pull_request,
+        Lookup::Found(pull_request) => pull_request,
         Lookup::Missing { branch } => {
             return Err(Notice {
                 level: NoticeLevel::Info,
@@ -639,7 +706,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub fn observe(&mut self, lookup: Lookup, interval: Duration) -> Step {
         match lookup {
-            Lookup::Found(pull_request) => self.found(*pull_request, interval),
+            Lookup::Found(pull_request) => self.found(pull_request, interval),
             Lookup::Missing { branch } => {
                 let text = match &self.last {
                     Some(last) => format!(
@@ -916,18 +983,23 @@ mod tests {
 
     fn pr_json(state: &str, review: &str, checks: &str) -> String {
         format!(
-            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"headRefOid":"0123456789abcdef0123456789abcdef01234567","latestReviews":[],"updatedAt":"2026-12-14T16:40:00Z"}}"#
+            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"headRefOid":"0123456789abcdef0123456789abcdef01234567","updatedAt":"2026-12-14T16:40:00Z"}}"#
         )
     }
 
-    #[test]
-    fn parses_latest_review_approval_logins() {
-        let json = pr_json("OPEN", "APPROVED", PASSED).replace(
-            "\"latestReviews\":[]",
-            "\"latestReviews\":[{\"author\":{\"login\":\"octocat\"},\"state\":\"APPROVED\"},{\"author\":{\"login\":\"hubot\"},\"state\":\"CHANGES_REQUESTED\"}]",
-        );
-        let pull_request = PullRequest::parse(&json).unwrap();
-        assert_eq!(pull_request.approved_by, ["octocat"]);
+    fn reviews_json(reviews: &[(&str, &str, &str, &str)]) -> String {
+        serde_json::json!([reviews
+            .iter()
+            .map(|(login, state, commit, submitted_at)| {
+                serde_json::json!({
+                    "user": {"login": login},
+                    "state": state,
+                    "commit_id": commit,
+                    "submitted_at": submitted_at,
+                })
+            })
+            .collect::<Vec<_>>()])
+        .to_string()
     }
 
     const PENDING: &str =
@@ -939,7 +1011,7 @@ mod tests {
     const CONTEXT_OK: &str = r#"{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}"#;
 
     fn lookup_json(json: &str) -> Lookup {
-        Lookup::Found(Box::new(PullRequest::parse(json).unwrap()))
+        Lookup::Found(PullRequest::parse(json).unwrap())
     }
 
     fn found(state: &str, review: &str, checks: &str) -> Lookup {
@@ -1466,6 +1538,15 @@ cat "$reply.out"
             let fixture = Fixture::new(true);
             fixture.reply(Some(1), Ok("{}"));
             fixture.reply(Some(2), Ok("octocat"));
+            fixture.reply(
+                Some(3),
+                Ok(&reviews_json(&[(
+                    "octocat",
+                    "APPROVED",
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "2026-12-14T16:45:00Z",
+                )])),
+            );
             let enterprise_json = pr_json("OPEN", "", PASSED).replace(
                 "https://github.com/acme/widgets/pull/42",
                 "https://ghe.acme.test/acme/widgets/pull/42",
@@ -1478,11 +1559,69 @@ cat "$reply.out"
                 Ok("octocat".into())
             );
             assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(true)
+            );
+            assert_eq!(
                 fixture.calls(),
                 [
                     "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567",
-                    "api --hostname ghe.acme.test user --jq .login"
+                    "api --hostname ghe.acme.test user --jq .login",
+                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews?per_page=100 --paginate --slurp"
                 ]
+            );
+        }
+
+        #[tokio::test]
+        async fn approved_at_head_requires_the_latest_review_on_the_seen_head() {
+            let fixture = Fixture::new(true);
+            let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            let client = fixture.client();
+            let head = pull_request.head_sha.as_deref().unwrap();
+            let stale = reviews_json(&[(
+                "octocat",
+                "APPROVED",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "2026-12-14T16:45:00Z",
+            )]);
+            fixture.reply(Some(1), Ok(&stale));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(false)
+            );
+
+            let current = reviews_json(&[("octocat", "APPROVED", head, "2026-12-14T16:45:00Z")]);
+            fixture.reply(Some(2), Ok(&current));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "OctoCat")
+                    .await,
+                Ok(true)
+            );
+
+            let superseded = reviews_json(&[
+                ("octocat", "APPROVED", head, "2026-12-14T16:45:00Z"),
+                ("octocat", "CHANGES_REQUESTED", head, "2026-12-14T16:50:00Z"),
+            ]);
+            fixture.reply(Some(3), Ok(&superseded));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(false)
+            );
+
+            let another_user = reviews_json(&[("hubot", "APPROVED", head, "2026-12-14T16:45:00Z")]);
+            fixture.reply(Some(4), Ok(&another_user));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(false)
             );
         }
 
