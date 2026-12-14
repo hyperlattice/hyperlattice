@@ -2745,7 +2745,7 @@ fn prune_session_mru(state: &mut AppState) {
             cycle.index = cycle
                 .index
                 .saturating_sub(removed_before)
-                .min(cycle.order.len() - 1);
+                .min(cycle.order.len());
         }
     }
 }
@@ -10382,5 +10382,74 @@ mod tests {
         type_text(&mut state, "second prompt");
         press(&mut state, "ctrl+enter");
         assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_cycle_wraps_cleanly_when_final_active_entry_is_removed_or_archived() {
+        // Forward wrap after removing the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let mut extra = sidebar_order[4..].to_vec();
+        for id in extra.drain(..) {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build exact MRU order [s3, s2, s1, s0].
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step to the final entry s0 (index 3).
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Removing s0 at the tail must wrap forward to s3 rather than stepping back to s1.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s0)));
+        assert_eq!(state.model.active, None);
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+
+        // Backward step after archiving the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        for &id in &sidebar_order[4..] {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step backward once from s3 to land on final entry s0 (index 3).
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Archiving s0 at the tail must step backward to s1 without skipping it.
+        let mut archived = state.model.session(s0).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s1));
     }
 }
