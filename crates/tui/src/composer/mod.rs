@@ -3794,6 +3794,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 .is_some_and(char::is_whitespace)
                         });
                     state.input.insert_char(c);
+                    invalidate_active_suggestion(state, cx.active);
                     if mention {
                         return vec![Action::Command(Command::new("composer.mention"))];
                     }
@@ -3802,7 +3803,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input.input(key);
                 }
             }
-            invalidate_active_suggestion(state, cx.active);
+            if !is_empty(state) {
+                invalidate_active_suggestion(state, cx.active);
+            }
             if state.slash.is_some() {
                 state.slash = slash_query(state).map(|_| 0);
             }
@@ -10464,5 +10467,27 @@ mod tests {
             "accepting a suggestion in vim normal mode must never autosend"
         );
         assert_eq!(composer_text(&state), "Verify migration script");
+    }
+
+    #[test]
+    fn prompt_suggestion_survives_cursor_movement_in_empty_composer() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        press(&mut state, "alt+4");
+
+        let suggestion = "Add a regression test for the retry backoff";
+        complete_turn_with_suggestion(&mut state, session, suggestion);
+        press(&mut state, "left");
+        press(&mut state, "right");
+        assert!(render(&state).contains(suggestion));
+        press(&mut state, "tab");
+        assert_eq!(composer_text(&state), suggestion);
     }
 }
