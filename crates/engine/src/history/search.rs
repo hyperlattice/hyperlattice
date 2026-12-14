@@ -79,16 +79,31 @@ static ASCII_BYTE_BITS: [u128; 256] = ascii_byte_bits();
 static WORD_INDEXES: [u8; 256] = word_indexes();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Text {
-    original: String,
-    folded: String,
+struct TextMetadata {
     // ASCII byte and ordered word-character-pair presence let case-insensitive
     // searches skip transcripts that cannot contain a query.
     byte_presence: u128,
     word_pairs: [u64; WORD_ALPHABET],
     first_word_index: Option<u8>,
     last_word_index: Option<u8>,
-    metadata_ready: bool,
+}
+
+impl Default for TextMetadata {
+    fn default() -> Self {
+        Self {
+            byte_presence: 0,
+            word_pairs: [0; WORD_ALPHABET],
+            first_word_index: None,
+            last_word_index: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Text {
+    original: String,
+    folded: String,
+    metadata: Option<Box<TextMetadata>>,
     ascii: bool,
 }
 
@@ -97,11 +112,7 @@ impl Default for Text {
         Self {
             original: String::new(),
             folded: String::new(),
-            byte_presence: 0,
-            word_pairs: [0; WORD_ALPHABET],
-            first_word_index: None,
-            last_word_index: None,
-            metadata_ready: false,
+            metadata: None,
             ascii: true,
         }
     }
@@ -123,16 +134,12 @@ impl Text {
         if self.ascii && !text.is_ascii() {
             self.materialize_folded();
         }
-        if self.metadata_ready {
-            if self.ascii {
-                self.scan_metadata(text);
-            } else {
-                self.scan_metadata(&fold_search_text(text));
-            }
+        let folded = (!self.ascii).then(|| fold_search_text(text));
+        if self.metadata.is_some() {
+            self.scan_metadata(folded.as_deref().unwrap_or(text));
             self.mark_byte(b'\n');
         }
-        if !self.ascii {
-            let folded = fold_search_text(text);
+        if let Some(folded) = folded {
             self.folded.push_str(&folded);
             self.folded.push('\n');
         }
@@ -141,68 +148,79 @@ impl Text {
     }
 
     fn ensure_metadata(&mut self) {
-        if self.metadata_ready {
+        if self.metadata.is_some() {
             return;
         }
-        self.byte_presence = 0;
-        self.word_pairs = [0; WORD_ALPHABET];
-        self.first_word_index = None;
-        self.last_word_index = None;
         let text = if self.ascii {
             &self.original
         } else {
             &self.folded
         };
+        let mut metadata = TextMetadata::default();
         scan_metadata_into(
             text,
-            &mut self.byte_presence,
-            &mut self.word_pairs,
-            &mut self.first_word_index,
-            &mut self.last_word_index,
+            &mut metadata.byte_presence,
+            &mut metadata.word_pairs,
+            &mut metadata.first_word_index,
+            &mut metadata.last_word_index,
         );
-        self.metadata_ready = true;
+        self.metadata = Some(Box::new(metadata));
     }
 
     fn clear_metadata(&mut self) {
-        self.byte_presence = 0;
-        self.word_pairs = [0; WORD_ALPHABET];
-        self.first_word_index = None;
-        self.last_word_index = None;
-        self.metadata_ready = false;
+        self.metadata = None;
     }
 
     fn scan_metadata(&mut self, text: &str) {
-        scan_metadata_into(
-            text,
-            &mut self.byte_presence,
-            &mut self.word_pairs,
-            &mut self.first_word_index,
-            &mut self.last_word_index,
-        );
+        if let Some(metadata) = &mut self.metadata {
+            scan_metadata_into(
+                text,
+                &mut metadata.byte_presence,
+                &mut metadata.word_pairs,
+                &mut metadata.first_word_index,
+                &mut metadata.last_word_index,
+            );
+        }
     }
 
     fn extend(&mut self, mut other: Text) {
         if self.original.is_empty() {
             *self = other;
         } else {
-            if self.metadata_ready && !other.metadata_ready {
+            if self.metadata.is_some() && other.metadata.is_none() {
                 other.ensure_metadata();
             }
-            let merge_metadata = self.metadata_ready && other.metadata_ready;
+            let merge_metadata = self.metadata.is_some() && other.metadata.is_some();
             if !other.ascii {
                 self.materialize_folded();
             }
             self.original.push_str(&other.original);
             if merge_metadata {
-                let boundary = (self.last_word_index, other.first_word_index);
-                let first = self.first_word_index;
-                let last = self.last_word_index;
+                let other_metadata = other.metadata.as_ref().unwrap();
+                let boundary = (
+                    self.metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.last_word_index),
+                    other_metadata.first_word_index,
+                );
+                let first = self
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.first_word_index);
+                let last = self
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.last_word_index);
                 self.merge_byte_presence(&other);
-                if let (Some(last), Some(first)) = boundary {
-                    mark_word_pair_indexes(&mut self.word_pairs, last, first);
+                if let (Some(last), Some(first)) = boundary
+                    && let Some(metadata) = &mut self.metadata
+                {
+                    mark_word_pair_indexes(&mut metadata.word_pairs, last, first);
                 }
-                self.first_word_index = first.or(other.first_word_index);
-                self.last_word_index = other.last_word_index.or(last);
+                if let Some(metadata) = &mut self.metadata {
+                    metadata.first_word_index = first.or(other_metadata.first_word_index);
+                    metadata.last_word_index = other_metadata.last_word_index.or(last);
+                }
             } else {
                 self.clear_metadata();
             }
@@ -219,13 +237,21 @@ impl Text {
     }
 
     fn mark_byte(&mut self, byte: u8) {
-        mark_ascii_byte(&mut self.byte_presence, byte);
+        if let Some(metadata) = &mut self.metadata {
+            mark_ascii_byte(&mut metadata.byte_presence, byte);
+        }
     }
 
     fn merge_byte_presence(&mut self, other: &Text) {
-        self.byte_presence |= other.byte_presence;
-        for (pairs, addition) in self.word_pairs.iter_mut().zip(&other.word_pairs) {
-            *pairs |= addition;
+        if let (Some(metadata), Some(other_metadata)) = (&mut self.metadata, &other.metadata) {
+            metadata.byte_presence |= other_metadata.byte_presence;
+            for (pairs, addition) in metadata
+                .word_pairs
+                .iter_mut()
+                .zip(&other_metadata.word_pairs)
+            {
+                *pairs |= addition;
+            }
         }
     }
 
@@ -812,7 +838,9 @@ impl Matcher {
                         needle,
                         finder,
                         *ascii,
-                        text.metadata_ready.then_some(text.byte_presence),
+                        text.metadata
+                            .as_ref()
+                            .map(|metadata| metadata.byte_presence),
                     )
                 } else {
                     finder.find(text.folded.as_bytes())
@@ -886,9 +914,11 @@ fn mark_ascii_bytes(presence: &mut u128, bytes: &[u8]) {
 }
 
 fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_ALPHABET], text: &Text) {
-    *presence |= text.byte_presence;
-    for (merged, present) in word_pairs.iter_mut().zip(&text.word_pairs) {
-        *merged |= present;
+    if let Some(metadata) = &text.metadata {
+        *presence |= metadata.byte_presence;
+        for (merged, present) in word_pairs.iter_mut().zip(&metadata.word_pairs) {
+            *merged |= present;
+        }
     }
 }
 
@@ -973,7 +1003,9 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
             len,
             ascii,
         } => {
-            if text.metadata_ready && !ascii_term_pairs_present(&text.word_pairs, term.as_bytes()) {
+            if text.metadata.as_ref().is_some_and(|metadata| {
+                !ascii_term_pairs_present(&metadata.word_pairs, term.as_bytes())
+            }) {
                 return None;
             }
             find_ascii_case_insensitive(
@@ -981,7 +1013,9 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
                 term,
                 finder,
                 *ascii,
-                text.metadata_ready.then_some(text.byte_presence),
+                text.metadata
+                    .as_ref()
+                    .map(|metadata| metadata.byte_presence),
             )
             .map(|at| (at, at + *len))
         }
@@ -992,7 +1026,9 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
             first_ascii,
             rest,
         } => {
-            if text.metadata_ready && !ascii_phrase_parts_present(&text.word_pairs, first, rest) {
+            if text.metadata.as_ref().is_some_and(|metadata| {
+                !ascii_phrase_parts_present(&metadata.word_pairs, first, rest)
+            }) {
                 return None;
             }
             find_ascii_phrase(
@@ -1002,7 +1038,9 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
                 *first_len,
                 *first_ascii,
                 rest,
-                text.metadata_ready.then_some(text.byte_presence),
+                text.metadata
+                    .as_ref()
+                    .map(|metadata| metadata.byte_presence),
             )
         }
     }
@@ -1649,7 +1687,7 @@ mod tests {
             index
                 .docs
                 .values()
-                .all(|doc| !doc.committed.metadata_ready && !doc.pending.metadata_ready)
+                .all(|doc| doc.committed.metadata.is_none() && doc.pending.metadata.is_none())
         );
 
         index.search("retry", 10);
@@ -1658,7 +1696,7 @@ mod tests {
             index
                 .docs
                 .values()
-                .all(|doc| doc.committed.metadata_ready && doc.pending.metadata_ready)
+                .all(|doc| doc.committed.metadata.is_some() && doc.pending.metadata.is_some())
         );
 
         index.refresh(&fixture.found);
@@ -1675,7 +1713,7 @@ mod tests {
             index
                 .docs
                 .values()
-                .all(|doc| !doc.committed.metadata_ready && !doc.pending.metadata_ready)
+                .all(|doc| doc.committed.metadata.is_none() && doc.pending.metadata.is_none())
         );
     }
 
@@ -1909,32 +1947,51 @@ mod tests {
         let mut text = Text::default();
         text.push("Æther");
         text.ensure_metadata();
-        assert!(word_pair_present(&text.word_pairs, b'a', b'e'));
+        assert!(word_pair_present(
+            &text.metadata.as_ref().unwrap().word_pairs,
+            b'a',
+            b'e'
+        ));
         text.push("zqxunique");
-        assert!(ascii_byte_present(text.byte_presence, b'z'));
-        assert!(ascii_byte_present(text.byte_presence, b'q'));
-        assert!(word_pair_present(&text.word_pairs, b'z', b'q'));
+        assert!(ascii_byte_present(
+            text.metadata.as_ref().unwrap().byte_presence,
+            b'z'
+        ));
+        assert!(ascii_byte_present(
+            text.metadata.as_ref().unwrap().byte_presence,
+            b'q'
+        ));
+        assert!(word_pair_present(
+            &text.metadata.as_ref().unwrap().word_pairs,
+            b'z',
+            b'q'
+        ));
 
         let mut tail = Text::default();
         tail.push("qyzztail");
         text.extend(tail);
-        assert!(word_pair_present(&text.word_pairs, b'q', b'y'));
-        assert!(word_pair_present(&text.word_pairs, b'z', b'z'));
+        assert!(word_pair_present(
+            &text.metadata.as_ref().unwrap().word_pairs,
+            b'q',
+            b'y'
+        ));
+        assert!(word_pair_present(
+            &text.metadata.as_ref().unwrap().word_pairs,
+            b'z',
+            b'z'
+        ));
     }
 
     fn find_indexed_ascii(text: &str, needle: &str, from: usize) -> Option<usize> {
         let finder = Finder::new(needle.as_bytes()).into_owned();
-        let mut indexed = Text {
-            original: text.to_string(),
-            ..Text::default()
-        };
-        mark_ascii_bytes(&mut indexed.byte_presence, text.as_bytes());
+        let mut presence = 0;
+        mark_ascii_bytes(&mut presence, text.as_bytes());
         find_ascii_case_insensitive(
             &text[from..],
             needle,
             &finder,
             AsciiNeedle::new(needle),
-            Some(indexed.byte_presence),
+            Some(presence),
         )
         .map(|at| at + from)
     }
