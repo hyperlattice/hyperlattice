@@ -812,7 +812,7 @@ pub(crate) fn merge_view(
         });
     };
     let short_head: String = head.chars().take(12).collect();
-    let detail = format!("{} · head {short_head}", pull_request.status_line());
+    let detail = format!("head {short_head} · {}", pull_request.status_line());
     let item = |value: &str, label: &str| {
         Item::new(value, label).detail(if value == "cancel" {
             String::new()
@@ -1412,7 +1412,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["cancel", "merge", "squash", "rebase"]
         );
-        assert!(items[2].detail.contains("open · mergeable"));
+        assert!(
+            items[2]
+                .detail
+                .starts_with("head 0123456789ab · open · mergeable")
+        );
         assert_eq!(merge_blocker(&pull_request), None);
         let mut without_head = pull_request.clone();
         without_head.head_sha = None;
