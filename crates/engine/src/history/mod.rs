@@ -1053,7 +1053,7 @@ fn rebuild_journal(
     let mut parse_error = None;
     let mut unsupported = false;
     {
-        let mut writer = BufWriter::new(&mut events_temporary);
+        let mut writer = BufWriter::with_capacity(JOURNAL_IO_BUFFER_BYTES, &mut events_temporary);
         if let Err(error) = writer.write_all(&[0; JOURNAL_HEADER_BYTES]) {
             write_error = Some(error);
         } else {
@@ -1243,7 +1243,7 @@ fn update_journal_incrementally(
     let mut chain_hash = tail_entry.map_or_else(journal_chain_seed, |entry| entry.hash);
     let mut write_error = None;
     let result = {
-        let mut writer = BufWriter::new(&mut events_file);
+        let mut writer = BufWriter::with_capacity(JOURNAL_IO_BUFFER_BYTES, &mut events_file);
         let result = {
             let mut flush = |event: AgentEvent| {
                 if write_error.is_some() {
@@ -1924,7 +1924,7 @@ fn count_and_write_search_cache(
         .and_then(|mut file| {
             use std::io::Write;
             let header_ok = {
-                let mut writer = BufWriter::new(&mut file);
+                let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
                 let mut ok = writer
                     .write_all(SEARCH_CACHE_MAGIC)
                     .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
@@ -1980,6 +1980,112 @@ fn lowercase_search_text(mut text: String) -> String {
     }
 }
 
+fn count_and_write_search_cache_streaming(
+    source: &Source,
+    path: &Path,
+    dir: &Path,
+    fingerprint: FileFingerprint,
+    needle: &[u8],
+) -> Option<Result<usize, String>> {
+    let cache_dir_ready = std::fs::create_dir_all(dir).is_ok();
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut matches = 0;
+    let mut events_len = 0u64;
+    let mut filter = [0; SEARCH_FILTER_BYTES];
+    let mut text = String::new();
+    let mut temporary = cache_dir_ready
+        .then(|| tempfile::NamedTempFile::new_in(dir).ok())
+        .flatten();
+    let mut write_error = false;
+    let result = {
+        let mut writer = temporary.as_mut().map(|file| {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            write_error = writer
+                .write_all(SEARCH_CACHE_MAGIC)
+                .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+                .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+                .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+                .and_then(|()| writer.write_all(&0u64.to_le_bytes()))
+                .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
+                .is_err();
+            writer
+        });
+        let mut flush = |event: AgentEvent| {
+            events_len += 1;
+            text.clear();
+            append_event_search_text(&mut text, &event);
+            let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+            search_filter_add(&mut filter, lowered.as_bytes());
+            if finder.find(lowered.as_bytes()).is_some() {
+                matches += 1;
+            }
+            if let Some(writer) = writer.as_mut()
+                && !write_error
+            {
+                write_error = writer
+                    .write_all(&(lowered.len() as u32).to_le_bytes())
+                    .and_then(|()| writer.write_all(lowered.as_bytes()))
+                    .is_err();
+            }
+            lowered.clear();
+            text = lowered;
+        };
+        let result =
+            builder_since_streaming(source, 0, true, Builder::default(), 0, None, &mut flush)?;
+        drop(flush);
+        if let Some(writer) = writer.as_mut()
+            && !write_error
+        {
+            write_error = writer.flush().is_err();
+        }
+        drop(writer);
+        result
+    };
+    let (builder, _, _) = match result {
+        Ok(done) => done,
+        Err(error) => return Some(Err(error)),
+    };
+    for event in builder.events {
+        events_len += 1;
+        text.clear();
+        append_event_search_text(&mut text, &event);
+        let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+        search_filter_add(&mut filter, lowered.as_bytes());
+        if finder.find(lowered.as_bytes()).is_some() {
+            matches += 1;
+        }
+        if let Some(file) = temporary.as_mut()
+            && !write_error
+        {
+            write_error = file
+                .write_all(&(lowered.len() as u32).to_le_bytes())
+                .and_then(|()| file.write_all(lowered.as_bytes()))
+                .is_err();
+        }
+        lowered.clear();
+        text = lowered;
+    }
+    if let Some(mut file) = temporary.take()
+        && !write_error
+    {
+        write_error = file.flush().is_err();
+        if !write_error {
+            write_error = file
+                .seek(SeekFrom::Start(28))
+                .and_then(|_| file.write_all(&events_len.to_le_bytes()))
+                .and_then(|()| file.write_all(&filter))
+                .is_err();
+        }
+        if !write_error {
+            write_error = file.flush().is_err();
+        }
+        if !write_error {
+            let _ = file.persist(path);
+        }
+    }
+    Some(Ok(matches))
+}
+
 pub fn count_matches_cached(
     source: &Source,
     cache_root: &Path,
@@ -2025,11 +2131,22 @@ pub fn count_matches_cached(
         return Ok(0);
     }
     let event_cache_dir = cache_root.join("history-events");
-    let events = if cached_events_fresh(source, &event_cache_dir, true) {
-        load_cached_complete(source, &event_cache_dir, true)?
-    } else {
-        load_complete(source, true)?
-    };
+    if cached_events_fresh(source, &event_cache_dir, true) {
+        let events = load_cached_complete(source, &event_cache_dir, true)?;
+        return Ok(count_and_write_search_cache(
+            &cache,
+            &search_dir,
+            fingerprint,
+            &events,
+            &needle,
+        ));
+    }
+    if let Some(result) =
+        count_and_write_search_cache_streaming(source, &cache, &search_dir, fingerprint, &needle)
+    {
+        return result;
+    }
+    let events = load_complete(source, true)?;
     Ok(count_and_write_search_cache(
         &cache,
         &search_dir,
@@ -2448,7 +2565,7 @@ fn lines_transformed<'a, T: DeserializeOwned>(
     transform: impl Fn(&[u8]) -> Option<Vec<u8>> + 'a,
 ) -> Result<impl Iterator<Item = T> + 'a, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut fragment = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
@@ -2664,7 +2781,7 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     }
     let needle = query.to_ascii_lowercase().into_bytes();
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut fragment = Vec::new();
     loop {
         let mut consume = 0;
