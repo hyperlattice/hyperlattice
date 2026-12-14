@@ -11,10 +11,7 @@ pub struct Grid {
     scroll_bottom: u16,
     origin_mode: bool,
     saved_origin_mode: bool,
-    scrollback: std::collections::VecDeque<crate::row::Row>,
-    scrollback_row_count: usize,
-    scrollback_generation: u64,
-    scrollback_len: usize,
+    scrollback: crate::scrollback::Scrollback,
     scrollback_offset: usize,
 }
 
@@ -31,12 +28,20 @@ impl Grid {
             scroll_bottom: size.rows - 1,
             origin_mode: false,
             saved_origin_mode: false,
-            scrollback: std::collections::VecDeque::new(),
-            scrollback_row_count: 0,
-            scrollback_generation: 0,
-            scrollback_len,
+            scrollback: crate::scrollback::Scrollback::new(scrollback_len),
             scrollback_offset: 0,
         }
+    }
+
+    fn refresh_scrollback_viewport(&mut self) {
+        if self.scrollback_offset == 0 {
+            self.scrollback.clear_viewport_cache();
+            return;
+        }
+        let rows_len = self.rows.len();
+        let count = rows_len.min(self.scrollback_offset);
+        let first = self.scrollback.len().saturating_sub(self.scrollback_offset);
+        self.scrollback.refresh_viewport_cache(first, count);
     }
 
     pub fn allocate_rows(&mut self) {
@@ -83,7 +88,7 @@ impl Grid {
     }
 
     fn archive_resized_row(&mut self, mut row: crate::row::Row) {
-        if self.scrollback_len == 0 {
+        if self.scrollback.capacity() == 0 {
             return;
         }
         row.compress();
@@ -95,12 +100,10 @@ impl Grid {
     }
 
     pub fn take_scrollback_into(&mut self, dest: &mut Self) {
-        if dest.scrollback_len == 0 {
+        if dest.scrollback.capacity() == 0 {
             return;
         }
-        dest.scrollback = std::mem::take(&mut self.scrollback);
-        dest.scrollback_row_count = std::mem::take(&mut self.scrollback_row_count);
-        dest.scrollback_generation = self.scrollback_generation;
+        self.scrollback.take_into(&mut dest.scrollback);
         self.scrollback_offset = 0;
 
         let last_populated = self
@@ -119,18 +122,10 @@ impl Grid {
                 dest.archive_resized_row(row);
             }
         }
-        while dest.scrollback_row_count > dest.scrollback_len {
-            dest.scrollback_row_count -= 1;
-            let evict_entry = {
-                let front = dest.scrollback.front_mut().unwrap();
-                front.shrink_scrollback_run();
-                front.scrollback_run_len() == 0
-            };
-            if evict_entry {
-                dest.scrollback.pop_front();
-            }
-        }
+        let capacity = dest.scrollback.capacity();
+        dest.scrollback.set_capacity(capacity);
         dest.scrollback_offset = 0;
+        dest.scrollback.clear_viewport_cache();
     }
 
     pub fn set_size(&mut self, size: Size) {
@@ -161,7 +156,8 @@ impl Grid {
             self.saved_pos.row = self.saved_pos.row.saturating_sub(archived_rows_u16);
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
-                    .scrollback_row_count
+                    .scrollback
+                    .len()
                     .min(self.scrollback_offset + archived_rows);
             }
         }
@@ -174,6 +170,9 @@ impl Grid {
             }
         }
         self.rows.resize(usize::from(size.rows), None);
+        if self.scrollback_offset > 0 {
+            self.refresh_scrollback_viewport();
+        }
 
         if self.scroll_bottom >= size.rows {
             self.scroll_bottom = size.rows - 1;
@@ -230,11 +229,13 @@ impl Grid {
         let rows_len = self.rows.len();
         let scrollback_rows = rows_len.min(self.scrollback_offset);
         let first = self
-            .scrollback_row_count
+            .scrollback
+            .len()
             .saturating_sub(self.scrollback_offset);
         (0..rows_len).map(move |index| {
             if index < scrollback_rows {
-                self.scrollback_row(first + index)
+                self.scrollback
+                    .cached_row(first + index)
                     .unwrap_or(&self.blank_row)
             } else {
                 self.slot_row(&self.rows[index - scrollback_rows])
@@ -250,8 +251,8 @@ impl Grid {
         }
         let scrollback_rows = rows_len.min(self.scrollback_offset);
         if index < scrollback_rows {
-            let first = self.scrollback_row_count.saturating_sub(self.scrollback_offset);
-            return self.scrollback_row(first + index);
+            let first = self.scrollback.len().saturating_sub(self.scrollback_offset);
+            return self.scrollback.cached_row(first + index);
         }
         self.rows
             .get(index - scrollback_rows)
@@ -294,64 +295,41 @@ impl Grid {
     }
 
     pub fn scrollback_len(&self) -> usize {
-        self.scrollback_len
+        self.scrollback.capacity()
     }
 
     pub fn set_scrollback_len(&mut self, rows: usize) {
-        self.scrollback_len = rows;
-        while self.scrollback_row_count > rows {
-            self.scrollback_row_count -= 1;
-            let evict_entry = {
-                let Some(front) = self.scrollback.front_mut() else {
-                    break;
-                };
-                front.shrink_scrollback_run();
-                front.scrollback_run_len() == 0
-            };
-            if evict_entry {
-                self.scrollback.pop_front();
-            }
-        }
-        self.scrollback_offset = self.scrollback_offset.min(self.scrollback_row_count);
+        self.scrollback.set_capacity(rows);
+        self.scrollback_offset = self.scrollback_offset.min(self.scrollback.len());
+        self.refresh_scrollback_viewport();
     }
 
     pub fn scrollback_rows(&self) -> usize {
-        self.scrollback_row_count
+        self.scrollback.len()
     }
 
     pub fn scrollback_generation(&self) -> u64 {
-        self.scrollback_generation
+        self.scrollback.generation()
     }
 
     pub fn set_scrollback_generation(&mut self, generation: u64) {
-        self.scrollback_generation = generation;
+        self.scrollback.set_generation(generation);
     }
 
-    pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
-        self.scrollback.iter().flat_map(|row| {
-            std::iter::repeat(row).take(row.scrollback_run_len())
-        })
+    pub fn scrollback_row_iter(
+        &self,
+    ) -> impl Iterator<Item = crate::scrollback::ScrollbackRowRef<'_>> {
+        self.scrollback.iter()
     }
 
-    pub fn scrollback_row_iter_rev(&self) -> impl Iterator<Item = &crate::row::Row> {
-        self.scrollback.iter().rev().flat_map(|row| {
-            std::iter::repeat(row).take(row.scrollback_run_len())
-        })
+    pub fn scrollback_row_iter_rev(
+        &self,
+    ) -> impl Iterator<Item = crate::scrollback::ScrollbackRowRef<'_>> {
+        self.scrollback.iter_rev()
     }
 
-    pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
-        if self.scrollback.len() == self.scrollback_row_count {
-            return self.scrollback.get(index);
-        }
-        let mut remaining = index;
-        for row in &self.scrollback {
-            let count = row.scrollback_run_len();
-            if remaining < count {
-                return Some(row);
-            }
-            remaining -= count;
-        }
-        None
+    pub fn scrollback_row(&self, index: usize) -> Option<crate::scrollback::ScrollbackRowRef<'_>> {
+        self.scrollback.row_ref(index)
     }
 
     pub fn scrollback(&self) -> usize {
@@ -359,7 +337,8 @@ impl Grid {
     }
 
     pub fn set_scrollback(&mut self, rows: usize) {
-        self.scrollback_offset = rows.min(self.scrollback_row_count);
+        self.scrollback_offset = rows.min(self.scrollback.len());
+        self.refresh_scrollback_viewport();
     }
 
     pub fn write_contents(&self, contents: &mut String) {
@@ -717,31 +696,7 @@ impl Grid {
     }
 
     fn push_compressed_scrollback(&mut self, archived: crate::row::Row) {
-        let mut push_entry = true;
-        if let Some(previous) = self.scrollback.back_mut() {
-            if previous.scrollback_run_len() < usize::from(u16::MAX)
-                && previous.same_contents(&archived)
-            {
-                previous.extend_scrollback_run();
-                push_entry = false;
-            }
-        }
-        if push_entry {
-            self.scrollback.push_back(archived);
-        }
-        self.scrollback_row_count += 1;
-        self.scrollback_generation = self.scrollback_generation.wrapping_add(1);
-        if self.scrollback_row_count > self.scrollback_len {
-            self.scrollback_row_count -= 1;
-            let evict_entry = {
-                let front = self.scrollback.front_mut().unwrap();
-                front.shrink_scrollback_run();
-                front.scrollback_run_len() == 0
-            };
-            if evict_entry {
-                self.scrollback.pop_front();
-            }
-        }
+        let _ = self.scrollback.push(archived);
     }
 
     pub fn write_scrolling_ascii_bulk(
@@ -778,9 +733,10 @@ impl Grid {
         }
         let capacity = rows.saturating_sub(start_row);
         let scroll = logical_rows.saturating_sub(capacity);
-        if scroll > 0 && self.scrollback_len > 0 {
+        let scrollback_len = self.scrollback.capacity();
+        if scroll > 0 && scrollback_len > 0 {
             let existing_archived = scroll.min(start_row);
-            let skip = scroll.saturating_sub(self.scrollback_len);
+            let skip = scroll.saturating_sub(scrollback_len);
             for sequence in skip..scroll {
                 let archived = if sequence < existing_archived {
                     let slot = &mut self.rows[sequence];
@@ -815,8 +771,10 @@ impl Grid {
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
-                    .scrollback_row_count
+                    .scrollback
+                    .len()
                     .min(self.scrollback_offset + scroll);
+                self.refresh_scrollback_viewport();
             }
         }
         if scroll > 0 && scroll < rows {
@@ -861,7 +819,7 @@ impl Grid {
         if count == 0 {
             return;
         }
-        let keep_scrollback = self.scrollback_len > 0 && !self.scroll_region_active();
+        let keep_scrollback = self.scrollback.capacity() > 0 && !self.scroll_region_active();
         rotate_rows_left(&mut self.rows, top, bottom, count);
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
@@ -889,55 +847,18 @@ impl Grid {
                     .map(|row| *row)
                     .unwrap_or_else(|| self.blank_row.clone());
                 let archived = crate::row::Row::archive_uncompressed(removed);
-                let mut reused = None;
-                let mut push_entry = None;
-                if let Some(previous) = self.scrollback.back_mut() {
-                    if previous.scrollback_run_len() < usize::from(u16::MAX)
-                        && previous.same_contents(&archived)
-                    {
-                        previous.extend_scrollback_run();
-                        if reused.is_none() {
-                            reused = Some(archived);
-                        }
-                    } else {
-                        push_entry = Some(archived);
-                    }
-                } else {
-                    push_entry = Some(archived);
-                }
-                if let Some(entry) = push_entry {
-                    self.scrollback.push_back(entry);
-                }
-                self.scrollback_row_count += 1;
-                self.scrollback_generation = self.scrollback_generation.wrapping_add(1);
-                let evicted = if self.scrollback_row_count > self.scrollback_len {
-                    self.scrollback_row_count -= 1;
-                    let evict_entry = {
-                        let front = self.scrollback.front_mut().unwrap();
-                        front.shrink_scrollback_run();
-                        front.scrollback_run_len() == 0
-                    };
-                    if evict_entry {
-                        self.scrollback.pop_front()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let mut blank = if let Some(reusable) = reused {
-                    reusable
-                } else {
-                    evicted.unwrap_or_else(|| crate::row::Row::new(self.size.cols))
-                };
+                let reused = self.scrollback.push(archived);
+                let mut blank = reused.unwrap_or_else(|| crate::row::Row::new(self.size.cols));
                 blank.clear(crate::attrs::Attrs::default());
                 blank.resize(self.size.cols, crate::Cell::new());
                 self.rows[index] = Some(Box::new(blank));
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
-                    .scrollback_row_count
+                    .scrollback
+                    .len()
                     .min(self.scrollback_offset + count);
+                self.refresh_scrollback_viewport();
             }
         } else {
             for index in first_removed..=bottom {

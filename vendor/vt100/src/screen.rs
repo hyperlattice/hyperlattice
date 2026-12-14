@@ -84,51 +84,53 @@ pub enum MouseProtocolEncoding {
 }
 
 
-/// A borrowed retained scrollback row.
+/// A borrowed or block-backed retained scrollback row.
 pub struct ScrollbackRow<'a> {
-    row: &'a crate::row::Row,
+    row: crate::scrollback::ScrollbackRowRef<'a>,
 }
 
-impl<'a> ScrollbackRow<'a> {
+impl ScrollbackRow<'_> {
     /// Appends the selected columns as plain text, without a line ending.
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16) {
-        self.row.write_contents(contents, start, width, false);
+        self.row.as_row().write_contents(contents, start, width, false);
     }
 
     /// Returns the row's cells.
-    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + '_ {
-        self.row.cells()
+    pub fn cells(&self) -> impl Iterator<Item = &crate::Cell> + '_ {
+        self.row.as_row().cells()
     }
 
     /// Writes the row's contents without allocating cells when every cell has
     /// default styling. Returns false when the row needs styled rendering.
     pub fn write_plain_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
-        self.row.write_plain_contents_bytes(contents, width)
+        self.row.as_row().write_plain_contents_bytes(contents, width)
     }
 
     /// Returns the byte length of a plain row without writing it, or `None`
     /// when the row needs styled rendering.
     #[must_use]
     pub fn plain_contents_len(&self, width: u16) -> Option<usize> {
-        self.row.plain_contents_len(width)
+        self.row.as_row().plain_contents_len(width)
     }
 
     /// Writes a compact styled ASCII row without expanding cells. Returns
     /// false when the row needs general cell rendering.
     pub fn write_styled_plain_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
-        self.row.write_styled_plain_contents_bytes(contents, width)
+        self.row
+            .as_row()
+            .write_styled_plain_contents_bytes(contents, width)
     }
 
     /// Writes a general cell-backed row without collecting cell references.
     /// Returns false for compact row representations.
     pub fn write_cells_contents_bytes(&self, contents: &mut Vec<u8>, width: u16) -> bool {
-        self.row.write_cells_contents_bytes(contents, width)
+        self.row.as_row().write_cells_contents_bytes(contents, width)
     }
 
     /// Returns whether the row soft-wraps into the next row.
     #[must_use]
     pub fn wrapped(&self) -> bool {
-        self.row.wrapped()
+        self.row.as_row().wrapped()
     }
 }
 
@@ -325,6 +327,7 @@ impl Screen {
         width: u16,
     ) -> impl Iterator<Item = (String, bool)> + '_ {
         self.grid().scrollback_row_iter().map(move |row| {
+            let row = row.as_row();
             let mut contents = String::new();
             row.write_contents(&mut contents, start, width, false);
             (contents, row.wrapped())
@@ -346,7 +349,8 @@ impl Screen {
         let mut contents = String::new();
         for row in self.grid().scrollback_row_iter() {
             contents.clear();
-            row.write_contents(&mut contents, start, width, false);
+            row.as_row()
+                .write_contents(&mut contents, start, width, false);
             acc = f(acc, &contents);
         }
         acc
@@ -360,6 +364,7 @@ impl Screen {
         width: u16,
     ) -> impl Iterator<Item = (String, bool)> + '_ {
         self.grid().scrollback_row_iter_rev().map(move |row| {
+            let row = row.as_row();
             let mut contents = String::new();
             row.write_contents(&mut contents, start, width, false);
             (contents, row.wrapped())
@@ -374,7 +379,7 @@ impl Screen {
     ) -> impl Iterator<Item = bool> + '_ {
         self.grid()
             .scrollback_row_iter()
-            .map(move |row| row.get(width).is_some())
+            .map(move |row| row.as_row().get(width).is_some())
     }
 
     /// Returns the maximum number of scrollback rows retained by this screen.
@@ -921,7 +926,7 @@ impl Screen {
         let Some(row) = self.grid().scrollback_row(row) else {
             return false;
         };
-        row.write_contents(out, start, width, false);
+        row.as_row().write_contents(out, start, width, false);
         true
     }
 
@@ -930,10 +935,19 @@ impl Screen {
     pub fn scrollback_row_cells(
         &self,
         row: usize,
-    ) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
-        self.grid()
-            .scrollback_row(row)
-            .map(crate::row::Row::cells)
+    ) -> Option<impl Iterator<Item = std::borrow::Cow<'_, crate::Cell>> + '_> {
+        let row = self.grid().scrollback_row(row)?;
+        let cells: Vec<std::borrow::Cow<'_, crate::Cell>> = match row {
+            crate::scrollback::ScrollbackRowRef::Borrowed(row) => {
+                row.cells().map(std::borrow::Cow::Borrowed).collect()
+            }
+            crate::scrollback::ScrollbackRowRef::Shared { block, index } => block[index]
+                .cells()
+                .cloned()
+                .map(std::borrow::Cow::Owned)
+                .collect(),
+        };
+        Some(cells.into_iter())
     }
 
 
@@ -956,7 +970,7 @@ impl Screen {
     pub fn scrollback_row_wrapped(&self, row: usize) -> bool {
         self.grid()
             .scrollback_row(row)
-            .is_some_and(crate::row::Row::wrapped)
+            .is_some_and(|row| row.as_row().wrapped())
     }
 
     /// Returns whether the text in row `row` should wrap to the next line.

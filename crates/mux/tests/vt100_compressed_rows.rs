@@ -330,3 +330,87 @@ fn inserting_and_deleting_compressed_plain_rows_preserves_observable_cells() {
     assert!(!cell(&parser, 0, 6).has_contents());
     assert!(!cell(&parser, 0, 7).has_contents());
 }
+
+#[test]
+fn recycled_dirty_plain_row_converted_to_spanned_plain_does_not_leak_stale_tail() {
+    let mut parser = vt100::Parser::new(2, 40, 2);
+    // Fill scrollback and force row recycling of a long plain row.
+    parser.process(b"GET /api/v1/sessions/sess-0 HTTP/1.1 200\r\n");
+    parser.process(b"second-long-plain-row-with-trailing-data\r\n");
+    parser.process(b"third-long-plain-row-with-trailing-bytes\r\n");
+    parser.process(b"fourth-long-plain-row-triggering-evict!!\r\n");
+    // Now write a short plain prefix followed by a styled span onto the recycled row,
+    // then push it into scrollback.
+    parser.process(b"test case ... \x1b[32mok\x1b[0m (4ms)\r\nnext\r\n");
+
+    let screen = parser.screen();
+    let last_row = screen
+        .scrollback_rows_detailed_rev(0, 40)
+        .next()
+        .expect("expected scrollback row");
+    assert_eq!(last_row.0, "test case ... ok (4ms)");
+}
+
+#[test]
+fn compressed_scrollback_blocks_preserve_order_wrapping_unicode_styles_and_resize() {
+    let mut parser = vt100::Parser::new(10, 40, 300);
+    for i in 0..420usize {
+        match i % 6 {
+            0 => parser.process(
+                format!("\x1b[32mPASS\x1b[0m case_{i:04} wrapped_payload_0123456789abcdef_end\r\n")
+                    .as_bytes(),
+            ),
+            1 => parser.process(format!("unicode {i}: ✓ 日本語 🚀\r\n").as_bytes()),
+            2 => parser.process(b"same-line-for-rle\r\nsame-line-for-rle\r\n"),
+            3 => parser.process(format!("\x1b[33mwarn {i}\x1b[0m: plain tail\r\n").as_bytes()),
+            4 => parser.process(b"----------------------------------------\r\n"),
+            _ => parser.process(format!("plain row {i}\r\n").as_bytes()),
+        }
+    }
+
+    let screen = parser.screen();
+    assert_eq!(screen.scrollback_rows(), 300);
+    let forward: Vec<_> = screen.scrollback_rows_detailed(0, 40).collect();
+    let reverse: Vec<_> = screen.scrollback_rows_detailed_rev(0, 40).collect();
+    assert_eq!(forward.len(), 300);
+    assert_eq!(reverse.len(), 300);
+    for (idx, (f, r)) in forward.iter().zip(reverse.iter().rev()).enumerate() {
+        assert_eq!(f, r, "mismatch at scrollback index {idx}");
+    }
+    assert!(forward.iter().any(|(_, wrapped)| *wrapped));
+    assert!(forward.iter().any(|(text, _)| text.contains("日本語")));
+    assert!(forward.iter().any(|(text, _)| text.contains("PASS")));
+
+    // Scroll into archived blocks and confirm visible rows match scrollback rows.
+    for offset in [1, 64, 150, 290, 300] {
+        parser.screen_mut().set_scrollback(offset);
+        let screen = parser.screen();
+        let top_idx = screen.scrollback_rows() - offset;
+        let expected_text = &forward[top_idx].0;
+        let visible_text: String = screen
+            .row_cells(0)
+            .unwrap()
+            .filter(|c| !c.is_wide_continuation())
+            .map(|c| if c.has_contents() { c.contents() } else { " " })
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        assert_eq!(&visible_text, expected_text, "offset={offset}");
+    }
+
+    // Resize while scrolled and return to live view.
+    parser.screen_mut().set_size(6, 40);
+    assert!(parser.screen().scrollback_rows() <= 300);
+    parser.screen_mut().set_scrollback(0);
+    assert_eq!(parser.screen().scrollback(), 0);
+
+    // Shrink scrollback capacity and verify newest rows are kept.
+    let before_shrink: Vec<_> = parser.screen().scrollback_rows_detailed(0, 40).collect();
+    parser.screen_mut().set_scrollback_len(80);
+    let after_shrink: Vec<_> = parser.screen().scrollback_rows_detailed(0, 40).collect();
+    assert_eq!(after_shrink.len(), 80);
+    assert_eq!(
+        after_shrink.as_slice(),
+        &before_shrink[before_shrink.len() - 80..]
+    );
+}
