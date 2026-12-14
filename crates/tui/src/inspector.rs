@@ -1089,6 +1089,29 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Thinking"));
         assert!(screen.contains("Other output"));
+        let output_tokens = state.model.token_usage.get(&session).unwrap().output_tokens;
+        state
+            .model
+            .token_usage
+            .get_mut(&session)
+            .unwrap()
+            .reasoning_tokens = output_tokens + 500;
+        let screen = render(&state);
+        assert!(screen.lines().any(|line| {
+            line.contains("Thinking") && line.contains(&super::format_tokens(output_tokens))
+        }));
+        assert!(screen.lines().any(|line| {
+            line.contains("Other output") && line.contains(&super::format_tokens(0))
+        }));
+        state
+            .model
+            .token_usage
+            .get_mut(&session)
+            .unwrap()
+            .reasoning_tokens = 0;
+        let screen = render(&state);
+        assert!(!screen.contains("Thinking"));
+        assert!(!screen.contains("Other output"));
         assert_eq!(
             press(&mut state, "c"),
             vec![Effect::Engine(EngineCommand::CompactSession {

@@ -5894,14 +5894,35 @@ mod tests {
         legacy_usage_frame[..4].copy_from_slice(&legacy_len);
         legacy_usage_frame.truncate(legacy_usage_frame.len() - 8);
         assert!(decode_encoded_frame::<EngineServerFrame>(&legacy_usage_frame).is_err());
-        let snapshot_frame = encode_frame(&EngineServerFrame::Event {
+        let modern_session = SessionId::from_u128(9102);
+        let modern_usage_frame = encode_frame(&EngineServerFrame::Event {
             seq: 2,
+            event: EngineEvent::TokenUsage {
+                session: modern_session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 15,
+                    output_tokens: 25,
+                    cache_read_tokens: 35,
+                    cache_write_tokens: 45,
+                    context_window: 55,
+                    cost_usd: Some(0.12),
+                    reasoning_tokens: 7,
+                },
+            },
+        })
+        .unwrap();
+        let snapshot_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 3,
             event: EngineEvent::Snapshot(Snapshot::default()),
         })
         .unwrap();
 
         let mut bytes = JOURNAL_MAGIC.to_vec();
-        for (seq, frame) in [(1u64, legacy_usage_frame), (2u64, snapshot_frame)] {
+        for (seq, frame) in [
+            (1u64, legacy_usage_frame),
+            (2u64, modern_usage_frame),
+            (3u64, snapshot_frame),
+        ] {
             bytes.extend_from_slice(&seq.to_le_bytes());
             bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
             bytes.push(JOURNAL_RECORD_ORDINARY);
@@ -5912,9 +5933,9 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let journal = Journal::load(&path).unwrap();
-        assert_eq!(journal.latest_seq(), 2);
+        assert_eq!(journal.latest_seq(), 3);
         let replay = journal.replay(None);
-        assert_eq!(replay.len(), 2);
+        assert_eq!(replay.len(), 3);
         let Ok(EngineServerFrame::Event {
             event: EngineEvent::TokenUsage { usage, .. },
             ..
@@ -5928,6 +5949,80 @@ mod tests {
         assert_eq!(usage.cache_write_tokens, 40);
         assert_eq!(usage.context_window, 50);
         assert_eq!(usage.reasoning_tokens, 0);
+
+        let Ok(EngineServerFrame::Event {
+            event: EngineEvent::TokenUsage { usage: modern, .. },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&replay[1].frame)
+        else {
+            panic!("expected a modern token usage frame");
+        };
+        assert_eq!(modern.output_tokens, 25);
+        assert_eq!(modern.reasoning_tokens, 7);
+        assert_eq!(modern.other_output_tokens(), 18);
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_previous_remote_engine_protocol() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("tcp://{addr}");
+        let (server_commands, _engine_inbox) = mpsc::unbounded_channel();
+        let (_engine_outbox, engine_events) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_remote_engine(
+            listener,
+            "token".into(),
+            NodeId::from_u128(19),
+            "test-node".into(),
+            EngineHandle {
+                commands: server_commands,
+                events: engine_events,
+            },
+        ));
+        for _ in 0..50 {
+            if matches!(
+                ping_remote(&endpoint, "token").await,
+                Ok(EngineServerFrame::HelloOk { .. })
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let previous_protocol = REMOTE_ENGINE_PROTOCOL - 1;
+        write_frame(
+            &mut stream,
+            &EngineClientFrame::Hello {
+                token: "token".into(),
+                protocol: previous_protocol,
+                client: "test".into(),
+                client_id: "protocol-mismatch".into(),
+                after_seq: None,
+                skip_replay: false,
+                control_snapshot: false,
+                include_sessions: false,
+                probe_only: true,
+                session_summary_version: None,
+                session_summary_epoch: None,
+            },
+        )
+        .await
+        .unwrap();
+        let payload = read_frame(&mut stream).await.unwrap().unwrap();
+        let EngineServerFrame::Error { message } =
+            decode_frame::<EngineServerFrame>(&payload).unwrap()
+        else {
+            panic!("expected protocol mismatch error frame");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "remote engine protocol {previous_protocol} is not supported by protocol {REMOTE_ENGINE_PROTOCOL}"
+            )
+        );
+        server.abort();
     }
 
     #[test]

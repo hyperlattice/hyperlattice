@@ -1929,8 +1929,8 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         .unwrap_or(0);
     let reasoning = update
         .get("reasoningTokens")
-        .or_else(|| update.get("thoughtTokens"))
         .and_then(Value::as_u64)
+        .or_else(|| update.get("thoughtTokens").and_then(Value::as_u64))
         .unwrap_or(0);
     let cost_usd = update
         .pointer("/cost/amount")
@@ -2027,6 +2027,34 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(thought.reasoning_tokens, 9);
+
+        let null_reasoning = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "reasoningTokens": null,
+            "thoughtTokens": 9
+        }))
+        .unwrap();
+        assert_eq!(null_reasoning.reasoning_tokens, 9);
+        assert_eq!(null_reasoning.other_output_tokens(), 21);
+
+        let zero_reasoning = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "reasoningTokens": 0,
+            "thoughtTokens": 9
+        }))
+        .unwrap();
+        assert_eq!(zero_reasoning.reasoning_tokens, 0);
+        assert_eq!(zero_reasoning.other_output_tokens(), 30);
+
+        let no_reasoning = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30
+        }))
+        .unwrap();
+        assert_eq!(no_reasoning.reasoning_tokens, 0);
+        assert_eq!(no_reasoning.other_output_tokens(), 30);
     }
 
     #[test]
