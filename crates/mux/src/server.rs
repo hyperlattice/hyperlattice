@@ -2263,18 +2263,34 @@ impl PaneInput {
     fn send(&mut self, bytes: bytes::Bytes) -> std::result::Result<(), ()> {
         if self.receiver.is_some() {
             let receiver = self.receiver.take().unwrap();
-            let mut writer = self.writer.take().unwrap();
-            std::thread::spawn(move || {
-                for bytes in receiver {
-                    if writer
-                        .write_all(&bytes)
-                        .and_then(|()| writer.flush())
-                        .is_err()
-                    {
-                        break;
+            let writer = self.writer.take().unwrap();
+            let pending = Arc::new(Mutex::new(Some((receiver, writer))));
+            let thread_pending = Arc::clone(&pending);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let Some((receiver, mut writer)) = thread_pending.lock().unwrap().take() else {
+                        return;
+                    };
+                    drop(thread_pending);
+                    for bytes in receiver {
+                        if writer
+                            .write_all(&bytes)
+                            .and_then(|()| writer.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .is_err()
+            {
+                let Some((receiver, writer)) = pending.lock().unwrap().take() else {
+                    return Err(());
+                };
+                self.receiver = Some(receiver);
+                self.writer = Some(writer);
+                return Err(());
+            }
         }
         self.sender.try_send(bytes).map_err(|_| ())
     }
