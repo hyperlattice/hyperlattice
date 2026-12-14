@@ -5270,6 +5270,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("verbose", "transcript.toggleVerbose"),
     ("work", "transcript.workVisibility"),
     ("thinking", "transcript.toggleThinking"),
+    ("open-last", "transcript.toggleOpenAtLast"),
     ("raw", "transcript.toggleRaw"),
     ("clear-view", "transcript.clearView"),
     ("search", "transcript.search"),

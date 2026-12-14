@@ -24,7 +24,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -1433,7 +1433,8 @@ type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, usize, u64, Arc<Vec<r
 
 #[derive(Clone, Debug)]
 pub struct State {
-    top: Option<usize>,
+    top: Cell<Option<usize>>,
+    pending_open_at_last: Cell<bool>,
     rows_cache: RefCell<Option<RowsCache>>,
     search_matches_cache: RefCell<Option<SearchMatchesCache>>,
     pub(super) markdown_cache: RefCell<MarkdownCache>,
@@ -1447,6 +1448,7 @@ pub struct State {
     work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
+    open_at_last_message: bool,
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
@@ -1519,7 +1521,8 @@ pub fn is_selecting(state: &State) -> bool {
 impl Default for State {
     fn default() -> Self {
         Self {
-            top: None,
+            top: Cell::new(None),
+            pending_open_at_last: Cell::new(false),
             rows_cache: RefCell::new(None),
             search_matches_cache: RefCell::new(None),
             markdown_cache: RefCell::new(MarkdownCache::default()),
@@ -1533,6 +1536,7 @@ impl Default for State {
             work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
+            open_at_last_message: false,
             cleared_from: 0,
             search: None,
             selection: None,
@@ -1545,6 +1549,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
+    state.open_at_last_message = prefs.open_at_last_message;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -1552,6 +1557,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
+    prefs.open_at_last_message = state.open_at_last_message;
 }
 
 pub fn captures_input(state: &State) -> bool {
@@ -1617,6 +1623,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleThinking",
             "Transcript: show or hide thinking blocks",
+        ),
+        (
+            "transcript.toggleOpenAtLast",
+            "Transcript: open chats at your last message",
         ),
         ("transcript.search", "Transcript: search messages"),
         (
@@ -1867,7 +1877,7 @@ pub(crate) const THINKING_FRAME_MS: i64 = 400;
 
 fn top(state: &State, rows: usize, height: u16) -> usize {
     let max = rows.saturating_sub(usize::from(height));
-    state.top.unwrap_or(max).min(max)
+    state.top.get().unwrap_or(max).min(max)
 }
 
 fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
@@ -1875,7 +1885,7 @@ fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
     let first = top(state, rows, area.height)
         .saturating_add_signed(delta)
         .min(limit);
-    state.top = (first < limit).then_some(first);
+    state.top.set((first < limit).then_some(first));
 }
 
 fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
@@ -1994,7 +2004,7 @@ fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     let row = matches[search.current];
     let target = row.saturating_sub(usize::from(height) / 3);
     let max = rows.len().saturating_sub(usize::from(height));
-    state.top = Some(target.min(max));
+    state.top.set(Some(target.min(max)));
 }
 
 fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
@@ -2037,7 +2047,8 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
-            state.top = None;
+            state.top.set(None);
+            state.pending_open_at_last.set(state.open_at_last_message);
             state.expanded.clear();
             state.selected = None;
             state.cleared_from = 0;
@@ -2046,7 +2057,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selection = None;
         }
         Msg::Follow => {
-            state.top = None;
+            state.top.set(None);
+            state.pending_open_at_last.set(false);
             state.selected = None;
         }
         Msg::HistoryPrepended => {
@@ -2065,9 +2077,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let added = find_row_sequence(&rows.middle, &sample)
                     .unwrap_or_else(|| rows.middle.len().saturating_sub(before_len));
                 if added > 0
-                    && let Some(top) = state.top
+                    && let Some(top) = state.top.get()
                 {
-                    state.top = Some(top + added);
+                    state.top.set(Some(top + added));
                 }
             }
         }
@@ -2276,7 +2288,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     | "transcript.scrollToTop"
             );
             if command.id == "transcript.scrollToBottom" {
-                state.top = None;
+                state.top.set(None);
                 state.selected = None;
                 return Vec::new();
             }
@@ -2284,14 +2296,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Some(transcript) = cx.active_transcript() {
                     if state.cleared_from == transcript.items.len() && state.cleared_from > 0 {
                         state.cleared_from = 0;
-                        state.top = None;
+                        state.top.set(None);
                         return vec![Action::Notify(Notice {
                             level: NoticeLevel::Info,
                             text: "Restored full transcript view.".into(),
                         })];
                     }
                     state.cleared_from = transcript.items.len();
-                    state.top = None;
+                    state.top.set(None);
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Cleared terminal view (chat history kept; Ctrl+L restores).".into(),
@@ -2384,6 +2396,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             "Showing thinking blocks.".into()
                         } else {
                             "Hiding thinking blocks.".into()
+                        },
+                    }),
+                ];
+            }
+            if command.id == "transcript.toggleOpenAtLast" {
+                state.open_at_last_message = !state.open_at_last_message;
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: if state.open_at_last_message {
+                            "Chats will open at your last message.".into()
+                        } else {
+                            "Chats will open at the latest reply.".into()
                         },
                     }),
                 ];
@@ -2526,10 +2552,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         .map(|(index, _)| index)
                         .collect();
                     if let Some(&target) = prompts.iter().rev().find(|&&idx| idx < first) {
-                        state.top = Some(target);
+                        state.top.set(Some(target));
                         state.selected = None;
                     } else if let Some(&target) = prompts.first() {
-                        state.top = Some(target);
+                        state.top.set(Some(target));
                         state.selected = None;
                     }
                 }
@@ -2543,16 +2569,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if let Some(&target) = prompts.iter().find(|&&idx| idx > first) {
                         let limit = rows.len().saturating_sub(usize::from(area.height));
                         let next = target.min(limit);
-                        state.top = (next < limit).then_some(next);
+                        state.top.set((next < limit).then_some(next));
                         state.selected = None;
                     } else {
-                        state.top = None;
+                        state.top.set(None);
                         state.selected = None;
                     }
                 }
                 "transcript.scrollToTop" => {
                     state.cleared_from = 0;
-                    state.top = Some(0);
+                    state.top.set(Some(0));
                     state.selected = None;
                 }
                 "transcript.toggle" => {
@@ -2573,8 +2599,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if !state.expanded.remove(&fold) {
                             state.expanded.insert(fold);
                         }
-                        if fold != Fold::Thinking || state.top.is_some() {
-                            state.top = Some(first);
+                        if fold != Fold::Thinking || state.top.get().is_some() {
+                            state.top.set(Some(first));
                         }
                         state.selected = Some(fold);
                     }
@@ -2600,15 +2626,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     let (row, fold) = targets[index];
                     let height = usize::from(area.height);
                     if row < first {
-                        state.top = Some(row);
+                        state.top.set(Some(row));
                     } else if row >= first + height {
-                        state.top = Some(row.saturating_add(1).saturating_sub(height));
+                        state
+                            .top
+                            .set(Some(row.saturating_add(1).saturating_sub(height)));
                     }
                     state.selected = Some(fold);
                 }
                 _ => {}
             }
-            if upward && state.top.is_some_and(|top| top <= usize::from(area.height)) {
+            if upward
+                && state
+                    .top
+                    .get()
+                    .is_some_and(|top| top <= usize::from(area.height))
+            {
                 return load_earlier(cx);
             }
         }
@@ -2737,6 +2770,20 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         );
         area.y += 1;
         area.height -= 1;
+    }
+    if state.pending_open_at_last.get() && cx.active_transcript().is_some() {
+        state.pending_open_at_last.set(false);
+        if let Some(target) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.user_marker)
+            .map(|(index, _)| index)
+            .last()
+        {
+            let limit = rows.len().saturating_sub(usize::from(area.height));
+            let next = target.min(limit);
+            state.top.set((next < limit).then_some(next));
+        }
     }
     let first = top(state, rows.len(), area.height);
     if !state.raw_output {
@@ -2890,7 +2937,7 @@ mod tests {
                 has_more: false,
             }),
         );
-        assert!(state.transcript.top.unwrap_or_default() > 0);
+        assert!(state.transcript.top.get().unwrap_or_default() > 0);
     }
 
     #[test]
@@ -2966,7 +3013,7 @@ mod tests {
         let cache = state.transcript.rows_cache.borrow();
         let rows = &cache.as_ref().expect("rendered transcript rows").rows;
         let prepended_rows = find_row_sequence(rows, &sample).expect("old rows after prepending");
-        assert_eq!(state.transcript.top, Some(prepended_rows));
+        assert_eq!(state.transcript.top.get(), Some(prepended_rows));
         assert!(prepended_rows < rows.len() - before_len);
     }
 
@@ -3924,6 +3971,34 @@ mod tests {
         assert!(!render(&state).contains("Latest streamed line"));
         press(&mut state, "end");
         assert!(render(&state).contains("Latest streamed line"));
+    }
+
+    #[test]
+    fn open_at_last_message_positions_a_reopened_chat_at_the_last_prompt() {
+        let mut state = booted(100, 14);
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .expect("fixture session")
+            .id;
+        state.model.active = Some(session);
+        dispatch(&mut state, Action::Transcript(Msg::SessionChanged));
+        let bottom = render(&state);
+        assert!(
+            !bottom.contains("Draw the model pipeline."),
+            "default follow mode should stay at the end:\n{bottom}"
+        );
+
+        type_text(&mut state, "/open-last");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().open_at_last_message);
+        dispatch(&mut state, Action::Transcript(Msg::SessionChanged));
+        let opened = render(&state);
+        assert!(
+            opened.contains("Draw the model pipeline."),
+            "reopened chat should start at the last prompt:\n{opened}"
+        );
     }
 
     #[test]
