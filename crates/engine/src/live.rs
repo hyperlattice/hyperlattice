@@ -539,14 +539,39 @@ fn redact_secrets(text: &str) -> String {
             }
         }
 
-        if !prev_is_word && bytes[i].is_ascii_uppercase() {
-            let mut key_end = i;
-            while key_end < bytes.len() && is_env_key_char(bytes[key_end]) {
-                key_end += 1;
-            }
-            let key = &text[i..key_end];
-            if key.len() >= 5 && is_secret_env_key(key) {
-                let mut sep = key_end;
+        let quoted_key = matches!(bytes[i], b'"' | b'\'');
+        if quoted_key || (!prev_is_word && bytes[i].is_ascii_uppercase()) {
+            let (key_start, key_end, after_key) = if quoted_key {
+                let quote = bytes[i];
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&quote) {
+                    (start, end, end + 1)
+                } else {
+                    (start, start, start)
+                }
+            } else {
+                let mut end = i;
+                while end < bytes.len() && is_env_key_char(bytes[end]) {
+                    end += 1;
+                }
+                (i, end, end)
+            };
+            let key = &text[key_start..key_end];
+            let key_matches = key.len() >= 5
+                && if quoted_key {
+                    let normalized = key.to_ascii_uppercase().replace('-', "_");
+                    is_secret_env_key(&normalized)
+                } else {
+                    is_secret_env_key(key)
+                };
+            if key_matches {
+                let mut sep = after_key;
                 while sep < bytes.len() && bytes[sep] == b' ' {
                     sep += 1;
                 }
@@ -8361,6 +8386,15 @@ command = "isolated-command"
         assert_eq!(
             sanitize_context_text(&data_then_instruction),
             "[binary attachment omitted]\nNever touch production"
+        );
+
+        let quoted_json = r#"{"api_key": "raw_secret_val_987654", "OPENAI_API_KEY": "other_secret_123456"}"#;
+        let redacted_json = redact_secrets(quoted_json);
+        assert!(!redacted_json.contains("raw_secret_val_987654"));
+        assert!(!redacted_json.contains("other_secret_123456"));
+        assert_eq!(
+            redacted_json,
+            r#"{"api_key": "[REDACTED]", "OPENAI_API_KEY": "[REDACTED]"}"#
         );
     }
 
