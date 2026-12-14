@@ -2513,21 +2513,51 @@ fn records_since<T: DeserializeOwned>(
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
     let mut completed = true;
-    let mut line = Vec::new();
+    let mut fragment = Vec::new();
+    let mut fragment_bytes = 0_u64;
     loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if read == 0 || line.last() != Some(&b'\n') {
-            break;
+        let mut consume = 0;
+        let mut parsed = None;
+        let mut end = false;
+        {
+            let buffer = match reader.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            };
+            let parse = |line: &[u8]| {
+                let transformed = transform(line);
+                parse_history_line(transformed.as_deref().unwrap_or(line), markers)
+            };
+            if buffer.is_empty() {
+                end = true;
+            } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
+                consume = newline + 1;
+                let chunk = &buffer[..consume];
+                if fragment.is_empty() {
+                    parsed = parse(chunk);
+                } else {
+                    append_capped(&mut fragment, chunk);
+                    parsed = parse(&fragment);
+                    fragment.clear();
+                }
+                committed += fragment_bytes + consume as u64;
+                fragment_bytes = 0;
+            } else {
+                consume = buffer.len();
+                fragment_bytes += consume as u64;
+                append_capped(&mut fragment, buffer);
+            }
         }
-        committed += read as u64;
-        let transformed = transform(&line);
-        if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers)
+        if consume > 0 {
+            reader.consume(consume);
+        }
+        if let Some(record) = parsed
             && !emit(record)
         {
             completed = false;
+            break;
+        }
+        if end {
             break;
         }
     }
@@ -3366,6 +3396,31 @@ mod tests {
         let mut entries = lines::<Value>(file.path(), &["\"response_item\""]).unwrap();
         assert!(entries.next().is_some());
         assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn streaming_records_cap_oversized_lines_and_commit_only_complete_records() {
+        let mut data = vec![b'x'; MAX_HISTORY_LINE_BYTES + 8];
+        data.extend_from_slice(b"\n{\"response_item\":{}}\n");
+        let complete_len = data.len() as u64;
+        data.extend_from_slice(b"{\"response_item\":");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &data).unwrap();
+        let mut emitted = 0;
+        let (end, completed) = records_since::<Value>(
+            file.path(),
+            0,
+            &["\"response_item\""],
+            |_| None,
+            |_| {
+                emitted += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted, 1);
+        assert_eq!(end, complete_len);
+        assert!(completed);
     }
 
     #[test]
