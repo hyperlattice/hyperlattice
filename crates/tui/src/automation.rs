@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinSet;
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum AutomationCommand {
     #[command(about = "Create a recurring prompt automation")]
     Add {
@@ -35,6 +36,12 @@ pub enum AutomationCommand {
         permission: Permission,
         #[arg(long, help = "Maximum runtime for each turn in seconds")]
         timeout: Option<u64>,
+        #[arg(
+            long,
+            value_name = "COMMAND",
+            help = "Shell command that must exit 0 before a scheduled run"
+        )]
+        gate: Option<String>,
         #[arg(long, help = "Run each prompt in a new Git worktree")]
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
@@ -90,6 +97,8 @@ pub struct Automation {
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
     #[serde(default)]
+    pub gate_script: Option<String>,
+    #[serde(default)]
     pub worktree: bool,
     #[serde(default)]
     pub branch: Option<String>,
@@ -98,11 +107,15 @@ pub struct Automation {
     #[serde(default)]
     pub runs: u64,
     #[serde(default)]
+    pub skips: u64,
+    #[serde(default)]
     pub last_started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_finished_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_success: Option<bool>,
+    #[serde(default)]
+    pub last_skipped: bool,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -176,6 +189,7 @@ struct RunOutcome {
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
     success: bool,
+    skipped: bool,
     error: Option<String>,
     session: Option<String>,
     log: PathBuf,
@@ -213,6 +227,7 @@ pub async fn run(
             effort,
             permission,
             timeout,
+            gate,
             worktree,
             branch,
             disabled,
@@ -256,13 +271,19 @@ pub async fn run(
                     effort,
                     permission: permission_name(permission).into(),
                     timeout_seconds: timeout,
+                    gate_script: gate.and_then(|script| {
+                        let script = script.trim();
+                        (!script.is_empty()).then(|| script.to_owned())
+                    }),
                     worktree,
                     branch,
                     enabled: !disabled,
                     runs: 0,
+                    skips: 0,
                     last_started_at: None,
                     last_finished_at: None,
                     last_success: None,
+                    last_skipped: false,
                     last_error: None,
                     last_session: None,
                     last_log: None,
@@ -288,11 +309,16 @@ pub async fn run(
                             .last_finished_at
                             .map(|time| time.to_rfc3339())
                             .unwrap_or_else(|| "-".into()),
-                        match (automation.last_success, &automation.last_error) {
-                            (Some(true), _) => "ok".into(),
-                            (Some(false), Some(error)) => format!("error: {error}"),
-                            (Some(false), None) => "error".into(),
-                            (None, _) => "never run".into(),
+                        match (
+                            automation.last_success,
+                            automation.last_skipped,
+                            &automation.last_error,
+                        ) {
+                            (Some(true), true, _) => "skipped".into(),
+                            (Some(true), false, _) => "ok".into(),
+                            (Some(false), _, Some(error)) => format!("error: {error}"),
+                            (Some(false), _, None) => "error".into(),
+                            (None, _, _) => "never run".into(),
                         },
                         automation.cwd.display()
                     );
@@ -805,6 +831,53 @@ fn automation_branch_name(branch: Option<&str>, started_at: DateTime<Utc>) -> St
     )
 }
 
+const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum GateOutcome {
+    Passed,
+    Skipped(String),
+    Failed(String),
+}
+
+async fn check_gate(cwd: &Path, script: &str) -> GateOutcome {
+    let mut command =
+        tokio::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+    if cfg!(windows) {
+        command.args(["/d", "/s", "/c", script]);
+    } else {
+        command.args(["-c", script]);
+    }
+    command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return GateOutcome::Failed(format!("gate script could not start: {error}")),
+    };
+    match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) if status.success() => GateOutcome::Passed,
+        Ok(Ok(status)) => GateOutcome::Skipped(format!("gate script exited with {status}")),
+        Ok(Err(error)) => GateOutcome::Failed(format!("gate script could not finish: {error}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            GateOutcome::Failed("gate script timed out after 60 seconds".into())
+        }
+    }
+}
+
+fn gate_log_path(log_dir: &Path, name: &str, started_at: DateTime<Utc>) -> PathBuf {
+    log_dir.join(format!(
+        "{}-{}-gate.jsonl",
+        name,
+        started_at.format("%Y%m%dT%H%M%SZ")
+    ))
+}
+
 async fn execute_automation(
     paths: &Paths,
     name: String,
@@ -835,11 +908,43 @@ async fn execute_automation(
             started_at,
             finished_at,
             success: false,
+            skipped: false,
             error: Some("automation is already running".into()),
             session: None,
             log,
             overlapped: true,
         };
+    }
+    if kind == AutomationRunKind::Scheduled
+        && let Some(script) = automation.gate_script.as_deref()
+    {
+        let outcome = match check_gate(&automation.cwd, script).await {
+            GateOutcome::Passed => None,
+            GateOutcome::Skipped(message) => Some((message, true)),
+            GateOutcome::Failed(message) => Some((message, false)),
+        };
+        if let Some((message, skipped)) = outcome {
+            let finished_at = Utc::now();
+            let log = gate_log_path(&log_dir, &name, started_at);
+            let contents = format!("{message}\nautomation did not start an agent\n");
+            if let Err(write_error) = write_private(&log, contents.as_bytes()) {
+                eprintln!(
+                    "could not write automation log {}: {write_error}",
+                    log.display()
+                );
+            }
+            return RunOutcome {
+                name,
+                started_at,
+                finished_at,
+                success: skipped,
+                skipped,
+                error: (!skipped).then_some(message),
+                session: None,
+                log,
+                overlapped: false,
+            };
+        }
     }
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
@@ -957,6 +1062,7 @@ async fn execute_automation(
         started_at,
         finished_at,
         success,
+        skipped: false,
         error,
         session,
         log,
@@ -991,9 +1097,11 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
         return Ok(());
     };
     automation.runs += 1;
+    automation.skips += u64::from(outcome.skipped);
     automation.last_started_at = Some(outcome.started_at);
     automation.last_finished_at = Some(outcome.finished_at);
     automation.last_success = Some(outcome.success);
+    automation.last_skipped = outcome.skipped;
     automation.last_error = outcome.error.clone();
     automation.last_session = outcome.session.clone();
     automation.last_log = Some(outcome.log.clone());
@@ -1030,13 +1138,16 @@ mod tests {
                 effort: None,
                 permission: "auto".into(),
                 timeout_seconds: Some(60),
+                gate_script: Some("test -n \"$(git status --porcelain)\"".into()),
                 worktree: true,
                 branch: Some("automation".into()),
                 enabled: true,
                 runs: 0,
+                skips: 0,
                 last_started_at: None,
                 last_finished_at: None,
                 last_success: None,
+                last_skipped: false,
                 last_error: None,
                 last_session: None,
                 last_log: None,
@@ -1046,7 +1157,27 @@ mod tests {
         let loaded = AutomationStore::load(&path).unwrap();
         assert_eq!(loaded.automations["nightly"].prompt, "check the repository");
         assert!(loaded.automations["nightly"].worktree);
+        assert_eq!(
+            loaded.automations["nightly"].gate_script.as_deref(),
+            Some("test -n \"$(git status --porcelain)\"")
+        );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_scripts_pass_or_skip_in_the_project_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("gate-marker"), b"").unwrap();
+        assert!(matches!(
+            check_gate(temp.path(), "test -f gate-marker").await,
+            GateOutcome::Passed
+        ));
+        assert!(matches!(
+            check_gate(temp.path(), "exit 7").await,
+            GateOutcome::Skipped(_)
+        ));
+    }
+
     #[test]
     fn unreadable_automation_store_is_an_error() {
         let temp = tempfile::tempdir().unwrap();

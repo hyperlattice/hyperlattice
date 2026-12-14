@@ -65,9 +65,13 @@ The automation scheduler runs prompts in the background. Start it after adding a
 
 ```sh
 hyperlattice automation add nightly-review "Check for regressions" --every 24h --worktree
+hyperlattice automation add dirty-tree-review "Review uncommitted changes" --every 30m \
+  --gate 'test -n "$(git status --porcelain)"'
 hyperlattice automation start
 hyperlattice automation ls
 ```
+
+A `--gate` shell command runs in the automation folder before each scheduled run. Exit status 0 starts the agent; any other status skips that occurrence without spending a turn, while `automation run` remains an explicit manual override. Gate commands time out after 60 seconds.
 
 ## Agent orchestration
 
