@@ -792,34 +792,24 @@ fn journal_prefix_valid(path: &Path, header: JournalHeader) -> bool {
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StreamOptions {
+    pub(super) start: u64,
+    pub(super) tool_content: bool,
+    pub(super) preserve_prefix: usize,
+    pub(super) event_limit: Option<usize>,
+    pub(super) include_unterminated_eof: bool,
+}
+
 fn builder_since_streaming(
     source: &Source,
-    start: u64,
-    tool_content: bool,
+    options: StreamOptions,
     builder: Builder,
-    preserve_prefix: usize,
-    event_limit: Option<usize>,
     flush: impl FnMut(AgentEvent),
 ) -> Option<Result<(Builder, u64, bool), String>> {
     match source {
-        Source::Codex(path) => Some(codex::build_since_streaming(
-            path,
-            start,
-            tool_content,
-            builder,
-            preserve_prefix,
-            event_limit,
-            flush,
-        )),
-        Source::Claude(path) => Some(claude::build_since_streaming(
-            path,
-            start,
-            tool_content,
-            builder,
-            preserve_prefix,
-            event_limit,
-            flush,
-        )),
+        Source::Codex(path) => Some(codex::build_since_streaming(path, options, builder, flush)),
+        Source::Claude(path) => Some(claude::build_since_streaming(path, options, builder, flush)),
         Source::Devin { .. } | Source::Cursor { .. } => None,
     }
 }
@@ -1053,7 +1043,7 @@ fn rebuild_journal(
     let mut parse_error = None;
     let mut unsupported = false;
     {
-        let mut writer = BufWriter::new(&mut events_temporary);
+        let mut writer = BufWriter::with_capacity(JOURNAL_IO_BUFFER_BYTES, &mut events_temporary);
         if let Err(error) = writer.write_all(&[0; JOURNAL_HEADER_BYTES]) {
             write_error = Some(error);
         } else {
@@ -1073,11 +1063,14 @@ fn rebuild_journal(
                 };
                 builder_since_streaming(
                     source,
-                    0,
-                    tool_content,
+                    StreamOptions {
+                        start: 0,
+                        tool_content,
+                        preserve_prefix: 0,
+                        event_limit: None,
+                        include_unterminated_eof: false,
+                    },
                     Builder::default(),
-                    0,
-                    None,
                     &mut flush,
                 )
             };
@@ -1243,7 +1236,7 @@ fn update_journal_incrementally(
     let mut chain_hash = tail_entry.map_or_else(journal_chain_seed, |entry| entry.hash);
     let mut write_error = None;
     let result = {
-        let mut writer = BufWriter::new(&mut events_file);
+        let mut writer = BufWriter::with_capacity(JOURNAL_IO_BUFFER_BYTES, &mut events_file);
         let result = {
             let mut flush = |event: AgentEvent| {
                 if write_error.is_some() {
@@ -1261,11 +1254,14 @@ fn update_journal_incrementally(
             };
             builder_since_streaming(
                 source,
-                image.header.parsed_offset,
-                tool_content,
+                StreamOptions {
+                    start: image.header.parsed_offset,
+                    tool_content,
+                    preserve_prefix: seed_len,
+                    event_limit,
+                    include_unterminated_eof: false,
+                },
                 builder,
-                seed_len,
-                event_limit,
                 &mut flush,
             )
         };
@@ -1869,11 +1865,16 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
     let can_match = needle.len() <= remaining;
     let overlap = needle.len().saturating_sub(1);
     let mut tail = if can_match {
-        Vec::with_capacity(overlap.saturating_add(CHUNK))
+        Vec::with_capacity(overlap)
     } else {
         Vec::new()
     };
     let mut buffer = vec![0; CHUNK.min(remaining)];
+    let mut boundary = if can_match {
+        Vec::with_capacity(overlap.saturating_mul(2))
+    } else {
+        Vec::new()
+    };
     let mut found = needle.is_empty();
     while remaining > 0 {
         let amount = buffer.len().min(remaining);
@@ -1883,13 +1884,25 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
         }
         remaining -= read;
         if !found && can_match {
-            tail.extend_from_slice(&buffer[..read]);
-            if memchr::memmem::find(&tail, needle).is_some() {
+            if memchr::memmem::find(&buffer[..read], needle).is_some() {
                 found = true;
-                tail.clear();
-            } else {
-                let keep = overlap.min(tail.len());
-                tail.drain(..tail.len() - keep);
+            } else if overlap > 0 && !tail.is_empty() {
+                let boundary_read = overlap.min(read);
+                boundary.clear();
+                boundary.extend_from_slice(&tail);
+                boundary.extend_from_slice(&buffer[..boundary_read]);
+                found = memchr::memmem::find(&boundary, needle).is_some();
+            }
+            if overlap > 0 {
+                if read >= overlap {
+                    tail.clear();
+                    tail.extend_from_slice(&buffer[read - overlap..read]);
+                } else {
+                    tail.extend_from_slice(&buffer[..read]);
+                    if tail.len() > overlap {
+                        tail.drain(..tail.len() - overlap);
+                    }
+                }
             }
         }
     }
@@ -1924,7 +1937,7 @@ fn count_and_write_search_cache(
         .and_then(|mut file| {
             use std::io::Write;
             let header_ok = {
-                let mut writer = BufWriter::new(&mut file);
+                let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
                 let mut ok = writer
                     .write_all(SEARCH_CACHE_MAGIC)
                     .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
@@ -1980,6 +1993,119 @@ fn lowercase_search_text(mut text: String) -> String {
     }
 }
 
+fn count_and_write_search_cache_streaming(
+    source: &Source,
+    path: &Path,
+    dir: &Path,
+    fingerprint: FileFingerprint,
+    needle: &[u8],
+) -> Option<Result<usize, String>> {
+    let cache_dir_ready = std::fs::create_dir_all(dir).is_ok();
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut matches = 0;
+    let mut events_len = 0u64;
+    let mut filter = [0; SEARCH_FILTER_BYTES];
+    let mut text = String::new();
+    let mut temporary = cache_dir_ready
+        .then(|| tempfile::NamedTempFile::new_in(dir).ok())
+        .flatten();
+    let mut write_error = false;
+    let mut writer = temporary.as_mut().map(|file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        write_error = writer
+            .write_all(SEARCH_CACHE_MAGIC)
+            .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+            .and_then(|()| writer.write_all(&0u64.to_le_bytes()))
+            .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
+            .is_err();
+        writer
+    });
+    let result = {
+        let mut flush = |event: AgentEvent| {
+            events_len += 1;
+            text.clear();
+            append_event_search_text(&mut text, &event);
+            let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+            search_filter_add(&mut filter, lowered.as_bytes());
+            if finder.find(lowered.as_bytes()).is_some() {
+                matches += 1;
+            }
+            if let Some(writer) = writer.as_mut()
+                && !write_error
+            {
+                write_error = writer
+                    .write_all(&(lowered.len() as u32).to_le_bytes())
+                    .and_then(|()| writer.write_all(lowered.as_bytes()))
+                    .is_err();
+            }
+            lowered.clear();
+            text = lowered;
+        };
+        let result = builder_since_streaming(
+            source,
+            StreamOptions {
+                start: 0,
+                tool_content: true,
+                preserve_prefix: 0,
+                event_limit: None,
+                include_unterminated_eof: true,
+            },
+            Builder::default(),
+            &mut flush,
+        )?;
+        drop(flush);
+        result
+    };
+    let (builder, _, _) = match result {
+        Ok(done) => done,
+        Err(error) => return Some(Err(error)),
+    };
+    for event in builder.finish_unbounded() {
+        events_len += 1;
+        text.clear();
+        append_event_search_text(&mut text, &event);
+        let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+        search_filter_add(&mut filter, lowered.as_bytes());
+        if finder.find(lowered.as_bytes()).is_some() {
+            matches += 1;
+        }
+        if let Some(writer) = writer.as_mut()
+            && !write_error
+        {
+            write_error = writer
+                .write_all(&(lowered.len() as u32).to_le_bytes())
+                .and_then(|()| writer.write_all(lowered.as_bytes()))
+                .is_err();
+        }
+        lowered.clear();
+        text = lowered;
+    }
+    if let Some(writer) = writer.as_mut()
+        && !write_error
+    {
+        write_error = writer.flush().is_err();
+    }
+    drop(writer);
+    if let Some(mut file) = temporary.take()
+        && !write_error
+    {
+        write_error = file
+            .seek(SeekFrom::Start(28))
+            .and_then(|_| file.write_all(&events_len.to_le_bytes()))
+            .and_then(|()| file.write_all(&filter))
+            .is_err();
+        if !write_error {
+            write_error = file.flush().is_err();
+        }
+        if !write_error {
+            let _ = file.persist(path);
+        }
+    }
+    Some(Ok(matches))
+}
+
 pub fn count_matches_cached(
     source: &Source,
     cache_root: &Path,
@@ -2025,11 +2151,22 @@ pub fn count_matches_cached(
         return Ok(0);
     }
     let event_cache_dir = cache_root.join("history-events");
-    let events = if cached_events_fresh(source, &event_cache_dir, true) {
-        load_cached_complete(source, &event_cache_dir, true)?
-    } else {
-        load_complete(source, true)?
-    };
+    if cached_events_fresh(source, &event_cache_dir, true) {
+        let events = load_cached_complete(source, &event_cache_dir, true)?;
+        return Ok(count_and_write_search_cache(
+            &cache,
+            &search_dir,
+            fingerprint,
+            &events,
+            &needle,
+        ));
+    }
+    if let Some(result) =
+        count_and_write_search_cache_streaming(source, &cache, &search_dir, fingerprint, &needle)
+    {
+        return result;
+    }
+    let events = load_complete(source, true)?;
     Ok(count_and_write_search_cache(
         &cache,
         &search_dir,
@@ -2448,7 +2585,7 @@ fn lines_transformed<'a, T: DeserializeOwned>(
     transform: impl Fn(&[u8]) -> Option<Vec<u8>> + 'a,
 ) -> Result<impl Iterator<Item = T> + 'a, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut fragment = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
@@ -2499,6 +2636,7 @@ fn lines_transformed<'a, T: DeserializeOwned>(
 fn records_since<T: DeserializeOwned>(
     path: &Path,
     start: u64,
+    include_unterminated_eof: bool,
     markers: &'static [&'static str],
     transform: impl Fn(&[u8]) -> Option<Vec<u8>>,
     mut emit: impl FnMut(T) -> bool,
@@ -2513,22 +2651,66 @@ fn records_since<T: DeserializeOwned>(
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
     let mut completed = true;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if read == 0 || line.last() != Some(&b'\n') {
-            break;
-        }
-        committed += read as u64;
-        let transformed = transform(&line);
-        if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers)
-            && !emit(record)
-        {
-            completed = false;
-            break;
+    let mut fragment = Vec::new();
+    let parse = |line: &[u8]| {
+        let transformed = transform(line);
+        parse_history_line(transformed.as_deref().unwrap_or(line), markers)
+    };
+    'records: loop {
+        fragment.clear();
+        let mut uncommitted = 0usize;
+        loop {
+            let mut consume = 0;
+            let mut newline = false;
+            let mut end = false;
+            let mut parsed = None;
+            {
+                let buffer = reader
+                    .fill_buf()
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if buffer.is_empty() {
+                    if !fragment.is_empty() && include_unterminated_eof {
+                        parsed = parse(&fragment);
+                        committed += uncommitted as u64;
+                    }
+                    end = true;
+                } else if let Some(index) = memchr::memchr(b'\n', buffer) {
+                    consume = index + 1;
+                    newline = true;
+                    let chunk = &buffer[..consume];
+                    if fragment.is_empty() {
+                        parsed = parse(chunk);
+                    } else {
+                        append_capped(&mut fragment, chunk);
+                        parsed = parse(&fragment);
+                    }
+                } else {
+                    consume = buffer.len();
+                    append_capped(&mut fragment, buffer);
+                }
+            }
+            if consume != 0 {
+                reader.consume(consume);
+                uncommitted += consume;
+            }
+            if newline {
+                committed += uncommitted as u64;
+                if let Some(record) = parsed
+                    && !emit(record)
+                {
+                    completed = false;
+                    break 'records;
+                }
+                continue 'records;
+            }
+            if end {
+                if let Some(record) = parsed
+                    && !emit(record)
+                {
+                    completed = false;
+                }
+                break 'records;
+            }
         }
     }
     Ok((committed, completed || committed == length))
@@ -2664,7 +2846,7 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     }
     let needle = query.to_ascii_lowercase().into_bytes();
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut fragment = Vec::new();
     loop {
         let mut consume = 0;
@@ -4485,6 +4667,46 @@ mod tests {
     }
 
     #[test]
+    fn cached_history_search_counts_the_closing_turn_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}}\n",
+        )
+        .unwrap();
+        let source = Source::Codex(transcript);
+        assert_eq!(
+            count_matches_cached(&source, directory.path(), "", None),
+            Ok(2)
+        );
+        assert_eq!(
+            count_matches_cached(&source, directory.path(), "", None),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn cached_history_search_includes_an_unterminated_final_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"find the final-token\"}]}}",
+        )
+        .unwrap();
+        assert_eq!(
+            count_matches_cached(
+                &Source::Codex(transcript),
+                directory.path(),
+                "final-token",
+                None,
+            ),
+            Ok(1)
+        );
+    }
+
+    #[test]
     fn cached_history_search_includes_early_turns_in_long_transcripts() {
         let directory = tempfile::tempdir().unwrap();
         let transcript = directory.path().join("rollout.jsonl");
@@ -4504,5 +4726,133 @@ mod tests {
             ),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn cold_search_streaming_includes_final_record_with_and_without_trailing_newline() {
+        let cases = [
+            (
+                "codex",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first-line-token"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final-eof-token"}]}}"#,
+            ),
+            (
+                "claude",
+                r#"{"type":"user","message":{"content":"first-line-token"}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"final-eof-token"}]}}"#,
+            ),
+        ];
+
+        for (kind, first_line, final_line) in cases {
+            for trailing_newline in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let transcript = directory.path().join(format!("{kind}.jsonl"));
+                let mut body = format!("{first_line}\n{final_line}");
+                if trailing_newline {
+                    body.push('\n');
+                }
+                std::fs::write(&transcript, body).unwrap();
+                let source = match kind {
+                    "codex" => Source::Codex(transcript.clone()),
+                    "claude" => Source::Claude(transcript.clone()),
+                    _ => unreachable!(),
+                };
+                let cache_root = directory.path().join("cache");
+                let expected = load_complete(&source, true).unwrap();
+
+                for query in ["final-eof-token", "first-line-token", "absent-token"] {
+                    let expected_count = expected
+                        .iter()
+                        .filter(|event| event_matches_search(event, query))
+                        .count();
+                    assert_eq!(
+                        count_matches_cached(&source, &cache_root, query, None),
+                        Ok(expected_count),
+                        "{kind} trailing_newline={trailing_newline} cold query={query}"
+                    );
+                }
+
+                let cache_file = cache_root
+                    .join("history-search-events")
+                    .join(search_cache_key(kind, &transcript));
+                assert!(
+                    cache_file.exists(),
+                    "{kind} trailing_newline={trailing_newline} cache file should exist"
+                );
+
+                for query in ["final-eof-token", "first-line-token", "absent-token"] {
+                    let expected_count = expected
+                        .iter()
+                        .filter(|event| event_matches_search(event, query))
+                        .count();
+                    assert_eq!(
+                        count_matches_cached(&source, &cache_root, query, None),
+                        Ok(expected_count),
+                        "{kind} trailing_newline={trailing_newline} cached query={query}"
+                    );
+                }
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let transcript = directory.path().join(format!("{kind}-truncated.jsonl"));
+            let truncated = &final_line[..final_line.len() / 2];
+            std::fs::write(&transcript, format!("{first_line}\n{truncated}")).unwrap();
+            let source = match kind {
+                "codex" => Source::Codex(transcript.clone()),
+                "claude" => Source::Claude(transcript.clone()),
+                _ => unreachable!(),
+            };
+            let cache_root = directory.path().join("cache");
+            assert_eq!(
+                count_matches_cached(&source, &cache_root, "first-line-token", None),
+                Ok(1),
+                "{kind} truncated cold"
+            );
+            assert_eq!(
+                count_matches_cached(&source, &cache_root, "final-eof-token", None),
+                Ok(0),
+                "{kind} truncated cached"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_defers_valid_unterminated_final_record_until_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("chat.jsonl");
+        let first = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first-turn"}]}}"#;
+        let second = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unterminated-final-match"}]}}"#;
+        std::fs::write(&transcript, format!("{first}\n{second}")).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_root = directory.path().join("cache");
+        let journal_dir = cache_root.join("history-events");
+
+        let before = load_cached_page(&source, &journal_dir, true, None).unwrap();
+        assert!(
+            !before
+                .events
+                .iter()
+                .any(|event| event_matches_search(event, "unterminated-final-match"))
+        );
+        assert!(before.events.len() < load_complete(&source, true).unwrap().len());
+        assert_eq!(
+            count_matches_cached(&source, &cache_root, "unterminated-final-match", None),
+            Ok(1)
+        );
+        assert_eq!(
+            count_matches_cached(&source, &cache_root, "unterminated-final-match", None),
+            Ok(1)
+        );
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+
+        let after = load_cached_page(&source, &journal_dir, true, None).unwrap();
+        assert_eq!(after.events, load_complete(&source, true).unwrap());
     }
 }
