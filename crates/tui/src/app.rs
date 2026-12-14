@@ -414,6 +414,7 @@ const MAX_CACHED_PROMPT_BYTES: usize = 16 * 1024 * 1024;
 struct PromptSubmission {
     text: String,
     attachments: Vec<Attachment>,
+    attachments_evicted: bool,
 }
 
 pub struct AppState {
@@ -590,6 +591,7 @@ impl AppState {
         prompts.push(PromptSubmission {
             text: text.to_owned(),
             attachments: attachments.to_vec(),
+            attachments_evicted: false,
         });
         trim_prompt_submissions(prompts);
     }
@@ -2727,14 +2729,36 @@ fn prompt_submission_bytes(prompt: &PromptSubmission) -> usize {
             .sum::<usize>()
 }
 
+fn evict_image_attachments(prompt: &mut PromptSubmission) {
+    if prompt
+        .attachments
+        .iter()
+        .any(|attachment| matches!(attachment, Attachment::Image { .. }))
+    {
+        prompt
+            .attachments
+            .retain(|attachment| matches!(attachment, Attachment::File(_)));
+        prompt.attachments_evicted = true;
+    }
+}
+
 fn trim_prompt_submissions(prompts: &mut Vec<PromptSubmission>) {
     while prompts.len() > MAX_CACHED_PROMPT_SUBMISSIONS {
         prompts.remove(0);
     }
-    let mut bytes = prompts.iter().map(prompt_submission_bytes).sum::<usize>();
-    while !prompts.is_empty() && bytes > MAX_CACHED_PROMPT_BYTES {
-        bytes = bytes.saturating_sub(prompt_submission_bytes(&prompts[0]));
-        prompts.remove(0);
+    while prompts.iter().map(prompt_submission_bytes).sum::<usize>() > MAX_CACHED_PROMPT_BYTES {
+        if let Some(prompt) = prompts.iter_mut().find(|prompt| {
+            prompt
+                .attachments
+                .iter()
+                .any(|attachment| matches!(attachment, Attachment::Image { .. }))
+        }) {
+            evict_image_attachments(prompt);
+        } else if !prompts.is_empty() {
+            prompts.remove(0);
+        } else {
+            break;
+        }
     }
 }
 
@@ -4538,12 +4562,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 prompt.text == latest || prompt_history_text(&prompt.text, &prompt.attachments) == latest
             });
             let cache_missing = cached.is_none();
+            let attachments_evicted = cached.is_some_and(|prompt| prompt.attachments_evicted);
             let (text, attachments) = cached
                 .map(|prompt| (prompt.text.clone(), prompt.attachments.clone()))
                 .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
-            if cache_missing
-                && (text.trim().is_empty() || text == "[attachment]")
-                && attachments.is_empty()
+            if attachments_evicted
+                || (cache_missing
+                    && (text.trim().is_empty() || text == "[attachment]")
+                    && attachments.is_empty())
             {
                 return vec![notice(
                     NoticeLevel::Info,
@@ -7389,10 +7415,49 @@ mod tests {
         }
 
         let prompts = &state.prompt_submissions[&session];
-        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].attachments_evicted);
+        assert!(prompts[0].attachments.is_empty());
+        assert!(!prompts[1].attachments_evicted);
+        assert_eq!(prompts[1].attachments.len(), 1);
         assert!(
             prompts.iter().map(prompt_submission_bytes).sum::<usize>() <= MAX_CACHED_PROMPT_BYTES
         );
+    }
+
+    #[test]
+    fn retry_warns_when_a_large_attachment_was_evicted() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "inspect this screenshot".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "unexpected retry effects: {effects:?}"
+        );
+        assert!(render(&state).contains("attachment is no longer available"));
     }
 
     #[test]
@@ -10604,6 +10669,7 @@ mod tests {
             vec![PromptSubmission {
                 text: "last prompt".into(),
                 attachments: Vec::new(),
+                attachments_evicted: false,
             }],
         );
         state.context_alerts.insert(old, 2);
