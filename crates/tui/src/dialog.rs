@@ -257,14 +257,9 @@ fn attachment_path(input: &str, dialog: &QuestionDialog, cx: &UpdateCx) -> PathB
     } else {
         input
     };
-    let expanded = if input == "~" || input.starts_with("~/") {
-        dirs::home_dir()
-            .map(|home| home.join(input.strip_prefix("~/").unwrap_or_default()))
-            .unwrap_or_else(|| PathBuf::from(input))
-    } else {
-        PathBuf::from(input)
-    };
-    if expanded.is_absolute() {
+    let expanded = PathBuf::from(input);
+    // `~` belongs to the agent host, which may differ from the terminal host.
+    if input == "~" || input.starts_with("~/") || expanded.is_absolute() {
         expanded
     } else {
         cx.model
@@ -325,10 +320,12 @@ fn update_question_key(
         return None;
     }
     if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        if dialog.typing_other && !dialog.custom[dialog.step].trim().is_empty() {
+        if dialog.typing_other {
             dialog.typing_other = false;
-            dialog.selected[dialog.step].clear();
-            dialog.selected[dialog.step].insert(other_index);
+            if !dialog.custom[dialog.step].trim().is_empty() {
+                dialog.selected[dialog.step].clear();
+                dialog.selected[dialog.step].insert(other_index);
+            }
         }
         return advance_or_submit_question(dialog);
     }
@@ -493,7 +490,7 @@ fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>
         dialog.cursor = 0;
         return None;
     }
-    let answers = dialog
+    let answers: Vec<_> = dialog
         .questions
         .iter()
         .enumerate()
@@ -512,6 +509,15 @@ fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>
             (question.header.clone(), value)
         })
         .collect();
+    if let Some(step) = answers
+        .iter()
+        .position(|(_, answer)| answer.trim().is_empty())
+    {
+        dialog.step = step;
+        dialog.cursor = dialog.questions[step].options.len();
+        dialog.typing_other = true;
+        return None;
+    }
     Some(vec![Action::AnswerQuestion {
         session: dialog.session,
         request: dialog.request.clone(),
@@ -891,6 +897,128 @@ mod tests {
             })]
         );
         assert!(render(&state).contains("Retry: Linear"));
+    }
+
+    #[test]
+    fn optionless_question_rejects_a_blank_submission_until_text_is_entered() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-blank"),
+                    title: "Name deployment".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Deployment".into(),
+                        question: "What should this deployment be named?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        assert!(press(&mut state, "ctrl+s").is_empty());
+        assert!(super::captures_input(&state.dialog));
+        assert!(render(&state).contains("Other: _"));
+
+        type_text(&mut state, "staging");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-blank"),
+                answers: vec![("Deployment".into(), "staging".into())].into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn empty_custom_entry_does_not_leak_into_the_next_question() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let option = || QuestionOption {
+            label: "First".into(),
+            description: String::new(),
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-two-step"),
+                    title: "Pick settings".into(),
+                    questions: vec![
+                        AgentQuestion {
+                            header: "One".into(),
+                            question: "First question?".into(),
+                            options: vec![option()],
+                            multi_select: false,
+                        },
+                        AgentQuestion {
+                            header: "Two".into(),
+                            question: "Second question?".into(),
+                            options: vec![option()],
+                            multi_select: false,
+                        },
+                    ],
+                },
+            }),
+        );
+
+        press(&mut state, "2");
+        assert!(press(&mut state, "ctrl+s").is_empty());
+        assert_eq!(
+            press(&mut state, "1"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-two-step"),
+                answers: vec![
+                    ("One".into(), "First".into()),
+                    ("Two".into(), "First".into()),
+                ]
+                .into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn home_relative_question_attachments_keep_the_agent_visible_tilde() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-home-file"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which file should guide the retry?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "~/notes.txt");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-home-file"),
+                answers: vec![("Retry".into(), "Attached files:\n- ~/notes.txt".into(),)].into(),
+            })]
+        );
     }
 
     #[test]
