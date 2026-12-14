@@ -5832,7 +5832,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         .is_some_and(|suggestion| state.input.lines().join("\n") != *suggestion)
     {
         state.accepted_suggestion = None;
-        state.suppress_input_shortcuts = false;
+        if is_empty(state) {
+            state.suppress_input_shortcuts = false;
+        }
     }
     state.input_revision = state.input_revision.wrapping_add(1);
     actions
@@ -6204,7 +6206,29 @@ mod tests {
             &mut state,
             Action::Engine(EngineEvent::PromptSuggestion {
                 session,
-                suggestion: Some("!echo remote-shell".into()),
+                suggestion: Some("!echo remote-edit".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        press(&mut state, "backspace");
+        assert!(matches!(
+            press(&mut state, "enter").as_slice(),
+            [Effect::Engine(EngineCommand::Prompt { text, .. })]
+                if text == "!echo remote-edi"
+        ));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("!echo remote-clear".into()),
             }),
         );
         press(&mut state, "tab");
