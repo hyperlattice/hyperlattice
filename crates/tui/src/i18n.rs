@@ -171,6 +171,7 @@ pub enum Key {
     DialogQuestionSingleHint,
     DialogAttachFilePrompt,
     DialogAttachFileHint,
+    DialogAttachments,
     DialogPlanApproveBuild,
     DialogPlanApproveAutoAccept,
     DialogPlanRevisePrompt,
@@ -795,27 +796,37 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
         },
         Key::DialogQuestionMultiHint => match lang {
             Language::English => {
-                "Space toggle  ·  Ctrl+S confirm  ·  Ctrl+O attach  ·  Esc dismiss"
+                "Space toggle  ·  Ctrl+S confirm  ·  Ctrl+O attach  ·  Ctrl+X remove  ·  Esc"
             }
             Language::Spanish => {
-                "Espacio marcar  ·  Ctrl+S confirmar  ·  Ctrl+O adjuntar  ·  Esc cerrar"
+                "Espacio marcar  ·  Ctrl+S confirmar  ·  Ctrl+O adjuntar  ·  Ctrl+X quitar  ·  Esc"
             }
             Language::French => {
-                "Espace cocher  ·  Ctrl+S valider  ·  Ctrl+O joindre  ·  Échap fermer"
+                "Espace cocher  ·  Ctrl+S valider  ·  Ctrl+O joindre  ·  Ctrl+X retirer  ·  Échap"
             }
             Language::German => {
-                "Leertaste wählen  ·  Ctrl+S ok  ·  Ctrl+O anhängen  ·  Esc schließen"
+                "Leertaste wählen  ·  Ctrl+S ok  ·  Ctrl+O anhängen  ·  Ctrl+X entfernen  ·  Esc"
             }
-            Language::Japanese => "Space 切替  ·  Ctrl+S 確定  ·  Ctrl+O 添付  ·  Esc 閉じる",
+            Language::Japanese => {
+                "Space 切替  ·  Ctrl+S 確定  ·  Ctrl+O 添付  ·  Ctrl+X 削除  ·  Esc"
+            }
         },
         Key::DialogQuestionSingleHint => match lang {
-            Language::English => "1-9/Enter select  ·  Ctrl+O attach  ·  Ctrl+S send  ·  Esc",
-            Language::Spanish => "1-9/Enter elegir  ·  Ctrl+O adjuntar  ·  Ctrl+S enviar  ·  Esc",
-            Language::French => {
-                "1-9/Entrée choisir  ·  Ctrl+O joindre  ·  Ctrl+S envoyer  ·  Échap"
+            Language::English => {
+                "1-9/Enter select  ·  Ctrl+O attach  ·  Ctrl+X remove  ·  Ctrl+S send  ·  Esc"
             }
-            Language::German => "1-9/Enter wählen  ·  Ctrl+O anhängen  ·  Ctrl+S senden  ·  Esc",
-            Language::Japanese => "1-9/Enter 選択  ·  Ctrl+O 添付  ·  Ctrl+S 送信  ·  Esc",
+            Language::Spanish => {
+                "1-9/Enter elegir  ·  Ctrl+O adjuntar  ·  Ctrl+X quitar  ·  Ctrl+S enviar  ·  Esc"
+            }
+            Language::French => {
+                "1-9/Entrée choisir  ·  Ctrl+O joindre  ·  Ctrl+X retirer  ·  Ctrl+S envoyer  ·  Échap"
+            }
+            Language::German => {
+                "1-9/Enter wählen  ·  Ctrl+O anhängen  ·  Ctrl+X entfernen  ·  Ctrl+S senden  ·  Esc"
+            }
+            Language::Japanese => {
+                "1-9/Enter 選択  ·  Ctrl+O 添付  ·  Ctrl+X 削除  ·  Ctrl+S 送信  ·  Esc"
+            }
         },
         Key::DialogAttachFilePrompt => match lang {
             Language::English => "Attach file path",
@@ -830,6 +841,13 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::French => "Entrée joindre le chemin  ·  Échap annuler",
             Language::German => "Enter Pfad anhängen  ·  Esc abbrechen",
             Language::Japanese => "Enter パスを添付  ·  Esc キャンセル",
+        },
+        Key::DialogAttachments => match lang {
+            Language::English => "Attachments",
+            Language::Spanish => "Adjuntos",
+            Language::French => "Pièces jointes",
+            Language::German => "Anhänge",
+            Language::Japanese => "添付ファイル",
         },
         Key::DialogPlanApproveBuild => match lang {
             Language::English => "Approve plan and start building",

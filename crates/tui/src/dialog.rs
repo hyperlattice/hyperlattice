@@ -16,6 +16,7 @@ use ratatui::style::Modifier;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -165,7 +166,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && dialog.session == session
                 && dialog.request == request
             {
-                let draft = unfinished_question_draft(dialog);
+                let draft = unfinished_question_draft(dialog, cx);
                 if let Some(draft) = &draft {
                     actions.push(Action::InsertComposerText(draft.clone()));
                 }
@@ -264,7 +265,7 @@ fn attachment_path(input: &str, dialog: &QuestionDialog, cx: &UpdateCx) -> Optio
     // `~` belongs to the agent host, which may differ from the terminal host.
     if unquoted == "~"
         || unquoted.starts_with("~/")
-        || (cfg!(windows) && unquoted.starts_with("~\\"))
+        || unquoted.starts_with("~\\")
         || expanded.is_absolute()
     {
         Some(expanded)
@@ -279,10 +280,8 @@ fn attachment_path(input: &str, dialog: &QuestionDialog, cx: &UpdateCx) -> Optio
 }
 
 fn finish_attachment_input(dialog: &mut QuestionDialog, cx: &UpdateCx) {
-    let input = dialog.attachment_input.trim().to_owned();
-    if !input.is_empty()
-        && dialog.attachments[dialog.step].len() < 100
-        && let Some(path) = attachment_path(&input, dialog, cx)
+    if dialog.attachments[dialog.step].len() < 100
+        && let Some(path) = attachment_path(&dialog.attachment_input, dialog, cx)
         && !dialog.attachments[dialog.step].contains(&path)
     {
         dialog.attachments[dialog.step].push(path);
@@ -336,6 +335,12 @@ fn update_question_key(
                 dialog.selected[dialog.step].clear();
                 dialog.selected[dialog.step].insert(other_index);
             }
+        }
+        let has_answer = !dialog.selected[dialog.step].is_empty()
+            || !dialog.custom[dialog.step].trim().is_empty()
+            || !dialog.attachments[dialog.step].is_empty();
+        if !has_answer && dialog.cursor != other_index {
+            dialog.selected[dialog.step].insert(dialog.cursor);
         }
         return advance_or_submit_question(dialog);
     }
@@ -466,9 +471,9 @@ fn answer_with_attachments(answer: String, attachments: &[PathBuf]) -> String {
     }
 }
 
-fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
+fn unfinished_question_draft(dialog: &QuestionDialog, cx: &UpdateCx) -> Option<String> {
     let multiple = dialog.questions.len() > 1;
-    let mut lines: Vec<_> = dialog
+    let lines: Vec<_> = dialog
         .questions
         .iter()
         .enumerate()
@@ -479,10 +484,18 @@ fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
             if !custom.is_empty() && !chosen.contains(&question.options.len()) {
                 parts.push(custom.to_owned());
             }
-            if parts.is_empty() && dialog.attachments[index].is_empty() {
+            let mut attachments = dialog.attachments[index].clone();
+            if index == dialog.step
+                && dialog.typing_attachment
+                && let Some(path) = attachment_path(&dialog.attachment_input, dialog, cx)
+                && !attachments.contains(&path)
+            {
+                attachments.push(path);
+            }
+            if parts.is_empty() && attachments.is_empty() {
                 None
             } else {
-                let answer = answer_with_attachments(parts.join(", "), &dialog.attachments[index]);
+                let answer = answer_with_attachments(parts.join(", "), &attachments);
                 Some(if multiple {
                     format!("{}: {answer}", question.header)
                 } else {
@@ -491,15 +504,6 @@ fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
             }
         })
         .collect();
-    let unfinished_attachment = dialog.attachment_input.trim();
-    if dialog.typing_attachment && !unfinished_attachment.is_empty() {
-        let line = format!("Unfinished attachment input: {unfinished_attachment}");
-        lines.push(if multiple {
-            format!("{}: {line}", dialog.questions[dialog.step].header)
-        } else {
-            line
-        });
-    }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -610,6 +614,20 @@ fn update_plan_key(dialog: &mut PlanDialog, key: KeyEvent) -> Option<Vec<Action>
     }
 }
 
+fn display_tail(text: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut tail = String::new();
+    for character in text.chars().rev() {
+        let width_of = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + width_of > width {
+            break;
+        }
+        tail.insert(0, character);
+        used += width_of;
+    }
+    tail
+}
+
 fn dialog_bounds(dialog: &Dialog, area: Rect) -> Rect {
     match dialog {
         Dialog::Question(q) => {
@@ -666,10 +684,27 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 y += 2;
             }
             let other_index = question.options.len();
-            for (idx, option) in question.options.iter().enumerate() {
-                if y >= content_bottom {
+            let option_height =
+                |option: &hl_core::QuestionOption| 1 + usize::from(!option.description.is_empty());
+            let capacity = usize::from(content_bottom.saturating_sub(y));
+            let anchor = q.cursor.min(question.options.len().saturating_sub(1));
+            let mut start = 0;
+            while start < anchor {
+                let used: usize = (start..=anchor)
+                    .map(|index| option_height(&question.options[index]))
+                    .sum();
+                if used <= capacity {
                     break;
                 }
+                start += 1;
+            }
+            let mut option_rows = 0;
+            for (idx, option) in question.options.iter().enumerate().skip(start) {
+                let rows_for_option = option_height(option);
+                if option_rows + rows_for_option > capacity {
+                    break;
+                }
+                option_rows += rows_for_option;
                 let active = idx == q.cursor && !q.typing_other;
                 let style = if active {
                     cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
@@ -696,7 +731,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     style,
                 );
                 y += 1;
-                if y < content_bottom && !option.description.is_empty() {
+                if !option.description.is_empty() {
                     buf.set_stringn(
                         inner.x + 5,
                         y,
@@ -714,9 +749,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 } else {
                     cx.theme.fg(Role::Text)
                 };
-                let label = if q.typing_other {
+                let label = if q.typing_other && !q.typing_attachment {
                     format!(" {}. Other: {}_", other_index + 1, q.custom[q.step])
-                } else if !q.custom[q.step].is_empty() {
+                } else if q.typing_other || !q.custom[q.step].is_empty() {
                     format!(" {}. Other: {}", other_index + 1, q.custom[q.step])
                 } else {
                     format!(
@@ -749,7 +784,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 buf.set_stringn(
                     inner.x,
                     y,
-                    format!(" Attachments: {}{suffix}", names.join(", ")),
+                    format!(
+                        " {}: {}{suffix}",
+                        i18n::t(cx.language, Key::DialogAttachments),
+                        names.join(", ")
+                    ),
                     width,
                     cx.theme.fg(Role::TextMuted),
                 );
@@ -760,14 +799,14 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     Rect::new(inner.x, y, inner.width, 1),
                     cx.theme.fg(Role::Accent),
                 );
+                let prompt = i18n::t(cx.language, Key::DialogAttachFilePrompt);
+                let prompt_width = UnicodeWidthStr::width(prompt) + 3;
+                let input_width = width.saturating_sub(prompt_width + 1);
+                let input = display_tail(&q.attachment_input, input_width);
                 buf.set_stringn(
                     inner.x,
                     y,
-                    format!(
-                        " {}: {}_",
-                        i18n::t(cx.language, Key::DialogAttachFilePrompt),
-                        q.attachment_input
-                    ),
+                    format!(" {prompt}: {input}_"),
                     width,
                     cx.theme.fg(Role::Accent),
                 );
@@ -1117,9 +1156,11 @@ mod tests {
             }),
         );
 
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        let expected = format!("Attached files:\n- {}", cwd.join("fixtures/part").display());
         assert_eq!(
             crate::composer::draft_text(&state.composer).as_deref(),
-            Some("Unfinished attachment input: fixtures/part")
+            Some(expected.as_str())
         );
     }
 
@@ -1196,6 +1237,164 @@ mod tests {
                 request: RequestId::new("q-files"),
                 answers: vec![("Retry".into(), expected)].into(),
             })]
+        );
+    }
+
+    #[test]
+    fn empty_quoted_attachment_paths_are_ignored() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-empty-path"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "\"\"");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-empty-path"),
+                answers: vec![("Retry".into(), "Exponential".into())].into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_s_uses_the_highlighted_multi_select_option() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-multi-default"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Exponential".into(),
+                                description: String::new(),
+                            },
+                            QuestionOption {
+                                label: "Linear".into(),
+                                description: String::new(),
+                            },
+                        ],
+                        multi_select: true,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-multi-default"),
+                answers: vec![("Retry".into(), "Linear".into())].into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn long_option_lists_keep_attachment_entry_visible() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let options = (1..=9)
+            .map(|index| QuestionOption {
+                label: format!("Option {index}"),
+                description: format!("Description {index}"),
+            })
+            .collect();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-long-list"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options,
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "ctrl+o");
+        assert!(render(&state).contains("Attach file path:"));
+    }
+
+    #[test]
+    fn remote_resolution_preserves_uncommitted_attachment_input() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        let request = RequestId::new("shared-uncommitted-file");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: String::new(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "draft-notes.txt");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
+                },
+            }),
+        );
+
+        let expected = format!(
+            "Attached files:\n- {}",
+            cwd.join("draft-notes.txt").display()
+        );
+        assert_eq!(
+            crate::composer::draft_text(&state.composer).as_deref(),
+            Some(expected.as_str())
         );
     }
 
