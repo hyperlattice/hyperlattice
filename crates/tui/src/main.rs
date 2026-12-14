@@ -3056,6 +3056,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         std::env::set_current_dir(home)?;
     }
     let workspace = launch.dir().map(PathBuf::from);
+    let engine_server = args.engine_server.clone();
     let remote_engine = if let Some(endpoint) = args.engine_server {
         if !matches!(args.engine, EngineKind::Live) {
             bail!("--engine-server requires the live engine");
@@ -3096,7 +3097,12 @@ async fn run_cli(mut args: Args) -> Result<()> {
             ),
         }
     };
-    runtime::run(engine, paths, live, launch, requested_session).await
+    let open_command = hyperlattice::app::OpenCommandContext {
+        config_dir: (!default_paths).then(|| paths.config.clone()),
+        data_dir: (!default_paths).then(|| paths.data.clone()),
+        engine_server,
+    };
+    runtime::run(engine, paths, live, launch, requested_session, open_command).await
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

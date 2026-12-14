@@ -320,6 +320,57 @@ macro_rules! active_lookups {
 
 active_lookups!(UpdateCx, ViewCx);
 
+#[derive(Clone, Debug, Default)]
+pub struct OpenCommandContext {
+    pub config_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub engine_server: Option<String>,
+}
+
+impl OpenCommandContext {
+    pub fn command(&self, session: SessionId) -> String {
+        let mut args = vec!["hyperlattice".to_owned()];
+        if let Some(path) = &self.config_dir {
+            args.push("--config-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(path) = &self.data_dir {
+            args.push("--data-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(endpoint) = &self.engine_server {
+            args.push("--engine-server".into());
+            args.push(endpoint.clone());
+        }
+        args.push("open".into());
+        args.push(session.to_string());
+        join_command(&args)
+    }
+}
+
+#[cfg(not(windows))]
+fn join_command(args: &[String]) -> String {
+    shell_words::join(args.iter().map(String::as_str))
+}
+
+#[cfg(windows)]
+fn join_command(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|character| character.is_whitespace() || character == '"')
+            {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct AppOptions {
     pub theme: Theme,
     pub themes: Vec<String>,
@@ -329,6 +380,7 @@ pub struct AppOptions {
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
     pub requested_session: Option<String>,
+    pub open_command: OpenCommandContext,
 }
 
 #[derive(Clone, Debug)]
@@ -462,6 +514,7 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_command: OpenCommandContext,
     open_at_last_layout_pending: bool,
 }
 
@@ -565,6 +618,7 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_command: options.open_command,
             open_at_last_layout_pending: false,
         };
         state.relayout();
@@ -4852,11 +4906,20 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     meta.cwd.to_string_lossy().into_owned(),
                 ))]
             }),
-        "session.copyOpenCommand" => target_session(state, &command).map(|session| {
-            vec![Action::Effect(Effect::CopyText(format!(
-                "hyperlattice open {session}"
-            )))]
-        }),
+        "session.copyOpenCommand" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|_| session))
+            .map(|session| {
+                if let Some(reopen) = state.model.resume_ids.get(&session).copied() {
+                    vec![Action::Effect(Effect::CopyText(
+                        state.open_command.command(reopen),
+                    ))]
+                } else {
+                    vec![notice(
+                        NoticeLevel::Warning,
+                        "This chat does not have a reopenable session ID yet.",
+                    )]
+                }
+            }),
         "project.add" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Add a project directory".into(),
             kind: picker::Kind::Input {
@@ -7399,6 +7462,75 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn copy_open_command_uses_the_bound_resume_id() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().id;
+        let resume = SessionId::from_u128(0xABC);
+        let missing = SessionId::from_u128(0xDEAD);
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    missing.to_string()
+                )),
+            )
+            .is_empty()
+        );
+        let mut unbound = state.model.active_session().unwrap().clone();
+        unbound.id = SessionId::from_u128(0xEEE);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(unbound)),
+        );
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    SessionId::from_u128(0xEEE).to_string()
+                )),
+            )
+            .is_empty()
+        );
+        assert!(render(&state).contains("does not have a reopenable session ID"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+    }
+
+    #[test]
+    fn open_command_preserves_custom_paths_and_remote_endpoint() {
+        let session = SessionId::from_u128(0xABC);
+        let context = OpenCommandContext {
+            config_dir: Some(PathBuf::from("/tmp/hyper lattice/config")),
+            data_dir: Some(PathBuf::from("/tmp/hyperlattice/data")),
+            engine_server: Some("tcp://builder.example:7331".into()),
+        };
+
+        assert_eq!(
+            context.command(session),
+            format!(
+                "hyperlattice --config-dir '/tmp/hyper lattice/config' --data-dir /tmp/hyperlattice/data --engine-server tcp://builder.example:7331 open {session}"
+            )
+        );
     }
 
     #[test]

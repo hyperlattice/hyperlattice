@@ -215,6 +215,7 @@ pub struct Model {
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub native_ids: HashMap<SessionId, String>,
+    pub resume_ids: HashMap<SessionId, SessionId>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
     history_base_seqs: HashMap<SessionId, u64>,
     pending_history_events: HashMap<SessionId, VecDeque<PendingHistoryEvent>>,
@@ -515,6 +516,7 @@ impl Model {
             notes: HashMap::new(),
             transcripts: HashMap::new(),
             native_ids: HashMap::new(),
+            resume_ids: HashMap::new(),
             history_cursors: HashMap::new(),
             history_base_seqs: HashMap::new(),
             pending_history_events: HashMap::new(),
@@ -583,6 +585,11 @@ impl Model {
             EngineEvent::Snapshot(snapshot) => {
                 self.accounts = snapshot.accounts;
                 self.projects = snapshot.projects;
+                self.resume_ids = snapshot
+                    .sessions
+                    .iter()
+                    .map(|session| (session.id, session.id))
+                    .collect();
                 self.sessions = snapshot.sessions;
                 self.usage = snapshot.usage.into_iter().collect();
                 self.usage_read_at = self
@@ -641,6 +648,7 @@ impl Model {
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
                 self.native_ids.remove(&session);
+                self.resume_ids.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
                 self.session_order_revision += 1;
@@ -706,6 +714,9 @@ impl Model {
                 }
                 if let Some(native_id) = self.native_ids.remove(&old) {
                     self.native_ids.insert(id, native_id);
+                }
+                if let Some(resume_id) = self.resume_ids.remove(&old) {
+                    self.resume_ids.insert(id, resume_id);
                 }
                 if let Some(cursor) = self.history_cursors.remove(&old) {
                     self.history_cursors.insert(id, cursor);
@@ -1221,9 +1232,12 @@ impl Model {
                 self.spend.insert(account, spend);
             }
             EngineEvent::SessionBound {
-                session, native_id, ..
+                session,
+                native_id,
+                resume_session,
             } => {
                 self.native_ids.insert(session, native_id);
+                self.resume_ids.insert(session, resume_session);
             }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
@@ -1245,6 +1259,7 @@ impl Model {
         self.transcripts
             .retain(|session, _| known.contains(session));
         self.native_ids.retain(|session, _| known.contains(session));
+        self.resume_ids.retain(|session, _| known.contains(session));
         self.history_cursors
             .retain(|session, _| known.contains(session));
         self.history_base_seqs

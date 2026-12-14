@@ -2311,6 +2311,14 @@ mod tests {
             .to_string();
         assert_eq!(press(&mut state, "enter"), vec![Effect::CopyText(path)]);
         let session = state.model.active_session().unwrap().id;
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: session,
+            }),
+        );
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy open command"));
         for _ in 0..7 {

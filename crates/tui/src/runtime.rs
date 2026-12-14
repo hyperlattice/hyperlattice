@@ -1,4 +1,6 @@
-use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
+use crate::app::{
+    self, Action, ActionSender, AppOptions, AppState, Effect, GitAction, OpenCommandContext,
+};
 use crate::clipboard;
 use crate::hosts;
 use crate::keymap::Keymap;
@@ -238,6 +240,7 @@ pub async fn run(
     live_usage: bool,
     launch: Launch,
     requested_session: Option<String>,
+    open_command: OpenCommandContext,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
@@ -262,6 +265,7 @@ pub async fn run(
         now: Utc::now(),
         actions: actions.clone(),
         requested_session,
+        open_command,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {
