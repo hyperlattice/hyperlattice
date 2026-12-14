@@ -1107,7 +1107,13 @@ fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) 
         ordered_section
             .iter()
             .copied()
-            .filter(|session| !state.snoozed.contains_key(session))
+            .filter(|session| {
+                cx.model.session(*session).is_some_and(|meta| {
+                    !meta.archived
+                        && project_visible(state, meta.project)
+                        && !state.snoozed.contains_key(session)
+                })
+            })
             .collect()
     };
     let Some(index) = candidates.iter().position(|id| *id == session) else {
@@ -2854,6 +2860,52 @@ mod tests {
         assert!(
             ordered.iter().position(|session| *session == eleventh)
                 < ordered.iter().position(|session| *session == tenth)
+        );
+    }
+
+    #[test]
+    fn manual_chat_order_skips_archived_neighbors() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let landing = state
+            .model
+            .sessions()
+            .find(|session| session.title == "landing-copy")
+            .unwrap()
+            .clone();
+        let now = chrono::Utc::now();
+        let mut first = landing.clone();
+        first.id = hl_core::SessionId::random();
+        first.title = "visible-first".into();
+        first.updated_at = now;
+        let mut archived = landing.clone();
+        archived.id = hl_core::SessionId::random();
+        archived.title = "archived-middle".into();
+        archived.updated_at = now - chrono::Duration::seconds(1);
+        archived.archived = true;
+        let mut last = landing;
+        last.id = hl_core::SessionId::random();
+        last.title = "visible-last".into();
+        last.updated_at = now - chrono::Duration::seconds(2);
+        for session in [&first, &archived, &last] {
+            update(
+                &mut state,
+                Action::Engine(hl_core::EngineEvent::SessionUpserted(session.clone())),
+            );
+        }
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.moveDown", first.id.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let ordered = super::full_section_order(&state.sidebar, &state.model, first.id);
+        assert!(
+            ordered.iter().position(|session| *session == last.id)
+                < ordered.iter().position(|session| *session == first.id),
+            "the move must cross the next visible chat, not only the archived middle chat"
         );
     }
 
