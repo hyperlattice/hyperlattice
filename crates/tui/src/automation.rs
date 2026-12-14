@@ -537,6 +537,18 @@ fn temp_marker_path(path: &Path, token: &str) -> PathBuf {
     path.with_file_name(format!(".{file_name}.{token}.tmp"))
 }
 
+fn publish_marker_without_hardlinks(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let _lock = StoreLock::acquire(path)
+        .map_err(|_| std::io::Error::other("active marker lock timed out"))?;
+    if path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "active marker already exists",
+        ));
+    }
+    std::fs::rename(tmp, path)
+}
+
 struct ActiveRun {
     path: PathBuf,
     owner_pid: u32,
@@ -560,25 +572,10 @@ impl ActiveRun {
             let link_result = match std::fs::hard_link(&tmp, &path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-                // Filesystems without hard links cannot publish a populated marker
-                // atomically, so serialize this fallback while the file is written.
-                Err(_) => match StoreLock::acquire(&path) {
-                    Ok(_lock) => match std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&path)
-                    {
-                        Ok(mut file) => {
-                            let result = std::io::Write::write_all(&mut file, contents.as_bytes());
-                            if result.is_err() {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                            result
-                        }
-                        Err(error) => Err(error),
-                    },
-                    Err(_) => Err(std::io::Error::other("active marker lock timed out")),
-                },
+                // Filesystems without hard links cannot use a populated link as
+                // the atomic publication point. Serialize the existence check and
+                // publish the already-populated temporary file atomically instead.
+                Err(_) => publish_marker_without_hardlinks(&tmp, &path),
             };
             match link_result {
                 Ok(()) => {
@@ -1573,6 +1570,31 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         let _ = stuck.kill().await;
         let _ = stuck.wait().await;
+    }
+
+    #[test]
+    fn fallback_marker_publish_is_atomic_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gated.pid");
+        let tmp = temp.path().join("tmp-marker");
+        std::fs::write(&tmp, "123\nscheduled\ntoken=tok\n").unwrap();
+
+        publish_marker_without_hardlinks(&tmp, &path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "123\nscheduled\ntoken=tok\n"
+        );
+        assert!(!tmp.exists());
+
+        let contested = temp.path().join("contested-marker");
+        std::fs::write(&contested, "456\nscheduled\ntoken=other\n").unwrap();
+        let error = publish_marker_without_hardlinks(&contested, &path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "123\nscheduled\ntoken=tok\n"
+        );
+        assert!(contested.exists());
     }
 
     #[cfg(unix)]
