@@ -297,14 +297,15 @@ pub async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&store.automations)?);
             } else {
-                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD");
+                println!("NAME\tENABLED\tEVERY\tRUNS\tSKIPS\tLAST\tSTATUS\tCWD");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
                         automation.every_seconds,
                         automation.runs,
+                        automation.skips,
                         automation
                             .last_finished_at
                             .map(|time| time.to_rfc3339())
@@ -689,6 +690,37 @@ fn stop_process_tree(pid: u32) -> bool {
     }
 }
 
+fn kill_process_tree_hard(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        if rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).is_ok() {
+            return true;
+        }
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn stop_active_runs(paths: &Paths) {
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
@@ -839,11 +871,31 @@ enum GateOutcome {
     Failed(String),
 }
 
+#[cfg(test)]
 async fn check_gate(cwd: &Path, script: &str) -> GateOutcome {
+    check_gate_inner(
+        cwd,
+        script,
+        None,
+        AutomationRunKind::Scheduled,
+        GATE_TIMEOUT,
+    )
+    .await
+}
+
+async fn check_gate_inner(
+    cwd: &Path,
+    script: &str,
+    active: Option<&ActiveRun>,
+    kind: AutomationRunKind,
+    timeout_duration: Duration,
+) -> GateOutcome {
     let mut command =
         tokio::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
     if cfg!(windows) {
-        command.args(["/d", "/s", "/c", script]);
+        command.args(["/d", "/s", "/c"]);
+        #[cfg(windows)]
+        command.raw_arg(format!("\"{script}\""));
     } else {
         command.args(["-c", script]);
     }
@@ -858,12 +910,21 @@ async fn check_gate(cwd: &Path, script: &str) -> GateOutcome {
         Ok(child) => child,
         Err(error) => return GateOutcome::Failed(format!("gate script could not start: {error}")),
     };
-    match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
+    if let Some(pid) = child.id()
+        && let Some(active) = active
+    {
+        active.update_pid(pid, kind);
+    }
+    match tokio::time::timeout(timeout_duration, child.wait()).await {
         Ok(Ok(status)) if status.success() => GateOutcome::Passed,
         Ok(Ok(status)) => GateOutcome::Skipped(format!("gate script exited with {status}")),
         Ok(Err(error)) => GateOutcome::Failed(format!("gate script could not finish: {error}")),
         Err(_) => {
-            let _ = child.kill().await;
+            if let Some(pid) = child.id() {
+                let _ = kill_process_tree_hard(pid);
+            } else {
+                let _ = child.kill().await;
+            }
             let _ = child.wait().await;
             GateOutcome::Failed("gate script timed out after 60 seconds".into())
         }
@@ -918,11 +979,14 @@ async fn execute_automation(
     if kind == AutomationRunKind::Scheduled
         && let Some(script) = automation.gate_script.as_deref()
     {
-        let outcome = match check_gate(&automation.cwd, script).await {
-            GateOutcome::Passed => None,
-            GateOutcome::Skipped(message) => Some((message, true)),
-            GateOutcome::Failed(message) => Some((message, false)),
-        };
+        let outcome =
+            match check_gate_inner(&automation.cwd, script, active.as_ref(), kind, GATE_TIMEOUT)
+                .await
+            {
+                GateOutcome::Passed => None,
+                GateOutcome::Skipped(message) => Some((message, true)),
+                GateOutcome::Failed(message) => Some((message, false)),
+            };
         if let Some((message, skipped)) = outcome {
             let finished_at = Utc::now();
             let log = gate_log_path(&log_dir, &name, started_at);
@@ -1221,5 +1285,97 @@ mod tests {
         assert_eq!(active_marker("123\nmanual\n"), Some((123, false)));
         assert_eq!(active_marker("123\nscheduled\n"), Some((123, true)));
         assert_eq!(active_marker("123\n"), Some((123, true)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gate_timeout_kills_the_whole_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let child_pid = temp.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", child_pid.display());
+        let outcome = check_gate_inner(
+            temp.path(),
+            &script,
+            None,
+            AutomationRunKind::Scheduled,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(matches!(outcome, GateOutcome::Failed(_)));
+        let pid: u32 = std::fs::read_to_string(child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..50 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("gate child process {pid} survived the timeout");
+    }
+
+    #[test]
+    fn skipped_outcomes_count_skips_separately_from_run_attempts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automations.toml");
+        let mut store = AutomationStore::default();
+        store.automations.insert(
+            "gated".into(),
+            Automation {
+                prompt: "check".into(),
+                every_seconds: 60,
+                cwd: PathBuf::from("/tmp"),
+                account: None,
+                model: None,
+                effort: None,
+                permission: "auto".into(),
+                timeout_seconds: None,
+                gate_script: Some("exit 1".into()),
+                worktree: false,
+                branch: None,
+                enabled: true,
+                runs: 0,
+                skips: 0,
+                last_started_at: None,
+                last_finished_at: None,
+                last_success: None,
+                last_skipped: false,
+                last_error: None,
+                last_session: None,
+                last_log: None,
+            },
+        );
+        store.save(&path).unwrap();
+        let started_at = Utc::now();
+        let outcome = |skipped| RunOutcome {
+            name: "gated".into(),
+            started_at,
+            finished_at: started_at,
+            success: true,
+            skipped,
+            error: None,
+            session: None,
+            log: PathBuf::from("/tmp/gated.log"),
+            overlapped: false,
+        };
+        record_outcome(&path, &outcome(true)).unwrap();
+        record_outcome(&path, &outcome(false)).unwrap();
+        let loaded = AutomationStore::load(&path).unwrap();
+        assert_eq!(loaded.automations["gated"].runs, 2);
+        assert_eq!(loaded.automations["gated"].skips, 1);
+    }
+
+    #[test]
+    fn a_gate_that_cannot_start_is_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(check_gate(&missing, "exit 0"));
+        assert!(matches!(outcome, GateOutcome::Failed(_)));
     }
 }
