@@ -182,6 +182,24 @@ enum Job {
         index: history::search::SearchIndex,
         hits: Vec<HistorySearchHit>,
     },
+    WorktreeSetup {
+        session: SessionId,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Clone)]
+struct WorktreeSetupScript {
+    name: String,
+    command: String,
+    concurrent: bool,
+    timeout: Option<Duration>,
+    project_root: PathBuf,
+}
+
+struct WorktreeSetupState {
+    name: String,
+    concurrent: bool,
 }
 
 struct PendingRevert {
@@ -242,6 +260,7 @@ struct Live {
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
+    worktree_setups: HashMap<SessionId, WorktreeSetupState>,
     pending_replacements: HashMap<SessionId, (Found, DateTime<Utc>)>,
     turn_queues: HashMap<SessionId, VecDeque<QueuedWork>>,
     history_generation: HashMap<SessionId, u64>,
@@ -537,6 +556,109 @@ fn read_project_config(path: &Path) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+fn config_bool(table: &toml::Table, snake: &str, camel: &str) -> Option<bool> {
+    table
+        .get(snake)
+        .and_then(toml::Value::as_bool)
+        .or_else(|| table.get(camel).and_then(toml::Value::as_bool))
+}
+
+fn worktree_setup_script(cwd: &Path) -> Option<WorktreeSetupScript> {
+    let text = read_project_config(&cwd.join(".hyperlattice.toml")).ok()?;
+    let table = text.parse::<toml::Table>().ok()?;
+    let scripts = table.get("scripts").and_then(toml::Value::as_table)?;
+    for (name, value) in scripts {
+        let Some(script) = value.as_table() else {
+            continue;
+        };
+        if !config_bool(script, "run_on_worktree_create", "runOnWorktreeCreate").unwrap_or(false) {
+            continue;
+        }
+        let Some(command) = script
+            .get("command")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        else {
+            continue;
+        };
+        let timeout = script
+            .get("timeout_secs")
+            .and_then(toml::Value::as_integer)
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
+        return Some(WorktreeSetupScript {
+            name: name.clone(),
+            command: command.to_owned(),
+            concurrent: config_bool(script, "async", "async").unwrap_or(true),
+            timeout,
+            project_root: cwd.to_owned(),
+        });
+    }
+    None
+}
+
+async fn run_worktree_setup_script(
+    script: WorktreeSetupScript,
+    cwd: PathBuf,
+    log_path: PathBuf,
+) -> Result<(), String> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
+    let stderr = log.try_clone().map_err(|error| error.to_string())?;
+    let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+    let shell_args: &[&str] = if cfg!(windows) { &["/C"] } else { &["-c"] };
+    let mut process = crate::process::command(shell);
+    process
+        .args(shell_args)
+        .arg(&script.command)
+        .current_dir(&cwd)
+        .env("HYPERLATTICE_WORKTREE_PATH", &cwd)
+        .env("HYPERLATTICE_PROJECT_ROOT", &script.project_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(stderr))
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().map_err(|error| error.to_string())?;
+    let waited = if let Some(limit) = script.timeout {
+        tokio::time::timeout(limit, child.wait()).await.ok()
+    } else {
+        Some(child.wait().await)
+    };
+    let Some(waited) = waited else {
+        let pid = child.id();
+        #[cfg(unix)]
+        {
+            if let Some(group) = pid.and_then(|pid| rustix::process::Pid::from_raw(pid as i32)) {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+            }
+        }
+        let _ = child.kill().await;
+        #[cfg(unix)]
+        {
+            if let Some(group) = pid.and_then(|pid| rustix::process::Pid::from_raw(pid as i32)) {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+        }
+        let _ = child.wait().await;
+        return Err(format!(
+            "timed out after {} seconds",
+            script.timeout.map_or(0, |limit| limit.as_secs())
+        ));
+    };
+    let status = waited.map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("exited with {status}"))
+    }
+}
+
 fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
         .map(|entries| {
@@ -639,6 +761,7 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         active_turns: HashSet::new(),
+        worktree_setups: HashMap::new(),
         pending_replacements: HashMap::new(),
         turn_queues: HashMap::new(),
         history_generation: HashMap::new(),
@@ -1583,7 +1706,14 @@ impl Live {
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
                         self.emit_prompt_commands(id);
-                        self.start_agent(id, true);
+                        if let Some(script) = worktree_setup_script(&root) {
+                            if script.concurrent {
+                                self.start_agent(id, true);
+                            }
+                            self.start_worktree_setup(id, script);
+                        } else {
+                            self.start_agent(id, true);
+                        }
                     }
                     Err(err) => {
                         self.notice(
@@ -1861,6 +1991,7 @@ impl Live {
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.worktree_setups.remove(&session);
                 self.pending_replacements.remove(&session);
                 self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
@@ -1951,7 +2082,8 @@ impl Live {
                 text,
                 attachments,
             } => {
-                if self.active_turns.contains(&session) {
+                if self.active_turns.contains(&session) || self.worktree_setup_blocks_turns(session)
+                {
                     self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
                 } else {
                     self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
@@ -2816,6 +2948,9 @@ impl Live {
                 | SessionControl::Compact { .. }
                 | SessionControl::Review(_)
         );
+        if starts_turn && self.worktree_setup_blocks_turns(session) {
+            return Err(control);
+        }
         let prompt = match &control {
             SessionControl::Prompt { text, attachments }
             | SessionControl::Steer { text, attachments } => {
@@ -2914,7 +3049,9 @@ impl Live {
                 | SessionControl::Compact { .. }
                 | SessionControl::Review(_)
         );
-        if queueable && self.active_turns.contains(&session) {
+        if queueable
+            && (self.active_turns.contains(&session) || self.worktree_setup_blocks_turns(session))
+        {
             self.enqueue_work(session, id, control);
         } else {
             self.dispatch(session, control);
@@ -2937,6 +3074,42 @@ impl Live {
         {
             let _ = write_atomic(&self.profiles.data.join(OPTIONS_FILE), &text);
         }
+    }
+
+    fn worktree_setup_blocks_turns(&self, session: SessionId) -> bool {
+        self.worktree_setups
+            .get(&session)
+            .is_some_and(|state| !state.concurrent)
+    }
+
+    fn start_worktree_setup(&mut self, session: SessionId, script: WorktreeSetupScript) {
+        self.worktree_setups.insert(
+            session,
+            WorktreeSetupState {
+                name: script.name.clone(),
+                concurrent: script.concurrent,
+            },
+        );
+        self.notice(
+            NoticeLevel::Info,
+            format!("Running worktree setup script \"{}\"", script.name),
+        );
+        let log_path = self
+            .data
+            .join("worktree-setup")
+            .join(format!("{session}.log"));
+        let cwd = self
+            .sessions
+            .get(&session)
+            .map(|entry| entry.meta.cwd.clone());
+        let Some(cwd) = cwd else {
+            self.worktree_setups.remove(&session);
+            return;
+        };
+        self.tasks.spawn(async move {
+            let result = run_worktree_setup_script(script, cwd, log_path).await;
+            Job::WorktreeSetup { session, result }
+        });
     }
 
     fn start_agent(&mut self, session: SessionId, warm: bool) {
@@ -3893,6 +4066,46 @@ impl Live {
                     self.emit(EngineEvent::PromptCommands { session, commands });
                 }
             }
+            Job::WorktreeSetup { session, result } => {
+                let Some(state) = self.worktree_setups.remove(&session) else {
+                    return;
+                };
+                if !self.sessions.contains_key(&session) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.notice(
+                            NoticeLevel::Success,
+                            format!("Worktree setup script \"{}\" finished", state.name),
+                        );
+                        if !state.concurrent {
+                            self.start_agent(session, true);
+                            self.start_next_queued(session);
+                        }
+                    }
+                    Err(error) => {
+                        self.notice(
+                            NoticeLevel::Warning,
+                            format!(
+                                "Worktree setup script \"{}\" failed: {error}. Output is in {}",
+                                state.name,
+                                self.data
+                                    .join("worktree-setup")
+                                    .join(format!("{session}.log"))
+                                    .display()
+                            ),
+                        );
+                        if !state.concurrent {
+                            self.emit(EngineEvent::SessionStatus {
+                                session,
+                                status: SessionStatus::Failed,
+                            });
+                            self.clear_turn_queue(session);
+                        }
+                    }
+                }
+            }
             Job::Search { query, index, hits } => {
                 self.search_index = index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
@@ -4451,6 +4664,7 @@ mod tests {
             launches: HashMap::new(),
             agents: HashMap::new(),
             active_turns: HashSet::new(),
+            worktree_setups: HashMap::new(),
             pending_replacements: HashMap::new(),
             turn_queues: HashMap::new(),
             history_generation: HashMap::new(),
@@ -7665,5 +7879,171 @@ command = "isolated-command"
         assert!(entry.meta.worktree);
         assert_eq!(entry.meta.cwd, worktree);
         assert_eq!(entry.meta.branch.as_deref(), Some("feature/test"));
+    }
+
+    #[test]
+    fn worktree_setup_script_reads_hyperlattice_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".hyperlattice.toml"),
+            r#"
+[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+async = false
+timeout_secs = 7
+"#,
+        )
+        .unwrap();
+        let script = worktree_setup_script(dir.path()).unwrap();
+        assert_eq!(script.name, "setup");
+        assert_eq!(script.command, "echo ready> setup-ran");
+        assert!(!script.concurrent);
+        assert_eq!(script.timeout, Some(Duration::from_secs(7)));
+
+        std::fs::write(
+            dir.path().join(".hyperlattice.toml"),
+            r#"
+[scripts.setup]
+command = "echo ready> setup-ran"
+runOnWorktreeCreate = true
+"#,
+        )
+        .unwrap();
+        let script = worktree_setup_script(dir.path()).unwrap();
+        assert!(script.concurrent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_setup_timeout_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "trap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let result = run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: Some(Duration::from_secs(1)),
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+        )
+        .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("timed out")),
+            "{result:?}"
+        );
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed-out setup child process survived");
+    }
+
+    #[tokio::test]
+    async fn blocking_worktree_setup_finishes_before_queued_prompts_start() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            "[scripts.setup]\ncommand = \"echo ready> setup-ran\"\nrun_on_worktree_create = true\nasync = false\n",
+        )
+        .unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        assert!(!live.agents.contains_key(&session));
+        assert!(live.worktree_setup_blocks_turns(session));
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "implement it".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(live.turn_queues[&session].len(), 1);
+        assert!(!live.agents.contains_key(&session));
+
+        let job = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("setup timed out");
+        live.complete(job);
+
+        let worktree = repository.path().join(".worktrees/feature-setup");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("setup-ran"))
+                .unwrap()
+                .trim(),
+            "ready"
+        );
+        assert!(live.agents.contains_key(&session));
+        assert!(!live.turn_queues.contains_key(&session));
+        assert!(live.active_turns.contains(&session));
+        assert!(!live.worktree_setups.contains_key(&session));
     }
 }

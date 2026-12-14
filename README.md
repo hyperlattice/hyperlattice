@@ -69,6 +69,20 @@ hyperlattice automation start
 hyperlattice automation ls
 ```
 
+## Worktree setup scripts
+
+A project can prepare new worktree chats with one setup script in `.hyperlattice.toml`. Hyperlattice reads the file in the original project root, so it does not need to be committed to the branch, and runs the command inside the new worktree.
+
+```toml
+[scripts.setup]
+command = "cargo fetch"
+run_on_worktree_create = true
+async = false
+timeout_secs = 600
+```
+
+`async` defaults to `true`, allowing the agent and prompts to start while setup runs. Set it to `false` to make the agent and queued prompts wait; a failing blocking setup marks the chat failed instead. Setup output is written to a per-chat log, and the script receives `HYPERLATTICE_WORKTREE_PATH` and `HYPERLATTICE_PROJECT_ROOT`.
+
 ## Agent orchestration
 
 Use `orchestrate` to run and inspect several agents from the command line. Workers continue after the command exits. Give each worker a worktree when it needs to edit files independently.
