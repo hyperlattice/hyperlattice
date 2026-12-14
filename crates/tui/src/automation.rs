@@ -733,21 +733,71 @@ fn stop_process_tree(pid: u32) -> bool {
     }
 }
 
-fn stop_active_runs(paths: &Paths) {
+fn active_scheduled_pids(paths: &Paths) -> Vec<u32> {
     let daemon_pid = read_pid(paths);
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let active = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| active_marker(&text));
-        if let Some((pid, true)) = active
-            && Some(pid) != daemon_pid
-        {
-            let _ = stop_process_tree(pid);
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| active_marker(&text))
+        })
+        .filter_map(|(pid, scheduled)| (scheduled && Some(pid) != daemon_pid).then_some(pid))
+        .collect()
+}
+
+fn stop_active_runs(paths: &Paths) {
+    for pid in active_scheduled_pids(paths) {
+        let _ = stop_process_tree(pid);
+    }
+}
+
+fn kill_active_runs(paths: &Paths) {
+    for pid in active_scheduled_pids(paths) {
+        let _ = kill_process_tree(pid);
+    }
+}
+
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        if let Ok(mut terminate) = terminate {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "interrupt",
+                _ = terminate.recv() => "terminate",
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            "interrupt"
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "interrupt"
+    }
+}
+
+async fn join_shutdown_tasks(tasks: &mut JoinSet<RunOutcome>) {
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(error) = joined {
+            eprintln!("automation task failed while stopping: {error}");
+        }
+    }
+}
+
+async fn shutdown_active_runs(paths: &Paths, tasks: &mut JoinSet<RunOutcome>) {
+    stop_active_runs(paths);
+    let graceful = tokio::time::timeout(Duration::from_secs(2), join_shutdown_tasks(tasks)).await;
+    if graceful.is_err() {
+        kill_active_runs(paths);
+        let _ = tokio::time::timeout(Duration::from_secs(1), join_shutdown_tasks(tasks)).await;
+        tasks.abort_all();
     }
 }
 
@@ -813,6 +863,8 @@ async fn daemon(
     std::fs::create_dir_all(automation_log_dir(paths))?;
     let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
     let mut active = HashSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         while let Some(joined) = tasks.try_join_next() {
             match joined {
@@ -857,7 +909,14 @@ async fn daemon(
                 .await
             });
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            signal = &mut shutdown => {
+                eprintln!("stopping automation scheduler after {signal}");
+                shutdown_active_runs(paths, &mut tasks).await;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
     }
 }
 
@@ -960,7 +1019,10 @@ async fn run_gate_with_timeout(
     #[cfg(windows)]
     {
         command.args(["/d", "/s", "/c"]);
-        command.raw_arg(script);
+        // cmd /s strips one outer pair of quotes before executing the remainder
+        // verbatim. Supply that pair so user scripts may themselves start with
+        // a quoted executable or path.
+        command.raw_arg(format!("\"{script}\""));
     }
     #[cfg(not(windows))]
     command.args(["-c", script]);
@@ -1544,6 +1606,72 @@ mod tests {
         assert_eq!(stored.last_gate_status.as_deref(), Some("skipped"));
         assert!(stored.last_gate_at.is_some());
         assert!(stored.last_started_at.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_active_process_groups_that_ignore_term() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let paths = Paths {
+            config: config.canonicalize().unwrap(),
+            data: data.canonicalize().unwrap(),
+        };
+        let active_dir = paths.data.join("automation-active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let ready = temp.path().join("ready");
+        let mut command = tokio::process::Command::new("/bin/bash");
+        command
+            .args([
+                "-c",
+                &format!(
+                    "trap '' TERM; (trap '' TERM; exec sleep 30) & echo ready > '{}'; wait",
+                    ready.display()
+                ),
+            ])
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists());
+        write_private(
+            &active_dir.join("gated.pid"),
+            format!("{pid}\nscheduled\n").as_bytes(),
+        )
+        .unwrap();
+        let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
+        tasks.spawn(async move {
+            let _ = child.wait().await;
+            let now = Utc::now();
+            RunOutcome {
+                name: "gated".into(),
+                started_at: now,
+                finished_at: now,
+                success: false,
+                error: None,
+                session: None,
+                log: PathBuf::from("shutdown.jsonl"),
+                overlapped: false,
+                gate_status: None,
+                gate_finished_at: None,
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        shutdown_active_runs(&paths, &mut tasks).await;
+
+        assert!(tasks.is_empty());
+        assert!(!pid_alive(pid));
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
