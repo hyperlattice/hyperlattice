@@ -1340,6 +1340,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
+            let history_text = prompt_history_text(&text, &attachments);
+            state.model.note_local_history_event(
+                session,
+                &AgentEvent::UserMessage(history_text.to_owned()),
+            );
             state.model.prompt_suggestions.remove(&session);
             for worker in &orchestrated {
                 state.model.prompt_suggestions.remove(worker);
@@ -1353,12 +1358,12 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 .transcripts
                 .entry(session)
                 .or_default()
-                .push_user(&text);
+                .push_user(history_text);
             state
                 .pending_prompt_echoes
                 .entry(session)
                 .or_default()
-                .push_back(text.clone());
+                .push_back(history_text.to_owned());
             state.model.status.insert(session, SessionStatus::Running);
             effects.push(Effect::Engine(EngineCommand::Prompt {
                 session,
@@ -1369,17 +1374,21 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 state
                     .last_prompts
                     .insert(worker, (text.clone(), attachments.clone()));
+                state.model.note_local_history_event(
+                    worker,
+                    &AgentEvent::UserMessage(history_text.to_owned()),
+                );
                 state
                     .model
                     .transcripts
                     .entry(worker)
                     .or_default()
-                    .push_user(&text);
+                    .push_user(history_text);
                 state
                     .pending_prompt_echoes
                     .entry(worker)
                     .or_default()
-                    .push_back(text.clone());
+                    .push_back(history_text.to_owned());
                 state.model.status.insert(worker, SessionStatus::Running);
                 effects.push(Effect::Engine(EngineCommand::Prompt {
                     session: worker,
@@ -2630,6 +2639,14 @@ fn resolve_requested_session(sessions: &[&SessionMeta], requested: &str) -> Opti
 
 pub(crate) fn chat_session_settled(state: &AppState) -> bool {
     state.model.snapshot_loaded && !state.select_created_session
+}
+
+fn prompt_history_text<'a>(text: &'a str, attachments: &[Attachment]) -> &'a str {
+    if text.trim().is_empty() && !attachments.is_empty() {
+        "[attachment]"
+    } else {
+        text
+    }
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -4420,7 +4437,9 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             let (text, attachments) = state
                 .last_prompts
                 .get(&session)
-                .filter(|(text, _)| text == latest)
+                .filter(|(text, attachments)| {
+                    text == latest || prompt_history_text(text, attachments) == latest
+                })
                 .cloned()
                 .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
             vec![Action::SubmitPrompt {
@@ -6054,6 +6073,214 @@ mod tests {
     }
 
     #[test]
+    fn a_synced_prompt_echo_does_not_duplicate_the_local_prompt() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("older history".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "local prompt".into(),
+                attachments: Vec::new(),
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("local prompt".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("local prompt".into())],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 20,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let count = state.model.transcripts[&session]
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "local prompt")
+            })
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn an_image_only_prompt_matches_its_attachment_history_echo() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "perf-pass")
+            .expect("codex fixture session")
+            .id;
+        state.model.active = Some(session);
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("older history".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+            },
+        );
+        for event in [
+            AgentEvent::UserMessage("[attachment]".into()),
+            AgentEvent::TextDelta("image reply".into()),
+        ] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent { session, event }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("[attachment]".into()),
+                    AgentEvent::TextDelta("image reply".into()),
+                ],
+                complete: false,
+                base_seq: 1,
+                next_seq: 3,
+                cursor_hash: 30,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let transcript = &state.model.transcripts[&session];
+        let prompts = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "[attachment]")
+            })
+            .count();
+        let replies = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::Assistant(text) if text == "image reply")
+            })
+            .count();
+        assert_eq!((prompts, replies), (1, 1));
+    }
+
+    #[test]
+    fn backfilling_history_restores_tool_output_from_the_tail() {
+        let mut state = booted(100, 20);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        let tool = hl_core::ToolCallId::new("split-tool");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                        id: tool.clone(),
+                        status: Some(hl_core::ToolStatus::Completed),
+                        title: Some("finished command".into()),
+                        content: Some(vec![hl_core::ToolContent::Text("captured output".into())]),
+                    }),
+                    AgentEvent::TextDelta("tail response\n".into()),
+                ],
+                complete: false,
+                base_seq: 10,
+                next_seq: 12,
+                cursor_hash: 20,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("prompt before the tool".into()),
+                    AgentEvent::ToolCall(hl_core::ToolCall {
+                        id: tool,
+                        kind: hl_core::ToolKind::Execute,
+                        title: "run command".into(),
+                        status: hl_core::ToolStatus::InProgress,
+                        content: Vec::new(),
+                    }),
+                ],
+                complete: true,
+                base_seq: 0,
+                next_seq: 12,
+                cursor_hash: 20,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let call = state.model.transcripts[&session]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::transcript::Item::Tool(call) => Some(call),
+                _ => None,
+            })
+            .expect("prepended tool call");
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
+        assert_eq!(call.title, "finished command");
+        assert_eq!(
+            call.content,
+            vec![hl_core::ToolContent::Text("captured output".into())]
+        );
+    }
+
+    #[test]
     fn status_window_title_leads_with_attention_thread_and_project() {
         let mut state = booted(100, 30);
         state.status_title = true;
@@ -6754,6 +6981,56 @@ mod tests {
         );
 
         assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn retry_preserves_an_attachment_only_submission() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment.clone()],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("[attachment]".into())],
+                complete: true,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment],
+            })]
+        );
     }
 
     #[test]

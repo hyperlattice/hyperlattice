@@ -836,6 +836,9 @@ impl Model {
                     }
                     let count = transcript.items.len();
                     if let Some(existing) = self.transcripts.get_mut(&session) {
+                        for update in transcript.take_orphan_tool_updates() {
+                            existing.absorb_orphan_tool_update(update);
+                        }
                         self.history_prepend = Some((session, count));
                         existing.prepend_items(transcript.items);
                     }
@@ -1041,6 +1044,9 @@ impl Model {
                     if replace {
                         self.transcripts.insert(session, transcript);
                     } else if let Some(existing) = self.transcripts.get_mut(&session) {
+                        for update in transcript.take_orphan_tool_updates() {
+                            existing.absorb_orphan_tool_update(update);
+                        }
                         let items: Vec<_> = transcript
                             .items
                             .into_iter()
@@ -1342,6 +1348,17 @@ impl Model {
         {
             transcript.items.pop();
         }
+    }
+
+    pub fn note_local_history_event(&mut self, session: SessionId, event: &AgentEvent) {
+        if !history_durable(event) {
+            return;
+        }
+        let pending = self.pending_history_events.entry(session).or_default();
+        if pending_text_kind(event).is_none() {
+            close_pending_text(pending);
+        }
+        push_pending_history_event(pending, event);
     }
 
     pub fn history_base_seq(&self, session: SessionId) -> Option<u64> {

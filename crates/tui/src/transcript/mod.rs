@@ -15,7 +15,7 @@ use hl_core::{
     AgentEvent, AgentQuestion, EngineCommand, FileDiff, Notice, NoticeLevel, PermissionOption,
     PlanDecision, PlanItem, PlanProposal, ProviderError, QuestionAnswers, RequestId, ReviewResult,
     SessionStatus, StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
-    fold_search_text,
+    ToolUpdate, fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -66,6 +66,7 @@ impl PromptState {
 pub struct Transcript {
     pub items: Vec<Item>,
     request_positions: HashMap<RequestId, usize>,
+    orphan_tool_updates: HashMap<ToolCallId, ToolUpdate>,
     prompt_state: PromptState,
     verification_status: Option<bool>,
     generation: u64,
@@ -79,6 +80,7 @@ impl Default for Transcript {
         Self {
             items: Vec::new(),
             request_positions: HashMap::new(),
+            orphan_tool_updates: HashMap::new(),
             prompt_state: PromptState::default(),
             verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -273,21 +275,23 @@ impl Transcript {
                 Some(Item::Thought(existing)) => existing.push_str(text),
                 _ => self.items.push(Item::Thought(text.clone())),
             },
-            AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
-            },
+            AgentEvent::ToolCall(call) => {
+                let mut call = call.clone();
+                self.merge_orphan_tool_update(&mut call);
+                match self.tool_mut(&call.id) {
+                    Some(existing) => *existing = call,
+                    None => self.items.push(Item::Tool(call)),
+                }
+            }
             AgentEvent::ToolUpdate(update) => {
-                if let Some(call) = self.tool_mut(&update.id) {
-                    if let Some(status) = update.status {
-                        call.status = status;
-                    }
-                    if let Some(title) = &update.title {
-                        call.title = title.clone();
-                    }
-                    if let Some(content) = &update.content {
-                        call.content = content.clone();
-                    }
+                let applied = if let Some(call) = self.tool_mut(&update.id) {
+                    Self::apply_tool_update(call, update);
+                    true
+                } else {
+                    false
+                };
+                if !applied {
+                    self.remember_tool_update(update.clone());
                 }
             }
             AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
@@ -385,8 +389,9 @@ impl Transcript {
     pub fn apply_owned(&mut self, event: AgentEvent) {
         self.track_prompt_event(&event);
         match event {
-            AgentEvent::ToolCall(call) => {
+            AgentEvent::ToolCall(mut call) => {
                 self.revision += 1;
+                self.merge_orphan_tool_update(&mut call);
                 match self.tool_mut(&call.id) {
                     Some(existing) => *existing = call,
                     None => self.items.push(Item::Tool(call)),
@@ -394,16 +399,14 @@ impl Transcript {
             }
             AgentEvent::ToolUpdate(update) => {
                 self.revision += 1;
-                if let Some(call) = self.tool_mut(&update.id) {
-                    if let Some(status) = update.status {
-                        call.status = status;
-                    }
-                    if let Some(title) = update.title {
-                        call.title = title;
-                    }
-                    if let Some(content) = update.content {
-                        call.content = content;
-                    }
+                let applied = if let Some(call) = self.tool_mut(&update.id) {
+                    Self::apply_tool_update(call, &update);
+                    true
+                } else {
+                    false
+                };
+                if !applied {
+                    self.remember_tool_update(update);
                 }
             }
             AgentEvent::Diff(diff) => {
@@ -541,6 +544,8 @@ impl Transcript {
     }
 
     pub(crate) fn extend_items(&mut self, items: impl IntoIterator<Item = Item>) {
+        let mut items: Vec<_> = items.into_iter().collect();
+        self.merge_orphan_tool_updates(&mut items);
         let before = self.items.len();
         self.items.extend(items);
         if self.items.len() != before {
@@ -555,6 +560,8 @@ impl Transcript {
     }
 
     pub(crate) fn prepend_items(&mut self, items: impl IntoIterator<Item = Item>) {
+        let mut items: Vec<_> = items.into_iter().collect();
+        self.merge_orphan_tool_updates(&mut items);
         let before = self.items.len();
         self.items.splice(0..0, items);
         let added = self.items.len() - before;
@@ -1239,6 +1246,98 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 self.prompt_state.close(PromptState::PLAN);
                 self.revision += 1;
                 return;
+            }
+        }
+    }
+
+    fn apply_tool_update(call: &mut ToolCall, update: &ToolUpdate) {
+        if let Some(status) = update.status {
+            call.status = status;
+        }
+        if let Some(title) = &update.title {
+            call.title = title.clone();
+        }
+        if let Some(content) = &update.content {
+            call.content = content.clone();
+        }
+    }
+
+    fn remember_tool_update(&mut self, update: ToolUpdate) {
+        let ToolUpdate {
+            id,
+            status,
+            title,
+            content,
+        } = update;
+        match self.orphan_tool_updates.entry(id.clone()) {
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                if status.is_some() {
+                    existing.status = status;
+                }
+                if title.is_some() {
+                    existing.title = title;
+                }
+                if content.is_some() {
+                    existing.content = content;
+                }
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert(ToolUpdate {
+                    id,
+                    status,
+                    title,
+                    content,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn take_orphan_tool_updates(&mut self) -> Vec<ToolUpdate> {
+        self.orphan_tool_updates
+            .drain()
+            .map(|(_, update)| update)
+            .collect()
+    }
+
+    pub(crate) fn absorb_orphan_tool_update(&mut self, update: ToolUpdate) {
+        let applied = if let Some(call) = self.tool_mut(&update.id) {
+            Self::apply_tool_update(call, &update);
+            true
+        } else {
+            false
+        };
+        if !applied {
+            match self.orphan_tool_updates.entry(update.id.clone()) {
+                hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                    let existing = entry.get_mut();
+                    if existing.status.is_none() {
+                        existing.status = update.status;
+                    }
+                    if existing.title.is_none() {
+                        existing.title = update.title;
+                    }
+                    if existing.content.is_none() {
+                        existing.content = update.content;
+                    }
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(update);
+                }
+            }
+        }
+    }
+
+    fn merge_orphan_tool_update(&mut self, call: &mut ToolCall) {
+        if let Some(update) = self.orphan_tool_updates.remove(&call.id) {
+            Self::apply_tool_update(call, &update);
+        }
+    }
+
+    fn merge_orphan_tool_updates(&mut self, items: &mut [Item]) {
+        for item in items {
+            if let Item::Tool(call) = item {
+                self.merge_orphan_tool_update(call);
             }
         }
     }
@@ -3048,6 +3147,37 @@ mod tests {
             transcript.apply(event);
         }
         transcript
+    }
+
+    #[test]
+    fn prepending_a_tool_call_restores_its_orphaned_output() {
+        let id = ToolCallId::new("orphaned-tool");
+        let mut transcript = Transcript::default();
+        transcript.apply_owned(AgentEvent::ToolUpdate(ToolUpdate {
+            id: id.clone(),
+            status: Some(ToolStatus::Completed),
+            title: Some("finished command".into()),
+            content: Some(vec![ToolContent::Text("captured output".into())]),
+        }));
+        assert!(transcript.items.is_empty());
+
+        transcript.prepend_items(vec![Item::Tool(ToolCall {
+            id,
+            kind: hl_core::ToolKind::Execute,
+            title: "run command".into(),
+            status: ToolStatus::InProgress,
+            content: Vec::new(),
+        })]);
+
+        let Some(Item::Tool(call)) = transcript.items.first() else {
+            panic!("missing prepended tool call");
+        };
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.title, "finished command");
+        assert_eq!(
+            call.content,
+            vec![ToolContent::Text("captured output".into())]
+        );
     }
 
     #[test]
