@@ -610,6 +610,7 @@ impl Model {
                 self.usage_read_at.remove(&account);
                 self.spend.remove(&account);
                 self.capabilities.remove(&account);
+                self.prompt_suggestions.remove(&account);
                 self.mcp.remove(&account);
                 self.account_revision += 1;
             }
