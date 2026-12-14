@@ -987,6 +987,9 @@ async fn execute_automation(
                 GateOutcome::Skipped(message) => Some((message, true)),
                 GateOutcome::Failed(message) => Some((message, false)),
             };
+        if let Some(active) = &active {
+            active.update_pid(std::process::id(), kind);
+        }
         if let Some((message, skipped)) = outcome {
             let finished_at = Utc::now();
             let log = gate_log_path(&log_dir, &name, started_at);
@@ -1298,7 +1301,7 @@ mod tests {
             &script,
             None,
             AutomationRunKind::Scheduled,
-            Duration::from_millis(100),
+            Duration::from_millis(500),
         )
         .await;
         assert!(matches!(outcome, GateOutcome::Failed(_)));
