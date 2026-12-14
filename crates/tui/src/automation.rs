@@ -560,11 +560,25 @@ impl ActiveRun {
             let link_result = match std::fs::hard_link(&tmp, &path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-                Err(_) => std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&path)
-                    .and_then(|mut file| std::io::Write::write_all(&mut file, contents.as_bytes())),
+                // Filesystems without hard links cannot publish a populated marker
+                // atomically, so serialize this fallback while the file is written.
+                Err(_) => match StoreLock::acquire(&path) {
+                    Ok(_lock) => match std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&path)
+                    {
+                        Ok(mut file) => {
+                            let result = std::io::Write::write_all(&mut file, contents.as_bytes());
+                            if result.is_err() {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            result
+                        }
+                        Err(error) => Err(error),
+                    },
+                    Err(_) => Err(std::io::Error::other("active marker lock timed out")),
+                },
             };
             match link_result {
                 Ok(()) => {
