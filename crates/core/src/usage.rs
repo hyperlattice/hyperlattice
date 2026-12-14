@@ -12,6 +12,10 @@ pub struct UsageWindow {
 pub struct TokenSpend {
     pub five_hours: u64,
     pub week: u64,
+    #[serde(default)]
+    pub reasoning_five_hours: u64,
+    #[serde(default)]
+    pub reasoning_week: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

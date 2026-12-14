@@ -601,6 +601,22 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 ),
                 (
                     format!(
+                        "  Reasoning output  {:>10}",
+                        usage
+                            .reasoning_tokens
+                            .map_or_else(|| "—".into(), format_tokens)
+                    ),
+                    Role::TextMuted,
+                ),
+                (
+                    format!(
+                        "  Other output      {:>10}",
+                        format_tokens(usage.other_output_tokens())
+                    ),
+                    Role::TextMuted,
+                ),
+                (
+                    format!(
                         "  Cache read        {:>10}",
                         format_tokens(usage.cache_read_tokens)
                     ),
@@ -1038,6 +1054,8 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Context & Cost") && screen.contains("33%"));
         assert!(screen.contains("$0.18"));
+        assert!(screen.contains("Reasoning output") && screen.contains("850"));
+        assert!(screen.contains("Other output") && screen.contains("1.3k"));
         assert!(screen.contains("Directory"));
         assert!(!screen.contains("Project root"));
         let project = state.model.active_session().unwrap().project;

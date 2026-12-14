@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 const CARD_WIDTH: u16 = 88;
-const LABEL_WIDTH: usize = 8;
+const LABEL_WIDTH: usize = 10;
 const RESET_WIDTH: usize = 17;
 
 pub(super) struct Row {
@@ -172,6 +172,18 @@ fn spend_spans(spend: TokenSpend, theme: &Theme) -> Vec<Span<'static>> {
     ]
 }
 
+fn reasoning_spans(spend: TokenSpend, theme: &Theme) -> Vec<Span<'static>> {
+    spend_spans(
+        TokenSpend {
+            five_hours: spend.reasoning_five_hours,
+            week: spend.reasoning_week,
+            reasoning_five_hours: 0,
+            reasoning_week: 0,
+        },
+        theme,
+    )
+}
+
 pub(super) fn rows(
     model: &Model,
     theme: &Theme,
@@ -216,10 +228,20 @@ pub(super) fn rows(
         let total = TokenSpend {
             five_hours: reported.iter().map(|spend| spend.five_hours).sum(),
             week: reported.iter().map(|spend| spend.week).sum(),
+            reasoning_five_hours: reported
+                .iter()
+                .map(|spend| spend.reasoning_five_hours)
+                .sum(),
+            reasoning_week: reported.iter().map(|spend| spend.reasoning_week).sum(),
         };
         let mut spans = vec![label("All")];
         spans.extend(spend_spans(total, theme));
         rows.push(row(None, Line::from(spans)));
+        if total.reasoning_five_hours > 0 || total.reasoning_week > 0 {
+            let mut spans = vec![label("Reasoning")];
+            spans.extend(reasoning_spans(total, theme));
+            rows.push(row(None, Line::from(spans)));
+        }
         rows.push(row(None, Line::default()));
     }
     for (index, account) in accounts.into_iter().enumerate() {
@@ -251,12 +273,20 @@ pub(super) fn rows(
                 window_line(model, window, theme, width, show_remaining),
             ));
         }
+        let spend = model.spend.get(&account.id).copied();
         let mut spans = vec![label("Tokens")];
-        match model.spend.get(&account.id) {
-            Some(spend) => spans.extend(spend_spans(*spend, theme)),
+        match spend {
+            Some(spend) => spans.extend(spend_spans(spend, theme)),
             None => spans.push(Span::styled("not reported", theme.fg(Role::TextFaint))),
         }
         rows.push(row(None, Line::from(spans)));
+        if let Some(spend) = spend
+            && (spend.reasoning_five_hours > 0 || spend.reasoning_week > 0)
+        {
+            let mut spans = vec![label("Reasoning")];
+            spans.extend(reasoning_spans(spend, theme));
+            rows.push(row(None, Line::from(spans)));
+        }
         rows.push(row(None, Line::default()));
     }
     rows.pop();

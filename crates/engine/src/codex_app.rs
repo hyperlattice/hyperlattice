@@ -1370,11 +1370,16 @@ fn token_usage(value: &Value) -> Option<TokenUsage> {
     let last = value.get("last")?;
     let number = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = number("cachedInputTokens");
+    let output_tokens = number("outputTokens");
     Some(TokenUsage {
         input_tokens: number("inputTokens").saturating_sub(cached),
-        output_tokens: number("outputTokens"),
+        output_tokens,
         cache_read_tokens: cached,
         cache_write_tokens: number("cacheWriteInputTokens"),
+        reasoning_tokens: last
+            .get("reasoningOutputTokens")
+            .and_then(Value::as_u64)
+            .map(|tokens| tokens.min(output_tokens)),
         context_window: value
             .get("modelContextWindow")
             .and_then(Value::as_u64)
@@ -1592,6 +1597,31 @@ mod tests {
     use super::*;
     use crate::agent::AgentCommand;
     use crate::agent::testing::{Peer, mock_connector};
+
+    #[test]
+    fn token_usage_separates_reasoning_output() {
+        let usage = token_usage(&json!({
+            "last": {
+                "inputTokens": 100,
+                "cachedInputTokens": 40,
+                "outputTokens": 25,
+                "cacheWriteInputTokens": 3,
+                "reasoningOutputTokens": 17
+            },
+            "modelContextWindow": 1000
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 60);
+        assert_eq!(usage.output_tokens, 25);
+        assert_eq!(usage.reasoning_tokens, Some(17));
+        assert_eq!(usage.other_output_tokens(), 8);
+
+        let clamped = token_usage(&json!({
+            "last": { "outputTokens": 5, "reasoningOutputTokens": 9 }
+        }))
+        .unwrap();
+        assert_eq!(clamped.reasoning_tokens, Some(5));
+    }
 
     impl Peer {
         async fn expect(&mut self, method: &str) -> Value {

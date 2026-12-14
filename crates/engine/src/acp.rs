@@ -1957,6 +1957,10 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         output_tokens,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        reasoning_tokens: update
+            .get("thoughtTokens")
+            .and_then(Value::as_u64)
+            .map(|tokens| tokens.min(output_tokens)),
         context_window: size.unwrap_or(0),
         cost_usd,
     })
@@ -1997,6 +2001,26 @@ mod tests {
             acp_auth_method: None,
             warm: false,
         }
+    }
+
+    #[test]
+    fn usage_update_separates_thought_tokens() {
+        let usage = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "thoughtTokens": 12,
+            "size": 1000
+        }))
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens, Some(12));
+        assert_eq!(usage.other_output_tokens(), 18);
+
+        let clamped = parse_usage_update(&json!({
+            "outputTokens": 4,
+            "thoughtTokens": 8
+        }))
+        .unwrap();
+        assert_eq!(clamped.reasoning_tokens, Some(4));
     }
 
     #[test]

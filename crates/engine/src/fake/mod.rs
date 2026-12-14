@@ -450,6 +450,7 @@ impl World {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            reasoning_tokens: Some(0),
             context_window: 200_000,
             cost_usd: self.tokens.get(&session).and_then(|u| u.cost_usd),
         };
