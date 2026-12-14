@@ -300,6 +300,17 @@ fn api_hostname(url: &str) -> Option<&str> {
     (!host.eq_ignore_ascii_case("github.com")).then_some(host)
 }
 
+fn flattened_json_arrays(values: &[Value]) -> Vec<&Value> {
+    values
+        .iter()
+        .flat_map(|value| {
+            value
+                .as_array()
+                .map_or_else(|| Vec::from([value]), |items| flattened_json_arrays(items))
+        })
+        .collect()
+}
+
 fn api_failure(stderr: &[u8]) -> Problem {
     let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     if [
@@ -500,7 +511,7 @@ impl Client {
             args.push("--hostname");
             args.push(hostname);
         }
-        args.extend([&endpoint, "--paginate", "--slurp"]);
+        args.extend([&endpoint, "--paginate"]);
         let mut command = hl_engine::process::command(&self.gh);
         command
             .current_dir(cwd)
@@ -523,28 +534,31 @@ impl Client {
         if !output.status.success() {
             return Err(api_failure(&output.stderr));
         }
-        let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-            Problem::Failed(format!(
-                "gh returned unreadable pull request reviews: {error}"
-            ))
-        })?;
-        let Some(entries) = value.as_array() else {
-            return Err(Problem::Failed(
-                "gh returned unexpected pull request reviews".into(),
-            ));
-        };
-        let latest = entries
-            .iter()
-            .flat_map(|page| {
-                page.as_array()
-                    .map_or_else(|| Vec::from([page]), |reviews| reviews.iter().collect())
-            })
+        let mut pages = Vec::new();
+        for value in serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>() {
+            pages.push(value.map_err(|error| {
+                Problem::Failed(format!(
+                    "gh returned unreadable pull request reviews: {error}"
+                ))
+            })?);
+        }
+        let reviews = flattened_json_arrays(&pages);
+        let latest = reviews
+            .into_iter()
             .filter(|review| {
                 review
                     .get("user")
                     .and_then(|user| user.get("login"))
                     .and_then(Value::as_str)
                     .is_some_and(|author| author.eq_ignore_ascii_case(login))
+                    && review
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|state| {
+                            ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]
+                                .iter()
+                                .any(|decision| state.eq_ignore_ascii_case(decision))
+                        })
             })
             .max_by_key(|review| {
                 review
@@ -1569,7 +1583,7 @@ cat "$reply.out"
                 [
                     "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567",
                     "api --hostname ghe.acme.test user --jq .login",
-                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews?per_page=100 --paginate --slurp"
+                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews?per_page=100 --paginate"
                 ]
             );
         }
@@ -1622,6 +1636,35 @@ cat "$reply.out"
                     .approved_at_head(&fixture.repo, &pull_request, "octocat")
                     .await,
                 Ok(false)
+            );
+
+            let first_page =
+                reviews_json(&[("octocat", "COMMENTED", head, "2026-12-14T16:40:00Z")]);
+            let second_page =
+                reviews_json(&[("octocat", "APPROVED", head, "2026-12-14T16:45:00Z")]);
+            let concatenated_pages = format!(
+                "{}{}",
+                &first_page[1..first_page.len() - 1],
+                &second_page[1..second_page.len() - 1]
+            );
+            fixture.reply(Some(5), Ok(&concatenated_pages));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(true)
+            );
+
+            let comment_after_approval = reviews_json(&[
+                ("octocat", "APPROVED", head, "2026-12-14T16:45:00Z"),
+                ("octocat", "COMMENTED", head, "2026-12-14T16:50:00Z"),
+            ]);
+            fixture.reply(Some(6), Ok(&comment_after_approval));
+            assert_eq!(
+                client
+                    .approved_at_head(&fixture.repo, &pull_request, "octocat")
+                    .await,
+                Ok(true)
             );
         }
 
