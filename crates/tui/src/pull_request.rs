@@ -374,7 +374,11 @@ impl MergeOutcome {
     fn parse(stdout: &[u8], stderr: &[u8]) -> Self {
         let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
         let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-        let queued = |text: &str| text.contains("merge queue") || text.contains("queued to merge");
+        let queued = |text: &str| {
+            text.contains("set by the merge queue")
+                || text.contains("already queued to merge")
+                || text.contains("will be added to the merge queue")
+        };
         if queued(&stdout) || queued(&stderr) {
             Self::MergeQueue
         } else {
@@ -528,6 +532,7 @@ impl Client {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
+            .env_remove("GH_FORCE_TTY")
             .stdin(Stdio::null())
             .kill_on_drop(true);
         let output = match tokio::time::timeout(self.timeout, command.output()).await {
@@ -1370,6 +1375,13 @@ mod tests {
     #[test]
     fn merge_outcome_distinguishes_direct_merges_from_merge_queue_acceptance() {
         assert_eq!(MergeOutcome::parse(b"", b""), MergeOutcome::Merged);
+        assert_eq!(
+            MergeOutcome::parse(
+                b"Squashed and merged pull request acme/widgets#42 (Fix merge queue handling)\n",
+                b""
+            ),
+            MergeOutcome::Merged
+        );
         assert_eq!(
             MergeOutcome::parse(
                 b"",
