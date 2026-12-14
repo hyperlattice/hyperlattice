@@ -2416,7 +2416,14 @@ impl Live {
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
                 self.pending_replacements.remove(&session);
-                self.handoffs.remove(&session);
+                if let Some(handoff) = self.handoffs.remove(&session) {
+                    let _ = crate::handoff::update_inbox_record(
+                        &self.data.join("handoffs/inbox"),
+                        &handoff.id,
+                        None,
+                        Some(true),
+                    );
+                }
                 self.resume_contexts.remove(&session);
                 self.pending_switch_contexts.remove(&session);
                 self.clear_turn_queue(session);
@@ -8792,11 +8799,34 @@ command = "isolated-command"
         assert!(!live.resume_contexts.contains_key(&session));
 
         let (cleared, _) = insert_test_session(&mut live, 9106);
+        let inbox = live.data.join("handoffs/inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let transcript = live.data.join("cleared-transcript.jsonl");
+        std::fs::write(&transcript, "{\"role\":\"user\",\"text\":\"stale\"}\n").unwrap();
+        let worktree = live.data.join("cleared-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let record = crate::handoff::HandoffInboxRecord {
+            version: 1,
+            id: "cleared-handoff".into(),
+            received_at: Utc::now(),
+            title: "Cleared".into(),
+            worktree,
+            transcript: transcript.clone(),
+            provider: Some("codex".into()),
+            native_id: None,
+            archived: false,
+            deleted: false,
+        };
+        std::fs::write(
+            inbox.join("cleared-handoff.json"),
+            serde_json::to_string(&record).unwrap(),
+        )
+        .unwrap();
         live.handoffs.insert(
             cleared,
             HandoffState {
                 id: "cleared-handoff".into(),
-                transcript: live.data.join("cleared-transcript.jsonl"),
+                transcript,
                 context: Some("stale handoff context".into()),
             },
         );
@@ -8808,12 +8838,20 @@ command = "isolated-command"
         assert!(!live.handoffs.contains_key(&cleared));
         assert!(!live.resume_contexts.contains_key(&cleared));
         assert!(!live.pending_switch_contexts.contains_key(&cleared));
+        assert!(
+            crate::handoff::read_inbox_records(&inbox)
+                .iter()
+                .all(|item| item.deleted)
+        );
         live.handle(EngineCommand::SwitchAccount {
             session: cleared,
             account: AccountSlot::ClaudeMain.id(),
         });
         assert!(live.resume_contexts.is_empty());
         assert!(live.pending_switch_contexts.is_empty());
+        live.handle(EngineCommand::DeleteSession { session: cleared });
+        live.import_handoff_inbox();
+        assert!(!live.sessions.contains_key(&cleared));
     }
 
     #[tokio::test]
