@@ -236,7 +236,7 @@ fn spawn_structured(
             args.push("--engine-server".into());
             args.push(endpoint.to_string());
         }
-        args.extend(["exec".into(), prompt.into(), "--json".into()]);
+        args.extend(["exec".into(), "--json".into()]);
         if let Some(session) = worker.session_id() {
             args.push("--session".into());
             args.push(session.to_string());
@@ -245,8 +245,7 @@ fn spawn_structured(
                 args.push("--worktree".into());
             }
             if let Some(branch) = &worker.branch {
-                args.push("--branch".into());
-                args.push(branch.clone());
+                args.push(format!("--branch={branch}"));
             }
         }
         let account_selection = account
@@ -263,17 +262,15 @@ fn spawn_structured(
                 (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
             });
         if let Some(account) = account_selection {
-            args.push("--account".into());
-            args.push(account);
+            args.push(format!("--account={account}"));
         }
         if let Some(model) = model {
-            args.push("--model".into());
-            args.push(model.to_string());
+            args.push(format!("--model={model}"));
         }
         if let Some(effort) = effort {
-            args.push("--effort".into());
-            args.push(effort.to_string());
+            args.push(format!("--effort={effort}"));
         }
+        args.extend(["--".into(), prompt.into()]);
         let mut env = BTreeMap::new();
         env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
         env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());

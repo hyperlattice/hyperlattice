@@ -3,6 +3,8 @@ mod print;
 mod spawn;
 mod wait;
 
+pub(crate) use wait::parse_duration;
+
 use crate::daemon;
 use crate::paths::Paths;
 use clap::{Args, Subcommand, ValueEnum};

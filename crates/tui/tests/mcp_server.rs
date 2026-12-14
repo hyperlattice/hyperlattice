@@ -78,6 +78,8 @@ fn stdio_server_negotiates_and_reports_jsonrpc_errors() {
                 json!({"protocolVersion":"2099-01-01","capabilities":{},"clientInfo":{"name":"test","version":"0"}}),
             ),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":101}),
+            json!({"jsonrpc":"2.0","id":102,"method":123}),
             request(2, "ping", json!({})),
             request(3, "tools/list", json!({})),
             request(4, "missing/method", json!({})),
@@ -85,9 +87,17 @@ fn stdio_server_negotiates_and_reports_jsonrpc_errors() {
         ],
     );
     let rows = responses(&output);
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 7);
     assert_eq!(result(&rows, 1)["protocolVersion"], "2025-06-18");
     assert_eq!(result(&rows, 1)["serverInfo"]["name"], "hyperlattice");
+    for id in [101, 102] {
+        let error = rows
+            .iter()
+            .find(|row| row["id"] == id)
+            .and_then(|row| row.get("error"))
+            .unwrap_or_else(|| panic!("missing invalid-request error {id}"));
+        assert_eq!(error["code"], -32600);
+    }
     assert_eq!(result(&rows, 2), &json!({}));
     let tools = result(&rows, 3)["tools"].as_array().unwrap();
     for name in [
@@ -133,7 +143,7 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
             tool_request(
                 3,
                 "hyperlattice_worker_start",
-                json!({"label":"worker-a","prompt":"test the orchestrator"}),
+                json!({"label":"worker-a","prompt":"- test the orchestrator"}),
             ),
             tool_request(
                 4,
@@ -141,6 +151,17 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
                 json!({"labels":["worker-a"],"timeout":"20s"}),
             ),
             tool_request(5, "hyperlattice_worker_status", json!({"label":"worker-a"})),
+            tool_request(12, "hyperlattice_worker_start", json!({"label":"worker-b"})),
+            tool_request(
+                9,
+                "hyperlattice_worker_send",
+                json!({"label":"worker-b","prompt":"--help"}),
+            ),
+            tool_request(
+                10,
+                "hyperlattice_worker_wait",
+                json!({"labels":["worker-b"],"timeout":"20s"}),
+            ),
             tool_request(
                 6,
                 "hyperlattice_worker_read",
@@ -148,6 +169,11 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
             ),
             tool_request(7, "hyperlattice_run_events", json!({"tail":20})),
             tool_request(8, "hyperlattice_session_list", json!({"limit":20})),
+            tool_request(
+                11,
+                "hyperlattice_session_read",
+                json!({"session":"Workspace","maxChars":1000}),
+            ),
         ],
     );
     let rows = responses(&output);
@@ -158,6 +184,8 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
     assert_eq!(waited["workers"][0]["label"], "worker-a");
     assert_eq!(waited["workers"][0]["status"], "done");
     assert_eq!(structured(&rows, 5)["status"], "done");
+    assert_eq!(structured(&rows, 9)["sent"], true);
+    assert_eq!(structured(&rows, 10)["workers"][0]["status"], "done");
     let read = structured(&rows, 6);
     assert!(read["count"].as_u64().unwrap() > 0);
     assert!(
@@ -174,4 +202,16 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
         "{events}"
     );
     assert!(structured(&rows, 8)["count"].as_u64().unwrap() > 0);
+    let export = result(&rows, 11);
+    assert!(
+        !export["isError"].as_bool().unwrap(),
+        "{}",
+        export["content"][0]["text"]
+    );
+    assert!(
+        export["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Workspace")
+    );
 }
