@@ -1590,12 +1590,22 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
     Some(lines)
 }
 
+fn simple_table_text(text: &str) -> bool {
+    text.bytes().all(|byte| {
+        (byte == b'\n' || byte == b' ' || byte.is_ascii_graphic())
+            && !matches!(
+                byte,
+                b'\\' | b'`' | b'$' | b'&' | b'<' | b'*' | b'_' | b'[' | b']' | b'~'
+            )
+    })
+}
+
 fn simple_table_cell(cell: &str) -> bool {
     let bytes = cell.as_bytes();
     let visible_prefix = bytes.len().min(MAX_TABLE_CELL_WIDTH + 1);
     bytes[..visible_prefix]
         .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'/' | b'.' | b'-'))
+        .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
 }
 
 fn simple_table_row_cells(line: &str) -> Option<usize> {
@@ -1713,11 +1723,13 @@ fn write_simple_table_row(
 
 // Large machine-generated tables are usually plain pipe tables. Rendering those
 // directly avoids constructing a markdown event stream and an intermediate
-// String for every cell; anything outside that literal subset uses the full
+// String for every cell. The input-wide byte gate excludes markdown-significant,
+// non-ASCII, and control bytes because even a clipped tail can change entity
+// widths or row tokenization; anything outside that literal subset uses the full
 // markdown parser below. Once a long literal prefix proves the cell is clipped,
 // its tail cannot affect the rendered prefix and does not need width validation.
 fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
-    if memchr::memchr3(b'\\', b'`', b'$', text.as_bytes()).is_some() {
+    if !simple_table_text(text) {
         return None;
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -2601,6 +2613,23 @@ mod tests {
                 .any(|copy| copy.as_deref() == Some(reply.as_str())),
             "{copies:?}"
         );
+    }
+
+    #[test]
+    fn table_entities_use_decoded_widths() {
+        let cell = format!("{}  &nbsp;", "x".repeat(32));
+        let reply = format!("| Detail | Value |\n|---|---|\n| {cell} | fits |");
+        let lines = rendered(&reply, 80);
+        assert!(lines.iter().any(|line| line.contains("fits")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains('…')), "{lines:?}");
+    }
+
+    #[test]
+    fn bare_carriage_returns_keep_table_rows_separate() {
+        let reply = "| A | B | C |\n|---|---|---|\n| a |\r| b |";
+        let lines = rendered(reply, 80);
+        let rows = lines.iter().filter(|line| line.starts_with('│')).count();
+        assert_eq!(rows, 3, "{lines:?}");
     }
 
     #[test]
