@@ -844,7 +844,11 @@ impl Model {
                         transcript.apply_owned(event);
                     }
                     let count = transcript.items.len();
+                    let pending_tool_updates = transcript.take_pending_tool_updates();
                     if let Some(existing) = self.transcripts.get_mut(&session) {
+                        for update in pending_tool_updates.into_values() {
+                            existing.prepend_pending_tool_update(update);
+                        }
                         self.history_prepend = Some((session, count));
                         existing.prepend_items(transcript.items);
                     }
@@ -3312,6 +3316,78 @@ mod tests {
                 .filter(|item| matches!(item, crate::transcript::Item::TurnEnd(_)))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn backward_history_pages_carry_split_tool_updates() {
+        let id = SessionId::from_u128(1);
+        let tool = hl_core::ToolCallId::new("split-across-pages");
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("latest output".into())],
+            complete: false,
+            base_seq: 10,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: tool.clone(),
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished".into()),
+                content: Some(vec![hl_core::ToolContent::Text("output".into())]),
+            })],
+            complete: false,
+            base_seq: 5,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert!(
+            !model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::Tool(_)))
+        );
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::ToolCall(hl_core::ToolCall {
+                id: tool,
+                kind: hl_core::ToolKind::Execute,
+                title: "command".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            })],
+            complete: false,
+            base_seq: 0,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let call = model.transcripts[&id]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::transcript::Item::Tool(call) => Some(call),
+                _ => None,
+            })
+            .expect("missing prepended tool call");
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
+        assert_eq!(call.title, "finished");
+        assert_eq!(
+            call.content,
+            vec![hl_core::ToolContent::Text("output".into())]
         );
     }
 
