@@ -85,6 +85,8 @@ pub enum Key {
     SettingsHintRebind,
     SettingsHintNodes,
     SettingsHintDefault,
+    SettingsFilter,
+    SettingsUnassigned,
     SettingsActive,
     SettingsDefault,
     SettingsChecking,
@@ -135,6 +137,7 @@ pub enum Key {
     HelpFindChatsFoldersCommands,
     HelpToggleChatsList,
     HelpNextPrevChat,
+    HelpReturnPreviousChat,
     HelpJumpToChatByNumber,
     HelpConversationTree,
     HelpHandoffToNode,
@@ -235,11 +238,35 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::Japanese => "Enter 適用   ·   Tab 次のページ   ·   Esc 閉じる",
         },
         Key::SettingsHintRebind => match lang {
-            Language::English => "Enter rebind   ·   Tab next page   ·   Esc close",
-            Language::Spanish => "Enter reasignar   ·   Tab siguiente   ·   Esc cerrar",
-            Language::French => "Entrée réattribuer   ·   Tab suivant   ·   Échap fermer",
-            Language::German => "Enter neu belegen   ·   Tab nächste   ·   Esc schließen",
-            Language::Japanese => "Enter 変更   ·   Tab 次のページ   ·   Esc 閉じる",
+            Language::English => {
+                "Type to filter   ·   Enter rebind   ·   Tab next page   ·   Esc clear/close"
+            }
+            Language::Spanish => {
+                "Escribe para filtrar   ·   Enter reasignar   ·   Tab siguiente   ·   Esc limpiar/cerrar"
+            }
+            Language::French => {
+                "Tapez pour filtrer   ·   Entrée réattribuer   ·   Tab suivant   ·   Échap effacer/fermer"
+            }
+            Language::German => {
+                "Tippen zum Filtern   ·   Enter neu belegen   ·   Tab nächste   ·   Esc löschen/schließen"
+            }
+            Language::Japanese => {
+                "入力で絞り込み   ·   Enter 変更   ·   Tab 次のページ   ·   Esc クリア/閉じる"
+            }
+        },
+        Key::SettingsFilter => match lang {
+            Language::English => "Filter",
+            Language::Spanish => "Filtro",
+            Language::French => "Filtre",
+            Language::German => "Filter",
+            Language::Japanese => "フィルター",
+        },
+        Key::SettingsUnassigned => match lang {
+            Language::English => "Unassigned",
+            Language::Spanish => "Sin asignar",
+            Language::French => "Non attribué",
+            Language::German => "Nicht zugewiesen",
+            Language::Japanese => "未割り当て",
         },
         Key::SettingsHintNodes => match lang {
             Language::English => "Enter open   ·   d discover   ·   Tab next page   ·   Esc close",
@@ -580,6 +607,13 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::German => "Nächster / vorheriger Chat",
             Language::Japanese => "次 / 前のチャット",
         },
+        Key::HelpReturnPreviousChat => match lang {
+            Language::English => "Return to the previous chat",
+            Language::Spanish => "Volver al chat anterior",
+            Language::French => "Revenir au chat précédent",
+            Language::German => "Zum vorherigen Chat zurückkehren",
+            Language::Japanese => "前のチャットに戻る",
+        },
         Key::HelpJumpToChatByNumber => match lang {
             Language::English => "Jump to a chat by number",
             Language::Spanish => "Ir a un chat por número",
@@ -874,6 +908,8 @@ mod tests {
             Key::SettingsHintRebind,
             Key::SettingsHintNodes,
             Key::SettingsHintDefault,
+            Key::SettingsFilter,
+            Key::SettingsUnassigned,
             Key::SettingsActive,
             Key::SettingsDefault,
             Key::SettingsChecking,

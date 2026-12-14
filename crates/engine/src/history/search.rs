@@ -99,7 +99,9 @@ impl Text {
             if self.ascii {
                 debug_assert!(other.ascii);
             } else if other.ascii {
-                self.folded.push_str(&other.original.to_ascii_lowercase());
+                let start = self.folded.len();
+                self.folded.push_str(&other.original);
+                self.folded[start..].make_ascii_lowercase();
             } else {
                 self.folded.push_str(&other.folded);
             }
@@ -508,23 +510,52 @@ enum Requirement {
     Phrase(Vec<String>),
 }
 
+#[derive(Clone, Copy)]
+struct AsciiNeedle {
+    pivot: usize,
+    lower: u8,
+    upper: u8,
+    alphabetic: bool,
+}
+
+impl AsciiNeedle {
+    fn new(needle: &str) -> Self {
+        let bytes = needle.as_bytes();
+        let pivot = bytes
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, byte)| (ascii_frequency_class(**byte), *index))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let pivot_byte = bytes.get(pivot).copied().unwrap_or(0);
+        Self {
+            pivot,
+            lower: pivot_byte.to_ascii_lowercase(),
+            upper: pivot_byte.to_ascii_uppercase(),
+            alphabetic: bytes.iter().any(u8::is_ascii_alphabetic),
+        }
+    }
+}
+
 enum CompiledRequirement {
     Term {
         term: String,
         finder: Finder<'static>,
         len: usize,
+        ascii: AsciiNeedle,
     },
     Phrase {
         first: String,
         first_finder: Finder<'static>,
         first_len: usize,
+        first_ascii: AsciiNeedle,
         rest: Vec<String>,
     },
 }
 
 struct Matcher {
     requirements: Vec<CompiledRequirement>,
-    exact_unquoted: Option<(String, Finder<'static>, usize)>,
+    exact_unquoted: Option<(String, Finder<'static>, usize, AsciiNeedle)>,
 }
 
 fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
@@ -550,6 +581,7 @@ impl Matcher {
                 folded.clone(),
                 Finder::new(folded.as_bytes()).into_owned(),
                 len,
+                AsciiNeedle::new(&folded),
             )
         });
         let requirements = parsed
@@ -559,6 +591,7 @@ impl Matcher {
                     let len = term.len();
                     Some(CompiledRequirement::Term {
                         finder: Finder::new(term.as_bytes()).into_owned(),
+                        ascii: AsciiNeedle::new(&term),
                         term,
                         len,
                     })
@@ -571,6 +604,7 @@ impl Matcher {
                     let first_len = first.len();
                     Some(CompiledRequirement::Phrase {
                         first_finder: Finder::new(first.as_bytes()).into_owned(),
+                        first_ascii: AsciiNeedle::new(&first),
                         first,
                         first_len,
                         rest: words,
@@ -599,10 +633,10 @@ impl Matcher {
                 return None;
             }
         }
-        if let Some((needle, finder, len)) = &self.exact_unquoted {
+        if let Some((needle, finder, len, ascii)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
                 let at = if text.ascii {
-                    find_ascii_case_insensitive(&text.original, needle, finder)
+                    find_ascii_case_insensitive(&text.original, needle, finder, *ascii)
                 } else {
                     finder.find(text.folded.as_bytes())
                 };
@@ -679,19 +713,36 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
         return find_requirement(&text.folded, requirement);
     }
     match requirement {
-        CompiledRequirement::Term { finder, term, len } => {
-            find_ascii_case_insensitive(&text.original, term, finder).map(|at| (at, at + *len))
-        }
+        CompiledRequirement::Term {
+            finder,
+            term,
+            len,
+            ascii,
+        } => find_ascii_case_insensitive(&text.original, term, finder, *ascii)
+            .map(|at| (at, at + *len)),
         CompiledRequirement::Phrase {
             first_finder,
             first,
             first_len,
+            first_ascii,
             rest,
-        } => find_ascii_phrase(&text.original, first, first_finder, *first_len, rest),
+        } => find_ascii_phrase(
+            &text.original,
+            first,
+            first_finder,
+            *first_len,
+            *first_ascii,
+            rest,
+        ),
     }
 }
 
-fn find_ascii_case_insensitive(text: &str, needle: &str, finder: &Finder<'_>) -> Option<usize> {
+fn find_ascii_case_insensitive(
+    text: &str,
+    needle: &str,
+    finder: &Finder<'_>,
+    ascii: AsciiNeedle,
+) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -703,27 +754,22 @@ fn find_ascii_case_insensitive(text: &str, needle: &str, finder: &Finder<'_>) ->
     if needle_bytes.len() > bytes.len() {
         return None;
     }
-    if !needle_bytes.iter().any(u8::is_ascii_alphabetic) {
+    if !ascii.alphabetic {
         return finder.find(bytes);
     }
-    find_ascii_case_insensitive_scalar(bytes, needle_bytes)
+    find_ascii_case_insensitive_scalar(bytes, needle_bytes, ascii)
 }
 
-fn find_ascii_case_insensitive_scalar(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_ascii_case_insensitive_scalar(
+    bytes: &[u8],
+    needle: &[u8],
+    ascii: AsciiNeedle,
+) -> Option<usize> {
     if needle.len() == 1 {
-        let lower = needle[0].to_ascii_lowercase();
-        return memchr::memchr2(lower, lower.to_ascii_uppercase(), bytes);
+        return memchr::memchr2(ascii.lower, ascii.upper, bytes);
     }
-    let pivot = needle
-        .iter()
-        .enumerate()
-        .max_by_key(|(index, byte)| (ascii_frequency_class(**byte), *index))
-        .map(|(index, _)| index)
-        .unwrap_or(0);
-    let lower = needle[pivot].to_ascii_lowercase();
-    let upper = needle[pivot].to_ascii_uppercase();
-    for position in memchr::memchr2_iter(lower, upper, bytes) {
-        let Some(start) = position.checked_sub(pivot) else {
+    for position in memchr::memchr2_iter(ascii.lower, ascii.upper, bytes) {
+        let Some(start) = position.checked_sub(ascii.pivot) else {
             continue;
         };
         let end = start + needle.len();
@@ -773,11 +819,14 @@ fn find_ascii_phrase(
     first: &str,
     first_finder: &Finder<'_>,
     first_len: usize,
+    first_ascii: AsciiNeedle,
     rest: &[String],
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut offset = 0;
-    while let Some(relative) = find_ascii_case_insensitive(&text[offset..], first, first_finder) {
+    while let Some(relative) =
+        find_ascii_case_insensitive(&text[offset..], first, first_finder, first_ascii)
+    {
         let start = offset + relative;
         if !ascii_boundary_before(bytes, start) {
             offset = start + first_len.max(1);

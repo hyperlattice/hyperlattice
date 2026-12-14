@@ -3,14 +3,15 @@ mod usage;
 use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::i18n::{self, Key, Language};
+use crate::keymap::{Binding, KeyCombo, When};
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{model::Model, theme::Role, ui};
-use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId};
+use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId, fold_search_text};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -67,6 +68,7 @@ impl Page {
 pub struct State {
     open: Option<Page>,
     cursor: usize,
+    keybinding_filter: String,
     default_account: Option<AccountId>,
     versions: HashMap<ProviderId, String>,
 }
@@ -115,6 +117,7 @@ pub(crate) fn default_account(state: &State) -> Option<AccountId> {
 
 fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
     state.open = Some(page);
+    state.keybinding_filter.clear();
     state.cursor = match page {
         Page::Theme => cx
             .themes
@@ -191,16 +194,24 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             vec![Action::Effect(Effect::SavePrefs)]
         }
         Some(Page::Keybindings) => {
-            if let Some(binding) = cx.keymap.bindings().get(state.cursor) {
+            let rows = keybinding_rows(
+                cx.keymap.bindings(),
+                cx.commands.specs(),
+                &state.keybinding_filter,
+            );
+            if let Some(row) = rows.get(state.cursor) {
                 return vec![Action::OpenPicker(Spec {
-                    title: format!("Rebind {} (e.g. ctrl+k, alt+p)", binding.command.id),
+                    title: format!("Rebind {} (e.g. ctrl+k, alt+p)", row.command.id),
                     kind: Kind::Input {
-                        initial: binding.key.to_string().to_lowercase(),
+                        initial: row
+                            .key
+                            .map(|key| key.to_string().to_lowercase())
+                            .unwrap_or_default(),
                     },
                     purpose: Purpose::RebindKey {
-                        command: binding.command.id.clone(),
-                        arg: binding.command.arg.clone(),
-                        when: binding.when.as_ref().map(ToString::to_string),
+                        command: row.command.id.clone(),
+                        arg: row.command.arg.clone(),
+                        when: row.when.as_ref().map(ToString::to_string),
                     },
                 })];
             }
@@ -293,13 +304,95 @@ fn node_lines(model: &Model, lang: Language) -> Vec<String> {
         .collect()
 }
 
-fn count(page: Page, cx: &UpdateCx) -> usize {
+struct KeybindingRow {
+    key: Option<KeyCombo>,
+    command: Command,
+    title: String,
+    when: Option<When>,
+}
+
+fn keybinding_rows(
+    bindings: &[Binding],
+    specs: &[CommandSpec],
+    filter: &str,
+) -> Vec<KeybindingRow> {
+    let mut unconditional_keys = HashSet::new();
+    let mut shadowed = HashSet::new();
+    for (index, binding) in bindings.iter().enumerate().rev() {
+        if unconditional_keys.contains(&binding.key) {
+            shadowed.insert(index);
+        }
+        if binding.when.is_none() {
+            unconditional_keys.insert(binding.key);
+        }
+    }
+
+    let mut bound = HashSet::new();
+    let mut rows = Vec::new();
+    for (index, binding) in bindings.iter().enumerate() {
+        if shadowed.contains(&index) {
+            continue;
+        }
+        bound.insert(binding.command.id.as_str());
+        let title = specs
+            .iter()
+            .find(|spec| spec.id == binding.command.id)
+            .map_or_else(|| binding.command.id.clone(), |spec| spec.title.clone());
+        rows.push(KeybindingRow {
+            key: Some(binding.key),
+            command: binding.command.clone(),
+            title,
+            when: binding.when.clone(),
+        });
+    }
+    rows.extend(
+        specs
+            .iter()
+            .filter(|spec| {
+                spec.listed && !spec.argument_required && !bound.contains(spec.id.as_str())
+            })
+            .map(|spec| KeybindingRow {
+                key: None,
+                command: Command::new(spec.id.clone()),
+                title: spec.title.clone(),
+                when: None,
+            }),
+    );
+    let query = fold_search_text(filter.trim());
+    if !query.is_empty() {
+        rows.retain(|row| {
+            let key = row.key.map_or_else(String::new, |key| key.to_string());
+            let arg = row.command.arg.as_deref().unwrap_or_default();
+            let when = row
+                .when
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string);
+            [
+                key.as_str(),
+                row.command.id.as_str(),
+                row.title.as_str(),
+                arg,
+                when.as_str(),
+            ]
+            .into_iter()
+            .any(|text| fold_search_text(text).contains(&query))
+        });
+    }
+    rows
+}
+
+fn count(state: &State, page: Page, cx: &UpdateCx) -> usize {
     match page {
         Page::Accounts => usage::accounts(cx.model).len() + 2,
         Page::Providers => ProviderId::ALL.len(),
         Page::Theme => cx.themes.len(),
         Page::Language => Language::ALL.len(),
-        Page::Keybindings => cx.keymap.bindings().len(),
+        Page::Keybindings => keybinding_rows(
+            cx.keymap.bindings(),
+            cx.commands.specs(),
+            &state.keybinding_filter,
+        )
+        .len(),
         Page::Defaults => cx.model.session_accounts().count() + 1,
         Page::Nodes => node_lines(cx.model, cx.language).len(),
     }
@@ -342,8 +435,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let Some(page) = state.open else {
                 return Vec::new();
             };
-            let limit = count(page, cx).saturating_sub(1);
+            let limit = count(state, page, cx).saturating_sub(1);
             match key.code {
+                KeyCode::Esc
+                    if page == Page::Keybindings && !state.keybinding_filter.is_empty() =>
+                {
+                    state.keybinding_filter.clear();
+                    state.cursor = 0;
+                }
                 KeyCode::Esc => state.open = None,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                     let index = Page::ALL.iter().position(|&p| p == page).unwrap_or(0);
@@ -360,6 +459,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Home => state.cursor = 0,
                 KeyCode::End => state.cursor = limit,
                 KeyCode::Enter => return vec![Action::Command(Command::new("settings.apply"))],
+                KeyCode::Backspace if page == Page::Keybindings => {
+                    if state.keybinding_filter.pop().is_some() {
+                        state.cursor = 0;
+                    }
+                }
+                KeyCode::Char('u')
+                    if page == Page::Keybindings
+                        && key
+                            .modifiers
+                            .contains(ratatui::crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    state.keybinding_filter.clear();
+                    state.cursor = 0;
+                }
+                KeyCode::Char(c)
+                    if page == Page::Keybindings
+                        && !key.modifiers.intersects(
+                            ratatui::crossterm::event::KeyModifiers::CONTROL
+                                | ratatui::crossterm::event::KeyModifiers::ALT
+                                | ratatui::crossterm::event::KeyModifiers::SUPER,
+                        ) =>
+                {
+                    state.keybinding_filter.push(c);
+                    state.cursor = 0;
+                }
                 KeyCode::Char('d') if page == Page::Nodes => {
                     state.open = None;
                     return vec![Action::Effect(Effect::RunInTerminal {
@@ -405,7 +529,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let Some(page) = state.open else {
                 return Vec::new();
             };
-            let limit = count(page, cx).saturating_sub(1);
+            let limit = count(state, page, cx).saturating_sub(1);
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     state.cursor = state.cursor.saturating_sub(3).min(limit)
@@ -433,7 +557,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let inner = cx.layout.area.inner(Margin::new(1, 1));
                     let area = body(inner);
-                    if count(page, cx) > 0 && ui::contains(area, mouse.column, mouse.row) {
+                    if count(state, page, cx) > 0 && ui::contains(area, mouse.column, mouse.row) {
                         let index = first_visible(state.cursor.min(limit), area)
                             + usize::from(mouse.row - area.y);
                         if index <= limit {
@@ -443,6 +567,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 _ => {}
+            }
+        }
+        Msg::Paste(text) if state.open == Some(Page::Keybindings) => {
+            let before = state.keybinding_filter.len();
+            state
+                .keybinding_filter
+                .extend(text.chars().filter(|c| !c.is_control()));
+            if state.keybinding_filter.len() != before {
+                state.cursor = 0;
             }
         }
         Msg::Paste(_) | Msg::Picked { .. } => {}
@@ -486,24 +619,25 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
                 }
             })
             .collect(),
-        Page::Keybindings => cx
-            .keymap
-            .bindings()
-            .iter()
-            .map(|binding| {
-                let arg = binding.command.arg.as_deref().unwrap_or("");
-                let when = binding
-                    .when
-                    .as_ref()
-                    .map_or_else(String::new, |when| format!("when {when}"));
-                format!(
-                    "{:<18} {:<24} {:<4} {when}",
-                    binding.key.to_string(),
-                    binding.command.id,
-                    arg
-                )
-            })
-            .collect(),
+        Page::Keybindings => keybinding_rows(
+            cx.keymap.bindings(),
+            cx.commands.specs(),
+            &state.keybinding_filter,
+        )
+        .into_iter()
+        .map(|row| {
+            let key = row.key.map_or_else(
+                || i18n::t(lang, Key::SettingsUnassigned).to_owned(),
+                |key| key.to_string(),
+            );
+            let arg = row.command.arg.as_deref().unwrap_or("");
+            let when = row
+                .when
+                .as_ref()
+                .map_or_else(String::new, |when| format!("when {when}"));
+            format!("{:<18} {:<24} {:<4} {when}", key, row.command.id, arg)
+        })
+        .collect(),
         Page::Nodes => node_lines(cx.model, lang),
         Page::Defaults => std::iter::once((
             None,
@@ -538,11 +672,23 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let area = body(inner);
     let hint = match page {
         Page::Theme | Page::Language | Page::Defaults => {
-            i18n::t(cx.language, Key::SettingsHintApply)
+            i18n::t(cx.language, Key::SettingsHintApply).to_owned()
         }
-        Page::Keybindings => i18n::t(cx.language, Key::SettingsHintRebind),
-        Page::Nodes => i18n::t(cx.language, Key::SettingsHintNodes),
-        _ => i18n::t(cx.language, Key::SettingsHintDefault),
+        Page::Keybindings => {
+            let hint = i18n::t(cx.language, Key::SettingsHintRebind);
+            if state.keybinding_filter.is_empty() {
+                hint.to_owned()
+            } else {
+                format!(
+                    "{}: {}   ·   {}",
+                    i18n::t(cx.language, Key::SettingsFilter),
+                    state.keybinding_filter,
+                    hint
+                )
+            }
+        }
+        Page::Nodes => i18n::t(cx.language, Key::SettingsHintNodes).to_owned(),
+        _ => i18n::t(cx.language, Key::SettingsHintDefault).to_owned(),
     };
     buf.set_stringn(
         inner.x,
@@ -571,9 +717,86 @@ mod tests {
     use super::node_connect_command;
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
+    use crate::keymap::{Binding, KeyCombo};
     use crate::terminal::Operation;
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
+
+    #[test]
+    fn keybindings_filter_finds_unassigned_commands_and_rebinds() {
+        let mut state = booted(120, 35);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "keybindings")),
+        );
+        assert!(render(&state).contains("Keybindings"));
+
+        type_text(&mut state, "/");
+        assert!(render(&state).contains("Filter: /"));
+        press(&mut state, "esc");
+
+        type_text(&mut state, "display");
+        let screen = render(&state);
+        assert!(screen.contains("Filter: display"), "{screen}");
+        assert!(screen.contains("session.name"), "{screen}");
+        assert!(!screen.contains("session.archive"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "archive");
+        let screen = render(&state);
+        let archive_row = screen
+            .lines()
+            .find(|line| line.contains("session.archive"))
+            .unwrap_or_else(|| panic!("no archive row in {screen}"));
+        assert!(archive_row.contains("Unassigned"), "{archive_row}");
+        assert!(!screen.contains("app.quit"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "attach");
+        let screen = render(&state);
+        assert!(!screen.contains("composer.attach"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "queue");
+        let screen = render(&state);
+        assert!(!screen.contains("composer.queueMove"), "{screen}");
+        assert!(!screen.contains("composer.queueRemove"), "{screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "archive");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Rebind session.archive"));
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "f9");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SaveKeybinding { key, command, .. }
+                if key == "f9" && command == "session.archive"
+        )));
+    }
+
+    #[test]
+    fn keybindings_treat_fully_shadowed_commands_as_unassigned() {
+        let mut state = booted(120, 35);
+        state.keymap.push(Binding {
+            key: KeyCombo::parse("alt+p").unwrap(),
+            command: Command::new("session.archive"),
+            when: None,
+        });
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "keybindings")),
+        );
+
+        type_text(&mut state, "composer.model");
+        let screen = render(&state);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("composer.model") && !line.contains("Filter:"))
+            .unwrap_or_else(|| panic!("no composer.model row in {screen}"));
+        assert!(row.contains("Unassigned"), "{row}");
+    }
 
     #[test]
     fn theme_and_account_defaults_use_the_settings_commands() {
