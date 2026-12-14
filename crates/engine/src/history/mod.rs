@@ -792,34 +792,24 @@ fn journal_prefix_valid(path: &Path, header: JournalHeader) -> bool {
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StreamOptions {
+    pub(super) start: u64,
+    pub(super) tool_content: bool,
+    pub(super) preserve_prefix: usize,
+    pub(super) event_limit: Option<usize>,
+    pub(super) include_unterminated_eof: bool,
+}
+
 fn builder_since_streaming(
     source: &Source,
-    start: u64,
-    tool_content: bool,
+    options: StreamOptions,
     builder: Builder,
-    preserve_prefix: usize,
-    event_limit: Option<usize>,
     flush: impl FnMut(AgentEvent),
 ) -> Option<Result<(Builder, u64, bool), String>> {
     match source {
-        Source::Codex(path) => Some(codex::build_since_streaming(
-            path,
-            start,
-            tool_content,
-            builder,
-            preserve_prefix,
-            event_limit,
-            flush,
-        )),
-        Source::Claude(path) => Some(claude::build_since_streaming(
-            path,
-            start,
-            tool_content,
-            builder,
-            preserve_prefix,
-            event_limit,
-            flush,
-        )),
+        Source::Codex(path) => Some(codex::build_since_streaming(path, options, builder, flush)),
+        Source::Claude(path) => Some(claude::build_since_streaming(path, options, builder, flush)),
         Source::Devin { .. } | Source::Cursor { .. } => None,
     }
 }
@@ -1073,11 +1063,14 @@ fn rebuild_journal(
                 };
                 builder_since_streaming(
                     source,
-                    0,
-                    tool_content,
+                    StreamOptions {
+                        start: 0,
+                        tool_content,
+                        preserve_prefix: 0,
+                        event_limit: None,
+                        include_unterminated_eof: false,
+                    },
                     Builder::default(),
-                    0,
-                    None,
                     &mut flush,
                 )
             };
@@ -1261,11 +1254,14 @@ fn update_journal_incrementally(
             };
             builder_since_streaming(
                 source,
-                image.header.parsed_offset,
-                tool_content,
+                StreamOptions {
+                    start: image.header.parsed_offset,
+                    tool_content,
+                    preserve_prefix: seed_len,
+                    event_limit,
+                    include_unterminated_eof: false,
+                },
                 builder,
-                seed_len,
-                event_limit,
                 &mut flush,
             )
         };
@@ -2030,8 +2026,18 @@ fn count_and_write_search_cache_streaming(
             lowered.clear();
             text = lowered;
         };
-        let result =
-            builder_since_streaming(source, 0, true, Builder::default(), 0, None, &mut flush)?;
+        let result = builder_since_streaming(
+            source,
+            StreamOptions {
+                start: 0,
+                tool_content: true,
+                preserve_prefix: 0,
+                event_limit: None,
+                include_unterminated_eof: true,
+            },
+            Builder::default(),
+            &mut flush,
+        )?;
         drop(flush);
         if let Some(writer) = writer.as_mut()
             && !write_error
@@ -2616,6 +2622,7 @@ fn lines_transformed<'a, T: DeserializeOwned>(
 fn records_since<T: DeserializeOwned>(
     path: &Path,
     start: u64,
+    include_unterminated_eof: bool,
     markers: &'static [&'static str],
     transform: impl Fn(&[u8]) -> Option<Vec<u8>>,
     mut emit: impl FnMut(T) -> bool,
@@ -2636,15 +2643,24 @@ fn records_since<T: DeserializeOwned>(
         let read = reader
             .read_until(b'\n', &mut line)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        if read == 0 || line.last() != Some(&b'\n') {
+        if read == 0 {
             break;
         }
-        committed += read as u64;
+        let terminated = line.last() == Some(&b'\n');
+        if !terminated && !include_unterminated_eof {
+            break;
+        }
+        if terminated {
+            committed += read as u64;
+        }
         let transformed = transform(&line);
         if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers)
             && !emit(record)
         {
             completed = false;
+            break;
+        }
+        if !terminated {
             break;
         }
     }
@@ -4621,5 +4637,133 @@ mod tests {
             ),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn cold_search_streaming_includes_final_record_with_and_without_trailing_newline() {
+        let cases = [
+            (
+                "codex",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first-line-token"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final-eof-token"}]}}"#,
+            ),
+            (
+                "claude",
+                r#"{"type":"user","message":{"content":"first-line-token"}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"final-eof-token"}]}}"#,
+            ),
+        ];
+
+        for (kind, first_line, final_line) in cases {
+            for trailing_newline in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let transcript = directory.path().join(format!("{kind}.jsonl"));
+                let mut body = format!("{first_line}\n{final_line}");
+                if trailing_newline {
+                    body.push('\n');
+                }
+                std::fs::write(&transcript, body).unwrap();
+                let source = match kind {
+                    "codex" => Source::Codex(transcript.clone()),
+                    "claude" => Source::Claude(transcript.clone()),
+                    _ => unreachable!(),
+                };
+                let cache_root = directory.path().join("cache");
+                let expected = load_complete(&source, true).unwrap();
+
+                for query in ["final-eof-token", "first-line-token", "absent-token"] {
+                    let expected_count = expected
+                        .iter()
+                        .filter(|event| event_matches_search(event, query))
+                        .count();
+                    assert_eq!(
+                        count_matches_cached(&source, &cache_root, query, None),
+                        Ok(expected_count),
+                        "{kind} trailing_newline={trailing_newline} cold query={query}"
+                    );
+                }
+
+                let cache_file = cache_root
+                    .join("history-search-events")
+                    .join(search_cache_key(kind, &transcript));
+                assert!(
+                    cache_file.exists(),
+                    "{kind} trailing_newline={trailing_newline} cache file should exist"
+                );
+
+                for query in ["final-eof-token", "first-line-token", "absent-token"] {
+                    let expected_count = expected
+                        .iter()
+                        .filter(|event| event_matches_search(event, query))
+                        .count();
+                    assert_eq!(
+                        count_matches_cached(&source, &cache_root, query, None),
+                        Ok(expected_count),
+                        "{kind} trailing_newline={trailing_newline} cached query={query}"
+                    );
+                }
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let transcript = directory.path().join(format!("{kind}-truncated.jsonl"));
+            let truncated = &final_line[..final_line.len() / 2];
+            std::fs::write(&transcript, format!("{first_line}\n{truncated}")).unwrap();
+            let source = match kind {
+                "codex" => Source::Codex(transcript.clone()),
+                "claude" => Source::Claude(transcript.clone()),
+                _ => unreachable!(),
+            };
+            let cache_root = directory.path().join("cache");
+            assert_eq!(
+                count_matches_cached(&source, &cache_root, "first-line-token", None),
+                Ok(1),
+                "{kind} truncated cold"
+            );
+            assert_eq!(
+                count_matches_cached(&source, &cache_root, "final-eof-token", None),
+                Ok(0),
+                "{kind} truncated cached"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_defers_valid_unterminated_final_record_until_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("chat.jsonl");
+        let first = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first-turn"}]}}"#;
+        let second = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unterminated-final-match"}]}}"#;
+        std::fs::write(&transcript, format!("{first}\n{second}")).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_root = directory.path().join("cache");
+        let journal_dir = cache_root.join("history-events");
+
+        let before = load_cached_page(&source, &journal_dir, true, None).unwrap();
+        assert!(
+            !before
+                .events
+                .iter()
+                .any(|event| event_matches_search(event, "unterminated-final-match"))
+        );
+        assert!(before.events.len() < load_complete(&source, true).unwrap().len());
+        assert_eq!(
+            count_matches_cached(&source, &cache_root, "unterminated-final-match", None),
+            Ok(1)
+        );
+        assert_eq!(
+            count_matches_cached(&source, &cache_root, "unterminated-final-match", None),
+            Ok(1)
+        );
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+
+        let after = load_cached_page(&source, &journal_dir, true, None).unwrap();
+        assert_eq!(after.events, load_complete(&source, true).unwrap());
     }
 }
