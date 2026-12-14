@@ -462,6 +462,7 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_at_last_layout_pending: bool,
 }
 
 macro_rules! cx {
@@ -564,6 +565,7 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_at_last_layout_pending: false,
         };
         state.relayout();
         state
@@ -1075,6 +1077,10 @@ fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
 }
 
 fn reconcile(state: &mut AppState) -> Vec<Action> {
+    if state.open_at_last_layout_pending {
+        state.open_at_last_layout_pending = false;
+        return vec![Action::Transcript(transcript::Msg::LayoutSettled)];
+    }
     let panes = terminal::panes(&state.terminal, &state.layout);
     if state.focus == Focus::Terminal
         && let Some((id, terminal::PaneKind::Chat)) = terminal::active_pane(&state.terminal)
@@ -1118,6 +1124,7 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         })),
     }
     state.target = target;
+    state.open_at_last_layout_pending = true;
     let session = match target {
         None => state.main_session.take(),
         Some(pane) => {
@@ -2013,6 +2020,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if *complete {
                 state.history_complete.insert(*session);
             }
+            if touches_active {
+                follow_ups.push(Action::Transcript(transcript::Msg::HistoryLoaded));
+            }
         }
         EngineEvent::HistoryError { session, .. } => {
             state.history_loading.remove(session);
@@ -2600,6 +2610,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
+    state.open_at_last_layout_pending = true;
     let mut actions = vec![
         Action::Transcript(transcript::Msg::SessionChanged),
         Action::Composer(composer::Msg::SessionChanged),
@@ -5967,6 +5978,27 @@ mod tests {
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
     use hl_core::{AgentQuestion, QuestionOption, RequestId};
+
+    #[test]
+    fn retargeting_a_chat_pane_repositions_after_layout_settles() {
+        let mut state = booted(220, 50);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        assert!(state.target.is_some());
+        state.open_at_last_layout_pending = false;
+
+        let mut effects = Vec::new();
+        let actions = step(&mut state, Action::Retarget(None), &mut effects);
+        assert!(state.open_at_last_layout_pending);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Transcript(transcript::Msg::SessionChanged)
+            ))
+        );
+    }
 
     #[test]
     fn initial_history_load_begins_event_deferral() {

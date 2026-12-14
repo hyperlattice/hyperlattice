@@ -5381,6 +5381,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pane-name", "terminal.renamePane"),
     ("sidebar", "sidebar.toggle"),
     ("group", "sidebar.group"),
+    ("open-at-last", "transcript.openAtLastMessage"),
     ("help", "help.open"),
     ("commands", "palette.open"),
     ("cli", "session.openInCli"),
