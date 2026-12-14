@@ -101,7 +101,7 @@ struct Args {
     #[arg(
         long,
         value_name = "tcp://host:port",
-        help = "Connect the interactive UI to a remote Hyperlattice daemon"
+        help = "Connect to a remote Hyperlattice daemon"
     )]
     engine_server: Option<String>,
     #[arg(
@@ -764,6 +764,8 @@ async fn remote_client_options(
 
 struct ConfigureSessionRequest {
     target: String,
+    engine_server: Option<String>,
+    engine_token: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
@@ -797,25 +799,42 @@ async fn configure_session(
         })
         .transpose()?;
     let workspace = std::env::current_dir().ok();
-    let mut engine = match engine_kind {
-        EngineKind::Live => live::spawn(LiveOptions {
-            data: paths.data.clone(),
-            adopt: adopt_defaults,
-            workspace,
-            scan_history: true,
-            startup_usage: false,
-            startup_spend: false,
-        }),
-        EngineKind::Fake => fake::spawn(FakeOptions {
-            fixture_root: workspace,
-            ..FakeOptions::default()
-        }),
+    let mut engine = if let Some(endpoint) = request.engine_server.clone() {
+        if !matches!(engine_kind, EngineKind::Live) {
+            bail!("--engine-server requires the live engine");
+        }
+        hl_engine::remote::connect_remote(
+            remote_client_options(
+                &paths,
+                endpoint,
+                request.engine_token.clone(),
+                "hyperlattice-configure".into(),
+            )
+            .await?,
+        )
+    } else {
+        match engine_kind {
+            EngineKind::Live => live::spawn(LiveOptions {
+                data: paths.data.clone(),
+                adopt: adopt_defaults,
+                workspace,
+                scan_history: true,
+                startup_usage: false,
+                startup_spend: false,
+            }),
+            EngineKind::Fake => fake::spawn(FakeOptions {
+                fixture_root: workspace,
+                ..FakeOptions::default()
+            }),
+        }
     };
-    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-        Ok(None) => bail!("engine stopped before startup completed"),
-        Err(_) => bail!("engine startup timed out"),
+    let snapshot = loop {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::Snapshot(snapshot))) => break snapshot,
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped before startup completed"),
+            Err(_) => bail!("engine startup timed out"),
+        }
     };
     let meta = if last {
         snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
@@ -864,21 +883,27 @@ async fn configure_session(
     if request.no_fast {
         settings.push(SessionSetting::Fast(false));
     }
-    let expected = settings.len();
-    for setting in settings {
+    let matches = |config: &SessionConfig| {
+        settings.iter().all(|setting| match setting {
+            SessionSetting::Model(value) => config.model.as_ref() == Some(value),
+            SessionSetting::Effort(value) => config.effort.as_ref() == Some(value),
+            SessionSetting::Mode(value) => config.mode.as_ref() == Some(value),
+            SessionSetting::Permission(value) => config.permission.as_ref() == Some(value),
+            SessionSetting::Fast(value) => config.fast == *value,
+        })
+    };
+    for setting in settings.iter().cloned() {
         engine
             .commands
             .send(EngineCommand::SetSessionConfig { session, setting })?;
     }
-    let mut seen = 0usize;
-    while seen < expected {
+    while !matches(&config) {
         match timeout(Duration::from_secs(30), engine.events.recv()).await {
             Ok(Some(EngineEvent::SessionConfig {
                 session: configured,
                 config: current,
             })) if configured == session => {
                 config = current;
-                seen += 1;
             }
             Ok(Some(_)) => {}
             Ok(None) => bail!("engine stopped while configuring the session"),
@@ -1366,6 +1391,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 adopt_defaults,
                 ConfigureSessionRequest {
                     target: session,
+                    engine_server: args.engine_server.clone(),
+                    engine_token: args.engine_token.clone(),
                     model,
                     effort,
                     mode,
