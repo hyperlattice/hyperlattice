@@ -93,6 +93,11 @@ fn lines(keymap: &Keymap, lang: Language) -> Vec<Line> {
             ("session.prev", "Alt+Left"),
             Key::HelpNextPrevChat,
         ),
+        both(
+            ("sidebar.moveUp", "Alt+Shift+Up"),
+            ("sidebar.moveDown", "Alt+Shift+Down"),
+            Key::HelpMoveChatUpDown,
+        ),
         literal("Alt+1..9", Key::HelpJumpToChatByNumber),
         bound("session.tree", "Ctrl+Shift+T", Key::HelpConversationTree),
         literal("/handoff", Key::HelpHandoffToNode),

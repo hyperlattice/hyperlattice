@@ -2014,7 +2014,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
-            if !state.model.session_tags(*session).is_empty()
+            let order_changed = sidebar::remove_session(&mut state.sidebar, *session);
+            if order_changed
+                || !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
@@ -2072,7 +2074,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 })
                 .collect();
             terminal::replace_session(&mut state.terminal, *old, new.id);
-            if !state.model.session_tags(*old).is_empty()
+            let sidebar_changed = sidebar::replace_session(&mut state.sidebar, *old, new.id);
+            if sidebar_changed
+                || !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
@@ -2376,8 +2380,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .then(|| (*session, error.clone())),
         _ => None,
     };
+    let moved_session = match &event {
+        EngineEvent::SessionUpserted(meta) => state
+            .model
+            .session(meta.id)
+            .filter(|prev| prev.project != meta.project || prev.account != meta.account)
+            .map(|_| meta.id),
+        _ => None,
+    };
     if !suppress_prompt_echo {
         state.model.apply(event);
+    }
+    if let Some(session) = moved_session
+        && sidebar::remove_session(&mut state.sidebar, session)
+    {
+        follow_ups.push(Action::Effect(Effect::SavePrefs));
+    }
+    if is_snapshot && sidebar::prune_missing_sessions(&mut state.sidebar, &state.model) {
+        follow_ups.push(Action::Effect(Effect::SavePrefs));
     }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()

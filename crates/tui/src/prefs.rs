@@ -100,6 +100,7 @@ pub struct Prefs {
     pub pinned_projects: Vec<ProjectId>,
     pub archived_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
+    pub session_order: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
     pub recent_chat_filters: Vec<String>,
@@ -136,6 +137,7 @@ impl Default for Prefs {
             pinned_projects: Vec::new(),
             archived_projects: Vec::new(),
             pinned_sessions: Vec::new(),
+            session_order: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
             recent_chat_filters: Vec::new(),
@@ -217,6 +219,7 @@ mod tests {
             pinned_projects: vec![ProjectId::from_u128(8)],
             archived_projects: vec![ProjectId::from_u128(12)],
             pinned_sessions: vec![SessionId::from_u128(11)],
+            session_order: vec![SessionId::from_u128(14), SessionId::from_u128(11)],
             snoozed_sessions: BTreeMap::from([
                 (
                     SessionId::from_u128(11),

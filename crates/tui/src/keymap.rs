@@ -350,6 +350,20 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+shift+b", "chat.toggle", None, None),
     ("f2", "sidebar.rename", None, Some("sidebarFocus")),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
+    (
+        "alt+shift+up",
+        "sidebar.moveUp",
+        None,
+        Some("!terminalFocus"),
+    ),
+    (
+        "alt+shift+down",
+        "sidebar.moveDown",
+        None,
+        Some("!terminalFocus"),
+    ),
+    ("shift+up", "sidebar.moveUp", None, Some("sidebarFocus")),
+    ("shift+down", "sidebar.moveDown", None, Some("sidebarFocus")),
     ("ctrl+n", "session.new", None, Some("!terminalFocus")),
     (
         "ctrl+alt+n",
