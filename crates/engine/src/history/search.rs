@@ -35,6 +35,8 @@ pub struct SearchIndex {
     docs: HashMap<SessionId, Doc>,
     byte_presence: u128,
     word_pairs: [u64; WORD_ALPHABET],
+    metadata: bool,
+    metadata_dirty: bool,
 }
 
 impl Default for SearchIndex {
@@ -43,6 +45,8 @@ impl Default for SearchIndex {
             docs: HashMap::new(),
             byte_presence: 0,
             word_pairs: [0; WORD_ALPHABET],
+            metadata: true,
+            metadata_dirty: true,
         }
     }
 }
@@ -72,6 +76,7 @@ const fn ascii_byte_bits() -> [u128; 256] {
 }
 
 static ASCII_BYTE_BITS: [u128; 256] = ascii_byte_bits();
+static WORD_INDEXES: [u8; 256] = word_indexes();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Text {
@@ -83,6 +88,7 @@ struct Text {
     word_pairs: [u64; WORD_ALPHABET],
     first_word_index: Option<u8>,
     last_word_index: Option<u8>,
+    metadata_ready: bool,
     ascii: bool,
 }
 
@@ -95,6 +101,7 @@ impl Default for Text {
             word_pairs: [0; WORD_ALPHABET],
             first_word_index: None,
             last_word_index: None,
+            metadata_ready: false,
             ascii: true,
         }
     }
@@ -116,68 +123,89 @@ impl Text {
         if self.ascii && !text.is_ascii() {
             self.materialize_folded();
         }
-        if self.ascii {
-            self.scan_metadata(text);
-        } else {
+        if self.metadata_ready {
+            if self.ascii {
+                self.scan_metadata(text);
+            } else {
+                self.scan_metadata(&fold_search_text(text));
+            }
+            self.mark_byte(b'\n');
+        }
+        if !self.ascii {
             let folded = fold_search_text(text);
-            self.scan_metadata(&folded);
             self.folded.push_str(&folded);
             self.folded.push('\n');
         }
-        self.mark_byte(b'\n');
         self.original.push_str(text);
         self.original.push('\n');
     }
 
-    fn scan_metadata(&mut self, text: &str) {
-        let mut previous_token_end = self.last_word_index;
-        let mut first_word_index = self.first_word_index;
-        let mut last_word_index = self.last_word_index;
-        let mut previous = WORD_SENTINEL;
-        for byte in text.bytes() {
-            self.byte_presence |= ASCII_BYTE_BITS[byte as usize];
-            let index = ascii_word_index_value(byte);
-            if index != WORD_SENTINEL {
-                if previous != WORD_SENTINEL {
-                    mark_word_pair_indexes(&mut self.word_pairs, previous, index);
-                } else {
-                    if first_word_index.is_none() {
-                        first_word_index = Some(index);
-                    }
-                    if let Some(last) = previous_token_end {
-                        mark_word_pair_indexes(&mut self.word_pairs, last, index);
-                    }
-                }
-            } else if previous != WORD_SENTINEL {
-                previous_token_end = Some(previous);
-                last_word_index = Some(previous);
-            }
-            previous = index;
+    fn ensure_metadata(&mut self) {
+        if self.metadata_ready {
+            return;
         }
-        if previous != WORD_SENTINEL {
-            last_word_index = Some(previous);
-        }
-        self.first_word_index = first_word_index;
-        self.last_word_index = last_word_index;
+        self.byte_presence = 0;
+        self.word_pairs = [0; WORD_ALPHABET];
+        self.first_word_index = None;
+        self.last_word_index = None;
+        let text = if self.ascii {
+            &self.original
+        } else {
+            &self.folded
+        };
+        scan_metadata_into(
+            text,
+            &mut self.byte_presence,
+            &mut self.word_pairs,
+            &mut self.first_word_index,
+            &mut self.last_word_index,
+        );
+        self.metadata_ready = true;
     }
 
-    fn extend(&mut self, other: Text) {
+    fn clear_metadata(&mut self) {
+        self.byte_presence = 0;
+        self.word_pairs = [0; WORD_ALPHABET];
+        self.first_word_index = None;
+        self.last_word_index = None;
+        self.metadata_ready = false;
+    }
+
+    fn scan_metadata(&mut self, text: &str) {
+        scan_metadata_into(
+            text,
+            &mut self.byte_presence,
+            &mut self.word_pairs,
+            &mut self.first_word_index,
+            &mut self.last_word_index,
+        );
+    }
+
+    fn extend(&mut self, mut other: Text) {
         if self.original.is_empty() {
             *self = other;
         } else {
+            if self.metadata_ready && !other.metadata_ready {
+                other.ensure_metadata();
+            }
+            let merge_metadata = self.metadata_ready && other.metadata_ready;
             if !other.ascii {
                 self.materialize_folded();
             }
             self.original.push_str(&other.original);
-            let boundary = (self.last_word_index, other.first_word_index);
-            let first = self.first_word_index;
-            let last = self.last_word_index;
-            self.merge_byte_presence(&other);
-            if let (Some(last), Some(first)) = boundary {
-                mark_word_pair_indexes(&mut self.word_pairs, last, first);
+            if merge_metadata {
+                let boundary = (self.last_word_index, other.first_word_index);
+                let first = self.first_word_index;
+                let last = self.last_word_index;
+                self.merge_byte_presence(&other);
+                if let (Some(last), Some(first)) = boundary {
+                    mark_word_pair_indexes(&mut self.word_pairs, last, first);
+                }
+                self.first_word_index = first.or(other.first_word_index);
+                self.last_word_index = other.last_word_index.or(last);
+            } else {
+                self.clear_metadata();
             }
-            self.first_word_index = first.or(other.first_word_index);
-            self.last_word_index = other.last_word_index.or(last);
             if self.ascii {
                 debug_assert!(other.ascii);
             } else if other.ascii {
@@ -299,6 +327,7 @@ impl SearchIndex {
                 (doc, stats)
             })
             .collect();
+        let mut metadata_changed = stats.removed > 0;
         for (found, (update, delta)) in unique.into_iter().zip(updates) {
             stats.unchanged += delta.unchanged;
             stats.appended += delta.appended;
@@ -307,24 +336,41 @@ impl SearchIndex {
             match update {
                 Update::Keep => {}
                 Update::Retitle => {
+                    metadata_changed = true;
                     let doc = self.docs.get_mut(&found.session_id()).unwrap();
                     doc.title_folded = fold_search_text(&found.title);
                     doc.title.clone_from(&found.title);
                     doc.updated_at = found.updated_at;
                 }
                 Update::Append(mut delta) => {
+                    metadata_changed = true;
                     let doc = self.docs.get_mut(&delta.session).unwrap();
                     doc.committed.extend(delta.committed);
                     delta.committed = std::mem::take(&mut doc.committed);
                     *doc = delta;
                 }
                 Update::Replace(doc) => {
+                    metadata_changed = true;
                     self.docs.insert(doc.session, doc);
                 }
             }
         }
-        self.rebuild_byte_presence();
+        if metadata_changed {
+            self.metadata_dirty = true;
+        }
         stats
+    }
+
+    fn ensure_metadata(&mut self) {
+        if !self.metadata || !self.metadata_dirty {
+            return;
+        }
+        self.docs.par_iter_mut().for_each(|(_, doc)| {
+            doc.committed.ensure_metadata();
+            doc.pending.ensure_metadata();
+        });
+        self.rebuild_byte_presence();
+        self.metadata_dirty = false;
     }
 
     fn rebuild_byte_presence(&mut self) {
@@ -342,14 +388,17 @@ impl SearchIndex {
         }
     }
 
-    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+    pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchHit> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
         let requirements = parse_requirements(query);
-        if requirements_impossible(&requirements, self.byte_presence, &self.word_pairs) {
-            return Vec::new();
+        if self.metadata {
+            self.ensure_metadata();
+            if requirements_impossible(&requirements, self.byte_presence, &self.word_pairs) {
+                return Vec::new();
+            }
         }
         let matcher = Matcher::compile(query, requirements);
         let total: usize = self
@@ -379,8 +428,18 @@ impl SearchIndex {
     }
 }
 
+impl SearchIndex {
+    fn without_metadata() -> Self {
+        Self {
+            metadata: false,
+            metadata_dirty: false,
+            ..Self::default()
+        }
+    }
+}
+
 pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<SearchHit> {
-    let mut index = SearchIndex::new();
+    let mut index = SearchIndex::without_metadata();
     index.refresh(found);
     index.search(query, limit)
 }
@@ -753,7 +812,7 @@ impl Matcher {
                         needle,
                         finder,
                         *ascii,
-                        Some(text.byte_presence),
+                        text.metadata_ready.then_some(text.byte_presence),
                     )
                 } else {
                     finder.find(text.folded.as_bytes())
@@ -773,6 +832,44 @@ impl Matcher {
             snippet,
         })
     }
+}
+
+fn scan_metadata_into(
+    text: &str,
+    byte_presence: &mut u128,
+    word_pairs: &mut [u64; WORD_ALPHABET],
+    first_word_index: &mut Option<u8>,
+    last_word_index: &mut Option<u8>,
+) {
+    let mut previous_token_end = *last_word_index;
+    let mut first = *first_word_index;
+    let mut last = *last_word_index;
+    let mut previous = WORD_SENTINEL;
+    for byte in text.bytes() {
+        *byte_presence |= ASCII_BYTE_BITS[byte as usize];
+        let index = WORD_INDEXES[byte as usize];
+        if index != WORD_SENTINEL {
+            if previous != WORD_SENTINEL {
+                mark_word_pair_indexes(word_pairs, previous, index);
+            } else {
+                if first.is_none() {
+                    first = Some(index);
+                }
+                if let Some(previous_end) = previous_token_end {
+                    mark_word_pair_indexes(word_pairs, previous_end, index);
+                }
+            }
+        } else if previous != WORD_SENTINEL {
+            previous_token_end = Some(previous);
+            last = Some(previous);
+        }
+        previous = index;
+    }
+    if previous != WORD_SENTINEL {
+        last = Some(previous);
+    }
+    *first_word_index = first;
+    *last_word_index = last;
 }
 
 fn mark_ascii_byte(presence: &mut u128, byte: u8) {
@@ -876,7 +973,7 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
             len,
             ascii,
         } => {
-            if !ascii_term_pairs_present(&text.word_pairs, term.as_bytes()) {
+            if text.metadata_ready && !ascii_term_pairs_present(&text.word_pairs, term.as_bytes()) {
                 return None;
             }
             find_ascii_case_insensitive(
@@ -884,7 +981,7 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
                 term,
                 finder,
                 *ascii,
-                Some(text.byte_presence),
+                text.metadata_ready.then_some(text.byte_presence),
             )
             .map(|at| (at, at + *len))
         }
@@ -895,7 +992,7 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
             first_ascii,
             rest,
         } => {
-            if !ascii_phrase_parts_present(&text.word_pairs, first, rest) {
+            if text.metadata_ready && !ascii_phrase_parts_present(&text.word_pairs, first, rest) {
                 return None;
             }
             find_ascii_phrase(
@@ -905,7 +1002,7 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
                 *first_len,
                 *first_ascii,
                 rest,
-                Some(text.byte_presence),
+                text.metadata_ready.then_some(text.byte_presence),
             )
         }
     }
@@ -939,7 +1036,17 @@ fn find_ascii_case_insensitive(
 }
 
 #[inline(always)]
-fn ascii_word_index_value(byte: u8) -> u8 {
+const fn word_indexes() -> [u8; 256] {
+    let mut indexes = [WORD_SENTINEL; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        indexes[byte] = ascii_word_index_value(byte as u8);
+        byte += 1;
+    }
+    indexes
+}
+
+const fn ascii_word_index_value(byte: u8) -> u8 {
     let lower = byte | 0x20;
     let alpha = lower.wrapping_sub(b'a');
     if alpha < 26 {
@@ -1368,7 +1475,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_matches_uncached(index: &SearchIndex, found: &[Found], queries: &[&str]) {
+    fn assert_matches_uncached(index: &mut SearchIndex, found: &[Found], queries: &[&str]) {
         for query in queries {
             assert_eq!(
                 index.search(query, 1000),
@@ -1443,7 +1550,11 @@ mod tests {
         assert_eq!(index.refresh(&fixture.found).appended, 1);
         append_to(path, &codex_line("user", "latest"));
         assert_eq!(index.refresh(&fixture.found).appended, 1);
-        assert_matches_uncached(&index, &fixture.found, &["original", "pending", "latest"]);
+        assert_matches_uncached(
+            &mut index,
+            &fixture.found,
+            &["original", "pending", "latest"],
+        );
     }
 
     #[test]
@@ -1485,7 +1596,7 @@ mod tests {
         }
         let mut index = SearchIndex::new();
         index.refresh(&list);
-        let titles = |query: &str| {
+        let mut titles = |query: &str| {
             let mut titles: Vec<_> = index
                 .search(query, 10)
                 .into_iter()
@@ -1529,6 +1640,46 @@ mod tests {
     }
 
     #[test]
+    fn cold_refresh_leaves_pair_metadata_lazy_until_the_first_cached_search() {
+        let fixture = fixture(4);
+        let mut index = SearchIndex::new();
+        index.refresh(&fixture.found);
+        assert!(index.metadata_dirty);
+        assert!(
+            index
+                .docs
+                .values()
+                .all(|doc| !doc.committed.metadata_ready && !doc.pending.metadata_ready)
+        );
+
+        index.search("retry", 10);
+        assert!(!index.metadata_dirty);
+        assert!(
+            index
+                .docs
+                .values()
+                .all(|doc| doc.committed.metadata_ready && doc.pending.metadata_ready)
+        );
+
+        index.refresh(&fixture.found);
+        assert!(!index.metadata_dirty);
+    }
+
+    #[test]
+    fn uncached_search_does_not_build_pair_metadata() {
+        let fixture = fixture(4);
+        let mut index = SearchIndex::without_metadata();
+        index.refresh(&fixture.found);
+        assert_eq!(index.search("retry", 10).len(), 4);
+        assert!(
+            index
+                .docs
+                .values()
+                .all(|doc| !doc.committed.metadata_ready && !doc.pending.metadata_ready)
+        );
+    }
+
+    #[test]
     fn unchanged_files_are_not_read_again() {
         let fixture = fixture(4);
         let mut index = SearchIndex::new();
@@ -1536,7 +1687,7 @@ mod tests {
         let stats = index.refresh(&fixture.found);
         assert_eq!(stats.unchanged, 8);
         assert_eq!(stats.bytes_read, 0);
-        assert_matches_uncached(&index, &fixture.found, &["retry", "answer 2", "chat"]);
+        assert_matches_uncached(&mut index, &fixture.found, &["retry", "answer 2", "chat"]);
     }
 
     #[test]
@@ -1554,7 +1705,7 @@ mod tests {
         assert_eq!(stats.unchanged, 6);
         assert_eq!(index.search("brand new needle", 10).len(), 2);
         assert_matches_uncached(
-            &index,
+            &mut index,
             &found,
             &["brand new needle", "retry", "answer", "chat 1", "cargo"],
         );
@@ -1572,13 +1723,13 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert!(index.search("streamed half", 10).is_empty());
-        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
         append_to(path, second.trim_end_matches('\n'));
         let found = refound(&fixture.found);
         let stats = index.refresh(&found);
         assert_eq!(stats.appended, 1);
         assert_eq!(index.search("streamed half", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
         append_to(
             path,
             &format!("\n{}", codex_line("user", "after the newline")),
@@ -1586,7 +1737,7 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert_eq!(index.search("after the newline", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["streamed half", "after the newline"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "after the newline"]);
     }
 
     #[test]
@@ -1606,7 +1757,11 @@ mod tests {
         assert!(index.search("retry loop 0", 10).is_empty());
         assert!(index.search("claude answer 0", 10).is_empty());
         assert_eq!(index.search("rewritten from scratch", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["rewritten", "short", "retry", "answer"]);
+        assert_matches_uncached(
+            &mut index,
+            &found,
+            &["rewritten", "short", "retry", "answer"],
+        );
     }
 
     #[test]
@@ -1628,7 +1783,7 @@ mod tests {
         let stats = index.refresh(&found);
         assert_eq!(stats.rebuilt, 1);
         assert_matches_uncached(
-            &index,
+            &mut index,
             &found,
             &["swapped line", "filler line 0199", "appended"],
         );
@@ -1656,7 +1811,7 @@ mod tests {
         let stats = index.refresh(&found);
         assert_eq!(stats.rebuilt, 1);
         assert_matches_uncached(
-            &index,
+            &mut index,
             &found,
             &["middle monday", "middle friday", "appended tail"],
         );
@@ -1673,7 +1828,7 @@ mod tests {
         assert_eq!(stats.removed, 1);
         assert_eq!(index.len(), 5);
         assert!(index.search("retry loop 0", 10).is_empty());
-        assert_matches_uncached(&index, &found, &["retry", "chat"]);
+        assert_matches_uncached(&mut index, &found, &["retry", "chat"]);
     }
 
     #[test]
@@ -1712,7 +1867,7 @@ mod tests {
         }];
         assert_eq!(index.refresh(&second).rebuilt, 1);
         assert_eq!(index.search("second draft", 10).len(), 1);
-        assert_matches_uncached(&index, &second, &["draft", "plan"]);
+        assert_matches_uncached(&mut index, &second, &["draft", "plan"]);
     }
 
     #[test]
@@ -1753,6 +1908,7 @@ mod tests {
     fn folded_text_presence_covers_unicode_and_later_ascii() {
         let mut text = Text::default();
         text.push("Æther");
+        text.ensure_metadata();
         assert!(word_pair_present(&text.word_pairs, b'a', b'e'));
         text.push("zqxunique");
         assert!(ascii_byte_present(text.byte_presence, b'z'));
@@ -1792,6 +1948,7 @@ mod tests {
 
         let mut index = SearchIndex::new();
         index.refresh(&found_list);
+        index.ensure_metadata();
         assert!(ascii_byte_present(index.byte_presence, b'z'));
         assert!(ascii_byte_present(index.byte_presence, b'q'));
         assert!(ascii_byte_present(index.byte_presence, b'x'));
@@ -1803,6 +1960,7 @@ mod tests {
         );
 
         index.refresh(&[]);
+        index.ensure_metadata();
         assert_eq!(index.byte_presence, 0);
         assert!(index.word_pairs.iter().all(|pairs| *pairs == 0));
     }
