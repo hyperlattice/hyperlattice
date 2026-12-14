@@ -1105,7 +1105,7 @@ async fn event_loop(
                                     }
                                 } else {
                                     match client.merge(&cwd, &pull_request, method).await {
-                                        Ok(()) => {
+                                        Ok(pull_request::MergeOutcome::Merged) => {
                                             let _ = actions.send(Action::Effect(
                                                 Effect::StopPullRequestWatch {
                                                     session,
@@ -1121,6 +1121,13 @@ async fn event_loop(
                                                 ),
                                             }
                                         }
+                                        Ok(pull_request::MergeOutcome::MergeQueue) => Notice {
+                                            level: NoticeLevel::Info,
+                                            text: format!(
+                                                "GitHub accepted PR #{} for the merge queue; the queue controls the merge method.",
+                                                pull_request.number
+                                            ),
+                                        },
                                         Err(problem) => Notice {
                                             level: NoticeLevel::Warning,
                                             text: format!(

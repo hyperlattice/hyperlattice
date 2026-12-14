@@ -364,6 +364,25 @@ impl MergeMethod {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeOutcome {
+    Merged,
+    MergeQueue,
+}
+
+impl MergeOutcome {
+    fn parse(stdout: &[u8], stderr: &[u8]) -> Self {
+        let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+        let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        let queued = |text: &str| text.contains("merge queue") || text.contains("queued to merge");
+        if queued(&stdout) || queued(&stderr) {
+            Self::MergeQueue
+        } else {
+            Self::Merged
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
     gh: PathBuf,
@@ -486,7 +505,7 @@ impl Client {
         cwd: &Path,
         pull_request: &PullRequest,
         method: MergeMethod,
-    ) -> Result<(), Problem> {
+    ) -> Result<MergeOutcome, Problem> {
         if !cwd.is_dir() {
             return Err(Problem::MissingDirectory(cwd.to_owned()));
         }
@@ -522,7 +541,7 @@ impl Client {
             Ok(Ok(output)) => output,
         };
         if output.status.success() {
-            return Ok(());
+            return Ok(MergeOutcome::parse(&output.stdout, &output.stderr));
         }
         Err(api_failure(&output.stderr))
     }
@@ -1349,6 +1368,25 @@ mod tests {
     }
 
     #[test]
+    fn merge_outcome_distinguishes_direct_merges_from_merge_queue_acceptance() {
+        assert_eq!(MergeOutcome::parse(b"", b""), MergeOutcome::Merged);
+        assert_eq!(
+            MergeOutcome::parse(
+                b"",
+                b"! The merge strategy for main is set by the merge queue\n"
+            ),
+            MergeOutcome::MergeQueue
+        );
+        assert_eq!(
+            MergeOutcome::parse(
+                b"",
+                b"Pull request acme/widgets#42 is already queued to merge\n"
+            ),
+            MergeOutcome::MergeQueue
+        );
+    }
+
+    #[test]
     fn merge_view_identifies_the_pull_request_and_blocks_invalid_states() {
         let session = SessionId::from_u128(0x42);
         let cwd = PathBuf::from("/repo");
@@ -1799,11 +1837,12 @@ cat "$reply.out"
             let fixture = Fixture::new(true);
             fixture.reply(None, Ok("{}"));
             let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
-            fixture
+            let outcome = fixture
                 .client()
                 .merge(&fixture.repo, &pull_request, MergeMethod::Squash)
                 .await
                 .unwrap();
+            assert_eq!(outcome, MergeOutcome::Merged);
             assert_eq!(
                 fixture.calls(),
                 [
