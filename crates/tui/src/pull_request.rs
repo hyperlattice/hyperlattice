@@ -77,6 +77,30 @@ impl Checks {
     }
 }
 
+/// Reruns report every attempt; only the newest attempt of a check counts.
+fn check_identity(entry: &Value) -> Option<String> {
+    let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or_default();
+    let name = Some(field("name"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| field("context"));
+    (!name.is_empty()).then(|| {
+        format!(
+            "{}\u{0}{}\u{0}{name}",
+            field("__typename"),
+            field("workflowName")
+        )
+    })
+}
+
+/// Not-yet-started attempts sort after started ones because they are the newer rerun.
+fn check_started(entry: &Value) -> &str {
+    ["startedAt", "createdAt"]
+        .into_iter()
+        .find_map(|name| entry.get(name).and_then(Value::as_str))
+        .filter(|at| !at.is_empty() && !at.starts_with("0001-"))
+        .unwrap_or("~")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PullRequest {
     pub number: u64,
@@ -108,12 +132,24 @@ impl PullRequest {
             .and_then(Value::as_u64)
             .ok_or("gh returned pull request data without a number")?;
         let mut checks = Checks::default();
+        let mut latest: HashMap<String, &Value> = HashMap::new();
         for entry in value
             .get("statusCheckRollup")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
+            match check_identity(entry) {
+                Some(identity) => {
+                    let slot = latest.entry(identity).or_insert(entry);
+                    if check_started(entry) >= check_started(slot) {
+                        *slot = entry;
+                    }
+                }
+                None => checks.record(entry),
+            }
+        }
+        for entry in latest.into_values() {
             checks.record(entry);
         }
         Ok(Self {
@@ -702,13 +738,13 @@ mod tests {
     #[test]
     fn parses_status_and_summarizes_checks() {
         let checks = [
-            PENDING,
-            PASSED,
-            FAILED,
-            CONTEXT_OK,
-            r#"{"status":"COMPLETED","conclusion":"SKIPPED"}"#,
-            r#"{"state":"ERROR"}"#,
-            r#"{"status":"QUEUED"}"#,
+            PENDING.to_owned(),
+            PASSED.replace("\"test\"", "\"build\""),
+            FAILED.replace("\"test\"", "\"lint\""),
+            CONTEXT_OK.to_owned(),
+            r#"{"status":"COMPLETED","conclusion":"SKIPPED"}"#.to_owned(),
+            r#"{"state":"ERROR"}"#.to_owned(),
+            r#"{"status":"QUEUED"}"#.to_owned(),
         ]
         .join(",");
         let pull_request =
@@ -734,6 +770,30 @@ mod tests {
         );
         assert!(PullRequest::parse("{}").is_err());
         assert!(PullRequest::parse("not json").is_err());
+    }
+
+    #[test]
+    fn counts_only_the_newest_attempt_of_a_rerun_check() {
+        let attempt = |conclusion: &str, started: &str| {
+            format!(
+                r#"{{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"{conclusion}","startedAt":"{started}"}}"#
+            )
+        };
+        let rerun_passed = [
+            attempt("SUCCESS", "2026-12-14T16:30:00Z"),
+            attempt("FAILURE", "2026-12-14T16:10:00Z"),
+            CONTEXT_OK.to_owned(),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "", &rerun_passed)).unwrap();
+        assert_eq!(pull_request.checks.summary(), "2 passed");
+        let rerun_queued = [
+            attempt("FAILURE", "2026-12-14T16:10:00Z"),
+            r#"{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"QUEUED","conclusion":"","startedAt":null}"#.to_owned(),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "", &rerun_queued)).unwrap();
+        assert_eq!(pull_request.checks.summary(), "1 pending");
     }
 
     #[test]
@@ -1039,10 +1099,7 @@ cat "$reply.out"
             };
             assert_eq!(pull_request.number, 42);
             assert_eq!(pull_request.review_label(), "approved");
-            assert_eq!(
-                fixture.calls(),
-                [format!("pr view --json {FIELDS}")]
-            );
+            assert_eq!(fixture.calls(), [format!("pr view --json {FIELDS}")]);
         }
 
         #[tokio::test]
