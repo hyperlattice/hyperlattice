@@ -1741,11 +1741,14 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
 }
 
 fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
+    let text = text.trim();
     state.literal_prompt_entries.contains(text)
         || (text.starts_with('/') || text.starts_with('!'))
-            && cx
-                .active_transcript()
-                .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text))
+            && cx.active_transcript().is_some_and(|transcript| {
+                transcript
+                    .user_messages()
+                    .any(|prompt| prompt.trim() == text)
+            })
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -6729,6 +6732,32 @@ mod tests {
             .get_mut(&session)
             .unwrap()
             .push_user("/clear");
+
+        press(&mut state, "up");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn indented_transcript_commands_recall_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .push_user("  /clear");
 
         press(&mut state, "up");
         let effects = press(&mut state, "enter");
