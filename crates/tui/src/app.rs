@@ -4487,10 +4487,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             .filter(|prompt| {
                 prompt.text == latest || prompt_history_text(&prompt.text, &prompt.attachments) == latest
             });
+            let cache_missing = cached.is_none();
             let (text, attachments) = cached
                 .map(|prompt| (prompt.text.clone(), prompt.attachments.clone()))
                 .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
-            if (text.trim().is_empty() || text == "[attachment]") && attachments.is_empty() {
+            if cache_missing
+                && (text.trim().is_empty() || text == "[attachment]")
+                && attachments.is_empty()
+            {
                 return vec![notice(
                     NoticeLevel::Info,
                     "The original attachment is no longer available; resend it before retrying.",
@@ -7217,6 +7221,38 @@ mod tests {
                 session,
                 text: String::new(),
                 attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn retry_treats_attachment_marker_as_literal_text_when_it_was_not_a_placeholder() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "[attachment]".into(),
+                attachments: Vec::new(),
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "[attachment]".into(),
+                attachments: Vec::new(),
             })]
         );
     }
