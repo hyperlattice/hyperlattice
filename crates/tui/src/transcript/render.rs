@@ -1556,9 +1556,12 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
         return None;
     }
 
-    let line_capacity = widths.iter().sum::<usize>() + overhead;
+    let width_sum = widths.iter().sum::<usize>();
+    let border_capacity = 3 * width_sum + 9 * columns + 3;
+    // A clipped cell can replace one display column with the three-byte ellipsis.
+    let row_capacity = width_sum + 7 * columns + 3;
     let border = |left: char, middle: char, right: char| {
-        let mut line = String::with_capacity(line_capacity);
+        let mut line = String::with_capacity(border_capacity);
         line.push(left);
         for (index, width) in widths.iter().enumerate() {
             line.extend(std::iter::repeat_n('─', width + 2));
@@ -1567,7 +1570,7 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
         line
     };
     let row_line = |row: &[String]| {
-        let mut line = String::with_capacity(line_capacity);
+        let mut line = String::with_capacity(row_capacity);
         line.push('│');
         for (column, width) in widths.iter().enumerate() {
             let cell = row.get(column).map_or("", String::as_str);

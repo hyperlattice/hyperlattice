@@ -30,6 +30,7 @@ fn profile_allocations() {
     resync();
     transcript(false);
     transcript(true);
+    ascii_table();
 }
 
 fn report(start: Instant, output: &str) {
@@ -231,6 +232,6 @@ fn main() {
         Some("capture") => capture(),
         Some("resync") => resync(),
         Some("stderr") => stderr_log(),
-        _ => panic!("expected zen, markdown, capture, resync or stderr"),
+        _ => panic!("expected zen, markdown, ascii-table, capture, resync or stderr"),
     }
 }
