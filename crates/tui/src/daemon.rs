@@ -287,6 +287,27 @@ fn read_file(paths: &Paths) -> Result<DaemonFile> {
         .ok_or_else(|| eyre::eyre!("Hyperlattice daemon is not running"))
 }
 
+async fn compatible_daemon_endpoint(paths: &Paths) -> Result<Option<String>> {
+    let Ok(file) = read_file(paths) else {
+        return Ok(None);
+    };
+    if remote::probe_remote_capacity_with_protocol(&file.endpoint, &file.token, file.protocol)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if file.protocol == remote::REMOTE_ENGINE_PROTOCOL {
+        return Ok(Some(file.endpoint));
+    }
+    bail!(
+        "Hyperlattice daemon pid {} uses remote engine protocol {}, but this client uses protocol {}; run `hyperlattice daemon stop` with this client, then start the daemon again",
+        file.pid,
+        file.protocol,
+        remote::REMOTE_ENGINE_PROTOCOL
+    )
+}
+
 pub fn token_for_endpoint(paths: &Paths, endpoint: &str) -> Option<String> {
     let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
     if let Some(token) = remote::read_daemon_file(&daemon_root(paths))
@@ -915,12 +936,8 @@ async fn choose_node_endpoint_inner(
 }
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
-    if let Ok(file) = read_file(paths)
-        && remote::probe_remote_capacity(&file.endpoint, &file.token)
-            .await
-            .is_ok()
-    {
-        return Ok(file.endpoint);
+    if let Some(endpoint) = compatible_daemon_endpoint(paths).await? {
+        return Ok(endpoint);
     }
     let pid = start_detached(
         paths,
@@ -1508,15 +1525,8 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
         } => {
             validate_max_concurrency(max_concurrency)?;
             require_loopback_or_insecure(host, insecure_listen)?;
-            if let Ok(file) = read_file(paths)
-                && remote::probe_remote_capacity(&file.endpoint, &file.token)
-                    .await
-                    .is_ok()
-            {
-                println!(
-                    "Hyperlattice daemon is already running on {}",
-                    file.endpoint
-                );
+            if let Some(endpoint) = compatible_daemon_endpoint(paths).await? {
+                println!("Hyperlattice daemon is already running on {endpoint}");
                 return Ok(());
             }
             let pid = start_detached(
@@ -1682,7 +1692,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
         DaemonCommand::Mux(command) => run_mux(paths, command).await,
         DaemonCommand::Stop => {
             let file = read_file(paths)?;
-            remote::stop_remote(&file.endpoint, &file.token).await?;
+            remote::stop_remote_with_protocol(&file.endpoint, &file.token, file.protocol).await?;
             println!("stopped Hyperlattice daemon pid {}", file.pid);
             Ok(())
         }

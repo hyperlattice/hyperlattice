@@ -68,6 +68,7 @@ fn default_include_sessions() -> bool {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HelloOptions {
+    protocol: Option<u16>,
     after_seq: Option<u64>,
     skip_replay: bool,
     control_snapshot: bool,
@@ -4609,7 +4610,7 @@ async fn connect_and_hello_inner(
         &mut stream,
         &EngineClientFrame::Hello {
             token: token.to_owned(),
-            protocol: REMOTE_ENGINE_PROTOCOL,
+            protocol: hello_options.protocol.unwrap_or(REMOTE_ENGINE_PROTOCOL),
             client: client.to_owned(),
             client_id: client_id.to_owned(),
             after_seq: hello_options.after_seq,
@@ -4765,15 +4766,18 @@ async fn probe_remote_peer(
     Ok(hello)
 }
 
-/// Probes current node capabilities and load with a one-shot handshake, without
-/// paying the server-side or network cost of serializing recent session summaries.
-pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
+async fn probe_remote_capacity_with_options(
+    endpoint: &str,
+    token: &str,
+    protocol: Option<u16>,
+) -> Result<EngineServerFrame> {
     let (_, hello) = connect_and_hello_inner(
         endpoint,
         token,
         "hyperlattice-cli",
         "hyperlattice-cli",
         HelloOptions {
+            protocol,
             skip_replay: true,
             probe_only: true,
             ..HelloOptions::default()
@@ -4783,16 +4787,50 @@ pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<Engine
     Ok(hello)
 }
 
-pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
-    let (mut stream, _) = connect_and_hello(
+/// Probes current node capabilities and load with a one-shot handshake, without
+/// paying the server-side or network cost of serializing recent session summaries.
+pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<EngineServerFrame> {
+    probe_remote_capacity_with_options(endpoint, token, None).await
+}
+
+/// Probes a daemon using the protocol recorded in its daemon file. This is only
+/// suitable for control-plane checks and upgrades, not event streaming.
+pub async fn probe_remote_capacity_with_protocol(
+    endpoint: &str,
+    token: &str,
+    protocol: u16,
+) -> Result<EngineServerFrame> {
+    probe_remote_capacity_with_options(endpoint, token, Some(protocol)).await
+}
+
+async fn stop_remote_with_options(
+    endpoint: &str,
+    token: &str,
+    protocol: Option<u16>,
+) -> Result<()> {
+    let (mut stream, _) = connect_and_hello_inner(
         endpoint,
         token,
         "hyperlattice-cli",
         "hyperlattice-cli",
-        None,
+        HelloOptions {
+            protocol,
+            ..HelloOptions::default()
+        },
     )
     .await?;
     write_frame(&mut stream, &EngineClientFrame::Stop).await
+}
+
+pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
+    stop_remote_with_options(endpoint, token, None).await
+}
+
+/// Stops a daemon using the protocol recorded in its daemon file. Shutdown and
+/// probe-only handshakes do not carry event frames, so they can safely cross a
+/// remote-protocol upgrade boundary.
+pub async fn stop_remote_with_protocol(endpoint: &str, token: &str, protocol: u16) -> Result<()> {
+    stop_remote_with_options(endpoint, token, Some(protocol)).await
 }
 
 #[derive(Clone, Debug)]
@@ -5960,6 +5998,51 @@ mod tests {
         assert_eq!(modern.output_tokens, 25);
         assert_eq!(modern.reasoning_tokens, 7);
         assert_eq!(modern.other_output_tokens(), 18);
+    }
+
+    #[tokio::test]
+    async fn stop_remote_can_use_the_daemon_file_protocol() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let previous_protocol = REMOTE_ENGINE_PROTOCOL - 1;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let payload = read_frame(&mut socket).await.unwrap().unwrap();
+            let hello: EngineClientFrame = decode_frame(&payload).unwrap();
+            let EngineClientFrame::Hello { protocol, .. } = hello else {
+                panic!("expected a hello frame");
+            };
+            assert_eq!(protocol, previous_protocol);
+            write_frame(
+                &mut socket,
+                &EngineServerFrame::HelloOk {
+                    protocol: previous_protocol,
+                    node: NodeId::random(),
+                    node_name: "previous".into(),
+                    latest_seq: 0,
+                    capabilities: NodeCapabilities::default(),
+                    load: NodeLoad::default(),
+                    sessions: Vec::new(),
+                    snapshot: None,
+                    epoch: None,
+                    session_summary_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let payload = read_frame(&mut socket).await.unwrap().unwrap();
+            assert!(matches!(
+                decode_frame::<EngineClientFrame>(&payload).unwrap(),
+                EngineClientFrame::Stop
+            ));
+        });
+
+        stop_remote_with_protocol(&format!("tcp://{addr}"), "token", previous_protocol)
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
