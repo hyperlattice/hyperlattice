@@ -345,9 +345,12 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         return rows;
     }
     let mut estimated = 0usize;
-    visit_visible_project_groups(state, model, |_, sessions| {
-        estimated += 1 + sessions.len().min(INITIAL_SESSIONS + 1);
-    });
+    model.visit_session_groups_matching(
+        |id| project_visible(state, id),
+        |_, sessions| {
+            estimated += 1 + sessions.len().min(INITIAL_SESSIONS + 1);
+        },
+    );
     rows.reserve(estimated);
     visit_visible_project_groups(state, model, |project, session_indices| {
         if filtering {
