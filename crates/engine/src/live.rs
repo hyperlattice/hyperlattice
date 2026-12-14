@@ -862,20 +862,57 @@ impl Live {
             .collect();
         // The shared file is authoritative for native chats. Unbound chats have no
         // persistent native key, so keep their runtime positions while replacing
-        // native slots in the persisted order.
+        // existing native slots in the persisted order. Persisted entries newly
+        // learned from another process are inserted relative to their nearest
+        // persisted neighbor rather than taking an older entry's slot.
+        let runtime_native: HashSet<_> = self
+            .archive_order_runtime
+            .iter()
+            .filter(|session| persisted_set.contains(*session))
+            .copied()
+            .collect();
+        let replacements: Vec<_> = persisted
+            .iter()
+            .filter(|session| runtime_native.contains(*session))
+            .copied()
+            .collect();
         let mut merged = Vec::new();
-        let mut next_persisted = 0;
+        let mut next_replacement = 0;
         for session in self.archive_order_runtime.drain(..) {
             if persisted_set.contains(&session) {
-                if let Some(&ordered) = persisted.get(next_persisted) {
+                if let Some(&ordered) = replacements.get(next_replacement) {
                     merged.push(ordered);
-                    next_persisted += 1;
+                    next_replacement += 1;
                 }
             } else if !native_backed.contains(&session) {
                 merged.push(session);
             }
         }
-        merged.extend(persisted.into_iter().skip(next_persisted));
+
+        let mut insertions = Vec::new();
+        let mut pending = Vec::new();
+        for session in &persisted {
+            if runtime_native.contains(session) {
+                if !pending.is_empty() {
+                    insertions.push((Some(*session), std::mem::take(&mut pending)));
+                }
+            } else {
+                pending.push(*session);
+            }
+        }
+        if !pending.is_empty() {
+            insertions.push((None, pending));
+        }
+        for (anchor, sessions) in insertions {
+            if let Some(anchor) = anchor
+                && let Some(position) = merged.iter().position(|session| *session == anchor)
+            {
+                merged.splice(position..position, sessions);
+            } else {
+                merged.extend(sessions);
+            }
+        }
+
         let mut seen = HashSet::new();
         merged.retain(|session| seen.insert(*session));
         self.archive_order_runtime = merged;
@@ -6980,6 +7017,88 @@ mod tests {
         assert_eq!(
             archive_order(&mut engine, 3).await,
             [native_two, unbound, native_one]
+        );
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_order_inserts_newly_seen_native_archives_without_displacing_unbound_chats() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["native-one", "native-two"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let native_one = history::session_id(&slug, "native-one");
+        let native_two = history::session_id(&slug, "native-two");
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let unbound = loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) => break meta.id,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        };
+        let _ = spawned.try_recv();
+        for session in [native_one, unbound] {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine, session).await.archived);
+        }
+        assert_eq!(archive_order(&mut engine, 2).await, [native_one, unbound]);
+
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-two\", \"native-one\"]",
+        )
+        .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::ArchiveSession {
+                session: native_two,
+            })
+            .unwrap();
+        assert!(upserted(&mut engine, native_two).await.archived);
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_two, native_one, unbound]
         );
         engine.commands.send(EngineCommand::Shutdown).unwrap();
     }
