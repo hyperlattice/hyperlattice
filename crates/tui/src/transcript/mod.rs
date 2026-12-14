@@ -1447,6 +1447,8 @@ pub struct State {
     work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
+    open_at_last_message: bool,
+    open_at_last_pending: bool,
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
@@ -1533,6 +1535,8 @@ impl Default for State {
             work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
+            open_at_last_message: false,
+            open_at_last_pending: false,
             cleared_from: 0,
             search: None,
             selection: None,
@@ -1545,6 +1549,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
+    state.open_at_last_message = prefs.open_at_last_message;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -1552,6 +1557,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
+    prefs.open_at_last_message = state.open_at_last_message;
 }
 
 pub fn captures_input(state: &State) -> bool {
@@ -1565,6 +1571,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     SessionChanged,
     Follow,
+    HistoryLoaded,
     HistoryPrepended,
 }
 
@@ -1601,6 +1608,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleRaw",
             "Transcript: toggle raw plain-text scrollback mode",
+        ),
+        (
+            "transcript.openAtLastMessage",
+            "Transcript: toggle opening chats at the last prompt",
         ),
         (
             "transcript.toggle",
@@ -1871,6 +1882,7 @@ fn top(state: &State, rows: usize, height: u16) -> usize {
 }
 
 fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
+    state.open_at_last_pending = false;
     let limit = rows.saturating_sub(usize::from(area.height));
     let first = top(state, rows, area.height)
         .saturating_add_signed(delta)
@@ -2034,6 +2046,21 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn position_at_last_prompt(state: &mut State, cx: &UpdateCx) {
+    let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+    let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+    if let Some(index) = (0..rows.len())
+        .rev()
+        .find(|index| rows.get(*index).is_some_and(|row| row.user_marker))
+    {
+        let max = rows.len().saturating_sub(usize::from(area.height));
+        state.top = Some(index.min(max));
+        state.open_at_last_pending = false;
+    } else {
+        state.open_at_last_pending = true;
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -2044,10 +2071,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.search = None;
             state.search_matches_cache.borrow_mut().take();
             state.selection = None;
+            state.open_at_last_pending = false;
+            if state.open_at_last_message {
+                position_at_last_prompt(state, cx);
+            }
         }
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+            state.open_at_last_pending = false;
+        }
+        Msg::HistoryLoaded => {
+            if state.open_at_last_pending {
+                position_at_last_prompt(state, cx);
+            }
         }
         Msg::HistoryPrepended => {
             let before = state.rows_cache.borrow().as_ref().map(|cache| {
@@ -2267,6 +2304,25 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Command(command) => {
+            if command.id == "transcript.openAtLastMessage" {
+                state.open_at_last_message = !state.open_at_last_message;
+                if state.open_at_last_message {
+                    position_at_last_prompt(state, cx);
+                } else {
+                    state.open_at_last_pending = false;
+                }
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: if state.open_at_last_message {
+                            "Chats will open at your last prompt.".into()
+                        } else {
+                            "Chats will open at the latest output.".into()
+                        },
+                    }),
+                ];
+            }
             let upward = matches!(
                 command.id.as_str(),
                 "transcript.scrollUp"
@@ -2278,6 +2334,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if command.id == "transcript.scrollToBottom" {
                 state.top = None;
                 state.selected = None;
+                state.open_at_last_pending = false;
                 return Vec::new();
             }
             if command.id == "transcript.clearView" {
@@ -2554,6 +2611,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.cleared_from = 0;
                     state.top = Some(0);
                     state.selected = None;
+                    state.open_at_last_pending = false;
                 }
                 "transcript.toggle" => {
                     let target = command
@@ -3898,6 +3956,51 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("thinking..."));
+    }
+
+    #[test]
+    fn open_at_last_message_places_the_last_prompt_at_the_top() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for index in 0..8 {
+            dispatch(
+                &mut state,
+                agent(AgentEvent::UserMessage(format!("prompt {index}"))),
+            );
+            dispatch(
+                &mut state,
+                agent(AgentEvent::TextDelta(format!("reply {index}\n"))),
+            );
+        }
+        dispatch(
+            &mut state,
+            agent(AgentEvent::UserMessage("final prompt".into())),
+        );
+        dispatch(
+            &mut state,
+            agent(AgentEvent::TextDelta(
+                (0..30)
+                    .map(|line| format!("final reply line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )),
+        );
+
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(!render(&state).contains("final prompt"));
+
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        let screen = render(&state);
+        assert!(screen.contains("final prompt"), "{screen}");
+        assert!(!screen.contains("final reply line 29"), "{screen}");
     }
 
     #[test]

@@ -1990,6 +1990,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if *complete {
                 state.history_complete.insert(*session);
             }
+            if touches_active {
+                follow_ups.push(Action::Transcript(transcript::Msg::HistoryLoaded));
+            }
         }
         EngineEvent::HistoryError { session, .. } => {
             state.history_loading.remove(session);
