@@ -93,6 +93,53 @@ fn configure_updates_a_structured_worker_for_future_prompts() {
     assert_eq!(worker["driver"]["effort"], "high");
     assert_eq!(worker["driver"]["provider_wide_account"], true);
 
+    let reconfigure = hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "configure",
+            "configurable",
+            "--provider",
+            "claude",
+            "--json",
+        ],
+    );
+    assert_success(&reconfigure);
+    let worker: serde_json::Value = serde_json::from_slice(&reconfigure.stdout).unwrap();
+    assert_eq!(worker["driver"]["provider"], "claude");
+    assert!(worker["driver"]["model"].is_null());
+    assert!(worker["driver"]["effort"].is_null());
+
+    let reconfigure = hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "configure",
+            "configurable",
+            "--model",
+            "claude-large",
+            "--effort",
+            "medium",
+            "--json",
+        ],
+    );
+    assert_success(&reconfigure);
+    let clear = hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "configure",
+            "configurable",
+            "--clear-model",
+            "--clear-effort",
+            "--json",
+        ],
+    );
+    assert_success(&clear);
+    let worker: serde_json::Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert!(worker["driver"]["model"].is_null());
+    assert!(worker["driver"]["effort"].is_null());
+
     assert_success(&hyperlattice(
         home,
         &[

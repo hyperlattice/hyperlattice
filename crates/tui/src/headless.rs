@@ -320,6 +320,9 @@ async fn execute(
         if meta.archived {
             bail!("that session is archived; unarchive it before forking");
         }
+        if !account_matches_session(&meta) {
+            bail!("session {session} belongs to a different account");
+        }
         Some(meta)
     } else {
         None

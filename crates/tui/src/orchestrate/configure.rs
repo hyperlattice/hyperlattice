@@ -8,7 +8,9 @@ pub(super) struct ConfigureChanges {
     pub provider: Option<String>,
     pub account: Option<String>,
     pub model: Option<String>,
+    pub clear_model: bool,
     pub effort: Option<String>,
+    pub clear_effort: bool,
 }
 
 pub(super) fn configure_worker(
@@ -22,10 +24,20 @@ pub(super) fn configure_worker(
         provider,
         account,
         model,
+        clear_model,
         effort,
+        clear_effort,
     } = changes;
-    if provider.is_none() && account.is_none() && model.is_none() && effort.is_none() {
-        bail!("configure needs --provider, --account, --model, or --effort");
+    if provider.is_none()
+        && account.is_none()
+        && model.is_none()
+        && !clear_model
+        && effort.is_none()
+        && !clear_effort
+    {
+        bail!(
+            "configure needs --provider, --account, --model, --clear-model, --effort, or --clear-effort"
+        );
     }
     let provider = required_value("--provider", provider)?
         .map(|value| {
@@ -53,10 +65,12 @@ pub(super) fn configure_worker(
                 "orchestrate configure currently supports structured workers only",
             ));
         };
+        let provider_changed = provider.is_some_and(|next| next != *current_provider);
+        let mut rebinds_provider_session = provider_changed;
         if provider.is_some() || account.is_some() {
             let next_provider = provider.unwrap_or(*current_provider);
-            let provider_changed = next_provider != *current_provider;
             if account.is_some() || provider_changed {
+                let previous_account = *current_account;
                 let rebuilt = super::spawn::build_structured_driver(
                     context,
                     next_provider.slug(),
@@ -77,13 +91,27 @@ pub(super) fn configure_worker(
                 *current_provider = rebuilt_provider;
                 *current_account = rebuilt_account;
                 *current_provider_wide = rebuilt_provider_wide;
+                rebinds_provider_session = provider_changed || *current_account != previous_account;
             }
+        }
+        if provider_changed {
+            *current_model = None;
+            *current_effort = None;
+        }
+        if clear_model {
+            *current_model = None;
         }
         if let Some(model) = model.clone() {
             *current_model = Some(SharedText::from(model));
         }
+        if clear_effort {
+            *current_effort = None;
+        }
         if let Some(effort) = effort.clone() {
             *current_effort = Some(SharedText::from(effort));
+        }
+        if rebinds_provider_session {
+            worker.output.native_session_id = None;
         }
         Ok(())
     })?;

@@ -88,10 +88,14 @@ pub enum OrchestrateCommand {
         provider: Option<String>,
         #[arg(long)]
         account: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "clear_model")]
         model: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Use the provider default model for future prompts")]
+        clear_model: bool,
+        #[arg(long, conflicts_with = "clear_effort")]
         effort: Option<String>,
+        #[arg(long, help = "Use the provider default effort for future prompts")]
+        clear_effort: bool,
         #[command(flatten)]
         selector: RunSelector,
         #[arg(long)]
@@ -230,7 +234,9 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             provider,
             account,
             model,
+            clear_model,
             effort,
+            clear_effort,
             selector,
             json,
         } => configure::configure_worker(
@@ -240,7 +246,9 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
                 provider,
                 account,
                 model,
+                clear_model,
                 effort,
+                clear_effort,
             },
             selector,
             json,

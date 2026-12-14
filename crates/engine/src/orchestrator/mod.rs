@@ -332,6 +332,24 @@ mod tests {
     }
 
     #[test]
+    fn replacement_turn_output_clears_the_previous_native_provider_id() {
+        let previous = SessionId::random();
+        let replacement = SessionId::random();
+        let mut cursor = OutputCursor {
+            session_id: Some(previous),
+            native_session_id: Some("native-old".into()),
+            ..OutputCursor::default()
+        };
+        let line: HeadlessLine = serde_json::from_str(&format!(
+            "{{\"type\":\"turn_started\",\"session\":\"{replacement}\",\"worktree\":false,\"branch\":\"main\",\"cwd\":\"/tmp\",\"parent\":\"{previous}\"}}"
+        ))
+        .unwrap();
+        apply_headless_line(&mut cursor, line);
+        assert_eq!(cursor.session_id, Some(replacement));
+        assert_eq!(cursor.native_session_id, None);
+    }
+
+    #[test]
     fn incremental_output_scan_tracks_session_and_result() {
         let temporary = tempfile::tempdir().unwrap();
         let output = temporary.path().join("out.ndjson");
