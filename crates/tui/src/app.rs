@@ -325,6 +325,7 @@ pub struct OpenCommandContext {
     pub config_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub engine_server: Option<String>,
+    pub engine_token_unavailable: bool,
 }
 
 impl OpenCommandContext {
@@ -4910,9 +4911,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             .and_then(|session| state.model.session(session).map(|_| session))
             .map(|session| {
                 if let Some(reopen) = state.model.resume_ids.get(&session).copied() {
-                    vec![Action::Effect(Effect::CopyText(
+                    let mut actions = vec![Action::Effect(Effect::CopyText(
                         state.open_command.command(reopen),
-                    ))]
+                    ))];
+                    if state.open_command.engine_token_unavailable {
+                        actions.push(notice(
+                            NoticeLevel::Warning,
+                            "The pasted command needs HYPERLATTICE_ENGINE_TOKEN for this remote daemon.",
+                        ));
+                    }
+                    actions
                 } else {
                     vec![notice(
                         NoticeLevel::Warning,
@@ -7514,6 +7522,17 @@ mod tests {
             effects,
             vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
         );
+
+        state.open_command.engine_token_unavailable = true;
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+        assert!(render(&state).contains("needs HYPERLATTICE_ENGINE_TOKEN"));
     }
 
     #[test]
@@ -7523,6 +7542,7 @@ mod tests {
             config_dir: Some(PathBuf::from("/tmp/hyper lattice/config")),
             data_dir: Some(PathBuf::from("/tmp/hyperlattice/data")),
             engine_server: Some("tcp://builder.example:7331".into()),
+            engine_token_unavailable: false,
         };
 
         assert_eq!(

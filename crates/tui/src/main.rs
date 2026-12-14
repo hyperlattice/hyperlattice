@@ -919,6 +919,40 @@ async fn run_set_archived(
     Ok(())
 }
 
+fn absolute_cli_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn copied_path_flags(
+    config_arg: bool,
+    data_arg: bool,
+    home_arg: bool,
+    config_env: bool,
+    data_env: bool,
+    home_env: bool,
+) -> (bool, bool) {
+    (
+        config_arg || home_arg || config_env || home_env,
+        data_arg || home_arg || data_env || home_env,
+    )
+}
+
+fn engine_token_unavailable(
+    endpoint: &str,
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    stored: Option<&str>,
+) -> bool {
+    !endpoint.starts_with("ssh://")
+        && explicit.is_some_and(|token| environment != Some(token) && stored != Some(token))
+}
+
 async fn run_cli(mut args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -930,8 +964,11 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
-    let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
-    let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
+    let config_arg = args.config_dir.is_some();
+    let data_arg = args.data_dir.is_some();
+    let home_arg = args.home.is_some();
+    let explicit_config_path = config_arg || home_arg;
+    let explicit_data_path = data_arg || home_arg;
     let daemon_connect = match &args.command {
         Some(CliCommand::Daemon {
             command:
@@ -3057,18 +3094,22 @@ async fn run_cli(mut args: Args) -> Result<()> {
     }
     let workspace = launch.dir().map(PathBuf::from);
     let engine_server = args.engine_server.clone();
+    let engine_token = args.engine_token.clone();
+    let engine_token_unavailable = engine_server.as_deref().is_some_and(|endpoint| {
+        engine_token_unavailable(
+            endpoint,
+            engine_token.as_deref(),
+            std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok().as_deref(),
+            daemon::token_for_endpoint(&paths, endpoint).as_deref(),
+        )
+    });
     let remote_engine = if let Some(endpoint) = args.engine_server {
         if !matches!(args.engine, EngineKind::Live) {
             bail!("--engine-server requires the live engine");
         }
         Some(hl_engine::remote::connect_remote(
-            remote_client_options(
-                &paths,
-                endpoint,
-                args.engine_token,
-                "hyperlattice-tui".into(),
-            )
-            .await?,
+            remote_client_options(&paths, endpoint, engine_token, "hyperlattice-tui".into())
+                .await?,
         ))
     } else {
         None
@@ -3097,10 +3138,19 @@ async fn run_cli(mut args: Args) -> Result<()> {
             ),
         }
     };
+    let (copy_config_path, copy_data_path) = copied_path_flags(
+        config_arg,
+        data_arg,
+        home_arg,
+        std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_DATA_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_HOME").is_some(),
+    );
     let open_command = hyperlattice::app::OpenCommandContext {
-        config_dir: (!default_paths).then(|| paths.config.clone()),
-        data_dir: (!default_paths).then(|| paths.data.clone()),
+        config_dir: copy_config_path.then(|| absolute_cli_path(&paths.config)),
+        data_dir: copy_data_path.then(|| absolute_cli_path(&paths.data)),
         engine_server,
+        engine_token_unavailable,
     };
     runtime::run(engine, paths, live, launch, requested_session, open_command).await
 }
@@ -4257,5 +4307,78 @@ mod tests {
             assert!(parse_since(value).is_err(), "{value} should be invalid");
         }
         assert!(parse_since("24h").is_ok());
+    }
+
+    #[test]
+    fn copied_path_flags_track_config_and_data_overrides_independently() {
+        assert_eq!(
+            copied_path_flags(true, false, false, false, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, true, false, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, true, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, true, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, false, true),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn copied_paths_are_absolute_before_being_written_to_the_clipboard() {
+        let relative = PathBuf::from("state");
+        assert_eq!(
+            absolute_cli_path(&relative),
+            std::env::current_dir().unwrap().join("state")
+        );
+        let absolute = PathBuf::from("/tmp/hyperlattice-state");
+        assert_eq!(absolute_cli_path(&absolute), absolute);
+    }
+
+    #[test]
+    fn copied_remote_commands_only_warn_for_unrecoverable_explicit_tokens() {
+        assert!(engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            Some("token"),
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            Some("token")
+        ));
+        assert!(!engine_token_unavailable(
+            "ssh://builder.example",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            None,
+            None,
+            None
+        ));
     }
 }
