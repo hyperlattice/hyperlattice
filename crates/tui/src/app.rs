@@ -422,6 +422,7 @@ struct PromptSubmission {
 struct QueuedPromptSubmission {
     prompt: PromptSubmission,
     attachment_revision: u32,
+    attachment_count: usize,
     acknowledged: bool,
 }
 
@@ -636,12 +637,14 @@ impl AppState {
             attachments: attachments.to_vec(),
             attachments_evicted: false,
         };
+        let attachment_count = attachments.len();
         bound_prompt_submission(&mut prompt);
         self.queued_prompt_submissions.insert(
             (session, id),
             QueuedPromptSubmission {
                 prompt,
                 attachment_revision: 0,
+                attachment_count,
                 acknowledged: false,
             },
         );
@@ -656,12 +659,14 @@ impl AppState {
         };
         queued.acknowledged = true;
         let attachments_current = entry.attachment_revision == queued.attachment_revision
+            && entry.attachment_count == queued.attachment_count
             && entry.attachment_count == queued.prompt.attachments.len();
         queued.prompt.text = entry.text.to_string();
+        queued.attachment_count = entry.attachment_count;
         if !attachments_current {
             queued.attachment_revision = entry.attachment_revision;
             queued.prompt.attachments.clear();
-            queued.prompt.attachments_evicted = true;
+            queued.prompt.attachments_evicted = entry.attachment_count != 0;
         }
     }
 
@@ -718,12 +723,15 @@ impl AppState {
             return;
         };
         queued.prompt.text = text.to_owned();
-        if let Some(attachments) = attachments
-            && queued.prompt.attachments != attachments
-        {
+        if let Some(attachments) = attachments {
+            let attachments_changed =
+                queued.prompt.attachments_evicted || queued.prompt.attachments != attachments;
             queued.prompt.attachments = attachments.to_vec();
             queued.prompt.attachments_evicted = false;
-            queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            if attachments_changed {
+                queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            }
+            queued.attachment_count = attachments.len();
             bound_prompt_submission(&mut queued.prompt);
         }
     }
@@ -744,6 +752,14 @@ impl AppState {
             queued.prompt.text = text.to_owned();
         }
         if queued.prompt.attachments_evicted {
+            if start != 0 || remove != queued.attachment_count {
+                return;
+            }
+            queued.prompt.attachments = insert.to_vec();
+            queued.prompt.attachments_evicted = false;
+            queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            queued.attachment_count = insert.len();
+            bound_prompt_submission(&mut queued.prompt);
             return;
         }
         let len = queued.prompt.attachments.len();
@@ -763,6 +779,7 @@ impl AppState {
         );
         queued.prompt.attachments_evicted = false;
         queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+        queued.attachment_count = len - remove + insert.len();
         bound_prompt_submission(&mut queued.prompt);
     }
 
@@ -7940,6 +7957,174 @@ mod tests {
                 session,
                 text: String::new(),
                 attachments: vec![attachment(1)],
+            })]
+        );
+    }
+
+    #[test]
+    fn removing_an_evicted_queued_attachment_allows_a_text_retry() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let id = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id,
+                text: "inspect".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(
+                EngineCommand::SpliceQueuedPromptAttachments {
+                    session,
+                    id,
+                    text: None,
+                    start: 0,
+                    remove: 1,
+                    insert: Vec::new(),
+                },
+            )),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![
+                    TurnQueueChange::Enqueued {
+                        entry: TurnQueueEntry {
+                            id,
+                            kind: TurnQueueKind::Prompt,
+                            text: "inspect".into(),
+                            attachment_count: 0,
+                            attachment_revision: 1,
+                        },
+                    },
+                    TurnQueueChange::Removed { id },
+                ],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("inspect".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "inspect".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn replacing_an_evicted_queued_attachment_uses_the_replacement_for_retry() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let replacement = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![7].into(),
+        };
+        let id = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id,
+                text: "inspect".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(
+                EngineCommand::SpliceQueuedPromptAttachments {
+                    session,
+                    id,
+                    text: None,
+                    start: 0,
+                    remove: 1,
+                    insert: vec![replacement.clone()],
+                },
+            )),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![
+                    TurnQueueChange::Enqueued {
+                        entry: TurnQueueEntry {
+                            id,
+                            kind: TurnQueueKind::Prompt,
+                            text: "inspect".into(),
+                            attachment_count: 1,
+                            attachment_revision: 1,
+                        },
+                    },
+                    TurnQueueChange::Removed { id },
+                ],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("inspect".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "inspect".into(),
+                attachments: vec![replacement],
             })]
         );
     }
