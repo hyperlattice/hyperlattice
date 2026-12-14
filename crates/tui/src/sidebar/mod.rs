@@ -1428,6 +1428,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .as_deref()
                     .and_then(|arg| arg.parse().ok())
+                    .or(command.target)
                     .or_else(|| {
                         if cx.focus == Focus::Sidebar {
                             match rows.get(selected) {
@@ -3614,5 +3615,50 @@ mod tests {
         );
         assert!(!effects.contains(&Effect::SavePrefs));
         assert_eq!(state.prefs().session_order, vec![foreign]);
+    }
+
+    #[test]
+    fn queued_move_command_targets_its_originating_session() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let initial: Vec<_> = state
+            .model
+            .sessions_of(project)
+            .into_iter()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = [initial[0], initial[1], initial[2]];
+
+        // Focus sidebar on `first` and make `second` active, while executing a queued
+        // move command whose originating target is `third`.
+        state.model.active = Some(second);
+        state.focus = Focus::Sidebar;
+        state.sidebar.cursor = Some(Row::Session(first));
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::new("sidebar.moveUp").for_session(third))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let after: Vec<_> = sessions_in_order(&state.sidebar, &state.model)
+            .iter()
+            .copied()
+            .filter(|id| {
+                state
+                    .model
+                    .session(*id)
+                    .is_some_and(|meta| meta.project == project)
+            })
+            .take(3)
+            .collect();
+        assert_eq!(after, vec![first, third, second]);
     }
 }
