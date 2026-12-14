@@ -1881,6 +1881,7 @@ fn top(state: &State, rows: usize, height: u16) -> usize {
 }
 
 fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
+    state.pending_open_at_last.set(false);
     let limit = rows.saturating_sub(usize::from(area.height));
     let first = top(state, rows, area.height)
         .saturating_add_signed(delta)
@@ -1992,6 +1993,7 @@ fn search_matches(
 }
 
 fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
+    state.pending_open_at_last.set(false);
     let Some(search) = &mut state.search else {
         return;
     };
@@ -2279,6 +2281,28 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Command(command) => {
+            if matches!(
+                command.id.as_str(),
+                "transcript.scrollUp"
+                    | "transcript.scrollDown"
+                    | "transcript.pageUp"
+                    | "transcript.pageDown"
+                    | "transcript.halfPageUp"
+                    | "transcript.halfPageDown"
+                    | "transcript.lineUp"
+                    | "transcript.lineDown"
+                    | "transcript.prevPrompt"
+                    | "transcript.nextPrompt"
+                    | "transcript.scrollToTop"
+                    | "transcript.scrollToBottom"
+                    | "transcript.clearView"
+                    | "transcript.toggle"
+                    | "transcript.nextRow"
+                    | "transcript.prevRow"
+                    | "transcript.search"
+            ) {
+                state.pending_open_at_last.set(false);
+            }
             let upward = matches!(
                 command.id.as_str(),
                 "transcript.scrollUp"
@@ -2771,7 +2795,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         area.y += 1;
         area.height -= 1;
     }
-    if state.pending_open_at_last.get() && cx.active_transcript().is_some() {
+    let history_ready = cx
+        .active
+        .is_some_and(|session| !cx.model.forward_syncing(session));
+    if state.pending_open_at_last.get()
+        && state.top.get().is_none()
+        && history_ready
+        && cx.active_transcript().is_some()
+    {
         state.pending_open_at_last.set(false);
         if let Some(target) = rows
             .iter()
@@ -3998,6 +4029,65 @@ mod tests {
         assert!(
             opened.contains("Draw the model pipeline."),
             "reopened chat should start at the last prompt:\n{opened}"
+        );
+        type_text(&mut state, "/open-last");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(!state.prefs().open_at_last_message);
+    }
+
+    #[test]
+    fn open_at_last_message_waits_for_forward_history_sync() {
+        let mut state = booted(100, 14);
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .expect("fixture session")
+            .id;
+        state.model.active = Some(session);
+        type_text(&mut state, "/open-last");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        dispatch(&mut state, Action::Transcript(Msg::SessionChanged));
+        assert!(state.transcript.pending_open_at_last.get());
+        dispatch(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session })),
+        );
+        assert!(state.model.forward_syncing(session));
+        let loading = render(&state);
+        assert!(state.transcript.pending_open_at_last.get());
+        assert!(state.transcript.top.get().is_none());
+        assert!(
+            !loading.contains("Draw the model pipeline."),
+            "the pending position must not be consumed before forward sync finishes:\n{loading}"
+        );
+    }
+
+    #[test]
+    fn open_at_last_message_is_cancelled_by_manual_navigation() {
+        let mut state = booted(100, 14);
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .expect("fixture session")
+            .id;
+        state.model.active = Some(session);
+        type_text(&mut state, "/open-last");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        dispatch(&mut state, Action::Transcript(Msg::SessionChanged));
+        assert!(state.transcript.pending_open_at_last.get());
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollUp")),
+        );
+        assert!(!state.transcript.pending_open_at_last.get());
+        let manual_top = state.transcript.top.get();
+        render(&state);
+        assert_eq!(
+            state.transcript.top.get(),
+            manual_top,
+            "manual navigation must not be overwritten by the pending open position"
         );
     }
 
