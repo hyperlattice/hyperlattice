@@ -485,6 +485,8 @@ pub fn commands() -> Vec<CommandSpec> {
             "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask"
         ) {
             spec.hidden()
+        } else if id == "terminal.focusPane" {
+            spec.requires_argument()
         } else {
             spec
         }
