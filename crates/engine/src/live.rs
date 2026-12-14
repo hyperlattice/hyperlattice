@@ -7,7 +7,6 @@ use crate::agent::{
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use hl_core::AgentEvent;
 use hl_core::{
     AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
     HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
@@ -16,6 +15,7 @@ use hl_core::{
     SlashCommand, Snapshot, TokenSpend, TurnQueueChange, TurnQueueEntry, TurnQueueId,
     TurnQueueKind, UsageState,
 };
+use hl_core::{AgentEvent, ToolContent, ToolStatus};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -172,6 +172,10 @@ enum Job {
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
+    SwitchAccountContext {
+        session: SessionId,
+        context: Option<String>,
+    },
     Rescan {
         found: Vec<Found>,
         after: Option<(SessionId, DateTime<Utc>)>,
@@ -182,6 +186,40 @@ enum Job {
         index: history::search::SearchIndex,
         hits: Vec<HistorySearchHit>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeContextOrigin {
+    MachineHandoff,
+    AccountSwitch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResumeContext {
+    origin: ResumeContextOrigin,
+    transcript: String,
+}
+
+impl ResumeContext {
+    fn machine_handoff(transcript: String) -> Self {
+        Self {
+            origin: ResumeContextOrigin::MachineHandoff,
+            transcript,
+        }
+    }
+
+    fn account_switch(transcript: String) -> Self {
+        Self {
+            origin: ResumeContextOrigin::AccountSwitch,
+            transcript,
+        }
+    }
+}
+
+enum PendingSwitchControl {
+    DispatchOrQueue(TurnQueueId, SessionControl),
+    QueuePrompt(TurnQueueId, SessionControl),
+    Dispatch(SessionControl),
 }
 
 struct PendingRevert {
@@ -252,7 +290,8 @@ struct Live {
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
-    resume_contexts: HashMap<SessionId, String>,
+    resume_contexts: HashMap<SessionId, ResumeContext>,
+    pending_switch_contexts: HashMap<SessionId, VecDeque<PendingSwitchControl>>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -270,7 +309,28 @@ fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
     )
 }
 
+fn prompt_with_account_switch_context(context: &str, prompt: String) -> String {
+    format!(
+        "This chat was switched from another account or provider in the same workspace. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's next prompt:\n{prompt}"
+    )
+}
+
+fn prompt_with_resume_context(context: &ResumeContext, prompt: String) -> String {
+    match context.origin {
+        ResumeContextOrigin::MachineHandoff => {
+            prompt_with_handoff_context(&context.transcript, prompt)
+        }
+        ResumeContextOrigin::AccountSwitch => {
+            prompt_with_account_switch_context(&context.transcript, prompt)
+        }
+    }
+}
+
 const HANDOFF_CONTEXT_CHARS: usize = 12_000;
+const HANDOFF_HEAD_CHARS: usize = 2_000;
+const HANDOFF_TAIL_CHARS: usize = HANDOFF_CONTEXT_CHARS - 2_500;
+const MAX_HANDOFF_MESSAGE_CHARS: usize = 3_000;
+const MAX_HANDOFF_SIGNAL_CHARS: usize = 300;
 
 fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
@@ -281,69 +341,474 @@ fn tail_chars(text: &str, limit: usize) -> String {
     text.chars().skip(chars.saturating_sub(limit)).collect()
 }
 
+fn is_base64_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+fn sanitize_context_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_HANDOFF_MESSAGE_CHARS * 2));
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"data:") {
+            let scan_end = (i + 128).min(bytes.len());
+            if let Some(rel) = text[i..scan_end].find(";base64,") {
+                let payload_start = i + rel + ";base64,".len();
+                let mut payload_end = payload_start;
+                while payload_end < bytes.len()
+                    && (is_base64_char(bytes[payload_end])
+                        || matches!(bytes[payload_end], b'\n' | b'\r'))
+                {
+                    payload_end += 1;
+                }
+                if payload_end.saturating_sub(payload_start) >= 64 {
+                    out.push_str("[binary attachment omitted]");
+                    i = payload_end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        match ch {
+            '\r' => {
+                if bytes.get(i) != Some(&b'\n') {
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_secret_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_env_key_char(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+    ];
+    matches!(key, "API_KEY" | "APIKEY" | "TOKEN" | "SECRET" | "PASSWORD")
+        || SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
+}
+
+fn looks_like_placeholder(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.starts_with('$')
+        || value.starts_with('<')
+        || value.starts_with('{')
+        || value.starts_with("[REDACTED")
+        || lower.starts_with("your_")
+        || lower.starts_with("example")
+        || lower.starts_with("placeholder")
+        || lower.starts_with("changeme")
+}
+
+fn redact_pem_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(begin_idx) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_idx..];
+        let Some(header_end_rel) = after_begin.find("-----") else {
+            break;
+        };
+        let header_end = begin_idx + header_end_rel;
+        let Some(close_rel) = rest[header_end + 5..].find("-----") else {
+            break;
+        };
+        let header_close = header_end + 5 + close_rel + 5;
+        let header = &rest[begin_idx..header_close];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&rest[..header_close]);
+            rest = &rest[header_close..];
+            continue;
+        }
+        out.push_str(&rest[..begin_idx]);
+        out.push_str("[REDACTED PRIVATE KEY]");
+        if let Some(end_rel) = rest[header_close..].find("-----END ") {
+            let end_start = header_close + end_rel;
+            if let Some(end_close_rel) = rest[end_start + 9..].find("-----") {
+                rest = &rest[end_start + 9 + end_close_rel + 5..];
+                continue;
+            }
+        }
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_secrets(text: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-", 20),
+        ("github_pat_", 16),
+        ("ghp_", 16),
+        ("gho_", 16),
+        ("ghu_", 16),
+        ("ghs_", 16),
+        ("ghr_", 16),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxr-", 16),
+        ("xoxs-", 16),
+        ("glpat-", 16),
+        ("npm_", 16),
+        ("AIza", 30),
+        ("key_cursor_", 12),
+    ];
+
+    let text = redact_pem_blocks(text);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+
+        if !prev_is_word
+            && bytes[i..].len() >= 7
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+        {
+            let mut token_start = i + 7;
+            while token_start < bytes.len() && bytes[token_start] == b' ' {
+                token_start += 1;
+            }
+            let mut token_end = token_start;
+            while token_end < bytes.len() && is_secret_token_char(bytes[token_end]) {
+                token_end += 1;
+            }
+            if token_end.saturating_sub(token_start) >= 20 {
+                out.push_str(&text[i..token_start]);
+                out.push_str("[REDACTED]");
+                i = token_end;
+                continue;
+            }
+        }
+
+        if !prev_is_word && bytes[i..].starts_with(b"AKIA") && bytes[i..].len() >= 20 {
+            let key_end = i + 20;
+            let body_ok = bytes[i + 4..key_end]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            let next_is_word = bytes
+                .get(key_end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if body_ok && !next_is_word {
+                out.push_str("[REDACTED]");
+                i = key_end;
+                continue;
+            }
+        }
+
+        if !prev_is_word {
+            let mut matched = None;
+            for &(prefix, min_rest) in PREFIXES {
+                if bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_secret_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= min_rest {
+                        matched = Some(end);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+
+        if !prev_is_word && bytes[i].is_ascii_uppercase() {
+            let mut key_end = i;
+            while key_end < bytes.len() && is_env_key_char(bytes[key_end]) {
+                key_end += 1;
+            }
+            let key = &text[i..key_end];
+            if key.len() >= 5 && is_secret_env_key(key) {
+                let mut sep = key_end;
+                while sep < bytes.len() && bytes[sep] == b' ' {
+                    sep += 1;
+                }
+                if bytes.get(sep).is_some_and(|b| matches!(*b, b'=' | b':')) {
+                    let mut val_start = sep + 1;
+                    while val_start < bytes.len() && bytes[val_start] == b' ' {
+                        val_start += 1;
+                    }
+                    let quote = bytes
+                        .get(val_start)
+                        .copied()
+                        .filter(|b| matches!(*b, b'"' | b'\''));
+                    if quote.is_some() {
+                        val_start += 1;
+                    }
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && quote.is_none_or(|q| bytes[val_end] != q)
+                        && !matches!(bytes[val_end], b',' | b';' | b')' | b']' | b'}')
+                    {
+                        val_end += 1;
+                    }
+                    let value = &text[val_start..val_end];
+                    let has_entropy = value.bytes().any(|b| {
+                        b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'.')
+                    });
+                    if value.len() >= 12 && has_entropy && !looks_like_placeholder(value) {
+                        out.push_str(&text[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn bound_entry_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 400 {
+        let mut head = truncate_chars(text, max_chars);
+        head.push_str(" …");
+        return head;
+    }
+    let half = max_chars / 2;
+    let head = truncate_chars(text, half);
+    let tail = tail_chars(text, half);
+    let omitted = total.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}\n[...{omitted} characters omitted...]\n{tail}")
+}
+
+fn prepare_context_field(text: &str, max_chars: usize) -> Option<String> {
+    let cleaned = sanitize_context_text(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = redact_secrets(trimmed);
+    Some(bound_entry_chars(&redacted, max_chars))
+}
+
 fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
     let mut text = String::new();
     let mut assistant = String::new();
-    let flush_assistant = |text: &mut String, assistant: &mut String| {
-        let answer = assistant.trim();
-        if !answer.is_empty() {
-            text.push_str("Assistant: ");
-            text.push_str(answer);
-            text.push('\n');
-        }
-        assistant.clear();
-    };
+    let mut last_changed_file: Option<String> = None;
+
+    let flush_assistant =
+        |text: &mut String, assistant: &mut String, last_changed_file: &mut Option<String>| {
+            if let Some(answer) = prepare_context_field(assistant, MAX_HANDOFF_MESSAGE_CHARS) {
+                text.push_str("Assistant: ");
+                text.push_str(&answer);
+                text.push('\n');
+                *last_changed_file = None;
+            }
+            assistant.clear();
+        };
+    let push_changed_file =
+        |text: &mut String, last_changed_file: &mut Option<String>, path: &Path| {
+            if let Some(display) =
+                prepare_context_field(&path.display().to_string(), MAX_HANDOFF_SIGNAL_CHARS)
+                && last_changed_file.as_deref() != Some(display.as_str())
+            {
+                text.push_str("File changed: ");
+                text.push_str(&display);
+                text.push('\n');
+                *last_changed_file = Some(display);
+            }
+        };
+
     for event in events {
         match event {
             AgentEvent::UserMessage(message) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("User: ");
-                text.push_str(message.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(message) = prepare_context_field(message, MAX_HANDOFF_MESSAGE_CHARS) {
+                    text.push_str("User: ");
+                    text.push_str(&message);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {
-                flush_assistant(&mut text, &mut assistant);
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
             }
             AgentEvent::TextDelta(delta) => assistant.push_str(delta),
             AgentEvent::ToolCall(tool) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Tool: ");
-                text.push_str(tool.title.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(title) = prepare_context_field(&tool.title, MAX_HANDOFF_SIGNAL_CHARS) {
+                    if tool.status == ToolStatus::Failed {
+                        text.push_str("Tool (failed): ");
+                    } else {
+                        text.push_str("Tool: ");
+                    }
+                    text.push_str(&title);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
+                for item in &tool.content {
+                    match item {
+                        ToolContent::Diff(diff) => {
+                            push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+                        }
+                        ToolContent::Terminal(terminal)
+                            if terminal.exit_code.is_some_and(|code| code != 0) =>
+                        {
+                            if let Some(cmd) =
+                                prepare_context_field(&terminal.command, MAX_HANDOFF_SIGNAL_CHARS)
+                            {
+                                text.push_str("Shell: ");
+                                text.push_str(&cmd);
+                                if let Some(code) = terminal.exit_code {
+                                    text.push_str(&format!(" (exit {code})"));
+                                }
+                                text.push('\n');
+                                last_changed_file = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            AgentEvent::ShellOutput { command, .. } => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Shell: ");
-                text.push_str(command.trim());
-                text.push('\n');
+            AgentEvent::ToolUpdate(update) => {
+                if update.status == Some(ToolStatus::Failed)
+                    && let Some(title) = update
+                        .title
+                        .as_deref()
+                        .and_then(|t| prepare_context_field(t, MAX_HANDOFF_SIGNAL_CHARS))
+                {
+                    flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                    text.push_str("Tool (failed): ");
+                    text.push_str(&title);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
+                if let Some(content) = &update.content {
+                    for item in content {
+                        if let ToolContent::Diff(diff) = item {
+                            flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                            push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+                        }
+                    }
+                }
+            }
+            AgentEvent::Diff(diff) => {
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+            }
+            AgentEvent::ShellOutput {
+                command, exit_code, ..
+            } => {
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(command) = prepare_context_field(command, MAX_HANDOFF_SIGNAL_CHARS) {
+                    text.push_str("Shell: ");
+                    text.push_str(&command);
+                    if let Some(code) = exit_code.filter(|&code| code != 0) {
+                        text.push_str(&format!(" (exit {code})"));
+                    }
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::Compacted { summary, .. } => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Compacted context: ");
-                text.push_str(summary.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(summary) = prepare_context_field(summary, MAX_HANDOFF_MESSAGE_CHARS) {
+                    text.push_str("Compacted context: ");
+                    text.push_str(&summary);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::Error(error) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Error: ");
-                text.push_str(&error.message);
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(message) =
+                    prepare_context_field(&error.message, MAX_HANDOFF_SIGNAL_CHARS)
+                {
+                    text.push_str("Error: ");
+                    text.push_str(&message);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             _ => {}
         }
     }
-    flush_assistant(&mut text, &mut assistant);
+    flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
     let text_chars = text.chars().count();
     let compact = if text_chars <= HANDOFF_CONTEXT_CHARS {
         text
     } else {
-        let head = truncate_chars(&text, 2_000);
-        let tail = tail_chars(&text, HANDOFF_CONTEXT_CHARS - 2_500);
+        let head = truncate_chars(&text, HANDOFF_HEAD_CHARS);
+        let tail = tail_chars(&text, HANDOFF_TAIL_CHARS);
         let kept = head.chars().count() + tail.chars().count();
         let omitted = text_chars.saturating_sub(kept);
         format!("{head}\n[...{omitted} characters of earlier transcript omitted...]\n{tail}")
     };
     (!compact.trim().is_empty()).then_some(compact)
+}
+
+fn load_switch_account_context(
+    handoff_transcript: Option<PathBuf>,
+    source: Option<Source>,
+    native_id: Option<String>,
+    stores: Option<Stores>,
+    cutoff: Option<usize>,
+    fallback_context: Option<String>,
+) -> Option<String> {
+    let events = if let Some(transcript) = handoff_transcript {
+        crate::handoff::parse_transcript_events(&transcript).ok()
+    } else {
+        let resolved_source = source.or_else(|| {
+            let native_id = native_id?;
+            let stores = stores?;
+            history::scan(&stores)
+                .into_iter()
+                .find(|found| found.native_id == native_id)
+                .map(|found| found.source)
+        });
+        resolved_source.and_then(|source| {
+            let loaded = if cutoff.is_some() {
+                history::load_complete(&source, false)
+            } else {
+                history::load_without_tool_outputs(&source)
+            };
+            loaded.ok().map(|events| match cutoff {
+                Some(turn) => history::truncate(&events, turn),
+                None => events,
+            })
+        })
+    };
+    events
+        .as_deref()
+        .and_then(compact_handoff_context)
+        .or(fallback_context)
 }
 
 fn atomic_write_path(path: &Path) -> PathBuf {
@@ -650,6 +1115,7 @@ async fn run(
         reverting: HashMap::new(),
         superseded: HashMap::new(),
         resume_contexts: HashMap::new(),
+        pending_switch_contexts: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
@@ -1669,13 +2135,27 @@ impl Live {
                 let Some(existing) = self.sessions.get(&session).map(|entry| {
                     (
                         entry.meta.clone(),
-                        entry.native.is_none() && entry.source.is_none(),
+                        entry.account,
+                        entry.source.clone(),
+                        entry.native.clone(),
+                        entry.history_cutoff,
+                        entry.native.is_none()
+                            && entry.source.is_none()
+                            && !self.handoffs.contains_key(&session)
+                            && !self.active_turns.contains(&session),
                     )
                 }) else {
                     return self.notice(NoticeLevel::Warning, "That session no longer exists.");
                 };
                 let name = self.label(account);
-                let (original, is_draft) = existing;
+                let (
+                    original,
+                    parent_account,
+                    parent_source,
+                    parent_native,
+                    parent_cutoff,
+                    is_draft,
+                ) = existing;
                 if original.account == account {
                     return self.notice(NoticeLevel::Info, format!("Already using {name}."));
                 }
@@ -1697,6 +2177,19 @@ impl Live {
                     self.start_agent(session, true);
                     self.notice(NoticeLevel::Success, format!("Switched account to {name}."));
                 } else {
+                    let parent_handoff_transcript = self
+                        .handoffs
+                        .get(&session)
+                        .map(|handoff| handoff.transcript.clone());
+                    let fallback_context = self
+                        .resume_contexts
+                        .get(&session)
+                        .map(|context| context.transcript.clone())
+                        .or_else(|| {
+                            self.handoffs
+                                .get(&session)
+                                .and_then(|handoff| handoff.context.clone())
+                        });
                     let meta = SessionMeta {
                         id: SessionId::random(),
                         account,
@@ -1731,6 +2224,38 @@ impl Live {
                             session: id,
                             goal: Some(goal),
                         });
+                    }
+                    if parent_handoff_transcript.is_some()
+                        || parent_source.is_some()
+                        || parent_native.is_some()
+                    {
+                        let stores = (parent_handoff_transcript.is_none()
+                            && parent_source.is_none()
+                            && parent_native.is_some())
+                        .then(|| self.stores(Some(parent_account)));
+                        self.pending_switch_contexts.insert(id, VecDeque::new());
+                        self.tasks.spawn(async move {
+                            let context = tokio::task::spawn_blocking(move || {
+                                load_switch_account_context(
+                                    parent_handoff_transcript,
+                                    parent_source,
+                                    parent_native,
+                                    stores,
+                                    parent_cutoff,
+                                    fallback_context,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            Job::SwitchAccountContext {
+                                session: id,
+                                context,
+                            }
+                        });
+                    } else if let Some(context) = fallback_context {
+                        self.resume_contexts
+                            .insert(id, ResumeContext::account_switch(context));
                     }
                     self.notice(
                         NoticeLevel::Success,
@@ -1790,7 +2315,8 @@ impl Live {
                     },
                 );
                 if let Some(context) = imported_context {
-                    self.resume_contexts.insert(id, context);
+                    self.resume_contexts
+                        .insert(id, ResumeContext::machine_handoff(context));
                 }
                 self.emit(EngineEvent::SessionUpserted(meta));
                 self.emit_prompt_commands(id);
@@ -1862,6 +2388,8 @@ impl Live {
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
                 self.pending_replacements.remove(&session);
+                self.resume_contexts.remove(&session);
+                self.pending_switch_contexts.remove(&session);
                 self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
@@ -1892,7 +2420,12 @@ impl Live {
                 text,
                 attachments,
             } => {
-                self.dispatch(session, SessionControl::Steer { text, attachments });
+                let control = SessionControl::Steer { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending.push_back(PendingSwitchControl::Dispatch(control));
+                } else {
+                    self.dispatch(session, control);
+                }
             }
             EngineCommand::StartReview { session, target } => {
                 self.dispatch_or_queue(
@@ -1925,6 +2458,7 @@ impl Live {
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.resume_contexts.remove(&session);
+                    self.pending_switch_contexts.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                     if entry.native.is_some() {
                         self.notice(
@@ -1939,11 +2473,13 @@ impl Live {
                 text,
                 attachments,
             } => {
-                self.dispatch_or_queue(
-                    session,
-                    TurnQueueId::random(),
-                    SessionControl::Prompt { text, attachments },
-                );
+                let id = TurnQueueId::random();
+                let control = SessionControl::Prompt { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending.push_back(PendingSwitchControl::DispatchOrQueue(id, control));
+                } else {
+                    self.dispatch_or_queue(session, id, control);
+                }
             }
             EngineCommand::QueuePrompt {
                 session,
@@ -1951,11 +2487,14 @@ impl Live {
                 text,
                 attachments,
             } => {
-                if self.active_turns.contains(&session) {
-                    self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
+                let control = SessionControl::Prompt { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending.push_back(PendingSwitchControl::QueuePrompt(id, control));
+                } else if self.active_turns.contains(&session) {
+                    self.enqueue_work(session, id, control);
                 } else {
                     self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
-                    self.dispatch(session, SessionControl::Prompt { text, attachments });
+                    self.dispatch(session, control);
                 }
             }
             EngineCommand::RemoveQueuedPrompt { session, id } => {
@@ -2791,12 +3330,14 @@ impl Live {
             control,
             SessionControl::Prompt { .. } | SessionControl::Steer { .. }
         );
+        let mut handoff_wrapped = false;
         if carries_prompt
             && let Some(context) = self
                 .handoffs
                 .get_mut(&session)
                 .and_then(|handoff| handoff.context.take())
         {
+            handoff_wrapped = true;
             control = match control {
                 SessionControl::Prompt { text, attachments } => SessionControl::Prompt {
                     text: prompt_with_handoff_context(&context, text),
@@ -2844,13 +3385,22 @@ impl Live {
         let native_id = entry.native.clone();
         let fork = entry.fork.clone();
         let control = match control {
-            SessionControl::Prompt { text, attachments } => {
+            SessionControl::Prompt { text, attachments } if !handoff_wrapped => {
                 match self.resume_contexts.remove(&session) {
                     Some(context) => SessionControl::Prompt {
-                        text: prompt_with_handoff_context(&context, text),
+                        text: prompt_with_resume_context(&context, text),
                         attachments,
                     },
                     None => SessionControl::Prompt { text, attachments },
+                }
+            }
+            SessionControl::Steer { text, attachments } if !handoff_wrapped => {
+                match self.resume_contexts.remove(&session) {
+                    Some(context) => SessionControl::Steer {
+                        text: prompt_with_resume_context(&context, text),
+                        attachments,
+                    },
+                    None => SessionControl::Steer { text, attachments },
                 }
             }
             control => control,
@@ -3449,6 +3999,9 @@ impl Live {
         if let Some(context) = self.resume_contexts.remove(&session) {
             self.resume_contexts.insert(id, context);
         }
+        if let Some(pending) = self.pending_switch_contexts.remove(&session) {
+            self.pending_switch_contexts.insert(id, pending);
+        }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
             new: meta,
@@ -3891,6 +4444,39 @@ impl Live {
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });
+                }
+            }
+            Job::SwitchAccountContext { session, context } => {
+                let Some(pending) = self.pending_switch_contexts.remove(&session) else {
+                    return;
+                };
+                if !self.sessions.contains_key(&session) {
+                    return;
+                }
+                if let Some(transcript) = context {
+                    self.resume_contexts
+                        .insert(session, ResumeContext::account_switch(transcript));
+                }
+                for work in pending {
+                    match work {
+                        PendingSwitchControl::DispatchOrQueue(id, control) => {
+                            self.dispatch_or_queue(session, id, control);
+                        }
+                        PendingSwitchControl::QueuePrompt(id, control) => {
+                            if self.active_turns.contains(&session) {
+                                self.enqueue_work(session, id, control);
+                            } else {
+                                self.emit_turn_queue_change(
+                                    session,
+                                    TurnQueueChange::Settled { id },
+                                );
+                                self.dispatch(session, control);
+                            }
+                        }
+                        PendingSwitchControl::Dispatch(control) => {
+                            self.dispatch(session, control);
+                        }
+                    }
                 }
             }
             Job::Search { query, index, hits } => {
@@ -4462,6 +5048,7 @@ mod tests {
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             resume_contexts: HashMap::new(),
+            pending_switch_contexts: HashMap::new(),
             data: data.path().to_owned(),
             agent_notices,
             connector,
@@ -7665,5 +8252,526 @@ command = "isolated-command"
         assert!(entry.meta.worktree);
         assert_eq!(entry.meta.cwd, worktree);
         assert_eq!(entry.meta.branch.as_deref(), Some("feature/test"));
+    }
+
+    #[test]
+    fn compact_handoff_context_bounds_long_unicode_redacts_secrets_and_keeps_signals() {
+        let base64_blob = "A".repeat(120);
+        let mut events = vec![
+            AgentEvent::UserMessage(format!(
+                "Original request: fix UTF-8 🚀 日本語 handling with sk-ant-api03-1234567890abcdefghijklmnop and OPENAI_API_KEY=live_key_9876543210abcd\0\x07\ndata:image/png;base64,{base64_blob}"
+            )),
+            AgentEvent::TextDelta(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig\nUsing ghp_1234567890abcdefghijklmnop"
+                    .into(),
+            ),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        for i in 0..40 {
+            events.push(AgentEvent::UserMessage(format!(
+                "Middle turn {i}: {}",
+                "é".repeat(400)
+            )));
+            events.push(AgentEvent::TextDelta(format!(
+                "Middle reply {i}: {}",
+                "中".repeat(400)
+            )));
+            events.push(AgentEvent::TurnEnded(hl_core::StopReason::EndTurn));
+        }
+        events.extend([
+            AgentEvent::Compacted {
+                summary: "Decided on atomic writes".into(),
+                before_tokens: None,
+                after_tokens: None,
+            },
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: hl_core::ToolCallId::new("tc-1"),
+                kind: hl_core::ToolKind::Edit,
+                title: "Edit parser".into(),
+                status: ToolStatus::Failed,
+                content: vec![ToolContent::Diff(Box::new(hl_core::FileDiff {
+                    path: PathBuf::from("crates/engine/src/live.rs"),
+                    old_text: None,
+                    new_text: "new".into(),
+                }))],
+            }),
+            AgentEvent::Diff(hl_core::FileDiff {
+                path: PathBuf::from("crates/engine/src/live.rs"),
+                old_text: None,
+                new_text: "newer".into(),
+            }),
+            AgentEvent::ShellOutput {
+                command: "cargo test -p hl-engine".into(),
+                output: "failed".into(),
+                exit_code: Some(101),
+                local_only: false,
+                verification: false,
+            },
+            AgentEvent::Error(hl_core::ProviderError {
+                message: "rate limited".into(),
+                retryable: true,
+            }),
+            AgentEvent::UserMessage("Recent follow-up with café".into()),
+            AgentEvent::TextDelta("Ready to patch the last test.".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ]);
+
+        let compact = compact_handoff_context(&events).unwrap();
+        assert!(compact.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
+        assert!(compact.contains("Original request: fix UTF-8 🚀 日本語 handling"));
+        assert!(compact.contains("characters of earlier transcript omitted"));
+        assert!(compact.contains("[binary attachment omitted]"));
+        assert!(!compact.contains('\0'));
+        assert!(!compact.contains('\x07'));
+        assert!(!compact.contains("sk-ant-api03-1234567890abcdefghijklmnop"));
+        assert!(!compact.contains("live_key_9876543210abcd"));
+        assert!(!compact.contains("MIIEowIBAAKCAQEAtest"));
+        assert!(!compact.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(!compact.contains("ghp_1234567890abcdefghijklmnop"));
+        assert!(compact.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(compact.contains("[REDACTED PRIVATE KEY]"));
+        assert!(compact.contains("Bearer [REDACTED]"));
+        assert!(compact.contains("Compacted context: Decided on atomic writes"));
+        assert!(compact.contains("Tool (failed): Edit parser"));
+        assert_eq!(
+            compact
+                .matches("File changed: crates/engine/src/live.rs")
+                .count(),
+            1
+        );
+        assert!(compact.contains("Shell: cargo test -p hl-engine (exit 101)"));
+        assert!(compact.contains("Error: rate limited"));
+        assert!(compact.contains("User: Recent follow-up with café"));
+        assert!(compact.contains("Assistant: Ready to patch the last test."));
+
+        let huge_line = vec![AgentEvent::UserMessage("λ".repeat(15_000))];
+        let bounded = compact_handoff_context(&huge_line).unwrap();
+        assert!(bounded.chars().count() <= MAX_HANDOFF_MESSAGE_CHARS + 128);
+        assert!(bounded.contains("characters omitted"));
+    }
+
+    #[tokio::test]
+    async fn switching_non_empty_chat_transfers_bounded_context_once_and_preserves_prompt() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-native-1" }
+                }))
+                .await;
+                for _ in 0..2 {
+                    let request = peer.read().await;
+                    assert_eq!(request["method"], "session/prompt");
+                    let text = request["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    prompt_tx.send(text).unwrap();
+                    peer.send(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }))
+                    .await;
+                }
+            }
+        });
+
+        let (_data, mut live, mut events, mut notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Investigate cache invalidation bug using sk-ant-api03-1234567890abcdefghijklmnop\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Found stale epoch key in history cache.\"}]}}\n"
+            ),
+        )
+        .unwrap();
+
+        let parent = SessionId::from_u128(9101);
+        let project = ProjectId::random();
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project,
+                    title: "Investigate cache invalidation bug".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("codex-native-1".into()),
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+
+        let mut child_meta = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::SessionUpserted(meta) = event
+                && meta.parent == Some(parent)
+            {
+                child_meta = Some(meta);
+            }
+        }
+        let child = child_meta.expect("child session created").id;
+        assert!(live.pending_switch_contexts.contains_key(&child));
+
+        // Send first prompt immediately before the async context load finishes.
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "Please write the regression test".into(),
+            attachments: Vec::new(),
+        });
+        assert!(prompt_rx.try_recv().is_err());
+
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let first_provider_prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first_provider_prompt.contains(
+            "This chat was switched from another account or provider in the same workspace."
+        ));
+        assert!(!first_provider_prompt.contains("another machine"));
+        assert!(first_provider_prompt.contains("User: Investigate cache invalidation bug"));
+        assert!(
+            first_provider_prompt.contains("Assistant: Found stale epoch key in history cache.")
+        );
+        assert!(!first_provider_prompt.contains("sk-ant-api03-1234567890abcdefghijklmnop"));
+        assert!(first_provider_prompt.contains("[REDACTED]"));
+        assert!(
+            first_provider_prompt
+                .ends_with("User's next prompt:\nPlease write the regression test")
+        );
+
+        // User-visible echo and title must preserve the user's prompt intact without hidden context.
+        let mut user_echoes = Vec::new();
+        let mut updated_title = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage(text),
+                } if session == child => user_echoes.push(text),
+                EngineEvent::SessionUpserted(meta) if meta.id == child => {
+                    updated_title = Some(meta.title);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(user_echoes, vec!["Please write the regression test"]);
+        assert_eq!(
+            updated_title.as_deref(),
+            Some("Please write the regression test")
+        );
+        assert!(!live.resume_contexts.contains_key(&child));
+
+        // Finish turn 1, then send turn 2 and verify one-shot consumption.
+        while let Ok(Some(notice)) =
+            tokio::time::timeout(Duration::from_secs(5), notices.recv()).await
+        {
+            let ended =
+                matches!(notice, SessionNotice::TurnFinished { session, .. } if session == child);
+            live.handle_notice(notice);
+            if ended {
+                break;
+            }
+        }
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "Now run cargo clippy".into(),
+            attachments: Vec::new(),
+        });
+        let second_provider_prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_provider_prompt, "Now run cargo clippy");
+
+        // Replacing the session after consumption must not resurrect the context.
+        let replacement = Found {
+            account: AccountRef {
+                id: AccountSlot::ClaudeMain.id(),
+                provider: ProviderId::Claude,
+                slug: "claude-main".into(),
+            },
+            native_id: "claude-native-1".into(),
+            title: "Please write the regression test".into(),
+            cwd: dir.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Claude(dir.path().join("claude.jsonl")),
+        };
+        let replacement_id = replacement.session_id();
+        live.resolve(&mut vec![replacement], child, Utc::now());
+        assert!(!live.resume_contexts.contains_key(&replacement_id));
+    }
+
+    #[tokio::test]
+    async fn switching_empty_draft_and_same_account_keep_lightweight_behavior() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (draft, _) = insert_test_session(&mut live, 9102);
+
+        // Same-account switch is a no-op.
+        live.handle(EngineCommand::SwitchAccount {
+            session: draft,
+            account: AccountSlot::CodexMain.id(),
+        });
+        let mut saw_already_using = false;
+        let mut saw_upsert = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Notice(notice) if notice.text.contains("Already using") => {
+                    saw_already_using = true;
+                }
+                EngineEvent::SessionUpserted(_) => saw_upsert = true,
+                _ => {}
+            }
+        }
+        assert!(saw_already_using);
+        assert!(!saw_upsert);
+
+        // Empty draft switches in-place without creating a child or loading context.
+        live.handle(EngineCommand::SwitchAccount {
+            session: draft,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        assert_eq!(live.sessions.len(), 1);
+        assert_eq!(live.sessions[&draft].account, AccountSlot::ClaudeMain.id());
+        assert_eq!(live.sessions[&draft].meta.parent, None);
+        assert!(live.resume_contexts.is_empty());
+        assert!(live.pending_switch_contexts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_session_with_missing_history_succeeds_without_context() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-missing-1" }
+                }))
+                .await;
+                let request = peer.read().await;
+                let text = request["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                prompt_tx.send(text).unwrap();
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
+                .await;
+            }
+        });
+
+        let (_data, mut live, mut events, _notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let parent = SessionId::from_u128(9103);
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project: ProjectId::random(),
+                    title: "Missing history".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("missing-native".into()),
+                source: Some(Source::Codex(dir.path().join("does-not-exist.jsonl"))),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.parent == Some(parent) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "start fresh".into(),
+            attachments: Vec::new(),
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let received = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, "start fresh");
+    }
+
+    #[tokio::test]
+    async fn switching_session_with_cutoff_truncates_transferred_context() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("cutoff.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"turn zero request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn zero reply\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"reverted turn one request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reverted turn one reply\"}]}}\n"
+            ),
+        )
+        .unwrap();
+
+        let parent = SessionId::from_u128(9104);
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project: ProjectId::random(),
+                    title: "Cutoff chat".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("cutoff-native".into()),
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: Some(1),
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.parent == Some(parent) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let ctx = live
+            .resume_contexts
+            .get(&child)
+            .expect("child context loaded");
+        assert_eq!(ctx.origin, ResumeContextOrigin::AccountSwitch);
+        assert!(ctx.transcript.contains("turn zero request"));
+        assert!(ctx.transcript.contains("turn zero reply"));
+        assert!(!ctx.transcript.contains("reverted turn one"));
+    }
+
+    #[tokio::test]
+    async fn account_switch_context_consumed_by_steer_and_cleared_on_clear_session() {
+        let (_data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 9105);
+        live.resume_contexts.insert(
+            session,
+            ResumeContext::account_switch("User: earlier task\nAssistant: done\n".into()),
+        );
+        live.handle(EngineCommand::SteerTurn {
+            session,
+            text: "adjust approach".into(),
+            attachments: Vec::new(),
+        });
+        assert!(!live.resume_contexts.contains_key(&session));
+
+        let (cleared, _) = insert_test_session(&mut live, 9106);
+        live.resume_contexts
+            .insert(cleared, ResumeContext::account_switch("User: stale".into()));
+        live.pending_switch_contexts
+            .insert(cleared, VecDeque::new());
+        live.handle(EngineCommand::ClearSession { session: cleared });
+        assert!(!live.resume_contexts.contains_key(&cleared));
+        assert!(!live.pending_switch_contexts.contains_key(&cleared));
+    }
+
+    #[tokio::test]
+    async fn import_session_keeps_machine_handoff_wording_distinct_from_account_switch() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        live.handle(EngineCommand::ImportSession {
+            account: AccountSlot::ClaudeMain.id(),
+            project: ProjectId::random(),
+            title: "Imported chat".into(),
+            cwd: PathBuf::from("/tmp/import-test"),
+            events: vec![AgentEvent::UserMessage("from remote host".into())],
+            native_id: None,
+            resume_context: true,
+        });
+        let imported = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+        let ctx = live.resume_contexts.get(&imported).unwrap();
+        assert_eq!(ctx.origin, ResumeContextOrigin::MachineHandoff);
+        let wrapped = prompt_with_resume_context(ctx, "continue".into());
+        assert!(wrapped.contains("This chat was handed off from another machine."));
+        assert!(wrapped.ends_with("User's first prompt after handoff:\ncontinue"));
     }
 }
