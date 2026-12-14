@@ -338,8 +338,7 @@ fn load_or_create_identity(root: &Path) -> Result<DaemonIdentity> {
     Ok(identity)
 }
 
-fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
-    let payload = bincode::serialize(frame)?;
+fn encode_payload_frame(payload: Vec<u8>) -> bincode::Result<Vec<u8>> {
     if payload.len() > MAX_REMOTE_FRAME {
         return Err(Box::new(bincode::ErrorKind::SizeLimit));
     }
@@ -368,6 +367,10 @@ fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
     bytes.extend_from_slice(&(flags | body.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&body);
     Ok(bytes)
+}
+
+fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
+    encode_payload_frame(bincode::serialize(frame)?)
 }
 
 async fn write_frame<W>(writer: &mut W, frame: &impl Serialize) -> Result<()>
@@ -416,10 +419,7 @@ fn decompress_frame_payload(compression: u32, payload: Vec<u8>) -> Result<Vec<u8
     decompress_frame_payload_with_limit(compression, payload, MAX_REMOTE_FRAME)
 }
 
-fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
-where
-    T: for<'de> Deserialize<'de>,
-{
+fn decode_encoded_payload(wire: &[u8]) -> Result<Vec<u8>> {
     if wire.len() < 4 {
         bail!("encoded remote engine frame is truncated");
     }
@@ -429,8 +429,14 @@ where
     if wire.len() != length + 4 {
         bail!("encoded remote engine frame length does not match its payload");
     }
-    let payload = decompress_frame_payload(compression, wire[4..].to_vec())?;
-    decode_frame(&payload)
+    decompress_frame_payload(compression, wire[4..].to_vec())
+}
+
+fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    decode_frame(&decode_encoded_payload(wire)?)
 }
 
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
@@ -460,6 +466,27 @@ where
     T: for<'de> Deserialize<'de>,
 {
     Ok(bincode::deserialize(payload)?)
+}
+
+fn upgrade_legacy_snapshot_frame(wire: &[u8]) -> Option<Vec<u8>> {
+    let payload = decode_encoded_payload(wire).ok()?;
+    if decode_frame::<EngineServerFrame>(&payload).is_ok() || payload.len() < 16 {
+        return None;
+    }
+    let server_event = bincode::serialize(&EngineServerFrame::Event {
+        seq: 0,
+        event: EngineEvent::Snapshot(hl_core::Snapshot::default()),
+    })
+    .ok()?;
+    let snapshot_event =
+        bincode::serialize(&EngineEvent::Snapshot(hl_core::Snapshot::default())).ok()?;
+    if payload[..4] != server_event[..4] || payload[12..16] != snapshot_event[..4] {
+        return None;
+    }
+    let mut upgraded = payload;
+    upgraded.extend_from_slice(&0_u64.to_le_bytes());
+    decode_frame::<EngineServerFrame>(&upgraded).ok()?;
+    encode_payload_frame(upgraded).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1079,6 +1106,11 @@ impl Journal {
                 continue;
             }
 
+            let frame = if storage.format == JournalStorageFormat::V4 && stored_tag == 1 {
+                upgrade_legacy_snapshot_frame(&frame).unwrap_or(frame)
+            } else {
+                frame
+            };
             let frame = Arc::new(frame);
             let entry = if storage.format == JournalStorageFormat::V4 && stored_tag == 0 {
                 Arc::new(JournalEntry::with_critical_action(
@@ -6311,6 +6343,78 @@ mod tests {
             &RequestId::new("compaction-question"),
             &answers,
         ));
+    }
+
+    #[test]
+    fn legacy_snapshot_journal_entries_upgrade_without_truncating_later_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let snapshot = hl_core::Snapshot {
+            projects: vec![Project {
+                id: ProjectId::from_u128(960),
+                root: "/tmp/project".into(),
+                name: "project".into(),
+            }],
+            ..hl_core::Snapshot::default()
+        };
+        let current = encode_frame(&EngineServerFrame::Event {
+            seq: 1,
+            event: EngineEvent::Snapshot(snapshot.clone()),
+        })
+        .unwrap();
+        let payload = decode_encoded_payload(&current).unwrap();
+        let legacy_payload = payload[..payload.len() - 8].to_vec();
+        let legacy = encode_payload_frame(legacy_payload).unwrap();
+        assert!(decode_encoded_frame::<EngineServerFrame>(&legacy).is_err());
+        let session = SessionId::from_u128(961);
+        let question =
+            journal_test_frame(2, journal_test_question(session, "after-legacy-snapshot"));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(JOURNAL_MAGIC).unwrap();
+            for (seq, frame, flags, tag) in [
+                (
+                    1_u64,
+                    legacy.as_slice(),
+                    JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE,
+                    1,
+                ),
+                (
+                    2_u64,
+                    question.frame.as_slice(),
+                    JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL,
+                    2,
+                ),
+            ] {
+                file.write_all(&seq.to_le_bytes()).unwrap();
+                file.write_all(&(frame.len() as u32).to_le_bytes()).unwrap();
+                file.write_all(&[flags, tag, 0, 0]).unwrap();
+                file.write_all(frame).unwrap();
+            }
+        }
+
+        let journal = Journal::load(&path).unwrap();
+
+        assert!(journal.starts_with_snapshot());
+        assert!(journal.get(1).is_some());
+        assert!(journal.get(2).is_some());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 2)
+        );
+        let upgraded =
+            decode_encoded_frame::<EngineServerFrame>(&journal.get(1).unwrap().frame).unwrap();
+        let EngineServerFrame::Event {
+            event: EngineEvent::Snapshot(recovered),
+            ..
+        } = upgraded
+        else {
+            panic!("expected the recovered base snapshot");
+        };
+        assert_eq!(recovered.projects, snapshot.projects);
+        assert!(recovered.archive_order.is_empty());
     }
 
     #[test]
