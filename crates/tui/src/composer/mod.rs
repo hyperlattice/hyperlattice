@@ -127,6 +127,7 @@ pub struct State {
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
     saved_prompts: VecDeque<String>,
+    history_entry_sources: HashMap<String, bool>,
     save_prompts: bool,
     templates: Vec<Template>,
     prompt_stash: VecDeque<PromptStashEntry>,
@@ -2407,20 +2408,29 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "composer.searchHistory" => {
                 let mut unique = HashSet::new();
-                let seen: Vec<String> = cx
-                    .active_transcript()
-                    .into_iter()
-                    .flat_map(|transcript| transcript.user_messages())
-                    .chain(state.saved_prompts.iter().rev().map(String::as_str))
-                    .chain(
-                        cx.model
-                            .transcripts
-                            .values()
-                            .flat_map(|transcript| transcript.user_messages()),
-                    )
-                    .filter(|text| unique.insert(*text))
-                    .map(str::to_owned)
-                    .collect();
+                state.history_entry_sources.clear();
+                let seen: Vec<String> =
+                    cx.active_transcript()
+                        .into_iter()
+                        .flat_map(|transcript| transcript.user_messages().map(|text| (true, text)))
+                        .chain(
+                            state
+                                .saved_prompts
+                                .iter()
+                                .rev()
+                                .map(|text| (false, text.as_str())),
+                        )
+                        .chain(cx.model.transcripts.values().flat_map(|transcript| {
+                            transcript.user_messages().map(|text| (true, text))
+                        }))
+                        .filter(|(_, text)| unique.insert(*text))
+                        .map(|(transcript_source, text)| {
+                            state
+                                .history_entry_sources
+                                .insert(text.to_owned(), transcript_source);
+                            text.to_owned()
+                        })
+                        .collect();
                 if seen.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
@@ -3094,9 +3104,15 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Picked { tag, value } if tag == "history" => {
+            let transcript_source = state
+                .history_entry_sources
+                .get(&value)
+                .copied()
+                .unwrap_or(false);
             state.input = TextArea::default();
             state.input.insert_str(&value);
-            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value, false);
+            state.suppress_input_shortcuts =
+                prompt_is_literal(state, cx, &value, transcript_source);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
@@ -6815,6 +6831,7 @@ mod tests {
             .get_mut(&other)
             .unwrap()
             .push_user("/clear");
+        save_prompts(&mut state);
         update(
             &mut state,
             Action::Composer(Msg::PromptHistoryLoaded(vec![
@@ -6849,6 +6866,40 @@ mod tests {
     }
 
     #[test]
+    fn transcript_commands_with_arguments_found_in_history_recall_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .get_mut(&other)
+            .unwrap()
+            .push_user("/clear example");
+
+        press(&mut state, "ctrl+r");
+        type_text(&mut state, "/clear example");
+        press(&mut state, "enter");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear example".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
     fn saved_shell_commands_still_run_despite_a_transcript_match() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -6865,6 +6916,7 @@ mod tests {
             .get_mut(&other)
             .unwrap()
             .push_user("!echo hi");
+        save_prompts(&mut state);
         update(
             &mut state,
             Action::Composer(Msg::PromptHistoryLoaded(vec![
@@ -6882,14 +6934,18 @@ mod tests {
         press(&mut state, "ctrl+r");
         type_text(&mut state, "!echo hi");
         press(&mut state, "enter");
-        assert_eq!(
-            press(&mut state, "enter"),
-            vec![Effect::RunShellCommand {
-                session,
-                cwd: state.model.session(session).unwrap().cwd.clone(),
-                command: "echo hi".into(),
-                local_only: false,
-            }]
+        assert!(!state.composer.suppress_input_shortcuts);
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::RunShellCommand {
+            session,
+            cwd: state.model.session(session).unwrap().cwd.clone(),
+            command: "echo hi".into(),
+            local_only: false,
+        }));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. })))
         );
     }
 
