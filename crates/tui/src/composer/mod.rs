@@ -459,7 +459,17 @@ pub fn commands() -> Vec<CommandSpec> {
         ("composer.mention", "Composer: mention a project file"),
     ]
     .into_iter()
-    .map(|(id, title)| CommandSpec::new(id, title))
+    .map(|(id, title)| {
+        let spec = CommandSpec::new(id, title);
+        if matches!(
+            id,
+            "composer.attach" | "composer.queueMove" | "composer.queueRemove"
+        ) {
+            spec.requires_argument()
+        } else {
+            spec
+        }
+    })
     .collect()
 }
 
