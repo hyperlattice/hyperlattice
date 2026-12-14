@@ -48,8 +48,8 @@ fn main() {
         .unwrap_or(200);
     let verify = std::env::args().nth(3).is_some_and(|v| v == "verify");
     let mut state = booted(120, 40);
-    let text = "abcdefghij ".repeat(size / 11 + 1);
-    let text = &text[..size];
+    let mut text = "abcdefghij ".repeat(size / 11 + 1);
+    text.truncate(size);
     let expected_hash = verify.then(|| Sha256::digest(text.as_bytes()));
     let dirs = tempfile::tempdir().unwrap();
     let paths = Paths {
@@ -58,12 +58,7 @@ fn main() {
     };
     let (actions, _inbox) = tokio::sync::mpsc::unbounded_channel();
     let paste_start = Instant::now();
-    let action = prepare_large_paste(
-        &state,
-        app::Action::Paste(text.to_owned()),
-        &paths,
-        &actions,
-    );
+    let action = prepare_large_paste(&state, app::Action::Paste(text), &paths, &actions);
     app::update(&mut state, action);
     let paste_ms = paste_start.elapsed().as_secs_f64() * 1000.0;
 
