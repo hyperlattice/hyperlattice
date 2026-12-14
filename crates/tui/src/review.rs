@@ -1830,6 +1830,41 @@ Unstaged
     }
 
     #[test]
+    fn quote_into_plan_slash_draft_preserves_slash_command() {
+        let mut app = booted(100, 30);
+        crate::testing::type_text(&mut app, "/plan check this");
+
+        let effects = update(&mut app, Action::Command(Command::new("review.open")));
+        let status_req = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(req) => Some(req),
+                _ => None,
+            })
+            .expect("review.open requests status");
+        load_files(&mut app, status_req.id);
+        open_patch(
+            &mut app,
+            "diff --git a/src/main.rs b/src/main.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        );
+        press(&mut app, "q");
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+
+        let effects = press(&mut app, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(hl_core::EngineCommand::SetSessionConfig {
+                    setting: hl_core::SessionSetting::Mode(mode),
+                    ..
+                }) if mode == "plan"
+            )),
+            "expected /plan to switch to plan mode: {effects:?}"
+        );
+    }
+
+    #[test]
     fn discarding_open_patch_returns_to_files_instead_of_quoting_wrong_file() {
         let (mut app, request) = open_review();
         let files = load_files(&mut app, request.id);

@@ -3037,7 +3037,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             state.input.insert_str(&normalized);
             state.slash = None;
-            state.suppress_input_shortcuts = true;
+            if existing.trim_start().starts_with('!') {
+                state.suppress_input_shortcuts = true;
+            }
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::SetText(text) => {
