@@ -8,6 +8,11 @@ SCENARIOS = {
     "everyday-adjacent-multi": ["--sessions", "64", "--events", "64", "--event-bytes", "1024", "--iterations", "50", "--query", "alpha omega"],
     "stress-adjacent-multi": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha omega"],
     "stress-miss-multi": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha zzzmissing"],
+    "stress-quoted-phrase": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "\"alpha omega\""],
+    "stress-scattered-multi": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--scattered", "--query", "alpha omega"],
+    "stress-short-miss": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "zz"],
+    "stress-large-hit": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha omega"],
+    "stress-large-miss": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha zzzmissing"],
 }
 
 def run(binary, scenario, home):
@@ -40,7 +45,9 @@ def main():
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--json", type=Path)
+    parser.add_argument("--scenarios", nargs="+", choices=sorted(SCENARIOS))
     args = parser.parse_args()
+    scenarios = args.scenarios or list(SCENARIOS)
     rows = {"baseline": [], "candidate": []}
     work = Path("/tmp/hyperlattice-search-bench")
     work.mkdir(parents=True, exist_ok=True)
@@ -48,12 +55,12 @@ def main():
         order = ["baseline", "candidate"] if round_index % 2 == 0 else ["candidate", "baseline"]
         for side in order:
             binary = args.baseline if side == "baseline" else args.candidate
-            for scenario in SCENARIOS:
+            for scenario in scenarios:
                 row = run(binary.resolve(), scenario, work)
                 row.update(side=side, scenario=scenario, round=round_index)
                 rows[side].append(row)
     summary = []
-    for scenario in SCENARIOS:
+    for scenario in scenarios:
         base = [row for row in rows["baseline"] if row["scenario"] == scenario]
         cand = [row for row in rows["candidate"] if row["scenario"] == scenario]
         item = {
@@ -72,7 +79,7 @@ def main():
             "output_match": all(row["hit_hash"] == cand[0]["hit_hash"] and row["snippet_hash"] == cand[0]["snippet_hash"] for row in base) and all(row["hit_hash"] == base[0]["hit_hash"] and row["snippet_hash"] == base[0]["snippet_hash"] for row in cand),
         }
         summary.append(item)
-    report = {"settings": {"rounds": args.rounds, "scenarios": SCENARIOS}, "summary": summary, "rows": rows}
+    report = {"settings": {"rounds": args.rounds, "scenarios": scenarios}, "summary": summary, "rows": rows}
     text = json.dumps(report, indent=2)
     if args.json:
         args.json.write_text(text + "\n")
