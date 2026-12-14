@@ -808,28 +808,32 @@ fn load_switch_account_context(
     cutoff: Option<usize>,
     fallback_context: Option<String>,
 ) -> Option<String> {
-    let events = if let Some(transcript) = handoff_transcript {
-        crate::handoff::parse_transcript_events(&transcript).ok()
-    } else {
-        let resolved_source = source.or_else(|| {
-            let native_id = native_id?;
-            let stores = stores?;
-            history::scan(&stores)
-                .into_iter()
-                .find(|found| found.native_id == native_id)
-                .map(|found| found.source)
-        });
-        resolved_source.and_then(|source| {
-            let loaded = if cutoff.is_some() {
-                history::load_complete(&source, false)
-            } else {
-                history::load_without_tool_outputs(&source)
-            };
-            loaded.ok().map(|events| match cutoff {
+    let handoff_events = handoff_transcript
+        .and_then(|transcript| crate::handoff::parse_transcript_events(&transcript).ok());
+    let resolved_source = source.or_else(|| {
+        let native_id = native_id?;
+        let stores = stores?;
+        history::scan(&stores)
+            .into_iter()
+            .find(|found| found.native_id == native_id)
+            .map(|found| found.source)
+    });
+    let source_events = resolved_source.and_then(|source| {
+        history::load_complete(&source, false)
+            .ok()
+            .map(|events| match cutoff {
                 Some(turn) => history::truncate(&events, turn),
                 None => events,
             })
-        })
+    });
+    let events = match (handoff_events, source_events) {
+        (Some(mut handoff), Some(local)) => {
+            handoff.extend(local);
+            Some(handoff)
+        }
+        (Some(handoff), None) => Some(handoff),
+        (None, Some(local)) => Some(local),
+        (None, None) => None,
     };
     events
         .as_deref()
@@ -2255,10 +2259,8 @@ impl Live {
                         || parent_source.is_some()
                         || parent_native.is_some()
                     {
-                        let stores = (parent_handoff_transcript.is_none()
-                            && parent_source.is_none()
-                            && parent_native.is_some())
-                        .then(|| self.stores(Some(parent_account)));
+                        let stores = (parent_source.is_none() && parent_native.is_some())
+                            .then(|| self.stores(Some(parent_account)));
                         self.pending_switch_contexts.insert(id, VecDeque::new());
                         self.tasks.spawn(async move {
                             let context = tokio::task::spawn_blocking(move || {
@@ -8821,5 +8823,66 @@ command = "isolated-command"
         let wrapped = prompt_with_resume_context(ctx, "continue".into());
         assert!(wrapped.contains("This chat was handed off from another machine."));
         assert!(wrapped.ends_with("User's first prompt after handoff:\ncontinue"));
+    }
+
+    #[tokio::test]
+    async fn switching_continued_handoff_and_very_long_chat_preserves_opening_and_recent_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff_transcript = dir.path().join("handoff.jsonl");
+        std::fs::write(
+            &handoff_transcript,
+            concat!(
+                "{\"role\":\"user\",\"text\":\"original handoff request\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"original handoff reply\"}\n"
+            ),
+        )
+        .unwrap();
+        let local_rollout = dir.path().join("continued.jsonl");
+        std::fs::write(
+            &local_rollout,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"new local turn after handoff\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"local follow-up reply\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let combined = load_switch_account_context(
+            Some(handoff_transcript),
+            Some(Source::Codex(local_rollout)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(combined.contains("User: original handoff request"));
+        assert!(combined.contains("User: new local turn after handoff"));
+        assert!(combined.contains("Assistant: local follow-up reply"));
+
+        // Chat with > 4000 events must still preserve its opening request in the head.
+        let long_rollout = dir.path().join("very-long.jsonl");
+        let mut lines = String::new();
+        lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"very first opening request\"}]}}\n");
+        for i in 0..2_200 {
+            lines.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"turn {i}\"}}]}}}}\n"
+            ));
+            lines.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"reply {i}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&long_rollout, lines).unwrap();
+        let long_ctx = load_switch_account_context(
+            None,
+            Some(Source::Codex(long_rollout)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(long_ctx.contains("User: very first opening request"));
+        assert!(long_ctx.contains("Assistant: reply 2199"));
+        assert!(long_ctx.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
     }
 }
