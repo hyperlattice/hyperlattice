@@ -247,11 +247,8 @@ fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -
 
 pub(super) fn build_since_streaming(
     path: &Path,
-    start: u64,
-    tool_content: bool,
+    options: super::StreamOptions,
     mut builder: Builder,
-    preserve_prefix: usize,
-    event_limit: Option<usize>,
     mut flush: impl FnMut(hl_core::AgentEvent),
 ) -> Result<(Builder, u64, bool), String> {
     let markers = &["\"user\"", "\"assistant\""];
@@ -260,15 +257,23 @@ pub(super) fn build_since_streaming(
         let before = builder.events.len();
         apply_record(&mut builder, record);
         produced += builder.events.len() - before;
-        builder.drain_committed(preserve_prefix, &mut flush);
-        event_limit.is_none_or(|limit| produced < limit)
+        builder.drain_committed(options.preserve_prefix, &mut flush);
+        options.event_limit.is_none_or(|limit| produced < limit)
     };
-    let (end, completed) = if tool_content {
-        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
+    let (end, completed) = if options.tool_content {
+        super::records_since::<Record>(
+            path,
+            options.start,
+            options.include_unterminated_eof,
+            markers,
+            |_| None,
+            &mut apply,
+        )?
     } else {
         super::records_since::<LightRecord>(
             path,
-            start,
+            options.start,
+            options.include_unterminated_eof,
             markers,
             super::strip_light_outputs,
             |record| apply(record.0),

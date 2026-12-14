@@ -675,7 +675,9 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
             let split_environment = project_root
                 .as_ref()
                 .is_some_and(|root| session.worktree || root != &session.cwd);
-            if let Some(root) = project_root.filter(|_| split_environment) {
+            if let Some(root) =
+                project_root.filter(|root| split_environment && root != &session.cwd)
+            {
                 out.push((
                     format!("  Project root      {}", crate::paths::display(&root)),
                     Role::TextMuted,
@@ -1112,6 +1114,21 @@ mod tests {
         let screen = render(&state);
         assert!(!screen.contains("Thinking"));
         assert!(!screen.contains("Other output"));
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = root.clone();
+        let screen = render(&state);
+        assert!(!screen.contains("Project root"));
+        assert!(screen.contains("Worktree"));
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = worktree.clone();
         assert_eq!(
             press(&mut state, "c"),
             vec![Effect::Engine(EngineCommand::CompactSession {
