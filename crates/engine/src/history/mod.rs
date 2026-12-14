@@ -1865,11 +1865,12 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
     let can_match = needle.len() <= remaining;
     let overlap = needle.len().saturating_sub(1);
     let mut tail = if can_match {
-        Vec::with_capacity(overlap.saturating_add(CHUNK))
+        Vec::with_capacity(overlap)
     } else {
         Vec::new()
     };
     let mut buffer = vec![0; CHUNK.min(remaining)];
+    let mut boundary = Vec::with_capacity(overlap.saturating_mul(2));
     let mut found = needle.is_empty();
     while remaining > 0 {
         let amount = buffer.len().min(remaining);
@@ -1879,13 +1880,25 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
         }
         remaining -= read;
         if !found && can_match {
-            tail.extend_from_slice(&buffer[..read]);
-            if memchr::memmem::find(&tail, needle).is_some() {
+            if memchr::memmem::find(&buffer[..read], needle).is_some() {
                 found = true;
-                tail.clear();
-            } else {
-                let keep = overlap.min(tail.len());
-                tail.drain(..tail.len() - keep);
+            } else if overlap > 0 && !tail.is_empty() {
+                let boundary_read = overlap.min(read);
+                boundary.clear();
+                boundary.extend_from_slice(&tail);
+                boundary.extend_from_slice(&buffer[..boundary_read]);
+                found = memchr::memmem::find(&boundary, needle).is_some();
+            }
+            if overlap > 0 {
+                if read >= overlap {
+                    tail.clear();
+                    tail.extend_from_slice(&buffer[read - overlap..read]);
+                } else {
+                    tail.extend_from_slice(&buffer[..read]);
+                    if tail.len() > overlap {
+                        tail.drain(..tail.len() - overlap);
+                    }
+                }
             }
         }
     }
@@ -1993,19 +2006,19 @@ fn count_and_write_search_cache_streaming(
         .then(|| tempfile::NamedTempFile::new_in(dir).ok())
         .flatten();
     let mut write_error = false;
+    let mut writer = temporary.as_mut().map(|file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        write_error = writer
+            .write_all(SEARCH_CACHE_MAGIC)
+            .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+            .and_then(|()| writer.write_all(&0u64.to_le_bytes()))
+            .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
+            .is_err();
+        writer
+    });
     let result = {
-        let mut writer = temporary.as_mut().map(|file| {
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            write_error = writer
-                .write_all(SEARCH_CACHE_MAGIC)
-                .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
-                .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
-                .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
-                .and_then(|()| writer.write_all(&0u64.to_le_bytes()))
-                .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
-                .is_err();
-            writer
-        });
         let mut flush = |event: AgentEvent| {
             events_len += 1;
             text.clear();
@@ -2039,19 +2052,13 @@ fn count_and_write_search_cache_streaming(
             &mut flush,
         )?;
         drop(flush);
-        if let Some(writer) = writer.as_mut()
-            && !write_error
-        {
-            write_error = writer.flush().is_err();
-        }
-        drop(writer);
         result
     };
     let (builder, _, _) = match result {
         Ok(done) => done,
         Err(error) => return Some(Err(error)),
     };
-    for event in builder.events {
+    for event in builder.finish_unbounded() {
         events_len += 1;
         text.clear();
         append_event_search_text(&mut text, &event);
@@ -2060,28 +2067,31 @@ fn count_and_write_search_cache_streaming(
         if finder.find(lowered.as_bytes()).is_some() {
             matches += 1;
         }
-        if let Some(file) = temporary.as_mut()
+        if let Some(writer) = writer.as_mut()
             && !write_error
         {
-            write_error = file
+            write_error = writer
                 .write_all(&(lowered.len() as u32).to_le_bytes())
-                .and_then(|()| file.write_all(lowered.as_bytes()))
+                .and_then(|()| writer.write_all(lowered.as_bytes()))
                 .is_err();
         }
         lowered.clear();
         text = lowered;
     }
+    if let Some(writer) = writer.as_mut()
+        && !write_error
+    {
+        write_error = writer.flush().is_err();
+    }
+    drop(writer);
     if let Some(mut file) = temporary.take()
         && !write_error
     {
-        write_error = file.flush().is_err();
-        if !write_error {
-            write_error = file
-                .seek(SeekFrom::Start(28))
-                .and_then(|_| file.write_all(&events_len.to_le_bytes()))
-                .and_then(|()| file.write_all(&filter))
-                .is_err();
-        }
+        write_error = file
+            .seek(SeekFrom::Start(28))
+            .and_then(|_| file.write_all(&events_len.to_le_bytes()))
+            .and_then(|()| file.write_all(&filter))
+            .is_err();
         if !write_error {
             write_error = file.flush().is_err();
         }
@@ -2637,31 +2647,66 @@ fn records_since<T: DeserializeOwned>(
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
     let mut completed = true;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        let terminated = line.last() == Some(&b'\n');
-        if !terminated && !include_unterminated_eof {
-            break;
-        }
-        if terminated {
-            committed += read as u64;
-        }
-        let transformed = transform(&line);
-        if let Some(record) = parse_history_line(transformed.as_deref().unwrap_or(&line), markers)
-            && !emit(record)
-        {
-            completed = false;
-            break;
-        }
-        if !terminated {
-            break;
+    let mut fragment = Vec::new();
+    let parse = |line: &[u8]| {
+        let transformed = transform(line);
+        parse_history_line(transformed.as_deref().unwrap_or(line), markers)
+    };
+    'records: loop {
+        fragment.clear();
+        let mut uncommitted = 0usize;
+        loop {
+            let mut consume = 0;
+            let mut newline = false;
+            let mut end = false;
+            let mut parsed = None;
+            {
+                let buffer = reader
+                    .fill_buf()
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if buffer.is_empty() {
+                    if !fragment.is_empty() && include_unterminated_eof {
+                        parsed = parse(&fragment);
+                        committed += uncommitted as u64;
+                    }
+                    end = true;
+                } else if let Some(index) = memchr::memchr(b'\n', buffer) {
+                    consume = index + 1;
+                    newline = true;
+                    let chunk = &buffer[..consume];
+                    if fragment.is_empty() {
+                        parsed = parse(chunk);
+                    } else {
+                        append_capped(&mut fragment, chunk);
+                        parsed = parse(&fragment);
+                    }
+                } else {
+                    consume = buffer.len();
+                    append_capped(&mut fragment, buffer);
+                }
+            }
+            if consume != 0 {
+                reader.consume(consume);
+                uncommitted += consume;
+            }
+            if newline {
+                committed += uncommitted as u64;
+                if let Some(record) = parsed
+                    && !emit(record)
+                {
+                    completed = false;
+                    break 'records;
+                }
+                continue 'records;
+            }
+            if end {
+                if let Some(record) = parsed
+                    && !emit(record)
+                {
+                    completed = false;
+                }
+                break 'records;
+            }
         }
     }
     Ok((committed, completed || committed == length))
@@ -4615,6 +4660,46 @@ mod tests {
             Some(false)
         );
         assert_eq!(cursor.position(), bytes.len() as u64);
+    }
+
+    #[test]
+    fn cached_history_search_counts_the_closing_turn_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}}\n",
+        )
+        .unwrap();
+        let source = Source::Codex(transcript);
+        assert_eq!(
+            count_matches_cached(&source, directory.path(), "", None),
+            Ok(2)
+        );
+        assert_eq!(
+            count_matches_cached(&source, directory.path(), "", None),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn cached_history_search_includes_an_unterminated_final_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"find the final-token\"}]}}",
+        )
+        .unwrap();
+        assert_eq!(
+            count_matches_cached(
+                &Source::Codex(transcript),
+                directory.path(),
+                "final-token",
+                None,
+            ),
+            Ok(1)
+        );
     }
 
     #[test]

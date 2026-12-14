@@ -3211,7 +3211,10 @@ fn write_session_search_cache(
     let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
         return;
     };
-    if serde_json::to_writer(&mut file, &cache).is_err()
+    let Ok(encoded) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    if file.write_all(&encoded).is_err()
         || file.persist(session_search_cache_path(data, key)).is_err()
     {
         return;
