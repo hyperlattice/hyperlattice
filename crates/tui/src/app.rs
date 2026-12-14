@@ -2124,6 +2124,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 })
                 .collect();
             terminal::replace_session(&mut state.terminal, *old, new.id);
+            if sidebar::replace_session_order(&mut state.sidebar, *old, new.id) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {

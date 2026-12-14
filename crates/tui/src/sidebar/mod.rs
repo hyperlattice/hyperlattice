@@ -587,6 +587,21 @@ pub fn snooze(
     state.shape_revision += 1;
 }
 
+pub fn replace_session_order(state: &mut State, old: SessionId, new: SessionId) -> bool {
+    if !state.session_order.contains(&old) {
+        return false;
+    }
+    for ordered in &mut state.session_order {
+        if *ordered == old {
+            *ordered = new;
+        }
+    }
+    let mut seen = HashSet::new();
+    state.session_order.retain(|session| seen.insert(*session));
+    state.shape_revision += 1;
+    true
+}
+
 pub fn wake(state: &mut State, session: SessionId) -> bool {
     let woke = state.snoozed.remove(&session).is_some();
     if woke {
@@ -1026,17 +1041,24 @@ fn move_session_order(
             .map(|session| session.id)
             .collect();
     }
-    for row_session in display.iter().copied().filter(|id| {
-        model.session(*id).is_some_and(|row_meta| {
+    let mut section_sessions: Vec<_> = model
+        .sessions()
+        .enumerate()
+        .filter(|(_, row_meta)| {
             if state.by_account {
                 row_meta.account == meta.account
             } else {
                 row_meta.project == meta.project
             }
         })
-    }) {
-        if !state.session_order.contains(&row_session) {
-            state.session_order.push(row_session);
+        .collect();
+    sort_sessions_by_activity(&mut section_sessions);
+    for row_session in pinned_first(
+        state,
+        section_sessions.into_iter().map(|(_, session)| session),
+    ) {
+        if !state.session_order.contains(&row_session.id) {
+            state.session_order.push(row_session.id);
         }
     }
     for ordered in [session, neighbor] {
@@ -2353,7 +2375,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{
         INITIAL_SESSIONS, Row, collapsed_project_mark, move_session_order, rows, sessions_in_order,
-        snooze,
+        snooze, sort_sessions_by_activity,
     };
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
@@ -3131,6 +3153,61 @@ mod tests {
     }
 
     #[test]
+    fn filtered_move_with_partial_order_preserves_untouched_activity_order() {
+        let mut state = booted(100, 30);
+        let moving = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        let seeded = state
+            .model
+            .sessions()
+            .find(|session| session.title == "landing-copy")
+            .unwrap()
+            .id;
+        let neighbor = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        state.sidebar.session_order = vec![moving, seeded];
+        let filtered_rows = vec![Row::Session(moving), Row::Session(neighbor)];
+        move_session_order(
+            &mut state.sidebar,
+            &state.model,
+            &filtered_rows,
+            moving,
+            true,
+        )
+        .expect("move succeeds");
+
+        let project = state.model.session(moving).unwrap().project;
+        let mut activity: Vec<_> = state
+            .model
+            .sessions()
+            .enumerate()
+            .filter(|(_, session)| session.project == project)
+            .collect();
+        sort_sessions_by_activity(&mut activity);
+        let expected: Vec<_> = activity
+            .into_iter()
+            .map(|(_, session)| session.id)
+            .filter(|session| ![moving, neighbor].contains(session))
+            .collect();
+        let actual: Vec<_> = state
+            .sidebar
+            .session_order
+            .iter()
+            .copied()
+            .filter(|session| ![moving, neighbor].contains(session))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn pinned_sessions_cannot_move_across_the_pinned_boundary() {
         let mut state = booted(100, 30);
         let initial = visible_project_session_titles(&state, "website");
@@ -3150,6 +3227,27 @@ mod tests {
         );
         assert_eq!(visible_project_session_titles(&state, "website"), initial);
         assert!(state.prefs().session_order.is_empty());
+    }
+
+    #[test]
+    fn session_replacement_remaps_manual_order_once() {
+        let state = booted(100, 30);
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        let mut sidebar = crate::sidebar::State {
+            session_order: vec![sessions[0], sessions[2]],
+            ..crate::sidebar::State::default()
+        };
+        assert!(crate::sidebar::replace_session_order(
+            &mut sidebar,
+            sessions[0],
+            sessions[1],
+        ));
+        assert_eq!(sidebar.session_order, vec![sessions[1], sessions[2]]);
+        assert!(!crate::sidebar::replace_session_order(
+            &mut sidebar,
+            sessions[0],
+            sessions[1],
+        ));
     }
 
     #[test]
