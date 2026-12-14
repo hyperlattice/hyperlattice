@@ -1740,7 +1740,7 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
     advance_after_submit(state, cx, queued_before, actions)
 }
 
-fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
+fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str, transcript_source: bool) -> bool {
     let trimmed = text.trim();
     if state.literal_prompt_entries.contains(trimmed) {
         return true;
@@ -1748,19 +1748,27 @@ fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
     if !(trimmed.starts_with('/') || trimmed.starts_with('!')) {
         return false;
     }
-    let composer_command = trimmed.starts_with('/')
-        && resolve_slash_command(trimmed, cx, cx.active, None)
-            .is_some_and(|command| command.id == "composer.slash");
-    if composer_command {
-        return cx
-            .active_transcript()
-            .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text));
+    if transcript_source {
+        return true;
     }
-    cx.model
-        .transcripts
-        .values()
-        .flat_map(|transcript| transcript.user_messages())
-        .any(|prompt| prompt.trim() == trimmed)
+    let slash_command = trimmed
+        .starts_with('/')
+        .then(|| resolve_slash_command(trimmed, cx, cx.active, None))
+        .flatten();
+    if slash_command
+        .as_ref()
+        .is_some_and(|command| command.id == "composer.slash")
+    {
+        return false;
+    }
+    slash_command.is_some()
+        && !trimmed.contains(char::is_whitespace)
+        && cx
+            .model
+            .transcripts
+            .values()
+            .flat_map(|transcript| transcript.user_messages())
+            .any(|prompt| prompt.trim() == trimmed)
 }
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     let next = match (&state.history, older) {
@@ -1776,19 +1784,25 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         }
     };
     let mut seen = HashSet::new();
-    let text = cx
+    let recalled = cx
         .active_transcript()
         .into_iter()
-        .flat_map(|transcript| transcript.user_messages())
-        .chain(state.saved_prompts.iter().rev().map(String::as_str))
-        .filter(|text| seen.insert(*text))
+        .flat_map(|transcript| transcript.user_messages().map(|text| (true, text)))
+        .chain(
+            state
+                .saved_prompts
+                .iter()
+                .rev()
+                .map(|text| (false, text.as_str())),
+        )
+        .filter(|(_, text)| seen.insert(*text))
         .nth(next)
-        .map(str::to_owned);
-    if let Some(text) = text {
+        .map(|(transcript_source, text)| (transcript_source, text.to_owned()));
+    if let Some((transcript_source, text)) = recalled {
         let mut recalled = TextArea::default();
         recalled.insert_str(&text);
         let previous_suppress = state.suppress_input_shortcuts;
-        state.suppress_input_shortcuts = prompt_is_literal(state, cx, &text);
+        state.suppress_input_shortcuts = prompt_is_literal(state, cx, &text, transcript_source);
         let previous = std::mem::replace(&mut state.input, recalled);
         if let Some((index, _, _)) = &mut state.history {
             *index = next;
@@ -3082,7 +3096,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
             state.input.insert_str(&value);
-            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value);
+            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value, false);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
@@ -6816,17 +6830,66 @@ mod tests {
             .clear();
 
         press(&mut state, "ctrl+r");
+        type_text(&mut state, "/clear");
         press(&mut state, "enter");
         let effects = press(&mut state, "enter");
-        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
-            session,
-            text: "/clear".into(),
-            attachments: Vec::new(),
-        })));
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/clear".into(),
+                attachments: Vec::new(),
+            })),
+            "{effects:?}"
+        );
         assert!(
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn saved_shell_commands_still_run_despite_a_transcript_match() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .get_mut(&other)
+            .unwrap()
+            .push_user("!echo hi");
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("!echo hi"),
+            ])),
+        );
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .items
+            .clear();
+
+        press(&mut state, "ctrl+r");
+        type_text(&mut state, "!echo hi");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::RunShellCommand {
+                session,
+                cwd: state.model.session(session).unwrap().cwd.clone(),
+                command: "echo hi".into(),
+                local_only: false,
+            }]
         );
     }
 
