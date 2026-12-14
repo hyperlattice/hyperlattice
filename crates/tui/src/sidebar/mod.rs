@@ -52,6 +52,8 @@ pub struct State {
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
+    manual_order: Vec<SessionId>,
+    manual_rank: HashMap<SessionId, usize>,
     snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
@@ -75,6 +77,8 @@ impl Default for State {
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
             pinned: HashSet::new(),
+            manual_order: Vec::new(),
+            manual_rank: HashMap::new(),
             snoozed: HashMap::new(),
             tag_filter: None,
             menu: None,
@@ -119,6 +123,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Reveal(SessionId),
+    SessionReplaced { old: SessionId, new: SessionId },
     Picked { tag: String, value: String },
 }
 
@@ -136,6 +141,20 @@ struct Menu {
     selected: usize,
 }
 
+fn manual_order_sort(state: &State, sessions: &mut Vec<&hl_core::SessionMeta>) {
+    if state.manual_order.is_empty() {
+        return;
+    }
+    let mut indexed: Vec<_> = sessions.drain(..).enumerate().collect();
+    indexed.sort_by_key(
+        |(index, session)| match state.manual_rank.get(&session.id) {
+            Some(rank) => (1, *rank, 0),
+            None => (0, 0, *index),
+        },
+    );
+    sessions.extend(indexed.into_iter().map(|(_, session)| session));
+}
+
 fn pinned_first<'a>(
     state: &State,
     sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
@@ -149,6 +168,8 @@ fn pinned_first<'a>(
             rest.push(session);
         }
     }
+    manual_order_sort(state, &mut pinned);
+    manual_order_sort(state, &mut rest);
     pinned.extend(rest);
     pinned
 }
@@ -598,6 +619,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sidebar.expand", "Sidebar: expand or collapse a project"),
         ("sidebar.more", "Sidebar: show more sessions"),
         ("sidebar.pin", "Sidebar: pin or unpin the active chat"),
+        ("sidebar.moveUp", "Sidebar: move the chat up"),
+        ("sidebar.moveDown", "Sidebar: move the chat down"),
         (
             "sidebar.pinProject",
             "Sidebar: pin or unpin the selected project",
@@ -644,6 +667,8 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
+    state.manual_order = prefs.session_order.clone();
+    reindex_manual_order(state);
     state.snoozed = prefs
         .snoozed_sessions
         .iter()
@@ -672,6 +697,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.archived_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
+    prefs.session_order = state.manual_order.clone();
     prefs.snoozed_sessions = state
         .snoozed
         .iter()
@@ -899,6 +925,8 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Account(_) => &[],
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
+            ("Move up", "sidebar.moveUp"),
+            ("Move down", "sidebar.moveDown"),
             ("Rename", "session.rename"),
             ("Move to project", "session.move"),
             ("Snooze", "session.snooze"),
@@ -1020,6 +1048,73 @@ fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
         actions.push(Action::Effect(Effect::SavePrefs));
     }
     actions
+}
+
+fn same_sidebar_section(state: &State, model: &Model, first: SessionId, second: SessionId) -> bool {
+    let (Some(first), Some(second)) = (model.session(first), model.session(second)) else {
+        return false;
+    };
+    state.pinned.contains(&first.id) == state.pinned.contains(&second.id)
+        && if state.by_account {
+            first.account == second.account
+        } else {
+            first.project == second.project
+        }
+}
+
+fn reindex_manual_order(state: &mut State) {
+    state.manual_rank = state
+        .manual_order
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, session)| (session, index))
+        .collect();
+}
+
+fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) -> Vec<Action> {
+    let visible = sessions_in_order(state, cx.model).as_ref().clone();
+    let Some(index) = visible.iter().position(|id| *id == session) else {
+        return vec![notify(
+            NoticeLevel::Info,
+            "Select a visible chat before moving it.",
+        )];
+    };
+    let neighbor = if up {
+        visible[..index]
+            .iter()
+            .rev()
+            .copied()
+            .find(|candidate| same_sidebar_section(state, cx.model, session, *candidate))
+    } else {
+        visible[index + 1..]
+            .iter()
+            .copied()
+            .find(|candidate| same_sidebar_section(state, cx.model, session, *candidate))
+    };
+    let Some(neighbor) = neighbor else {
+        return vec![notify(
+            NoticeLevel::Info,
+            if up {
+                "This chat is already at the top of its section."
+            } else {
+                "This chat is already at the bottom of its section."
+            },
+        )];
+    };
+    let mut ordered = sessions_in_order_filtered(state, cx.model, false);
+    let (Some(first), Some(second)) = (
+        ordered.iter().position(|id| *id == session),
+        ordered.iter().position(|id| *id == neighbor),
+    ) else {
+        return Vec::new();
+    };
+    ordered.swap(first, second);
+    state.manual_order = ordered;
+    reindex_manual_order(state);
+    state.shape_revision += 1;
+    state.cursor = Some(Row::Session(session));
+    vec![Action::Effect(Effect::SavePrefs)]
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -1200,6 +1295,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     "Select a chat before renaming it.",
                 )];
             }
+            "sidebar.moveUp" | "sidebar.moveDown" => {
+                let session = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or(cx.model.active);
+                if let Some(session) = session.filter(|&id| cx.model.session(id).is_some()) {
+                    return move_session(state, cx, session, command.id == "sidebar.moveUp");
+                }
+            }
             "sidebar.pin" => {
                 let session = command
                     .arg
@@ -1358,6 +1463,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .session(session)
                     .map(|meta| Row::Project(meta.project))
             });
+        }
+        Msg::SessionReplaced { old, new } => {
+            let mut changed = false;
+            for session in &mut state.manual_order {
+                if *session == old {
+                    *session = new;
+                    changed = true;
+                }
+            }
+            state.manual_order.dedup();
+            if changed {
+                reindex_manual_order(state);
+                state.shape_revision += 1;
+                return vec![Action::Effect(Effect::SavePrefs)];
+            }
         }
         Msg::Key(key) => match key.code {
             KeyCode::Down => {
@@ -2251,7 +2371,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..6 {
+        for _ in 0..8 {
             press(&mut state, "down");
         }
         let path = state
@@ -2491,6 +2611,78 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         assert!(!state.prefs().pinned_sessions.contains(&pinned));
+    }
+
+    #[test]
+    fn manual_chat_order_is_persistent_and_new_chats_still_open_first() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let landing = state
+            .model
+            .sessions()
+            .find(|session| session.title == "landing-copy")
+            .unwrap()
+            .id;
+        let pricing = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        let before = sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            before.iter().position(|id| *id == landing)
+                < before.iter().position(|id| *id == pricing)
+        );
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.moveUp", pricing.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let reordered = sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            reordered.iter().position(|id| *id == pricing)
+                < reordered.iter().position(|id| *id == landing)
+        );
+        assert!(state.prefs().session_order.contains(&pricing));
+
+        let prefs = state.prefs();
+        let mut restarted = booted(100, 30);
+        crate::sidebar::apply_prefs(&mut restarted.sidebar, &prefs);
+        let restored = sessions_in_order(&restarted.sidebar, &restarted.model);
+        assert!(
+            restored.iter().position(|id| *id == pricing)
+                < restored.iter().position(|id| *id == landing)
+        );
+
+        let mut fresh = state.model.session(landing).unwrap().clone();
+        fresh.id = hl_core::SessionId::random();
+        fresh.title = "fresh-task".into();
+        fresh.updated_at = chrono::Utc::now();
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionUpserted(fresh.clone())),
+        );
+        let with_fresh = sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            with_fresh.iter().position(|id| *id == fresh.id)
+                < with_fresh.iter().position(|id| *id == pricing)
+        );
+
+        let mut replacement = state.model.session(pricing).unwrap().clone();
+        replacement.id = hl_core::SessionId::random();
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionReplaced {
+                old: pricing,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(!state.sidebar.manual_order.contains(&pricing));
+        assert!(state.sidebar.manual_order.contains(&replacement.id));
     }
 
     #[test]

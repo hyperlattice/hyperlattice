@@ -5309,6 +5309,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("attach", "composer.attach"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
+    ("move-up", "sidebar.moveUp"),
+    ("move-down", "sidebar.moveDown"),
     ("pin-project", "sidebar.pinProject"),
     ("archive-project", "sidebar.archiveProject"),
     ("archived-projects", "sidebar.archivedProjects"),

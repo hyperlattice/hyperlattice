@@ -2081,6 +2081,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 old: *old,
                 new: new.id,
             }));
+            follow_ups.push(Action::Sidebar(sidebar::Msg::SessionReplaced {
+                old: *old,
+                new: new.id,
+            }));
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {

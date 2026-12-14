@@ -29,7 +29,7 @@ hyperlattice --engine fake
 
 Run Hyperlattice from your project folder to start a chat there. Use `hyperlattice setup` to connect your first account or `hyperlattice --engine fake` to try sample chats.
 
-Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+Enter` to add a line. Type `/cli` to switch to the agent's own CLI. When you exit it, Hyperlattice reloads the chat.
+Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+Enter` to add a line. Use `/move-up` and `/move-down` to keep chats in a custom order; the order is preserved across restarts. Type `/cli` to switch to the agent's own CLI. When you exit it, Hyperlattice reloads the chat.
 
 | Shortcut | Action |
 | --- | --- |
