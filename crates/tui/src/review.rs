@@ -1233,7 +1233,12 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
             };
             cx.theme.fg(role)
         };
-        Paragraph::new(Line::styled(line.text.as_str(), text_style))
+        let display: std::borrow::Cow<'_, str> = if line.text.contains('\t') {
+            std::borrow::Cow::Owned(line.text.replace('\t', "    "))
+        } else {
+            std::borrow::Cow::Borrowed(line.text.as_str())
+        };
+        Paragraph::new(Line::styled(display.as_ref(), text_style))
             .scroll((0, patch.col))
             .render(Rect::new(text_x, y, text_width, 1), buf);
     }
@@ -1825,5 +1830,12 @@ Unstaged
         press(&mut app, "q");
         assert_eq!(crate::composer::draft_text(&app.composer), None);
         assert!(render(&app).contains("Git changes [Working tree]"));
+    }
+
+    #[test]
+    fn tab_indented_lines_preserve_tabs_in_quotes() {
+        let patch = PatchView::parse("@@ -1,2 +1,2 @@\n build:\n-\tcc main.c\n+\tcc -O2 main.c\n");
+        let quote = build_quote("Makefile", &patch).expect("tabbed line quotes cleanly");
+        assert!(quote.block.contains("-\tcc main.c"));
     }
 }
