@@ -129,6 +129,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "hosts.rs",
             "keymap.rs",
             "main.rs",
+            "mcp_server.rs",
             "orchestrate/attach.rs",
             "orchestrate/mod.rs",
             "orchestrate/print.rs",

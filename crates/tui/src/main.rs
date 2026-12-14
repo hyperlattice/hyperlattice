@@ -16,6 +16,7 @@ use hyperlattice::daemon::{self, DaemonCommand};
 use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
+use hyperlattice::mcp_server::McpServerOptions;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -409,6 +410,8 @@ enum CliCommand {
         #[arg(long, help = "Only print MCP status for an account or provider")]
         account: Option<String>,
     },
+    #[command(about = "Serve Hyperlattice control tools over stdio MCP")]
+    McpServer,
     #[command(about = "Export an imported session transcript")]
     Export {
         #[arg(help = "Session id, or @last for the most recently updated session")]
@@ -960,6 +963,19 @@ async fn run_cli(mut args: Args) -> Result<()> {
         _ => None,
     };
     match args.command {
+        Some(CliCommand::McpServer) => {
+            let engine = engine_name(args.engine);
+            let engine_server = args.engine_server.clone();
+            let engine_token = args.engine_token.clone();
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::mcp_server::run(McpServerOptions {
+                paths,
+                engine,
+                engine_server,
+                engine_token,
+            })
+            .await;
+        }
         Some(CliCommand::Daemon { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return daemon::run(&paths, adopt_defaults, command).await;

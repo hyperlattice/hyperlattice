@@ -18,6 +18,7 @@ pub mod i18n;
 pub(crate) mod inspector;
 pub(crate) mod keymap;
 pub(crate) mod layout;
+pub mod mcp_server;
 pub(crate) mod model;
 pub mod node_config;
 pub(crate) mod notices;

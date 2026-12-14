@@ -89,6 +89,19 @@ hyperlattice orchestrate spawn build \
   --prompt "Build the workspace"
 ```
 
+## Control Hyperlattice through MCP
+
+`hyperlattice mcp-server` serves newline-delimited MCP JSON-RPC over standard input and output. Configure an MCP-capable agent or client to launch it as a local stdio server. Use the same `--home`, `--config-dir`, or `--data-dir` options as the Hyperlattice instance whose sessions and workers it should control.
+
+The server exposes tools for searching and reading imported sessions, creating orchestration runs, starting and messaging background workers, reading worker output or diffs, waiting for completion, cancelling work, and reading orchestration events. Workers use the existing orchestration store, so they continue after individual tool calls return and remain visible to `hyperlattice orchestrate` and the TUI.
+
+```sh
+hyperlattice mcp-server
+hyperlattice --home /path/to/isolated-home mcp-server
+```
+
+The protocol stream is machine-readable only. Do not wrap the command in a shell script that writes extra output to standard output.
+
 ## Distributed engine daemon
 
 Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.
