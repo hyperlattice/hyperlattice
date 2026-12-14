@@ -4794,11 +4794,13 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
             state.vim_mode = VimMode::Insert;
         }
         KeyCode::Char('o') => {
+            invalidate_active_suggestion(state, cx.active);
             state.input.move_cursor(CursorMove::End);
             state.input.insert_newline();
             state.vim_mode = VimMode::Insert;
         }
         KeyCode::Char('O') => {
+            invalidate_active_suggestion(state, cx.active);
             state.input.move_cursor(CursorMove::Head);
             state.input.insert_newline();
             state.input.move_cursor(CursorMove::Up);
@@ -4837,14 +4839,29 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
             return vec![Action::Command(Command::new("help.open"))];
         }
         KeyCode::Char('/') if is_empty(state) => {
+            invalidate_active_suggestion(state, cx.active);
             state.vim_mode = VimMode::Insert;
             state.input.insert_char('/');
             state.slash = Some(0);
+        }
+        KeyCode::Tab
+            if key.modifiers.is_empty()
+                && !cx
+                    .active
+                    .is_some_and(|session| cx.model.turn_running(session))
+                && is_empty(state)
+                && accept_suggestion(state, cx) =>
+        {
+            return Vec::new();
         }
         KeyCode::Enter if key.modifiers.is_empty() => {
             return submit_current_input(state, cx);
         }
         KeyCode::Esc if is_empty(state) => {
+            if active_suggestion(state, cx.model, cx.active).is_some() {
+                invalidate_active_suggestion(state, cx.active);
+                return Vec::new();
+            }
             let now = cx.model.now;
             if let Some(prev) = state.last_esc
                 && now - prev <= Duration::milliseconds(600)
@@ -10415,5 +10432,37 @@ mod tests {
         press(&mut state, "tab");
         assert!(super::is_empty(&state.composer));
         assert_eq!(super::queued(&state.composer, claude), 1);
+    }
+
+    #[test]
+    fn prompt_suggestion_shortcuts_work_in_vim_normal_mode() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        press(&mut state, "alt+4");
+        state.composer.vim_enabled = true;
+        state.composer.vim_mode = super::VimMode::Normal;
+
+        complete_turn_with_suggestion(&mut state, session, "Check rollback plan");
+        assert!(render(&state).contains("Check rollback plan"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Check rollback plan"));
+        assert!(state.composer.last_esc.is_none());
+
+        complete_turn_with_suggestion(&mut state, session, "Verify migration script");
+        let effects = press(&mut state, "tab");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "accepting a suggestion in vim normal mode must never autosend"
+        );
+        assert_eq!(composer_text(&state), "Verify migration script");
     }
 }
