@@ -6233,6 +6233,47 @@ mod tests {
     }
 
     #[test]
+    fn a_submitted_suggestion_can_reappear_on_the_next_turn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        assert!(matches!(
+            press(&mut state, "enter").as_slice(),
+            [Effect::Engine(EngineCommand::Prompt { text, .. })] if text == "Run tests"
+        ));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+    }
+
+    #[test]
     fn queued_accepted_shell_suggestions_do_not_expand_input_shortcuts() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");

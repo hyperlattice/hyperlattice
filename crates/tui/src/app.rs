@@ -1303,12 +1303,20 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
+                session,
+                suggestion: None,
+            })];
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
             state.model.prompt_suggestions.remove(&session);
             for worker in &orchestrated {
                 state.model.prompt_suggestions.remove(worker);
+                actions.push(Action::Composer(composer::Msg::PromptSuggestion {
+                    session: *worker,
+                    suggestion: None,
+                }));
             }
             state
                 .model
@@ -1350,10 +1358,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 }));
             }
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                actions.push(Action::Transcript(transcript::Msg::Follow));
             }
+            actions
         }
         Action::SteerTurn {
             session,
