@@ -465,7 +465,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     };
                     return show(state, Page::ALL[(index + offset) % len], cx);
                 }
-                KeyCode::Up => state.cursor = state.cursor.saturating_sub(1).min(limit),
+                KeyCode::Up => state.cursor = state.cursor.min(limit).saturating_sub(1),
                 KeyCode::Down => state.cursor = (state.cursor + 1).min(limit),
                 KeyCode::Home => state.cursor = 0,
                 KeyCode::End => state.cursor = limit,
@@ -545,7 +545,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let limit = count(state, page, cx).saturating_sub(1);
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
-                    state.cursor = state.cursor.saturating_sub(3).min(limit)
+                    state.cursor = state.cursor.min(limit).saturating_sub(3)
                 }
                 MouseEventKind::ScrollDown => state.cursor = (state.cursor + 3).min(limit),
                 MouseEventKind::Down(MouseButton::Left) if page == Page::Accounts => {
@@ -838,6 +838,10 @@ mod tests {
         press(&mut state, "enter");
         type_text(&mut state, "f9");
         press(&mut state, "enter");
+
+        let stale_cursor = state.settings.cursor;
+        press(&mut state, "up");
+        assert_eq!(state.settings.cursor, stale_cursor - 2);
 
         press(&mut state, "enter");
         assert!(render(&state).contains("Rebind"));
