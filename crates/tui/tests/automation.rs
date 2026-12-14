@@ -55,11 +55,15 @@ fn wait_for(condition: impl Fn() -> bool, timeout: Duration, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
-fn runs_count(dir: &Path, name: &str) -> u64 {
+fn automation_json(dir: &Path, name: &str) -> serde_json::Value {
     let output = run(dir, &["ls", "--json"]);
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    json[name]["runs"].as_u64().unwrap()
+    json[name].clone()
+}
+
+fn runs_count(dir: &Path, name: &str) -> u64 {
+    automation_json(dir, name)["runs"].as_u64().unwrap()
 }
 
 fn lock_slot(dir: &Path, pool: &str, index: u64) -> File {
@@ -284,4 +288,147 @@ fn the_scheduler_runs_never_started_automations_before_repeats() {
         Duration::from_secs(12),
         "both pooled automations to run",
     );
+}
+
+fn add_gated_automation(dir: &Path, name: &str, gate: &str) {
+    let output = run(
+        dir,
+        &[
+            "add",
+            name,
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.to_str().unwrap(),
+            "--gate",
+            gate,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn start_scheduler(dir: &Path) -> SchedulerGuard<'_> {
+    let output = run(dir, &["start"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for(
+        || dir.join("data/automation-daemon.pid").exists(),
+        Duration::from_secs(5),
+        "the scheduler to start",
+    );
+    SchedulerGuard { dir }
+}
+
+#[test]
+fn failing_gates_skip_scheduled_runs_and_manual_runs_bypass_them() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(
+        dir.path(),
+        "gated",
+        "printf 'gate-out'; printf 'gate-err' >&2; exit 1",
+    );
+    let _scheduler = start_scheduler(dir.path());
+
+    wait_for(
+        || !automation_json(dir.path(), "gated")["last_gate_skipped_at"].is_null(),
+        Duration::from_secs(8),
+        "the gate to skip the scheduled run",
+    );
+    let json = automation_json(dir.path(), "gated");
+    assert_eq!(json["runs"], 0);
+    assert!(json["last_success"].is_null());
+    assert!(json["last_error"].as_str().unwrap().contains("gate exited"));
+
+    let logs = std::fs::read_dir(dir.path().join("data/automation-logs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let skipped = logs
+        .iter()
+        .filter(|name| name.ends_with("-gate-skipped.log"))
+        .collect::<Vec<_>>();
+    assert_eq!(skipped.len(), 1, "{logs:?}");
+    let log =
+        std::fs::read_to_string(dir.path().join("data/automation-logs").join(skipped[0])).unwrap();
+    assert!(log.contains("gate-out"), "{log}");
+    assert!(log.contains("gate-err"), "{log}");
+
+    std::thread::sleep(Duration::from_millis(1200));
+    let logs_after = std::fs::read_dir(dir.path().join("data/automation-logs"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-gate-skipped.log")
+        })
+        .count();
+    assert_eq!(logs_after, 1, "the failed gate was retried early");
+
+    let output = run(dir.path(), &["run", "gated"]);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = automation_json(dir.path(), "gated");
+    assert_eq!(json["runs"], 1);
+    assert_eq!(json["last_success"], true);
+    assert!(json["last_gate_skipped_at"].is_null());
+}
+
+#[test]
+fn passing_gates_allow_scheduled_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(dir.path(), "gated", "touch gate-passed");
+    let _scheduler = start_scheduler(dir.path());
+
+    wait_for(
+        || runs_count(dir.path(), "gated") == 1,
+        Duration::from_secs(8),
+        "the gated automation to run",
+    );
+    assert!(dir.path().join("gate-passed").exists());
+}
+
+#[test]
+fn full_pools_do_not_execute_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "gated",
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--gate",
+            "touch gate-ran; exit 1",
+            "--pool",
+            "builders",
+            "--pool-limit",
+            "1",
+        ],
+    );
+    assert!(output.status.success());
+    let slot = lock_slot(dir.path(), "builders", 0);
+    let _scheduler = start_scheduler(dir.path());
+
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!dir.path().join("gate-ran").exists());
+    assert!(automation_json(dir.path(), "gated")["last_gate_skipped_at"].is_null());
+    drop(slot);
 }

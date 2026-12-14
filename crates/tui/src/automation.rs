@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
 
 #[allow(clippy::large_enum_variant)]
@@ -40,6 +40,11 @@ pub enum AutomationCommand {
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
         branch: Option<String>,
+        #[arg(
+            long,
+            help = "Shell command that must exit 0 before each scheduled run"
+        )]
+        gate: Option<String>,
         #[arg(long, help = "Share a named concurrency pool with other automations")]
         pool: Option<String>,
         #[arg(
@@ -103,6 +108,8 @@ pub struct Automation {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
     pub pool: Option<String>,
     #[serde(default)]
     pub pool_limit: Option<u64>,
@@ -122,6 +129,8 @@ pub struct Automation {
     pub last_session: Option<String>,
     #[serde(default)]
     pub last_log: Option<PathBuf>,
+    #[serde(default)]
+    pub last_gate_skipped_at: Option<DateTime<Utc>>,
 }
 
 fn default_permission() -> String {
@@ -194,6 +203,7 @@ struct RunOutcome {
     log: PathBuf,
     overlapped: bool,
     deferred: bool,
+    gate_skipped: bool,
 }
 
 #[derive(Serialize)]
@@ -229,6 +239,7 @@ pub async fn run(
             timeout,
             worktree,
             branch,
+            gate,
             pool,
             pool_limit,
             disabled,
@@ -246,6 +257,11 @@ pub async fn run(
             }
             if branch.is_some() && !worktree {
                 bail!("--branch requires --worktree");
+            }
+            if let Some(gate) = &gate
+                && gate.trim().is_empty()
+            {
+                bail!("--gate must not be empty");
             }
             if let Some(pool) = &pool {
                 validate_pool_name(pool)?;
@@ -287,6 +303,7 @@ pub async fn run(
                     timeout_seconds: timeout,
                     worktree,
                     branch,
+                    gate,
                     pool,
                     pool_limit,
                     enabled: !disabled,
@@ -297,6 +314,7 @@ pub async fn run(
                     last_error: None,
                     last_session: None,
                     last_log: None,
+                    last_gate_skipped_at: None,
                 },
             );
             store.save(&path)?;
@@ -319,11 +337,17 @@ pub async fn run(
                             .last_finished_at
                             .map(|time| time.to_rfc3339())
                             .unwrap_or_else(|| "-".into()),
-                        match (automation.last_success, &automation.last_error) {
-                            (Some(true), _) => "ok".into(),
-                            (Some(false), Some(error)) => format!("error: {error}"),
-                            (Some(false), None) => "error".into(),
-                            (None, _) => "never run".into(),
+                        if automation.last_gate_skipped_at.is_some()
+                            && automation.last_success.is_none()
+                        {
+                            "gate skipped".into()
+                        } else {
+                            match (automation.last_success, &automation.last_error) {
+                                (Some(true), _) => "ok".into(),
+                                (Some(false), Some(error)) => format!("error: {error}"),
+                                (Some(false), None) => "error".into(),
+                                (None, _) => "never run".into(),
+                            }
                         },
                         automation.cwd.display(),
                         automation.pool.as_deref().map_or("-".into(), |pool| {
@@ -693,6 +717,108 @@ fn write_pool_pid(file: &std::fs::File, pid: u32) {
     }
 }
 
+const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+const GATE_OUTPUT_BYTES: usize = 4096;
+
+async fn read_capped<R>(mut reader: R) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 2048];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(output);
+        }
+        let remaining = GATE_OUTPUT_BYTES.saturating_sub(output.len());
+        output.extend_from_slice(&buffer[..read.min(remaining)]);
+    }
+}
+
+async fn run_gate(gate: &str, cwd: &Path) -> (bool, String, String) {
+    let mut command = gate_command(gate);
+    command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                false,
+                format!("gate could not start: {error}"),
+                String::new(),
+            );
+        }
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(async move { read_capped(stdout).await.unwrap_or_default() }));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(async move { read_capped(stderr).await.unwrap_or_default() }));
+    let mut timed_out = false;
+    let status = match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
+        Ok(status) => status.ok(),
+        Err(_) => {
+            timed_out = true;
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+    };
+    let stdout = match stdout {
+        Some(stdout) => stdout.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = match stderr {
+        Some(stderr) => stderr.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let mut output = String::new();
+    if !stdout.is_empty() {
+        output.push_str("[stdout]\n");
+        output.push_str(&String::from_utf8_lossy(&stdout));
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        output.push_str("[stderr]\n");
+        output.push_str(&String::from_utf8_lossy(&stderr));
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    let passed = !timed_out && status.is_some_and(|status| status.success());
+    let reason = if timed_out {
+        format!("gate timed out after {} seconds", GATE_TIMEOUT.as_secs())
+    } else if let Some(status) = status {
+        format!("gate exited with {status}")
+    } else {
+        "gate status could not be read".into()
+    };
+    (passed, reason, output)
+}
+
+fn gate_command(gate: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/d", "/s", "/c", gate]);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", gate]);
+        command
+    }
+}
+
 fn permission_name(permission: Permission) -> &'static str {
     match permission {
         Permission::Auto => "auto",
@@ -995,6 +1121,11 @@ async fn daemon(
 }
 
 fn due(automation: &Automation, now: DateTime<Utc>) -> bool {
+    if let Some(skipped) = automation.last_gate_skipped_at
+        && (now - skipped).num_seconds() < automation.every_seconds as i64
+    {
+        return false;
+    }
     let Some(last) = automation.last_started_at else {
         return true;
     };
@@ -1048,6 +1179,7 @@ async fn execute_automation(
             log,
             overlapped: true,
             deferred: false,
+            gate_skipped: false,
         };
     }
     let mut pool_slot = None;
@@ -1074,6 +1206,36 @@ async fn execute_automation(
                 log,
                 overlapped: false,
                 deferred: true,
+                gate_skipped: false,
+            };
+        }
+    }
+    if kind == AutomationRunKind::Scheduled
+        && let Some(gate) = &automation.gate
+    {
+        let (passed, reason, output) = run_gate(gate, &automation.cwd).await;
+        if !passed {
+            let log = log_dir.join(format!(
+                "{}-{}-gate-skipped.log",
+                name,
+                started_at.format("%Y%m%dT%H%M%SZ")
+            ));
+            let mut contents = output;
+            contents.push_str("[gate]\n");
+            contents.push_str(&reason);
+            contents.push('\n');
+            let _ = write_private(&log, contents.as_bytes());
+            return RunOutcome {
+                name,
+                started_at,
+                finished_at: Utc::now(),
+                success: false,
+                error: Some(reason),
+                session: None,
+                log,
+                overlapped: false,
+                deferred: false,
+                gate_skipped: true,
             };
         }
     }
@@ -1214,6 +1376,7 @@ async fn execute_automation(
         log,
         overlapped: false,
         deferred: false,
+        gate_skipped: false,
     }
 }
 
@@ -1243,12 +1406,21 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     let Some(automation) = store.automations.get_mut(&outcome.name) else {
         return Ok(());
     };
-    automation.runs += 1;
-    automation.last_started_at = Some(outcome.started_at);
-    automation.last_finished_at = Some(outcome.finished_at);
-    automation.last_success = Some(outcome.success);
-    automation.last_error = outcome.error.clone();
-    automation.last_session = outcome.session.clone();
+    if outcome.gate_skipped {
+        automation.last_gate_skipped_at = Some(outcome.finished_at);
+        automation.last_finished_at = Some(outcome.finished_at);
+        automation.last_success = None;
+        automation.last_error = outcome.error.clone();
+        automation.last_session = None;
+    } else {
+        automation.runs += 1;
+        automation.last_started_at = Some(outcome.started_at);
+        automation.last_finished_at = Some(outcome.finished_at);
+        automation.last_success = Some(outcome.success);
+        automation.last_error = outcome.error.clone();
+        automation.last_session = outcome.session.clone();
+        automation.last_gate_skipped_at = None;
+    }
     automation.last_log = Some(outcome.log.clone());
     store.save(path)
 }
@@ -1285,6 +1457,7 @@ mod tests {
                 timeout_seconds: Some(60),
                 worktree: true,
                 branch: Some("automation".into()),
+                gate: Some("test -f ready".into()),
                 pool: Some("builders".into()),
                 pool_limit: Some(2),
                 enabled: true,
@@ -1295,6 +1468,7 @@ mod tests {
                 last_error: None,
                 last_session: None,
                 last_log: None,
+                last_gate_skipped_at: None,
             },
         );
         store.save(&path).unwrap();
@@ -1306,6 +1480,10 @@ mod tests {
             Some("builders")
         );
         assert_eq!(loaded.automations["nightly"].pool_limit, Some(2));
+        assert_eq!(
+            loaded.automations["nightly"].gate.as_deref(),
+            Some("test -f ready")
+        );
     }
     #[test]
     fn unreadable_automation_store_is_an_error() {
