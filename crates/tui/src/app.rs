@@ -997,6 +997,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
         (
+            "session.copyOpenCommand",
+            "Session: copy the command to reopen it",
+        ),
+        (
             "session.openInCli",
             "Session: continue in the provider's CLI",
         ),
@@ -4848,6 +4852,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     meta.cwd.to_string_lossy().into_owned(),
                 ))]
             }),
+        "session.copyOpenCommand" => target_session(state, &command).map(|session| {
+            vec![Action::Effect(Effect::CopyText(format!(
+                "hyperlattice open {session}"
+            )))]
+        }),
         "project.add" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Add a project directory".into(),
             kind: picker::Kind::Input {

@@ -936,6 +936,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
             ("Copy path", "session.copyPath"),
+            ("Copy open command", "session.copyOpenCommand"),
             ("Fork", "session.fork"),
             ("Open in CLI", "session.openInCli"),
             ("Tag", "session.tag"),
@@ -2309,6 +2310,16 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(press(&mut state, "enter"), vec![Effect::CopyText(path)]);
+        let session = state.model.active_session().unwrap().id;
+        update(&mut state, mouse(MouseButton::Right, 3));
+        assert!(render(&state).contains("Copy open command"));
+        for _ in 0..7 {
+            press(&mut state, "down");
+        }
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::CopyText(format!("hyperlattice open {session}"))]
+        );
         let screen = render(&state);
         let row = screen
             .lines()

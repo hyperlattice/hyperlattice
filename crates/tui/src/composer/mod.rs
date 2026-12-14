@@ -5498,6 +5498,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("move", "session.move"),
     ("handoff", "session.handoff"),
     ("copy-path", "session.copyPath"),
+    ("copy-open", "session.copyOpenCommand"),
     ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
     ("rename", "session.rename"),
