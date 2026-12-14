@@ -1742,13 +1742,25 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
 
 fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
     let trimmed = text.trim();
-    state.literal_prompt_entries.contains(trimmed)
-        || (trimmed.starts_with('/') || trimmed.starts_with('!'))
-            && cx.active_transcript().is_some_and(|transcript| {
-                transcript
-                    .user_messages()
-                    .any(|prompt| prompt == text || (text != trimmed && prompt.trim() == trimmed))
-            })
+    if state.literal_prompt_entries.contains(trimmed) {
+        return true;
+    }
+    if !(trimmed.starts_with('/') || trimmed.starts_with('!')) {
+        return false;
+    }
+    let composer_command = trimmed.starts_with('/')
+        && resolve_slash_command(trimmed, cx, cx.active, None)
+            .is_some_and(|command| command.id == "composer.slash");
+    if composer_command {
+        return cx
+            .active_transcript()
+            .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text));
+    }
+    cx.model
+        .transcripts
+        .values()
+        .flat_map(|transcript| transcript.user_messages())
+        .any(|prompt| prompt.trim() == trimmed)
 }
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     let next = match (&state.history, older) {
@@ -6759,6 +6771,52 @@ mod tests {
             .push_user("  /clear");
 
         press(&mut state, "up");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn cross_chat_builtin_commands_recall_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        state
+            .model
+            .transcripts
+            .get_mut(&other)
+            .unwrap()
+            .push_user("/clear");
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("/clear"),
+            ])),
+        );
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .items
+            .clear();
+
+        press(&mut state, "ctrl+r");
+        press(&mut state, "enter");
         let effects = press(&mut state, "enter");
         assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
             session,
