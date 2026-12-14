@@ -1006,20 +1006,12 @@ fn move_session_order(
         return Err("Pinned chats stay above unpinned chats.");
     }
     if state.session_order.is_empty() {
-        state.session_order = if state.by_account {
-            display.clone()
-        } else {
-            visible_project_groups(state, model)
-                .into_iter()
-                .find(|(project, _)| project.id == meta.project)
-                .map(|(_, sessions)| {
-                    pinned_first(state, sessions)
-                        .into_iter()
-                        .map(|session| session.id)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let mut sessions: Vec<_> = model.sessions().collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        state.session_order = pinned_first(state, sessions)
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
     }
     for row_session in display.iter().copied().filter(|id| {
         model.session(*id).is_some_and(|row_meta| {
@@ -2346,7 +2338,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, collapsed_project_mark, rows, sessions_in_order, snooze};
+    use super::{
+        INITIAL_SESSIONS, Row, collapsed_project_mark, move_session_order, rows, sessions_in_order,
+        snooze,
+    };
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, Focus, update};
@@ -2950,6 +2945,80 @@ mod tests {
             .position(|session| *session == pair[1])
             .unwrap();
         assert!(second < first);
+    }
+
+    #[test]
+    fn first_session_move_ranks_every_existing_session_in_activity_order() {
+        let mut state = booted(100, 30);
+        let initial = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[0])
+            .unwrap()
+            .id;
+        let second = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[1])
+            .unwrap()
+            .id;
+        let filtered_rows = vec![Row::Session(first), Row::Session(second)];
+        move_session_order(
+            &mut state.sidebar,
+            &state.model,
+            &filtered_rows,
+            first,
+            true,
+        )
+        .expect("move succeeds");
+        let ranked: std::collections::HashSet<_> =
+            state.sidebar.session_order.iter().copied().collect();
+        assert!(
+            state
+                .model
+                .sessions()
+                .all(|session| ranked.contains(&session.id)),
+            "first move must not leave existing hidden chats unranked"
+        );
+    }
+
+    #[test]
+    fn account_moves_preserve_activity_order_for_untouched_sessions() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let initial = visible_row_sessions(&state);
+        let pair = initial
+            .windows(2)
+            .find(|pair| {
+                let first = state.model.session(pair[0]).unwrap();
+                let second = state.model.session(pair[1]).unwrap();
+                first.account == second.account
+            })
+            .expect("fixture has adjacent chats in one account")
+            .to_vec();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                pair[0].to_string(),
+            )),
+        );
+        let mut expected: Vec<_> = state
+            .model
+            .sessions()
+            .filter(|session| !pair.contains(&session.id))
+            .collect();
+        expected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let expected: Vec<_> = expected.into_iter().map(|session| session.id).collect();
+        let actual: Vec<_> = state
+            .sidebar
+            .session_order
+            .iter()
+            .copied()
+            .filter(|session| !pair.contains(session))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
