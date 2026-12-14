@@ -259,6 +259,21 @@ impl OrchestratorStore {
             .ok_or_else(|| invalid(format!("no worker matches {label:?}")))
     }
 
+    pub fn update_worker(
+        &mut self,
+        label: &str,
+        update: impl FnOnce(&mut WorkerRecord) -> Result<()>,
+    ) -> Result<WorkerRecord> {
+        let _lock = self.lock()?;
+        let mut worker = self
+            .find_worker_unlocked(label)?
+            .ok_or_else(|| invalid(format!("no worker matches {label:?}")))?;
+        update(&mut worker)?;
+        worker.updated_at = Utc::now();
+        self.save_worker(&worker)?;
+        Ok(worker)
+    }
+
     pub fn save_worker(&self, worker: &WorkerRecord) -> Result<()> {
         let path = self.worker_path(worker.id);
         write_json(&path, worker)?;

@@ -113,6 +113,36 @@ fn session_option_continues_the_existing_session() {
 }
 
 #[test]
+fn session_option_switches_to_a_requested_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let perf_pass = "00000000-0000-0000-0000-000000000c03";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--session",
+            perf_pass,
+            "--account",
+            "claude",
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    assert_ne!(lines[0]["session"], perf_pass);
+    assert_eq!(lines[0]["parent"], perf_pass);
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["success"], true);
+    assert_eq!(lines.last().unwrap()["session"], lines[0]["session"]);
+}
+
+#[test]
 fn repeated_session_options_run_the_prompt_in_each_session() {
     let dir = tempfile::tempdir().unwrap();
     let first = "00000000-0000-0000-0000-000000000c03";
@@ -254,14 +284,6 @@ fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
             "--json",
             "--session",
             perf_pass,
-            "--account",
-            "codex-work",
-            "hello",
-        ][..],
-        &[
-            "--json",
-            "--session",
-            perf_pass,
             "--cwd",
             workspace.to_str().unwrap(),
             "hello",
@@ -324,14 +346,6 @@ fn fork_option_rejects_unknown_conflicting_and_cwd_uses() {
             "--json",
             "--fork",
             "00000000-0000-0000-0000-00000000dead",
-            "hello",
-        ][..],
-        &[
-            "--json",
-            "--fork",
-            perf_pass,
-            "--account",
-            "codex-work",
             "hello",
         ][..],
         &[

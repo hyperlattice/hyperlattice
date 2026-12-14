@@ -296,9 +296,6 @@ async fn execute(
         if meta.archived {
             bail!("that session is archived; unarchive it before continuing");
         }
-        if !account_matches_session(&meta) {
-            bail!("session {session} belongs to a different account");
-        }
         Some(meta)
     } else if options.last {
         let meta = snapshot
@@ -323,9 +320,6 @@ async fn execute(
         if meta.archived {
             bail!("that session is archived; unarchive it before forking");
         }
-        if !account_matches_session(&meta) {
-            bail!("session {session} belongs to a different account");
-        }
         Some(meta)
     } else {
         None
@@ -339,10 +333,15 @@ async fn execute(
             .find(|account| account.id == meta.account)
             .map(|account| account.slug())
             .ok_or_else(|| eyre::eyre!("the session's account is not available"))?;
+        let keeps_account = wanted.as_ref().is_none() || account_matches_session(meta);
         select_account(
             &mut engine,
             &snapshot,
-            Some(&slug),
+            if keeps_account {
+                Some(&slug)
+            } else {
+                options.account.as_deref()
+            },
             None,
             options.permission,
         )
@@ -389,6 +388,11 @@ async fn execute(
         let meta =
             wait_for_session(&mut engine, account, project, &existing, options.worktree).await?;
         (meta.id, meta)
+    };
+    let (session, session_meta) = if session_meta.account == account {
+        (session, session_meta)
+    } else {
+        switch_account(&mut engine, session, account).await?
     };
     outcome.session = Some(session);
     let capabilities = snapshot
@@ -606,6 +610,38 @@ async fn wait_for_fork(
         }
     }
     bail!("session fork timed out")
+}
+
+async fn switch_account(
+    engine: &mut EngineHandle,
+    session: SessionId,
+    account: AccountId,
+) -> Result<(SessionId, hl_core::SessionMeta)> {
+    engine
+        .commands
+        .send(EngineCommand::SwitchAccount { session, account })?;
+    let started = Instant::now();
+    loop {
+        if started.elapsed() >= Duration::from_secs(5) {
+            bail!("account switch timed out");
+        }
+        match timeout(Duration::from_secs(1), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionUpserted(meta)))
+                if meta.account == account
+                    && (meta.id == session || meta.parent == Some(session)) =>
+            {
+                return Ok((meta.id, meta));
+            }
+            Ok(Some(EngineEvent::Notice(notice)))
+                if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+            {
+                bail!(notice.text);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while switching accounts"),
+            Err(_) => {}
+        }
+    }
 }
 
 async fn wait_for_session(

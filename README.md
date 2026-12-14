@@ -76,8 +76,11 @@ Use `orchestrate` to run and inspect several agents from the command line. Worke
 ```sh
 hyperlattice orchestrate init --name refactor --goal "Split the storage migration"
 hyperlattice orchestrate spawn schema --prompt "Update the schema" --worktree --owns 'crates/core/**'
+hyperlattice orchestrate configure schema --provider codex --model codex-large --effort high
 hyperlattice orchestrate read schema --tail 20
 ```
+
+`orchestrate configure` changes the provider, account, model, or effort used by future prompts. If the worker already has a chat on another account, the next prompt continues that work in a replacement chat linked to the earlier one.
 
 Workers can also be placed on the best federated daemon node. Constraints are repeatable or comma-separated (`--constraint` is an alias) and can match tags, repositories, OS/architecture, providers, exact accounts, and minimum quota headroom. Repeated `repo:` constraints are cumulative when a workload needs multiple checkouts. Automatic placement includes an explicit structured worker `--provider` as a provider constraint and an explicit `--account` as an exact account constraint:
 

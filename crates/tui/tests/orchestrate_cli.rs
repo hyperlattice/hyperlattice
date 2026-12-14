@@ -63,6 +63,54 @@ fn structured_worker_lifecycle_with_fake_engine() {
 }
 
 #[test]
+fn configure_updates_a_structured_worker_for_future_prompts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    assert_success(&hyperlattice(home, &["orchestrate", "init"]));
+    assert_success(&hyperlattice(
+        home,
+        &["orchestrate", "spawn", "configurable"],
+    ));
+    let configure = hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "configure",
+            "configurable",
+            "--provider",
+            "codex",
+            "--model",
+            "codex-large",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_success(&configure);
+    let worker: serde_json::Value = serde_json::from_slice(&configure.stdout).unwrap();
+    assert_eq!(worker["driver"]["provider"], "codex");
+    assert_eq!(worker["driver"]["model"], "codex-large");
+    assert_eq!(worker["driver"]["effort"], "high");
+    assert_eq!(worker["driver"]["provider_wide_account"], true);
+
+    assert_success(&hyperlattice(
+        home,
+        &[
+            "orchestrate",
+            "send",
+            "configurable",
+            "explain the token refresh",
+        ],
+    ));
+    let wait = hyperlattice(
+        home,
+        &["orchestrate", "wait", "configurable", "--timeout", "20s"],
+    );
+    assert_success(&wait);
+    assert!(String::from_utf8_lossy(&wait.stdout).contains("configurable	done"));
+}
+
+#[test]
 fn idle_worker_can_be_cancelled() {
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path();

@@ -12,7 +12,7 @@ use hl_engine::orchestrator::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn build_structured_driver(
+pub(super) fn build_structured_driver(
     context: &OrchestrateContext,
     provider: &str,
     account: Option<&str>,
