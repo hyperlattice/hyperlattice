@@ -650,13 +650,10 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
             ));
             let project_root = model
                 .project(session.project)
-                .map(|project| project.root.clone());
-            let split_environment = project_root
-                .as_ref()
-                .is_some_and(|root| session.worktree || root != &session.cwd);
-            if let Some(root) =
-                project_root.filter(|root| split_environment && root != &session.cwd)
-            {
+                .map(|project| project.root.clone())
+                .filter(|root| root != &session.cwd);
+            let distinct_project_root = project_root.is_some();
+            if let Some(root) = project_root {
                 out.push((
                     format!("  Project root      {}", crate::paths::display(&root)),
                     Role::TextMuted,
@@ -664,7 +661,7 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
             }
             let directory_label = if session.worktree {
                 "Worktree"
-            } else if split_environment {
+            } else if distinct_project_root {
                 "Working directory"
             } else {
                 "Directory"
