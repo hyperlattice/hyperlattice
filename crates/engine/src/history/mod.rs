@@ -1896,6 +1896,112 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
     Some(found)
 }
 
+fn file_ends_with_newline(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+        return false;
+    };
+    if length == 0 || file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut byte = [0];
+    file.read_exact(&mut byte).is_ok() && byte[0] == b'\n'
+}
+
+fn count_and_write_search_cache_streaming(
+    source: &Source,
+    path: &Path,
+    dir: &Path,
+    fingerprint: FileFingerprint,
+    needle: &[u8],
+) -> Result<usize, String> {
+    let transcript = match source {
+        Source::Codex(path) | Source::Claude(path) => path,
+        Source::Devin { .. } | Source::Cursor { .. } => unreachable!(),
+    };
+    if !file_ends_with_newline(transcript) {
+        let events = load_complete(source, true)?;
+        return Ok(count_and_write_search_cache(
+            path,
+            dir,
+            fingerprint,
+            &events,
+            needle,
+        ));
+    }
+    let mut file = if std::fs::create_dir_all(dir).is_ok() {
+        tempfile::NamedTempFile::new_in(dir).ok()
+    } else {
+        None
+    };
+    let mut writer = file.as_mut().map(BufWriter::new);
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut matches = 0;
+    let mut events = 0_u64;
+    let mut filter = [0; SEARCH_FILTER_BYTES];
+    let mut text = String::new();
+    let mut write_failed = false;
+    if let Some(writer) = writer.as_mut() {
+        use std::io::Write;
+        write_failed = writer
+            .write_all(SEARCH_CACHE_MAGIC)
+            .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+            .and_then(|()| writer.write_all(&0_u64.to_le_bytes()))
+            .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
+            .is_err();
+    }
+    {
+        let mut process = |event: AgentEvent| {
+            events += 1;
+            text.clear();
+            append_event_search_text(&mut text, &event);
+            let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+            search_filter_add(&mut filter, lowered.as_bytes());
+            if finder.find(lowered.as_bytes()).is_some() {
+                matches += 1;
+            }
+            if !write_failed && let Some(writer) = writer.as_mut() {
+                use std::io::Write;
+                write_failed = writer
+                    .write_all(&(lowered.len() as u32).to_le_bytes())
+                    .and_then(|()| writer.write_all(lowered.as_bytes()))
+                    .is_err();
+            }
+            lowered.clear();
+            text = lowered;
+        };
+        let streamed =
+            builder_since_streaming(source, 0, true, Builder::default(), 0, None, &mut process)
+                .expect("streaming history is available for file-backed providers")?;
+        let (builder, _, _) = streamed;
+        for event in builder.finish_unbounded() {
+            process(event);
+        }
+    }
+    if let Some(writer) = writer.as_mut() {
+        use std::io::Write;
+        write_failed |= writer.flush().is_err();
+    }
+    drop(writer);
+    if let Some(mut file) = file
+        && !write_failed
+    {
+        use std::io::Write;
+        let persisted = file
+            .seek(SeekFrom::Start(28))
+            .and_then(|_| file.write_all(&events.to_le_bytes()))
+            .and_then(|_| file.write_all(&filter))
+            .is_ok()
+            && file.persist(path).is_ok();
+        let _ = persisted;
+    }
+    Ok(matches)
+}
+
 fn count_and_write_search_cache(
     path: &Path,
     dir: &Path,
@@ -2025,18 +2131,17 @@ pub fn count_matches_cached(
         return Ok(0);
     }
     let event_cache_dir = cache_root.join("history-events");
-    let events = if cached_events_fresh(source, &event_cache_dir, true) {
-        load_cached_complete(source, &event_cache_dir, true)?
-    } else {
-        load_complete(source, true)?
-    };
-    Ok(count_and_write_search_cache(
-        &cache,
-        &search_dir,
-        fingerprint,
-        &events,
-        &needle,
-    ))
+    if cached_events_fresh(source, &event_cache_dir, true) {
+        let events = load_cached_complete(source, &event_cache_dir, true)?;
+        return Ok(count_and_write_search_cache(
+            &cache,
+            &search_dir,
+            fingerprint,
+            &events,
+            &needle,
+        ));
+    }
+    count_and_write_search_cache_streaming(source, &cache, &search_dir, fingerprint, &needle)
 }
 
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
@@ -4446,6 +4551,85 @@ mod tests {
             )
         );
         assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
+    }
+
+    #[test]
+    fn search_cache_generation_includes_an_unterminated_final_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first question"}]}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer without newline"}]}}"#
+            ),
+        )
+        .unwrap();
+        let source = Source::Codex(transcript.clone());
+        let fingerprint = FileFingerprint::at(&transcript).unwrap();
+        let cache = dir.path().join("search.cache");
+        let count = count_and_write_search_cache_streaming(
+            &source,
+            &cache,
+            dir.path(),
+            fingerprint,
+            b"final",
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            count_search_cache(std::fs::File::open(&cache).unwrap(), fingerprint, b"final"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn streamed_search_cache_generation_matches_materialized_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"turn_context","payload":{"turn_id":"t1","cwd":"/code"}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"add retry backoff"}]}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"","call_id":"c1"}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"retry test output"}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"implemented retry"}]}}
+"#
+            ),
+        )
+        .unwrap();
+        let source = Source::Codex(transcript.clone());
+        let fingerprint = FileFingerprint::at(&transcript).unwrap();
+        let streamed_path = dir.path().join("streamed.cache");
+        let materialized_path = dir.path().join("materialized.cache");
+        let needle = b"retry";
+        let streamed = count_and_write_search_cache_streaming(
+            &source,
+            &streamed_path,
+            dir.path(),
+            fingerprint,
+            needle,
+        )
+        .unwrap();
+        let events = load_complete(&source, true).unwrap();
+        let materialized = count_and_write_search_cache(
+            &materialized_path,
+            dir.path(),
+            fingerprint,
+            &events,
+            needle,
+        );
+        assert_eq!(streamed, materialized);
+        assert_eq!(
+            std::fs::read(&streamed_path).unwrap(),
+            std::fs::read(&materialized_path).unwrap()
+        );
     }
 
     #[test]
