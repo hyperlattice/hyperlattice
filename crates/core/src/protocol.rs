@@ -461,6 +461,11 @@ pub enum EngineEvent {
         session: SessionId,
         entries: Vec<TurnQueueEntry>,
     },
+    /// The provider's current predicted next prompt. Empty text withdraws it.
+    PromptSuggestion {
+        session: SessionId,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -223,6 +223,7 @@ pub struct Model {
     deferred_history_events: HashMap<SessionId, VecDeque<AgentEvent>>,
     journaled_text_tails: HashMap<(SessionId, bool), JournaledTextTail>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
+    pub prompt_suggestions: HashMap<SessionId, String>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
@@ -521,6 +522,7 @@ impl Model {
             deferred_history_events: HashMap::new(),
             journaled_text_tails: HashMap::new(),
             prompt_commands: HashMap::new(),
+            prompt_suggestions: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
             mcp: HashMap::new(),
@@ -623,6 +625,7 @@ impl Model {
             }
             EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
+                self.prompt_suggestions.remove(&session);
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
                 self.native_ids.remove(&session);
@@ -652,6 +655,12 @@ impl Model {
                 self.turn_queues.remove(&session);
             }
             EngineEvent::SessionStatus { session, status } => {
+                if matches!(
+                    status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                ) {
+                    self.prompt_suggestions.remove(&session);
+                }
                 let was = self.status_of(session);
                 if status != was {
                     self.acknowledged_failures.remove(&session);
@@ -755,6 +764,7 @@ impl Model {
                 self.refresh_attention(session);
             }
             EngineEvent::SessionCleared { session } => {
+                self.prompt_suggestions.remove(&session);
                 self.transcripts.insert(session, Transcript::default());
                 self.history_cursors.remove(&session);
                 self.history_base_seqs.remove(&session);
@@ -1102,6 +1112,13 @@ impl Model {
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }
             | EngineEvent::HistorySearch { .. } => {}
+            EngineEvent::PromptSuggestion { session, text } => {
+                if text.trim().is_empty() {
+                    self.prompt_suggestions.remove(&session);
+                } else {
+                    self.prompt_suggestions.insert(session, text);
+                }
+            }
             EngineEvent::Agent { session, event } => {
                 let Some(event) =
                     filter_journaled_text_tail(&mut self.journaled_text_tails, session, event)
@@ -1111,6 +1128,9 @@ impl Model {
                 if history_durable(&event) && pending_text_kind(&event).is_none() {
                     self.journaled_text_tails.remove(&(session, false));
                     self.journaled_text_tails.remove(&(session, true));
+                }
+                if matches!(event, AgentEvent::UserMessage(_)) {
+                    self.prompt_suggestions.remove(&session);
                 }
                 match event {
                     AgentEvent::UserMessage(_) | AgentEvent::TurnEnded(_) => {
@@ -1220,6 +1240,8 @@ impl Model {
         self.forward_syncing
             .retain(|session| known.contains(session));
         self.deferred_history_events
+            .retain(|session, _| known.contains(session));
+        self.prompt_suggestions
             .retain(|session, _| known.contains(session));
         self.token_usage
             .retain(|session, _| known.contains(session));
@@ -2098,6 +2120,36 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn prompt_suggestions_clear_when_a_turn_or_user_message_starts() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::PromptSuggestion {
+            session: id,
+            text: "run tests".into(),
+        });
+        assert_eq!(
+            model.prompt_suggestions.get(&id).map(String::as_str),
+            Some("run tests")
+        );
+
+        model.apply(EngineEvent::SessionStatus {
+            session: id,
+            status: SessionStatus::Running,
+        });
+        assert!(!model.prompt_suggestions.contains_key(&id));
+
+        model.apply(EngineEvent::PromptSuggestion {
+            session: id,
+            text: "run tests".into(),
+        });
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("run tests".into()),
+        });
+        assert!(!model.prompt_suggestions.contains_key(&id));
     }
 
     #[test]

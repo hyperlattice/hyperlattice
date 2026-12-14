@@ -3456,6 +3456,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     _ => {}
                 }
             }
+            if key.code == KeyCode::Tab
+                && key.modifiers.is_empty()
+                && accept_prompt_suggestion(state, cx)
+            {
+                return Vec::new();
+            }
             if state.vim_enabled && state.vim_mode == VimMode::Normal && state.slash.is_none() {
                 return handle_vim_normal(state, key, cx);
             }
@@ -4587,6 +4593,21 @@ fn handle_modal_key(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Acti
     Vec::new()
 }
 
+fn accept_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
+    if !is_empty(state) || is_shell_input(state) {
+        return false;
+    }
+    let Some(suggestion) = cx
+        .active
+        .and_then(|session| cx.model.prompt_suggestions.get(&session))
+        .cloned()
+    else {
+        return false;
+    };
+    state.input.insert_str(suggestion);
+    true
+}
+
 fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Action> {
     if let Some(pending) = state.vim_pending.take() {
         match (pending, key.code) {
@@ -4691,6 +4712,10 @@ fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return "Type to start a new chat".into();
     };
+    if let Some(suggestion) = model.prompt_suggestions.get(&session.id) {
+        let single_line = suggestion.split_whitespace().collect::<Vec<_>>().join(" ");
+        return format!("Tab: {single_line}");
+    }
     let name = model
         .account(session.account)
         .map_or_else(|| "the agent".into(), |account| account.display_name());
@@ -5783,6 +5808,57 @@ mod tests {
                 })] if *queued_session == session
             ),
             "expected one atomic queued-steer effect: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn tab_accepts_a_prompt_suggestion_from_the_empty_composer() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                text: "run the focused tests".into(),
+            }),
+        );
+        assert!(render(&state).contains("Tab: run the focused tests"));
+
+        press(&mut state, "tab");
+        let effects = press(&mut state, "enter");
+        let [
+            Effect::Engine(EngineCommand::Prompt {
+                session: prompted,
+                text,
+                attachments,
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("expected one prompt effect: {effects:?}");
+        };
+        assert_eq!(*prompted, session);
+        assert_eq!(text, "run the focused tests");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn tab_accepts_a_prompt_suggestion_in_vim_normal_mode() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/vim");
+        press(&mut state, "enter");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                text: "inspect the flaky test".into(),
+            }),
+        );
+
+        press(&mut state, "tab");
+        assert_eq!(
+            state.composer.input.lines().join("\n"),
+            "inspect the flaky test"
         );
     }
 

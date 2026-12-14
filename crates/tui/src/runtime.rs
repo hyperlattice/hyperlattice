@@ -2640,6 +2640,16 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<En
             None
         }
         (
+            EngineEvent::PromptSuggestion { session, text },
+            EngineEvent::PromptSuggestion {
+                session: next_session,
+                text: next_text,
+            },
+        ) if session == &next_session => {
+            *text = next_text;
+            None
+        }
+        (
             EngineEvent::Agent {
                 session,
                 event: AgentEvent::ToolUpdate(update),

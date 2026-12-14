@@ -289,7 +289,10 @@ async fn connect_and_initialize(
                         "readTextFile": false,
                         "writeTextFile": false
                     },
-                    "terminal": false
+                    "terminal": false,
+                    "session": {
+                        "promptSuggestions": {}
+                    }
                 },
                 "clientInfo": {
                     "name": "hyperlattice",
@@ -1255,6 +1258,13 @@ impl AcpClient {
                     slash_commands: Some(commands),
                 });
             }
+            "prompt_suggestions_update" if !suppress_replay => {
+                let text = prompt_suggestion_text(update).unwrap_or_default();
+                let _ = self.events.send(EngineEvent::PromptSuggestion {
+                    session: self.session,
+                    text,
+                });
+            }
             "usage_update" => {
                 if let Some(usage) = parse_usage_update(update) {
                     let _ = self.events.send(EngineEvent::TokenUsage {
@@ -1889,6 +1899,31 @@ fn plan_step(line: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
+fn prompt_suggestion_text(update: &Value) -> Option<String> {
+    let suggestions = update.get("suggestions")?.as_array()?;
+    for suggestion in suggestions {
+        let Some(blocks) = suggestion.get("prompt").and_then(Value::as_array) else {
+            continue;
+        };
+        if blocks.is_empty()
+            || !blocks
+                .iter()
+                .all(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            continue;
+        }
+        let text = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
 fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
     let used = update.get("used").and_then(Value::as_u64);
     let size = update.get("size").and_then(Value::as_u64);
@@ -2009,6 +2044,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prompt_suggestions_use_the_first_text_only_prompt() {
+        let update = json!({
+            "suggestions": [
+                { "prompt": [{ "type": "resource_link", "uri": "file:///tmp/main.rs" }] },
+                { "prompt": [
+                    { "type": "text", "text": "run tests" },
+                    { "type": "text", "text": "then commit" }
+                ] }
+            ]
+        });
+        assert_eq!(
+            prompt_suggestion_text(&update).as_deref(),
+            Some("run tests\nthen commit")
+        );
+        assert_eq!(prompt_suggestion_text(&json!({ "suggestions": [] })), None);
+    }
+
     #[tokio::test]
     async fn fork_startup_uses_session_fork_instead_of_loading_the_original() {
         let dir = tempfile::tempdir().unwrap();
@@ -2057,6 +2110,9 @@ mod tests {
             let init = peer.read().await;
             assert_eq!(init["method"], "initialize");
             assert_eq!(init["params"]["protocolVersion"], 1);
+            assert!(
+                init["params"]["clientCapabilities"]["session"]["promptSuggestions"].is_object()
+            );
             peer.send(json!({
                 "jsonrpc": "2.0",
                 "id": init["id"],
@@ -2235,6 +2291,31 @@ mod tests {
 
             peer.send(json!({
                 "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "update": {
+                        "sessionUpdate": "prompt_suggestions_update",
+                        "suggestions": [
+                            {
+                                "prompt": [
+                                    { "type": "resource_link", "uri": "file:///tmp/main.rs" }
+                                ]
+                            },
+                            {
+                                "prompt": [
+                                    { "type": "text", "text": "run the tests" },
+                                    { "type": "text", "text": "and fix failures" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }))
+            .await;
+
+            peer.send(json!({
+                "jsonrpc": "2.0",
                 "id": prompt["id"],
                 "result": { "stopReason": "end_turn" }
             }))
@@ -2263,6 +2344,7 @@ mod tests {
         let mut saw_diff_update = false;
         let mut saw_text = false;
         let mut saw_usage = false;
+        let mut saw_suggestion = false;
         let mut saw_turn_end = false;
         let mut resolutions = 0;
 
@@ -2334,6 +2416,10 @@ mod tests {
                     assert_eq!(text, "Updated main.rs.");
                     saw_text = true;
                 }
+                EngineEvent::PromptSuggestion { session: s, text } if s == session => {
+                    assert_eq!(text, "run the tests\nand fix failures");
+                    saw_suggestion = true;
+                }
                 EngineEvent::TokenUsage { usage, .. } => {
                     assert_eq!(usage.input_tokens, 1200);
                     assert_eq!(usage.context_window, 200_000);
@@ -2360,6 +2446,7 @@ mod tests {
         assert!(saw_diff_update);
         assert!(saw_text);
         assert!(saw_usage);
+        assert!(saw_suggestion);
         assert!(saw_turn_end);
         assert_eq!(resolutions, 1);
 
