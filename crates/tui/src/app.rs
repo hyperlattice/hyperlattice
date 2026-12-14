@@ -266,6 +266,18 @@ pub enum Effect {
         head: String,
         method: String,
     },
+    PreparePullRequestReview {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    ReviewPullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        number: u64,
+        head: String,
+        verdict: String,
+        body: String,
+    },
     WatchPullRequest {
         session: SessionId,
         cwd: PathBuf,
@@ -1008,6 +1020,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.prStatus", "Git: show the linked pull request status"),
         ("git.prApprove", "Git: approve the linked pull request"),
         ("git.prMerge", "Git: merge the linked pull request"),
+        ("git.prReview", "Git: review the linked pull request"),
         (
             "git.prWatch",
             "Git: watch the linked pull request for changes (on/off)",
@@ -4546,6 +4559,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 cwd: meta.cwd.clone(),
             })]
         }),
+        "git.prReview" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PreparePullRequestReview {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
         "git.prWatch" => command_session_meta(state, &command).map(|meta| {
             let enable = match command.arg.as_deref().map(str::trim) {
                 None | Some("") => None,
@@ -5325,6 +5344,44 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
+        Purpose::PullRequestReviewVerdict {
+            session,
+            cwd,
+            number,
+            head,
+        } => {
+            if value == "cancel" {
+                Vec::new()
+            } else {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Review body for PR #{number} (optional)"),
+                    kind: picker::Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::PullRequestReviewBody {
+                        session,
+                        cwd,
+                        number,
+                        head,
+                        verdict: value,
+                    },
+                })]
+            }
+        }
+        Purpose::PullRequestReviewBody {
+            session,
+            cwd,
+            number,
+            head,
+            verdict,
+        } => vec![Action::Effect(Effect::ReviewPullRequest {
+            session,
+            cwd,
+            number,
+            head,
+            verdict,
+            body: value,
+        })],
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
@@ -9053,6 +9110,70 @@ mod tests {
             vec![Effect::PreparePullRequestMerge {
                 session: session.id,
                 cwd: session.cwd.clone(),
+            }]
+        );
+
+        type_text(&mut state, "/pr-review");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PreparePullRequestReview {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        let head = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Review PR #42".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("approve", "Approve"),
+                    picker::Item::new("comment", "Comment"),
+                    picker::Item::new("request-changes", "Request changes"),
+                ]),
+                purpose: Purpose::PullRequestReviewVerdict {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    number: 42,
+                    head: head.clone(),
+                },
+            }),
+        );
+        assert!(press(&mut state, "enter").is_empty());
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Review PR #42".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("approve", "Approve"),
+                    picker::Item::new("comment", "Comment"),
+                    picker::Item::new("request-changes", "Request changes"),
+                ]),
+                purpose: Purpose::PullRequestReviewVerdict {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    number: 42,
+                    head: head.clone(),
+                },
+            }),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Review body for PR #42"));
+        type_text(&mut state, "Please cover the boundary case.");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ReviewPullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+                number: 42,
+                head,
+                verdict: "request-changes".into(),
+                body: "Please cover the boundary case.".into(),
             }]
         );
 

@@ -155,6 +155,19 @@ pub enum Purpose {
         number: u64,
         head: String,
     },
+    PullRequestReviewVerdict {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+    },
+    PullRequestReviewBody {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+        verdict: String,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {

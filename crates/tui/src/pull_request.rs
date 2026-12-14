@@ -387,6 +387,40 @@ impl MergeOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewVerdict {
+    Approve,
+    Comment,
+    RequestChanges,
+}
+
+impl ReviewVerdict {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "approve" => Some(Self::Approve),
+            "comment" => Some(Self::Comment),
+            "request-changes" => Some(Self::RequestChanges),
+            _ => None,
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::Comment => "COMMENT",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+
+    pub fn success(self) -> &'static str {
+        match self {
+            Self::Approve => "Approved",
+            Self::Comment => "Commented on",
+            Self::RequestChanges => "Requested changes on",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
     gh: PathBuf,
@@ -453,6 +487,17 @@ impl Client {
     }
 
     pub async fn approve(&self, cwd: &Path, pull_request: &PullRequest) -> Result<(), Problem> {
+        self.review(cwd, pull_request, ReviewVerdict::Approve, "")
+            .await
+    }
+
+    pub async fn review(
+        &self,
+        cwd: &Path,
+        pull_request: &PullRequest,
+        verdict: ReviewVerdict,
+        body: &str,
+    ) -> Result<(), Problem> {
         if !cwd.is_dir() {
             return Err(Problem::MissingDirectory(cwd.to_owned()));
         }
@@ -475,10 +520,14 @@ impl Client {
             "--method".into(),
             "POST".into(),
             "-f".into(),
-            "event=APPROVE".into(),
+            format!("event={}", verdict.event()),
             "-f".into(),
             format!("commit_id={head_sha}"),
         ]);
+        if !body.is_empty() {
+            args.push("-f".into());
+            args.push(format!("body={body}"));
+        }
         let mut command = hl_engine::process::command(&self.gh);
         command
             .current_dir(cwd)
@@ -889,6 +938,67 @@ pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice
         kind: Kind::List(items),
         purpose: Purpose::CopyChoice,
     })
+}
+
+pub(crate) fn review_view(
+    pull_request: &PullRequest,
+    session: SessionId,
+    cwd: PathBuf,
+) -> Result<Spec, Notice> {
+    let Some(head) = pull_request.head_sha.clone() else {
+        return Err(Notice {
+            level: NoticeLevel::Warning,
+            text: "The pull request head commit is unavailable; refresh its status first.".into(),
+        });
+    };
+    let short_head: String = head.chars().take(12).collect();
+    let detail = format!("head {short_head} · {}", pull_request.status_line());
+    let item = |value: &str, label: &str| {
+        Item::new(value, label).detail(if value == "cancel" {
+            String::new()
+        } else {
+            detail.clone()
+        })
+    };
+    Ok(Spec {
+        title: format!("Review {}…", pull_request.heading()),
+        kind: Kind::List(vec![
+            item("cancel", "Cancel"),
+            item("approve", "Approve"),
+            item("comment", "Comment"),
+            item("request-changes", "Request changes"),
+        ]),
+        purpose: Purpose::PullRequestReviewVerdict {
+            session,
+            cwd,
+            number: pull_request.number,
+            head,
+        },
+    })
+}
+
+pub(crate) fn review_identity_blocker(
+    pull_request: &PullRequest,
+    number: u64,
+    head: &str,
+) -> Option<String> {
+    if pull_request.number != number {
+        Some(format!(
+            "The branch now resolves to PR #{} instead of #{}; run /pr-review again after inspecting it.",
+            pull_request.number, number
+        ))
+    } else if !pull_request
+        .head_sha
+        .as_deref()
+        .is_some_and(|current| current.eq_ignore_ascii_case(head))
+    {
+        Some(format!(
+            "PR #{} moved to a new head commit; run /pr-review again after inspecting it.",
+            pull_request.number
+        ))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1487,6 +1597,73 @@ mod tests {
     }
 
     #[test]
+    fn review_view_identifies_the_pinned_pull_request() {
+        let Lookup::Found(pull_request) = found("OPEN", "REVIEW_REQUIRED", PASSED) else {
+            panic!("expected a pull request");
+        };
+        let session = SessionId::from_u128(0x42);
+        let cwd = PathBuf::from("/repo");
+        let spec = review_view(&pull_request, session, cwd.clone()).unwrap();
+        assert_eq!(spec.title, "Review PR #42 Add watcher…");
+        let Purpose::PullRequestReviewVerdict {
+            session: purpose_session,
+            cwd: purpose_cwd,
+            number,
+            head,
+        } = spec.purpose
+        else {
+            panic!("expected review verdict purpose");
+        };
+        assert_eq!(purpose_session, session);
+        assert_eq!(purpose_cwd, cwd);
+        assert_eq!(number, 42);
+        assert_eq!(head, "0123456789abcdef0123456789abcdef01234567");
+        let Kind::List(items) = spec.kind else {
+            panic!("expected a list");
+        };
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["Cancel", "Approve", "Comment", "Request changes"]);
+        assert!(
+            items[1]
+                .detail
+                .starts_with("head 0123456789ab · open · mergeable")
+        );
+
+        let mut missing_head = pull_request.clone();
+        missing_head.head_sha = None;
+        let notice = review_view(&missing_head, session, cwd).unwrap_err();
+        assert_eq!(notice.level, NoticeLevel::Warning);
+        assert!(notice.text.contains("head commit is unavailable"));
+    }
+
+    #[test]
+    fn review_identity_blocker_rejects_a_moved_or_different_pull_request() {
+        let Lookup::Found(pull_request) = found("OPEN", "REVIEW_REQUIRED", PASSED) else {
+            panic!("expected a pull request");
+        };
+        let head = pull_request.head_sha.clone().unwrap();
+        assert_eq!(review_identity_blocker(&pull_request, 42, &head), None);
+        assert_eq!(
+            review_identity_blocker(&pull_request, 42, &head.to_ascii_uppercase()),
+            None
+        );
+        assert!(
+            review_identity_blocker(&pull_request, 43, &head)
+                .unwrap()
+                .contains("instead of #43")
+        );
+        assert!(
+            review_identity_blocker(
+                &pull_request,
+                42,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap()
+            .contains("moved to a new head")
+        );
+    }
+
+    #[test]
     fn tracker_notifies_only_on_meaningful_transitions() {
         let interval = Duration::from_secs(120);
         let mut tracker = Tracker::default();
@@ -1898,6 +2075,29 @@ cat "$reply.out"
                 Err(Problem::Failed(
                     "HTTP 405: Pull Request is not mergeable".into()
                 ))
+            );
+        }
+
+        #[tokio::test]
+        async fn review_posts_the_verdict_body_and_seen_head() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok("{}"));
+            let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            fixture
+                .client()
+                .review(
+                    &fixture.repo,
+                    &pull_request,
+                    ReviewVerdict::RequestChanges,
+                    "Please cover the boundary case.",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.calls(),
+                [
+                    "api repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=REQUEST_CHANGES -f commit_id=0123456789abcdef0123456789abcdef01234567 -f body=Please cover the boundary case."
+                ]
             );
         }
 

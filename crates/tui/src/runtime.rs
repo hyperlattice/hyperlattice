@@ -948,6 +948,49 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::PreparePullRequestReview { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let lookup = pull_request::Client::new(executable("gh"))
+                            .lookup(&cwd)
+                            .await;
+                        let action = match lookup {
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.state != "OPEN" =>
+                            {
+                                Action::Notify(Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is {}; only an open pull request can be reviewed.",
+                                        pull_request.number,
+                                        pull_request.state_label()
+                                    ),
+                                })
+                            }
+                            pull_request::Lookup::Found(pull_request) => {
+                                match pull_request::review_view(&pull_request, session, cwd) {
+                                    Ok(spec) => Action::OpenPicker(spec),
+                                    Err(notice) => Action::Notify(notice),
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            }),
+                            pull_request::Lookup::Unavailable(problem) => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            }),
+                        };
+                        let _ = actions.send(action);
+                    });
+                    None
+                }
                 Effect::ApprovePullRequest { cwd, .. } => {
                     let actions = actions.clone();
                     tokio::spawn(async move {
@@ -1151,6 +1194,88 @@ async fn event_loop(
                                     "Could not inspect the pull request: {}",
                                     problem.message()
                                 ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
+                Effect::ReviewPullRequest {
+                    cwd,
+                    number,
+                    head,
+                    verdict,
+                    body,
+                    ..
+                } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match pull_request::ReviewVerdict::parse(&verdict) {
+                            None => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("Unknown pull request review verdict {verdict:?}."),
+                            },
+                            Some(verdict) => match client.lookup(&cwd).await {
+                                pull_request::Lookup::Found(pull_request)
+                                    if pull_request.state != "OPEN" =>
+                                {
+                                    Notice {
+                                        level: NoticeLevel::Info,
+                                        text: format!(
+                                            "PR #{} is {}; only an open pull request can be reviewed.",
+                                            pull_request.number,
+                                            pull_request.state_label()
+                                        ),
+                                    }
+                                }
+                                pull_request::Lookup::Found(pull_request) => {
+                                    if let Some(text) = pull_request::review_identity_blocker(
+                                        &pull_request,
+                                        number,
+                                        &head,
+                                    ) {
+                                        Notice {
+                                            level: NoticeLevel::Warning,
+                                            text,
+                                        }
+                                    } else {
+                                        match client
+                                            .review(&cwd, &pull_request, verdict, &body)
+                                            .await
+                                        {
+                                            Ok(()) => Notice {
+                                                level: NoticeLevel::Success,
+                                                text: format!(
+                                                    "{} PR #{}.",
+                                                    verdict.success(),
+                                                    pull_request.number
+                                                ),
+                                            },
+                                            Err(problem) => Notice {
+                                                level: NoticeLevel::Warning,
+                                                text: format!(
+                                                    "Could not submit a review on PR #{}: {}",
+                                                    pull_request.number,
+                                                    problem.message()
+                                                ),
+                                            },
+                                        }
+                                    }
+                                }
+                                pull_request::Lookup::Missing { branch } => Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!(
+                                        "No pull request is linked to branch {branch}; create one first."
+                                    ),
+                                },
+                                pull_request::Lookup::Unavailable(problem) => Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!(
+                                        "Could not inspect the pull request: {}",
+                                        problem.message()
+                                    ),
+                                },
                             },
                         };
                         let _ = actions.send(Action::Notify(notice));
