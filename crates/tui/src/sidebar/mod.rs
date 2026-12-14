@@ -3,7 +3,7 @@ use crate::commands::{Command, CommandSpec};
 use crate::i18n::{self, Key};
 use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
-use crate::prefs::{Prefs, SnoozeAttention};
+use crate::prefs::{Prefs, ProjectAppearance, ProjectTint, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
@@ -18,6 +18,7 @@ use ratatui::text::{Line, Span};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const INITIAL_SESSIONS: usize = 10;
@@ -51,6 +52,7 @@ pub struct State {
     expanded: HashSet<ProjectId>,
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
+    project_appearances: HashMap<ProjectId, ProjectAppearance>,
     pinned: HashSet<SessionId>,
     snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
@@ -74,6 +76,7 @@ impl Default for State {
             expanded: HashSet::new(),
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
+            project_appearances: HashMap::new(),
             pinned: HashSet::new(),
             snoozed: HashMap::new(),
             tag_filter: None,
@@ -638,6 +641,14 @@ pub fn commands() -> Vec<CommandSpec> {
             "Sidebar: archive or unarchive the selected project",
         ),
         (
+            "sidebar.projectIcon",
+            "Sidebar: choose the selected project icon",
+        ),
+        (
+            "sidebar.projectColor",
+            "Sidebar: choose the selected project color",
+        ),
+        (
             "sidebar.archivedProjects",
             "Sidebar: restore an archived project",
         ),
@@ -674,6 +685,11 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
+    state.project_appearances = prefs
+        .project_appearances
+        .iter()
+        .map(|(id, appearance)| (*id, appearance.clone()))
+        .collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.snoozed = prefs
         .snoozed_sessions
@@ -701,6 +717,11 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.pinned_projects.sort_unstable();
     prefs.archived_projects = state.archived_projects.iter().copied().collect();
     prefs.archived_projects.sort_unstable();
+    prefs.project_appearances = state
+        .project_appearances
+        .iter()
+        .map(|(id, appearance)| (*id, appearance.clone()))
+        .collect();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
     prefs.snoozed_sessions = state
@@ -729,6 +750,219 @@ fn notify(level: NoticeLevel, text: impl Into<String>) -> Action {
         level,
         text: text.into(),
     })
+}
+
+fn project_appearance<'a>(
+    state: &'a State,
+    project: &hl_core::Project,
+) -> Option<&'a ProjectAppearance> {
+    state.project_appearances.get(&project.id).or_else(|| {
+        state
+            .project_appearances
+            .get(&history::legacy_project_id(&project.root))
+    })
+}
+
+fn project_appearance_mut<'a>(
+    state: &'a mut State,
+    project: &hl_core::Project,
+) -> &'a mut ProjectAppearance {
+    let legacy = history::legacy_project_id(&project.root);
+    if legacy != project.id
+        && let Some(appearance) = state.project_appearances.remove(&legacy)
+    {
+        state
+            .project_appearances
+            .entry(project.id)
+            .or_insert(appearance);
+    }
+    state.project_appearances.entry(project.id).or_default()
+}
+
+fn prune_project_appearance(state: &mut State, project: &hl_core::Project) {
+    if state
+        .project_appearances
+        .get(&project.id)
+        .is_some_and(|appearance| appearance == &ProjectAppearance::default())
+    {
+        state.project_appearances.remove(&project.id);
+    }
+}
+
+fn split_project_arg(arg: &str) -> (&str, Option<ProjectId>) {
+    let arg = arg.trim();
+    if let Ok(project) = arg.parse::<ProjectId>() {
+        return ("", Some(project));
+    }
+    if let Some((value, suffix)) = arg.rsplit_once(' ')
+        && let Ok(project) = suffix.parse::<ProjectId>()
+    {
+        return (value.trim(), Some(project));
+    }
+    (arg, None)
+}
+
+fn command_value_project(explicit: Option<ProjectId>, cx: &UpdateCx) -> Option<ProjectId> {
+    explicit
+        .or_else(|| {
+            cx.model
+                .active
+                .and_then(|session| cx.model.session(session))
+                .map(|meta| meta.project)
+        })
+        .filter(|&project| cx.model.project(project).is_some())
+}
+
+fn project_icon_valid(icon: &str) -> bool {
+    let count = icon.graphemes(true).count();
+    (1..=2).contains(&count)
+}
+
+fn set_project_icon(
+    state: &mut State,
+    cx: &UpdateCx,
+    project: ProjectId,
+    value: &str,
+) -> Vec<Action> {
+    let Some(record) = cx.model.project(project) else {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Choose an existing project first.",
+        )];
+    };
+    let value = value.trim();
+    let clear = value.is_empty() || value.eq_ignore_ascii_case("clear");
+    if !clear && !project_icon_valid(value) {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Project icons must be one or two characters.",
+        )];
+    }
+    {
+        let appearance = project_appearance_mut(state, record);
+        appearance.icon = (!clear).then(|| value.to_owned());
+    }
+    prune_project_appearance(state, record);
+    state.shape_revision += 1;
+    let name = &record.name;
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        notify(
+            NoticeLevel::Success,
+            if clear {
+                format!("Cleared the project icon for {name}.")
+            } else {
+                format!("Set the project icon for {name} to {value}.")
+            },
+        ),
+    ]
+}
+
+fn set_project_color(
+    state: &mut State,
+    cx: &UpdateCx,
+    project: ProjectId,
+    value: &str,
+) -> Vec<Action> {
+    let Some(record) = cx.model.project(project) else {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Choose an existing project first.",
+        )];
+    };
+    let value = value.trim().to_ascii_lowercase();
+    let clear = value.is_empty() || value == "clear";
+    let color = (!clear).then(|| ProjectTint::from_name(&value)).flatten();
+    if !clear && color.is_none() {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Use gray, red, orange, yellow, green, cyan, blue, violet, or clear.",
+        )];
+    }
+    {
+        let appearance = project_appearance_mut(state, record);
+        appearance.color = color;
+    }
+    prune_project_appearance(state, record);
+    state.shape_revision += 1;
+    let name = &record.name;
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        notify(
+            NoticeLevel::Success,
+            if clear {
+                format!("Cleared the project color for {name}.")
+            } else {
+                format!("Set the project color for {name} to {value}.")
+            },
+        ),
+    ]
+}
+
+fn project_color_role(color: ProjectTint) -> Role {
+    match color {
+        ProjectTint::Gray => Role::ProjectGray,
+        ProjectTint::Red => Role::ProjectRed,
+        ProjectTint::Orange => Role::ProjectOrange,
+        ProjectTint::Yellow => Role::ProjectYellow,
+        ProjectTint::Green => Role::ProjectGreen,
+        ProjectTint::Cyan => Role::ProjectCyan,
+        ProjectTint::Blue => Role::ProjectBlue,
+        ProjectTint::Violet => Role::ProjectViolet,
+    }
+}
+
+const PROJECT_COLORS: [ProjectTint; 8] = [
+    ProjectTint::Gray,
+    ProjectTint::Red,
+    ProjectTint::Orange,
+    ProjectTint::Yellow,
+    ProjectTint::Green,
+    ProjectTint::Cyan,
+    ProjectTint::Blue,
+    ProjectTint::Violet,
+];
+
+fn open_project_icon_picker(state: &State, cx: &UpdateCx, project: ProjectId) -> Vec<Action> {
+    let Some(record) = cx.model.project(project) else {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Choose an existing project first.",
+        )];
+    };
+    let initial = project_appearance(state, record)
+        .and_then(|appearance| appearance.icon.clone())
+        .unwrap_or_default();
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Project icon for {}", record.name),
+        kind: picker::Kind::Input { initial },
+        purpose: picker::Purpose::Module {
+            owner: "sidebar",
+            tag: format!("project-icon:{project}"),
+        },
+    })]
+}
+
+fn open_project_color_picker(cx: &UpdateCx, project: ProjectId) -> Vec<Action> {
+    let Some(record) = cx.model.project(project) else {
+        return vec![notify(
+            NoticeLevel::Warning,
+            "Choose an existing project first.",
+        )];
+    };
+    let mut items: Vec<_> = PROJECT_COLORS
+        .iter()
+        .map(|color| picker::Item::new(color.name(), color.name()))
+        .collect();
+    items.push(picker::Item::new("", "Clear project color"));
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Project color for {}", record.name),
+        kind: picker::Kind::List(items),
+        purpose: picker::Purpose::Module {
+            owner: "sidebar",
+            tag: format!("project-color:{project}"),
+        },
+    })]
 }
 
 fn chats(count: usize) -> String {
@@ -941,6 +1175,8 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Tag", "session.tag"),
         ],
         Row::Project(_) => &[
+            ("Project icon", "sidebar.projectIcon"),
+            ("Project color", "sidebar.projectColor"),
             ("Pin or unpin project", "sidebar.pinProject"),
             ("Archive project", "sidebar.archiveProject"),
             ("New session", "session.new"),
@@ -1134,6 +1370,34 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.shape_revision += 1;
                 }
                 return set_filter(state, "");
+            }
+            "sidebar.projectIcon" => {
+                let arg = command.arg.as_deref().unwrap_or_default();
+                let (value, explicit) = split_project_arg(arg);
+                let Some(project) = command_value_project(explicit, cx) else {
+                    return vec![notify(
+                        NoticeLevel::Warning,
+                        "Choose an existing project first.",
+                    )];
+                };
+                if value.is_empty() {
+                    return open_project_icon_picker(state, cx, project);
+                }
+                return set_project_icon(state, cx, project, value);
+            }
+            "sidebar.projectColor" => {
+                let arg = command.arg.as_deref().unwrap_or_default();
+                let (value, explicit) = split_project_arg(arg);
+                let Some(project) = command_value_project(explicit, cx) else {
+                    return vec![notify(
+                        NoticeLevel::Warning,
+                        "Choose an existing project first.",
+                    )];
+                };
+                if value.is_empty() {
+                    return open_project_color_picker(cx, project);
+                }
+                return set_project_color(state, cx, project, value);
             }
             "sidebar.pinProject" => {
                 let project = command
@@ -1365,6 +1629,18 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if tag == ARCHIVE_READ && value != "cancel" {
                 return archive_read(state, cx, &value);
+            }
+            if let Some(project) = tag
+                .strip_prefix("project-icon:")
+                .and_then(|value| value.parse::<ProjectId>().ok())
+            {
+                return set_project_icon(state, cx, project, &value);
+            }
+            if let Some(project) = tag
+                .strip_prefix("project-color:")
+                .and_then(|value| value.parse::<ProjectId>().ok())
+            {
+                return set_project_color(state, cx, project, &value);
             }
             if tag == "unarchive-project"
                 && let Ok(project) = value.parse::<ProjectId>()
@@ -1673,17 +1949,30 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         style.fg(theme.color(Role::TextFaint)),
                     );
                     let status = collapsed_project_mark(state, cx.model, project);
-                    let name_x = if status.is_some() {
+                    let appearance = project_appearance(state, project);
+                    let heading_color = appearance
+                        .and_then(|appearance| appearance.color)
+                        .map(|color| theme.color(project_color_role(color)))
+                        .unwrap_or_else(|| theme.color(Role::SidebarHeading));
+                    let mut name_x = if status.is_some() {
                         area.x + 4
                     } else {
                         area.x + 3
                     };
+                    let mut reserved = if status.is_some() { 7 } else { 6 };
+                    if let Some(icon) = appearance.and_then(|appearance| appearance.icon.as_deref())
+                    {
+                        let icon_width = UnicodeWidthStr::width(icon).clamp(1, 2);
+                        buf.set_stringn(name_x, y, icon, icon_width, style.fg(heading_color));
+                        name_x = name_x.saturating_add(icon_width as u16 + 1);
+                        reserved += icon_width + 1;
+                    }
                     buf.set_stringn(
                         name_x,
                         y,
                         &project.name,
-                        width.saturating_sub(if status.is_some() { 7 } else { 6 }),
-                        style.fg(theme.color(Role::SidebarHeading)),
+                        width.saturating_sub(reserved),
+                        style.fg(heading_color),
                     );
                     if let Some((mark, role)) = status {
                         buf.set_stringn(
@@ -2319,6 +2608,53 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn project_icons_and_colors_are_saved_and_rendered() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+
+        type_text(&mut state, "/project-icon AB");
+        press(&mut state, "enter");
+        type_text(&mut state, "/project-color cyan");
+        press(&mut state, "enter");
+
+        let prefs = state.prefs();
+        let appearance = prefs
+            .project_appearances
+            .get(&project)
+            .expect("project appearance is saved");
+        assert_eq!(appearance.icon.as_deref(), Some("AB"));
+        assert_eq!(appearance.color, Some(crate::prefs::ProjectTint::Cyan));
+
+        press(&mut state, "ctrl+b");
+        assert!(render(&state).contains("AB hyperlattice"));
+
+        type_text(&mut state, "/project-color clear");
+        press(&mut state, "enter");
+        type_text(&mut state, "/project-icon clear");
+        press(&mut state, "enter");
+        assert!(!state.prefs().project_appearances.contains_key(&project));
+    }
+
+    #[test]
+    fn project_icon_input_is_limited_to_one_or_two_graphemes() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+
+        type_text(&mut state, "/project-icon abc");
+        press(&mut state, "enter");
+        assert!(!state.prefs().project_appearances.contains_key(&project));
+        assert!(render(&state).contains("one or two characters"));
     }
 
     #[test]
