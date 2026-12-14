@@ -96,8 +96,8 @@ fn check_identity(entry: &Value) -> Option<String> {
 fn check_started(entry: &Value) -> &str {
     let started = ["startedAt", "completedAt", "createdAt"]
         .into_iter()
-        .find_map(|name| entry.get(name).and_then(Value::as_str))
-        .filter(|at| !at.is_empty() && !at.starts_with("0001-"));
+        .filter_map(|name| entry.get(name).and_then(Value::as_str))
+        .find(|at| !at.is_empty() && !at.starts_with("0001-"));
     let field = |name: &str| {
         entry
             .get(name)
@@ -862,6 +862,12 @@ mod tests {
         ]
         .join(",");
         let pull_request = PullRequest::parse(&pr_json("OPEN", "", &skipped_rerun)).unwrap();
+        assert_eq!(pull_request.checks.summary(), "1 skipped");
+        let zero_started = skipped_rerun.replace(
+            r#""startedAt":null"#,
+            r#""startedAt":"0001-01-01T00:00:00Z""#,
+        );
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "", &zero_started)).unwrap();
         assert_eq!(pull_request.checks.summary(), "1 skipped");
     }
 
