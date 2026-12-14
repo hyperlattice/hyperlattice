@@ -1101,6 +1101,7 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         })),
     }
     state.target = target;
+    state.open_at_last_layout_pending = true;
     let session = match target {
         None => state.main_session.take(),
         Some(pane) => {
@@ -5905,6 +5906,27 @@ mod tests {
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
     use hl_core::{AgentQuestion, QuestionOption, RequestId};
+
+    #[test]
+    fn retargeting_a_chat_pane_repositions_after_layout_settles() {
+        let mut state = booted(220, 50);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        assert!(state.target.is_some());
+        state.open_at_last_layout_pending = false;
+
+        let mut effects = Vec::new();
+        let actions = step(&mut state, Action::Retarget(None), &mut effects);
+        assert!(state.open_at_last_layout_pending);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Transcript(transcript::Msg::SessionChanged)
+            ))
+        );
+    }
 
     #[test]
     fn initial_history_load_begins_event_deferral() {

@@ -1995,6 +1995,7 @@ fn search_matches(
 }
 
 fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
+    state.open_at_last_pending = false;
     let Some(search) = &mut state.search else {
         return;
     };
@@ -2054,8 +2055,7 @@ fn position_at_last_prompt(state: &mut State, cx: &UpdateCx, provisional: bool) 
         .rev()
         .find(|index| rows.get(*index).is_some_and(|row| row.user_marker))
     {
-        let max = rows.len().saturating_sub(usize::from(area.height));
-        state.top = Some(index.min(max));
+        state.top = Some(index);
         let synchronizing = cx
             .active
             .is_some_and(|session| cx.model.forward_syncing(session));
@@ -2346,6 +2346,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return Vec::new();
             }
             if command.id == "transcript.clearView" {
+                state.open_at_last_pending = false;
                 if let Some(transcript) = cx.active_transcript() {
                     if state.cleared_from == transcript.items.len() && state.cleared_from > 0 {
                         state.cleared_from = 0;
@@ -2454,6 +2455,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             if command.id == "transcript.search" {
+                state.open_at_last_pending = false;
                 state.search_matches_cache.borrow_mut().take();
                 state.search = Some(SearchState {
                     query: command.arg.unwrap_or_default(),
@@ -2624,6 +2626,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.open_at_last_pending = false;
                 }
                 "transcript.toggle" => {
+                    state.open_at_last_pending = false;
                     let target = command
                         .arg
                         .as_deref()
@@ -2648,6 +2651,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 "transcript.nextRow" | "transcript.prevRow" => {
+                    state.open_at_last_pending = false;
                     let targets = work_rows(&rows);
                     if targets.is_empty() {
                         return Vec::new();
@@ -4019,8 +4023,7 @@ mod tests {
         assert!(!screen.contains("final reply line 29"), "{screen}");
     }
 
-    #[test]
-    fn open_at_last_message_waits_for_forward_synced_prompts() {
+    fn forward_sync_open_state() -> (crate::app::AppState, hl_core::SessionId) {
         let mut state = booted(72, 12);
         press(&mut state, "alt+1");
         let session = state.model.active.unwrap();
@@ -4060,11 +4063,13 @@ mod tests {
         press(&mut state, "alt+2");
         press(&mut state, "alt+1");
         assert!(render(&state).contains("cached older prompt"));
-        press(&mut state, "ctrl+up");
-        assert!(render(&state).contains("first cached prompt"));
+        assert!(state.transcript.open_at_last_pending);
+        (state, session)
+    }
 
+    fn deliver_forward_sync(state: &mut crate::app::AppState, session: hl_core::SessionId) {
         dispatch(
-            &mut state,
+            state,
             Action::Engine(EngineEvent::History {
                 session,
                 events: vec![
@@ -4085,9 +4090,128 @@ mod tests {
                 has_more: false,
             }),
         );
+    }
+
+    #[test]
+    fn open_at_last_message_repositions_when_forward_sync_adds_a_prompt() {
+        let (mut state, session) = forward_sync_open_state();
+        deliver_forward_sync(&mut state, session);
+        let screen = render(&state);
+        assert!(screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_follows_a_short_reply_as_it_streams() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("earlier prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..30)
+                            .map(|line| format!("earlier reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    AgentEvent::UserMessage("streaming prompt".into()),
+                    AgentEvent::TextDelta("short initial reply".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: true,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(render(&state).contains("streaming prompt"));
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: Vec::new(),
+                complete: true,
+                base_seq: 1,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        dispatch(
+            &mut state,
+            agent(AgentEvent::TextDelta(format!(
+                "\n{}",
+                (0..12)
+                    .map(|line| format!("streamed continuation line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("streamed continuation line 3"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_waits_for_forward_synced_prompts() {
+        let (mut state, session) = forward_sync_open_state();
+        press(&mut state, "ctrl+up");
+        assert!(render(&state).contains("first cached prompt"));
+
+        deliver_forward_sync(&mut state, session);
         let screen = render(&state);
         assert!(screen.contains("first cached prompt"), "{screen}");
         assert!(!screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_does_not_override_transcript_search() {
+        let (mut state, session) = forward_sync_open_state();
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.search", "first cached")),
+        );
+        press(&mut state, "enter");
+        assert!(render(&state).contains("first cached prompt"));
+        assert!(!state.transcript.open_at_last_pending);
+
+        deliver_forward_sync(&mut state, session);
+        let screen = render(&state);
+        assert!(screen.contains("first cached prompt"), "{screen}");
+        assert!(!screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_other_navigation_cancels_pending_positioning() {
+        for command in [
+            "transcript.search",
+            "transcript.clearView",
+            "transcript.toggle",
+            "transcript.nextRow",
+            "transcript.prevRow",
+        ] {
+            let (mut state, _) = forward_sync_open_state();
+            dispatch(&mut state, Action::Command(Command::new(command)));
+            assert!(
+                !state.transcript.open_at_last_pending,
+                "{command} did not cancel pending positioning"
+            );
+        }
     }
 
     #[test]
