@@ -366,10 +366,38 @@ fn sanitize_context_text(text: &str) -> String {
             {
                 let payload_start = i + rel + ";base64,".len();
                 let mut payload_end = payload_start;
+                let mut base64_chars = 0usize;
                 while payload_end < bytes.len() && is_base64_char(bytes[payload_end]) {
                     payload_end += 1;
+                    base64_chars += 1;
                 }
-                if payload_end.saturating_sub(payload_start) >= 64 {
+                loop {
+                    let mut next_line = payload_end;
+                    if bytes.get(next_line) == Some(&b'\r') {
+                        next_line += 1;
+                    }
+                    if bytes.get(next_line) == Some(&b'\n') {
+                        next_line += 1;
+                    } else {
+                        break;
+                    }
+                    let mut line_end = next_line;
+                    while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+                        line_end += 1;
+                    }
+                    let line = &bytes[next_line..line_end];
+                    let is_continuation = !line.is_empty()
+                        && line.iter().all(|&b| is_base64_char(b))
+                        && (line.len() >= 32
+                            || line.ends_with(b"=")
+                            || (line.len() >= 4 && line.iter().any(|&b| matches!(b, b'+' | b'/'))));
+                    if !is_continuation {
+                        break;
+                    }
+                    payload_end = line_end;
+                    base64_chars += line.len();
+                }
+                if base64_chars >= 64 {
                     out.push_str("[binary attachment omitted]");
                     i = payload_end;
                     continue;
@@ -8409,6 +8437,16 @@ command = "isolated-command"
         assert_eq!(
             sanitize_context_text(&data_then_instruction),
             "[binary attachment omitted]\nNever touch production"
+        );
+
+        let wrapped_data_then_instruction = format!(
+            "data:image/png;base64,{}\n{}\nABCD==\nKeep this instruction",
+            "A".repeat(54),
+            "B".repeat(76),
+        );
+        assert_eq!(
+            sanitize_context_text(&wrapped_data_then_instruction),
+            "[binary attachment omitted]\nKeep this instruction"
         );
 
         let quoted_json =
