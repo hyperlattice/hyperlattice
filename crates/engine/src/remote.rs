@@ -2320,6 +2320,10 @@ impl Hub {
                     .write()
                     .unwrap()
                     .clear_session(*session);
+                self.archive_order
+                    .write()
+                    .unwrap()
+                    .retain(|known| known != session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -2342,6 +2346,16 @@ impl Hub {
                 drop(queues);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
+                let mut order = self.archive_order.write().unwrap();
+                if new.archived {
+                    if let Some(position) = order.iter().position(|known| known == old) {
+                        order[position] = new.id;
+                    }
+                    let mut seen = HashSet::new();
+                    order.retain(|known| seen.insert(*known));
+                } else {
+                    order.retain(|known| known != old);
+                }
             }
             _ => {}
         }
@@ -5148,6 +5162,63 @@ mod tests {
                     && entries.len() == 1
                     && entries[0] == entry)
         );
+    }
+
+    #[test]
+    fn session_removal_and_replacement_prune_hub_archive_order() {
+        let hub = test_hub();
+        let s1 = SessionId::from_u128(8201);
+        let s2 = SessionId::from_u128(8202);
+        let s3 = SessionId::from_u128(8203);
+        let s4 = SessionId::from_u128(8204);
+        let account = AccountId::from_u128(8205);
+        let project = ProjectId::from_u128(8206);
+
+        hub.append_ordered_event(&EngineEvent::ArchiveOrder {
+            sessions: vec![s1, s2],
+        })
+        .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s1, s2]);
+
+        hub.append_ordered_event(&EngineEvent::SessionRemoved(s2))
+            .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s1]);
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old: s1,
+            new: SessionMeta {
+                id: s3,
+                account,
+                project,
+                title: "archived replacement".into(),
+                cwd: "/tmp/replacement".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: true,
+                worktree: false,
+                parent: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s3]);
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old: s3,
+            new: SessionMeta {
+                id: s4,
+                account,
+                project,
+                title: "active replacement".into(),
+                cwd: "/tmp/replacement".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: false,
+                worktree: false,
+                parent: None,
+            },
+        })
+        .unwrap();
+        assert!(hub.snapshot().archive_order.is_empty());
     }
 
     async fn read_replay_server_event<R>(

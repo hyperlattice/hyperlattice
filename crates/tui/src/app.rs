@@ -9136,6 +9136,68 @@ mod tests {
     }
 
     #[test]
+    fn unarchive_last_preserves_selection_across_multi_engine_and_rescan_updates() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(4).map(|meta| meta.id).collect();
+        let [active, s1, s2, s3] = ids[..4] else {
+            panic!("fixture needs four sessions");
+        };
+        state.model.active = Some(active);
+        let set_archived = |state: &mut crate::app::AppState, session, archived| {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = archived;
+            update(state, Action::Engine(EngineEvent::SessionUpserted(meta)));
+        };
+
+        // Multi-engine sync: s1 unarchived elsewhere while s3 is archived locally.
+        set_archived(&mut state, s1, true);
+        set_archived(&mut state, s2, true);
+        set_archived(&mut state, s1, false);
+        set_archived(&mut state, s3, true);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+
+        // Post-startup rescan arrival in reverse order followed by authoritative ArchiveOrder.
+        set_archived(&mut state, s2, false);
+        set_archived(&mut state, s3, false);
+        set_archived(&mut state, s3, true); // unbound archived first locally
+        set_archived(&mut state, s2, true); // rescanned native arriving out of order
+        set_archived(&mut state, s1, true); // rescanned native arriving out of order
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s1, s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+        set_archived(&mut state, s3, false);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s2
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+    }
+
+    #[test]
     fn structured_reviews_render_and_can_be_fixed() {
         let mut state = booted(120, 30);
         let session = state.model.active.unwrap();

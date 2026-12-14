@@ -659,6 +659,7 @@ impl World {
                 self.projects.retain(|candidate| candidate.id != project);
                 for session in removed {
                     self.turns.remove(&session);
+                    self.archive_order.retain(|known| *known != session);
                     self.emit(EngineEvent::SessionRemoved(session));
                 }
                 self.emit(EngineEvent::ProjectRemoved(project));

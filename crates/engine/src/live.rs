@@ -269,6 +269,12 @@ struct HistoryLoadOptions {
     before: Option<(u64, usize)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ArchiveOrderEntry {
+    Native(String),
+    Session(SessionId),
+}
+
 struct Live {
     data: PathBuf,
     profiles: Profiles,
@@ -281,7 +287,7 @@ struct Live {
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
     archived: ArchivedSessions,
-    archive_order_runtime: Vec<SessionId>,
+    archive_order_runtime: Vec<ArchiveOrderEntry>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
@@ -814,116 +820,196 @@ impl Live {
     }
 
     fn rebuild_archive_order(&mut self) {
-        let native_sessions: HashMap<&str, SessionId> = self
-            .sessions
-            .iter()
-            .filter_map(|(session, entry)| entry.native.as_deref().map(|native| (native, *session)))
-            .collect();
         let mut ordered = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen_native = HashSet::new();
+        let mut seen_sessions = HashSet::new();
         for native in &self.archived.order {
-            if let Some(session) = native_sessions.get(native.as_str())
-                && seen.insert(*session)
+            if seen_native.insert(native.as_str()) {
+                ordered.push(ArchiveOrderEntry::Native(native.clone()));
+            }
+        }
+        for entry in self.sessions.values() {
+            if let Some(native) = entry.native.as_deref()
+                && seen_native.contains(native)
             {
-                ordered.push(*session);
+                seen_sessions.insert(entry.meta.id);
             }
         }
         let mut missing: Vec<_> = self
             .sessions
             .values()
-            .filter(|entry| entry.meta.archived && !seen.contains(&entry.meta.id))
+            .filter(|entry| entry.meta.archived && !seen_sessions.contains(&entry.meta.id))
             .map(|entry| entry.meta.id)
             .collect();
         missing.sort_unstable();
-        ordered.extend(missing);
+        ordered.extend(missing.into_iter().map(ArchiveOrderEntry::Session));
         self.archive_order_runtime = ordered;
     }
 
-    fn reconcile_archive_order(&mut self) {
-        let native_sessions: HashMap<&str, SessionId> = self
-            .sessions
-            .iter()
-            .filter_map(|(session, entry)| entry.native.as_deref().map(|native| (native, *session)))
-            .collect();
-        let mut persisted = Vec::new();
-        let mut persisted_known = HashSet::new();
-        for native in &self.archived.order {
-            if let Some(session) = native_sessions.get(native.as_str())
-                && persisted_known.insert(*session)
-            {
-                persisted.push(*session);
+    fn refresh_archived_from_disk(&mut self) -> bool {
+        let Ok(_lock) = lock_archived(&self.profiles.data) else {
+            return false;
+        };
+        let Ok(saved) = read_archived(&self.profiles.data) else {
+            return false;
+        };
+        if saved.order != self.archived.order {
+            self.archived = saved;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_native_archived_flags(&mut self, skip: Option<SessionId>) -> bool {
+        let mut changed_ids = Vec::new();
+        for (&id, entry) in &mut self.sessions {
+            if Some(id) == skip || self.handoffs.contains_key(&id) {
+                continue;
+            }
+            let Some(native) = entry.native.as_deref() else {
+                continue;
+            };
+            let should_archive = self.archived.contains(native);
+            if entry.meta.archived != should_archive {
+                entry.meta.archived = should_archive;
+                changed_ids.push(id);
             }
         }
-        let persisted_set: HashSet<_> = persisted.iter().copied().collect();
-        let native_backed: HashSet<_> = self
+        changed_ids.sort_unstable();
+        let any = !changed_ids.is_empty();
+        for id in changed_ids {
+            if let Some(entry) = self.sessions.get(&id) {
+                self.emit(EngineEvent::SessionUpserted(entry.meta.clone()));
+            }
+        }
+        any
+    }
+
+    fn prune_archive_order_session(&mut self, session: SessionId) {
+        self.archive_order_runtime
+            .retain(|entry| *entry != ArchiveOrderEntry::Session(session));
+    }
+
+    fn reconcile_archive_order(&mut self) {
+        let persisted: Vec<String> = {
+            let mut seen = HashSet::new();
+            self.archived
+                .order
+                .iter()
+                .filter(|native| seen.insert(native.as_str()))
+                .cloned()
+                .collect()
+        };
+        let persisted_set: HashSet<&str> = persisted.iter().map(String::as_str).collect();
+        let native_backed: HashSet<SessionId> = self
             .sessions
             .iter()
-            .filter_map(|(session, entry)| entry.native.as_ref().map(|_| *session))
+            .filter_map(|(session, entry)| {
+                (entry.native.is_some() && !self.handoffs.contains_key(session)).then_some(*session)
+            })
             .collect();
-        // The shared file is authoritative for native chats. Unbound chats have no
-        // persistent native key, so keep their runtime positions while replacing
-        // existing native slots in the persisted order. Persisted entries newly
-        // learned from another process are inserted relative to their nearest
-        // persisted neighbor rather than taking an older entry's slot.
-        let runtime_native: HashSet<_> = self
+        // The shared file is authoritative for native chats, including native IDs
+        // not yet loaded into `self.sessions` before a post-startup rescan.
+        // Unbound chats have no persistent native key, so keep their runtime
+        // positions while replacing existing native slots in the persisted order.
+        // Persisted entries newly learned from another process are inserted
+        // relative to their nearest persisted neighbor rather than taking an
+        // older entry's slot.
+        let runtime_native: HashSet<String> = self
             .archive_order_runtime
             .iter()
-            .filter(|session| persisted_set.contains(*session))
-            .copied()
+            .filter_map(|entry| match entry {
+                ArchiveOrderEntry::Native(native) if persisted_set.contains(native.as_str()) => {
+                    Some(native.clone())
+                }
+                _ => None,
+            })
             .collect();
-        let replacements: Vec<_> = persisted
+        let replacements: Vec<String> = persisted
             .iter()
-            .filter(|session| runtime_native.contains(*session))
-            .copied()
+            .filter(|native| runtime_native.contains(native.as_str()))
+            .cloned()
             .collect();
         let mut merged = Vec::new();
         let mut next_replacement = 0;
-        for session in self.archive_order_runtime.drain(..) {
-            if persisted_set.contains(&session) {
-                if let Some(&ordered) = replacements.get(next_replacement) {
-                    merged.push(ordered);
-                    next_replacement += 1;
+        for entry in self.archive_order_runtime.drain(..) {
+            match entry {
+                ArchiveOrderEntry::Native(native) => {
+                    if persisted_set.contains(native.as_str())
+                        && let Some(ordered) = replacements.get(next_replacement)
+                    {
+                        merged.push(ArchiveOrderEntry::Native(ordered.clone()));
+                        next_replacement += 1;
+                    }
                 }
-            } else if !native_backed.contains(&session) {
-                merged.push(session);
+                ArchiveOrderEntry::Session(session) => {
+                    if self.sessions.contains_key(&session) && !native_backed.contains(&session) {
+                        merged.push(ArchiveOrderEntry::Session(session));
+                    }
+                }
             }
         }
 
         let mut insertions = Vec::new();
         let mut pending = Vec::new();
-        for session in &persisted {
-            if runtime_native.contains(session) {
+        for native in &persisted {
+            if runtime_native.contains(native.as_str()) {
                 if !pending.is_empty() {
-                    insertions.push((Some(*session), std::mem::take(&mut pending)));
+                    insertions.push((
+                        Some(ArchiveOrderEntry::Native(native.clone())),
+                        std::mem::take(&mut pending),
+                    ));
                 }
             } else {
-                pending.push(*session);
+                pending.push(ArchiveOrderEntry::Native(native.clone()));
             }
         }
         if !pending.is_empty() {
             insertions.push((None, pending));
         }
-        for (anchor, sessions) in insertions {
+        for (anchor, entries) in insertions {
             if let Some(anchor) = anchor
-                && let Some(position) = merged.iter().position(|session| *session == anchor)
+                && let Some(position) = merged.iter().position(|entry| entry == &anchor)
             {
-                merged.splice(position..position, sessions);
+                merged.splice(position..position, entries);
             } else {
-                merged.extend(sessions);
+                merged.extend(entries);
             }
         }
 
         let mut seen = HashSet::new();
-        merged.retain(|session| seen.insert(*session));
+        merged.retain(|entry| seen.insert(entry.clone()));
         self.archive_order_runtime = merged;
     }
 
     fn archive_order(&self) -> Vec<SessionId> {
+        let native_sessions: HashMap<&str, SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| {
+                entry
+                    .meta
+                    .archived
+                    .then(|| entry.native.as_deref().map(|native| (native, *session)))
+                    .flatten()
+            })
+            .collect();
         let mut ordered = Vec::new();
         let mut seen = HashSet::new();
-        for session in &self.archive_order_runtime {
-            if self.sessions.contains_key(session) && seen.insert(*session) {
-                ordered.push(*session);
+        for entry in &self.archive_order_runtime {
+            let session = match entry {
+                ArchiveOrderEntry::Native(native) => native_sessions.get(native.as_str()).copied(),
+                ArchiveOrderEntry::Session(session) => self
+                    .sessions
+                    .get(session)
+                    .filter(|entry| entry.meta.archived)
+                    .map(|_| *session),
+            };
+            if let Some(session) = session
+                && seen.insert(session)
+            {
+                ordered.push(session);
             }
         }
         let mut missing: Vec<_> = self
@@ -1592,9 +1678,9 @@ impl Live {
         (meta, new_project, changed)
     }
 
-    fn upsert(&mut self, found: Found) {
+    fn upsert(&mut self, found: Found) -> bool {
         if self.cleared_native.contains(&found.native_id) {
-            return;
+            return false;
         }
         let native_id = found.native_id.clone();
         let account_slug = found.account.slug.clone();
@@ -1612,6 +1698,7 @@ impl Live {
             });
         }
         self.warm_history_cursor(meta.id);
+        changed && meta.archived
     }
 
     fn update(&mut self, session: SessionId, change: impl FnOnce(&mut SessionMeta)) {
@@ -1631,20 +1718,27 @@ impl Live {
                 None,
             );
         }
-        if let Some(native) = self
+        let native = self
             .sessions
             .get(&session)
-            .and_then(|entry| entry.native.clone())
-        {
+            .and_then(|entry| entry.native.clone());
+        if let Some(native) = native.clone() {
             self.remember_archived(native, archived);
+            self.sync_native_archived_flags(Some(session));
             self.reconcile_archive_order();
         }
         if archived {
-            if !self.archive_order_runtime.contains(&session) {
-                self.archive_order_runtime.push(session);
+            let target = native
+                .map(ArchiveOrderEntry::Native)
+                .unwrap_or(ArchiveOrderEntry::Session(session));
+            if !self.archive_order_runtime.contains(&target) {
+                self.archive_order_runtime.push(target);
             }
         } else {
-            self.archive_order_runtime.retain(|known| *known != session);
+            self.archive_order_runtime.retain(|known| match known {
+                ArchiveOrderEntry::Session(id) => *id != session,
+                ArchiveOrderEntry::Native(id) => native.as_deref() != Some(id.as_str()),
+            });
         }
         self.update(session, |meta| meta.archived = archived);
         self.emit_archive_order();
@@ -1707,6 +1801,7 @@ impl Live {
                 for session in removed {
                     self.close_agent(session);
                     self.sessions.remove(&session);
+                    self.prune_archive_order_session(session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -2052,6 +2147,13 @@ impl Live {
                     if let Some(native) = entry.native.take() {
                         self.cleared_native.insert(native.clone());
                         let _ = write_atomic(&cleared_native_path(&self.data, &native), &native);
+                        if entry.meta.archived {
+                            for slot in &mut self.archive_order_runtime {
+                                if *slot == ArchiveOrderEntry::Native(native.clone()) {
+                                    *slot = ArchiveOrderEntry::Session(session);
+                                }
+                            }
+                        }
                     }
                     entry.source = None;
                     entry.fork = None;
@@ -2107,6 +2209,7 @@ impl Live {
                         );
                     }
                     self.configs.remove(&session);
+                    self.prune_archive_order_session(session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.resume_contexts.remove(&session);
@@ -3236,7 +3339,13 @@ impl Live {
             });
         }
         if let Some(native) = archived {
+            for slot in &mut self.archive_order_runtime {
+                if *slot == ArchiveOrderEntry::Session(session) {
+                    *slot = ArchiveOrderEntry::Native(native.clone());
+                }
+            }
             self.remember_archived(native, true);
+            self.sync_native_archived_flags(None);
             self.reconcile_archive_order();
             self.emit_archive_order();
         }
@@ -3389,6 +3498,7 @@ impl Live {
             .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
         {
             self.sessions.remove(&session);
+            self.prune_archive_order_session(session);
             self.configs.remove(&session);
             self.goals.remove(&session);
             self.steered.remove(&session);
@@ -3636,12 +3746,22 @@ impl Live {
         if let Some(context) = self.resume_contexts.remove(&session) {
             self.resume_contexts.insert(id, context);
         }
-        if let Some(position) = self
-            .archive_order_runtime
-            .iter()
-            .position(|known| *known == session)
-        {
-            self.archive_order_runtime[position] = id;
+        if meta.archived {
+            let replacement = native_id
+                .as_ref()
+                .filter(|native| self.archived.contains(native))
+                .cloned()
+                .map(ArchiveOrderEntry::Native)
+                .unwrap_or(ArchiveOrderEntry::Session(id));
+            if let Some(position) = self
+                .archive_order_runtime
+                .iter()
+                .position(|known| *known == ArchiveOrderEntry::Session(session))
+            {
+                self.archive_order_runtime[position] = replacement;
+            }
+        } else {
+            self.prune_archive_order_session(session);
         }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
@@ -4101,12 +4221,31 @@ impl Live {
                 self.emit(EngineEvent::TokenSpendComplete);
             }
             Job::Rescan { mut found, after } => {
+                let previous_order = self.archive_order();
                 self.cleared_native.extend(load_cleared_native(&self.data));
+                let archived_refreshed = self.refresh_archived_from_disk();
                 if let Some((session, started)) = after {
                     self.resolve(&mut found, session, started);
                 }
+                let mut any_archived_upsert = false;
                 for item in found {
-                    self.upsert(item);
+                    if self.upsert(item) {
+                        any_archived_upsert = true;
+                    }
+                }
+                let flags_changed = if archived_refreshed {
+                    self.sync_native_archived_flags(None)
+                } else {
+                    false
+                };
+                if archived_refreshed || any_archived_upsert || flags_changed {
+                    self.reconcile_archive_order();
+                    let next_order = self.archive_order();
+                    if any_archived_upsert || flags_changed || next_order != previous_order {
+                        self.emit(EngineEvent::ArchiveOrder {
+                            sessions: next_order,
+                        });
+                    }
                 }
             }
             Job::Reading(account, ticket, result) => {
@@ -7101,6 +7240,216 @@ mod tests {
             [native_two, native_one, unbound]
         );
         engine.commands.send(EngineCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_order_does_not_revive_session_unarchived_in_another_engine() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["s1", "s2", "s3"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let s1 = history::session_id(&slug, "s1");
+        let s2 = history::session_id(&slug, "s2");
+        let s3 = history::session_id(&slug, "s3");
+
+        let (mut engine_a, _) = snapshot_after_start(data.path()).await;
+        let (mut engine_b, _) = snapshot_after_start(data.path()).await;
+
+        for session in [s1, s2] {
+            engine_a
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine_a, session).await.archived);
+        }
+        assert_eq!(archive_order(&mut engine_a, 2).await, [s1, s2]);
+
+        engine_b
+            .commands
+            .send(EngineCommand::UnarchiveSession { session: s1 })
+            .unwrap();
+        assert!(!upserted(&mut engine_b, s1).await.archived);
+        assert_eq!(archive_order(&mut engine_b, 1).await, [s2]);
+
+        engine_a
+            .commands
+            .send(EngineCommand::ArchiveSession { session: s3 })
+            .unwrap();
+        let mut saw_s1_unarchived = false;
+        let mut saw_s3_archived = false;
+        let order = loop {
+            match engine_a.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) if meta.id == s1 => {
+                    assert!(!meta.archived);
+                    saw_s1_unarchived = true;
+                }
+                Some(EngineEvent::SessionUpserted(meta)) if meta.id == s3 => {
+                    assert!(meta.archived);
+                    saw_s3_archived = true;
+                }
+                Some(EngineEvent::ArchiveOrder { sessions }) => break sessions,
+                Some(_) => {}
+                None => panic!("the engine stopped before emitting ArchiveOrder"),
+            }
+        };
+        assert!(saw_s1_unarchived);
+        assert!(saw_s3_archived);
+        assert_eq!(order, [s2, s3]);
+
+        engine_a.commands.send(EngineCommand::Shutdown).unwrap();
+        engine_b.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(engine_a);
+        drop(engine_b);
+
+        let (_restarted, snapshot) = snapshot_after_start(data.path()).await;
+        assert_eq!(snapshot.archive_order, [s2, s3]);
+        assert!(
+            !snapshot
+                .sessions
+                .iter()
+                .find(|meta| meta.id == s1)
+                .unwrap()
+                .archived
+        );
+    }
+
+    #[test]
+    fn post_startup_rescan_reconciles_and_emits_persisted_archive_order() {
+        let (connector, _spawned) = recording_connector();
+        let (data, mut live, mut events, _notices) = test_live(connector);
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-one\", \"native-two\"]",
+        )
+        .unwrap();
+        live.archived = load_archived(data.path());
+        live.rebuild_archive_order();
+
+        let (unbound, account_id) = insert_test_session(&mut live, 9001);
+        live.set_archived(unbound, true);
+        while events.try_recv().is_ok() {}
+
+        let account = live.account_ref(account_id).unwrap();
+        let make_found = |native: &str| history::Found {
+            account: account.clone(),
+            native_id: native.into(),
+            title: native.into(),
+            cwd: PathBuf::from("/code/api"),
+            updated_at: Utc::now(),
+            source: history::Source::Codex(PathBuf::new()),
+        };
+        let found_two = make_found("native-two");
+        let found_one = make_found("native-one");
+        let native_one = found_one.session_id();
+        let native_two = found_two.session_id();
+
+        live.complete(Job::Rescan {
+            found: vec![found_two, found_one],
+            after: None,
+        });
+
+        let mut last_order = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::ArchiveOrder { sessions } = event {
+                last_order = Some(sessions);
+            }
+        }
+        assert_eq!(last_order, Some(vec![native_one, native_two, unbound]));
+
+        // Simulate another engine unarchiving native-one and archiving native-three.
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-two\", \"native-three\"]",
+        )
+        .unwrap();
+        let found_three = make_found("native-three");
+        let native_three = found_three.session_id();
+        live.complete(Job::Rescan {
+            found: vec![found_three],
+            after: None,
+        });
+
+        let mut saw_one_unarchived = false;
+        let mut last_order = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::SessionUpserted(meta) if meta.id == native_one => {
+                    assert!(!meta.archived);
+                    saw_one_unarchived = true;
+                }
+                EngineEvent::ArchiveOrder { sessions } => last_order = Some(sessions),
+                _ => {}
+            }
+        }
+        assert!(saw_one_unarchived);
+        assert_eq!(last_order, Some(vec![native_two, unbound, native_three]));
+    }
+
+    #[test]
+    fn removing_or_deleting_sessions_prunes_live_archive_order() {
+        let (connector, _spawned) = recording_connector();
+        let (_data, mut live, _events, _notices) = test_live(connector);
+
+        let (deleted, _) = insert_test_session(&mut live, 9101);
+        let (project_session, _) = insert_test_session(&mut live, 9102);
+        let (failed_fork, _) = insert_test_session(&mut live, 9103);
+        let project = ProjectId::from_u128(9104);
+        live.sessions
+            .get_mut(&project_session)
+            .unwrap()
+            .meta
+            .project = project;
+        live.sessions.get_mut(&failed_fork).unwrap().fork = Some(ForkLaunch {
+            thread_id: "parent-native".into(),
+            before_turn_id: None,
+        });
+
+        for session in [deleted, project_session, failed_fork] {
+            live.set_archived(session, true);
+        }
+        assert_eq!(
+            live.archive_order(),
+            vec![deleted, project_session, failed_fork]
+        );
+
+        live.handle(EngineCommand::DeleteSession { session: deleted });
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(deleted))
+        );
+        assert_eq!(live.archive_order(), vec![project_session, failed_fork]);
+
+        live.handle(EngineCommand::RemoveProject { project });
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(project_session))
+        );
+        assert_eq!(live.archive_order(), vec![failed_fork]);
+
+        live.notice_disconnected(failed_fork);
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(failed_fork))
+        );
+        assert!(live.archive_order().is_empty());
     }
 
     #[tokio::test]
