@@ -3495,6 +3495,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             {
                 return Vec::new();
             }
+            if matches!(key.code, KeyCode::Esc)
+                && is_empty(state)
+                && dismiss_prompt_suggestion(state, cx)
+            {
+                return Vec::new();
+            }
             if state.vim_enabled && state.vim_mode == VimMode::Normal && state.slash.is_none() {
                 return handle_vim_normal(state, key, cx);
             }
@@ -3507,9 +3513,6 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.last_yank = None;
             }
             match key.code {
-                KeyCode::Esc if is_empty(state) && dismiss_prompt_suggestion(state, cx) => {
-                    return Vec::new();
-                }
                 KeyCode::Esc if state.vim_enabled && state.vim_mode == VimMode::Insert => {
                     state.vim_mode = VimMode::Normal;
                     state.vim_pending = None;
@@ -5824,7 +5827,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, apply_prefs, write_prefs};
+    use super::{Msg, VimMode, apply_prefs, write_prefs};
     use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
     use crate::commands::Command;
@@ -6119,6 +6122,32 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("Open a follow-up chat"));
+    }
+
+    #[test]
+    fn escape_dismisses_prompt_suggestions_in_vim_normal_mode() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state.composer.vim_enabled = true;
+        state.composer.vim_mode = VimMode::Normal;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Dismiss in normal mode".into()),
+            }),
+        );
+        assert!(render(&state).contains("Dismiss in normal mode · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Dismiss in normal mode"));
     }
 
     #[test]
