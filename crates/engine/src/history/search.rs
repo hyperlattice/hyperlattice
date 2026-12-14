@@ -22,8 +22,14 @@ static CLAUDE_ASSISTANT_MARKER: LazyLock<Finder<'static>> =
 thread_local! {
     static COMPRESSED_BLOCK_DECODER: RefCell<zstd::stream::raw::Decoder<'static>> =
         RefCell::new(zstd::stream::raw::Decoder::new().expect("compressed history decoder"));
-    static COMPRESSED_BLOCK_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> =
-        RefCell::new(zstd::bulk::Compressor::new(1).expect("compressed history compressor"));
+    static COMPRESSED_BLOCK_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new({
+        let mut compressor =
+            zstd::bulk::Compressor::new(1).expect("compressed history compressor");
+        compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(COMPRESSED_BLOCK_SIZE.trailing_zeros()))
+            .expect("compressed history window");
+        compressor
+    });
 }
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
@@ -321,6 +327,18 @@ impl AsciiText {
             boundary.extend_from_slice(&first[..first.len().min(2)]);
             bloom_insert_bytes(&mut source.blocks[0].bloom, &boundary);
             bloom_insert_bytes(&mut self.bloom, &boundary);
+            if first.len() == 1 && source.blocks.len() > 1 {
+                let second = decompress(&source.blocks[1]);
+                if let Some(&next) = second.first() {
+                    let boundary = [
+                        self.compressed_end[self.compressed_end_len - 1],
+                        first[0],
+                        next,
+                    ];
+                    bloom_insert_bytes(&mut source.blocks[1].bloom, &boundary);
+                    bloom_insert_bytes(&mut self.bloom, &boundary);
+                }
+            }
         }
         let base = self.compressed_len();
         for (start, block) in source.starts.into_iter().zip(source.blocks) {
@@ -931,6 +949,9 @@ fn scan_compressed_block(
                 )
             {
                 found = Some(hit);
+            }
+            if found.is_some() && !tracking {
+                break;
             }
             if let Some((_, hit_end)) = found {
                 let local_hit_end = hit_end.saturating_sub(position);
@@ -2651,6 +2672,21 @@ mod tests {
                 "needle at {start}"
             );
         }
+    }
+
+    #[test]
+    fn append_compressed_preserves_boundary_context_after_a_one_byte_source_block() {
+        let mut target = AsciiText::default();
+        target.append_raw("za");
+        target.compact();
+        let mut source = AsciiText::default();
+        source.append_raw("q");
+        source.compact();
+        source.append_raw(&"r".repeat(COMPRESSED_BLOCK_SIZE));
+        target.append_compressed(source);
+
+        let finder = Finder::new(b"aqr");
+        assert_eq!(target.find_needle("aqr", &finder, 3), Some((1, 4)));
     }
 
     #[test]
