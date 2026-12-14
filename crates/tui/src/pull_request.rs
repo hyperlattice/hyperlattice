@@ -526,6 +526,15 @@ impl Tracker {
 
     fn found(&mut self, pull_request: PullRequest, interval: Duration) -> Step {
         let recovered = std::mem::take(&mut self.failures) > 0;
+        let replaced = self
+            .last
+            .as_ref()
+            .filter(|last| last.number != pull_request.number)
+            .map(|last| last.number);
+        if replaced.is_some() {
+            self.last = None;
+            self.known_merge = None;
+        }
         let notice = match &self.last {
             None if pull_request.finished() => Some(Notice {
                 level: NoticeLevel::Info,
@@ -537,11 +546,18 @@ impl Tracker {
             }),
             None => Some(Notice {
                 level: NoticeLevel::Info,
-                text: format!(
-                    "Watching {}: {}.",
-                    pull_request.heading(),
-                    pull_request.status_line()
-                ),
+                text: match replaced {
+                    Some(old) => format!(
+                        "Branch now links {} instead of PR #{old}: {}.",
+                        pull_request.heading(),
+                        pull_request.status_line()
+                    ),
+                    None => format!(
+                        "Watching {}: {}.",
+                        pull_request.heading(),
+                        pull_request.status_line()
+                    ),
+                },
             }),
             Some(last) => changes(&self.comparable(last), &pull_request)
                 .map(|(level, summary)| {
@@ -933,6 +949,24 @@ mod tests {
                 .text
                 .contains("mergeable (blocked) → has conflicts (blocked)")
         );
+    }
+
+    #[test]
+    fn tracker_announces_when_the_branch_links_another_pull_request() {
+        let interval = Duration::from_secs(120);
+        let mut tracker = Tracker::default();
+        tracker.observe(found("OPEN", "", PASSED), interval);
+        let other = pr_json("OPEN", "", PASSED)
+            .replace("\"number\":42", "\"number\":43")
+            .replace("pull/42", "pull/43");
+        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        assert_eq!(step.next, Some(interval));
+        assert_eq!(
+            step.notice.unwrap().text,
+            "Branch now links PR #43 Add watcher instead of PR #42: open · mergeable (blocked) · no review decision · checks: 1 passed."
+        );
+        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        assert_eq!(step.notice, None);
     }
 
     #[test]
