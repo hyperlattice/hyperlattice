@@ -61,29 +61,6 @@ enum Revision {
 const WORD_ALPHABET: usize = 37;
 const WORD_SENTINEL: u8 = WORD_ALPHABET as u8;
 
-const fn word_index_table() -> [u8; 256] {
-    let mut table = [WORD_SENTINEL; 256];
-    let mut byte = b'a';
-    while byte <= b'z' {
-        table[byte as usize] = byte - b'a';
-        byte += 1;
-    }
-    let mut byte = b'A';
-    while byte <= b'Z' {
-        table[byte as usize] = byte - b'A';
-        byte += 1;
-    }
-    let mut byte = b'0';
-    while byte <= b'9' {
-        table[byte as usize] = byte - b'0' + 26;
-        byte += 1;
-    }
-    table[b'_' as usize] = 36;
-    table
-}
-
-static WORD_INDEX: [u8; 256] = word_index_table();
-
 const fn ascii_byte_bits() -> [u128; 256] {
     let mut table = [0; 256];
     let mut byte = 0;
@@ -136,31 +113,30 @@ impl Text {
         if text.is_empty() {
             return;
         }
-        if self.ascii && !self.scan_ascii(text) {
+        if self.ascii && !text.is_ascii() {
             self.materialize_folded();
         }
         if self.ascii {
-            self.mark_byte(b'\n');
-        }
-        self.original.push_str(text);
-        self.original.push('\n');
-        if !self.ascii {
-            self.folded.push_str(&fold_search_text(text));
+            self.scan_metadata(text);
+        } else {
+            let folded = fold_search_text(text);
+            self.scan_metadata(&folded);
+            self.folded.push_str(&folded);
             self.folded.push('\n');
         }
+        self.mark_byte(b'\n');
+        self.original.push_str(text);
+        self.original.push('\n');
     }
 
-    fn scan_ascii(&mut self, text: &str) -> bool {
-        let mut ascii = true;
+    fn scan_metadata(&mut self, text: &str) {
         let mut previous_token_end = self.last_word_index;
         let mut first_word_index = self.first_word_index;
         let mut last_word_index = self.last_word_index;
         let mut previous = WORD_SENTINEL;
         for byte in text.bytes() {
-            let byte_bit = ASCII_BYTE_BITS[byte as usize];
-            self.byte_presence |= byte_bit;
-            ascii &= byte_bit != 0;
-            let index = WORD_INDEX[byte as usize];
+            self.byte_presence |= ASCII_BYTE_BITS[byte as usize];
+            let index = ascii_word_index_value(byte);
             if index != WORD_SENTINEL {
                 if previous != WORD_SENTINEL {
                     mark_word_pair_indexes(&mut self.word_pairs, previous, index);
@@ -183,7 +159,6 @@ impl Text {
         }
         self.first_word_index = first_word_index;
         self.last_word_index = last_word_index;
-        ascii
     }
 
     fn extend(&mut self, other: Text) {
@@ -193,19 +168,16 @@ impl Text {
             if !other.ascii {
                 self.materialize_folded();
             }
-            let merge_presence = self.ascii && other.ascii;
             self.original.push_str(&other.original);
-            if merge_presence {
-                let boundary = (self.last_word_index, other.first_word_index);
-                let first = self.first_word_index;
-                let last = self.last_word_index;
-                self.merge_byte_presence(&other);
-                if let (Some(last), Some(first)) = boundary {
-                    mark_word_pair_indexes(&mut self.word_pairs, last, first);
-                }
-                self.first_word_index = first.or(other.first_word_index);
-                self.last_word_index = other.last_word_index.or(last);
+            let boundary = (self.last_word_index, other.first_word_index);
+            let first = self.first_word_index;
+            let last = self.last_word_index;
+            self.merge_byte_presence(&other);
+            if let (Some(last), Some(first)) = boundary {
+                mark_word_pair_indexes(&mut self.word_pairs, last, first);
             }
+            self.first_word_index = first.or(other.first_word_index);
+            self.last_word_index = other.last_word_index.or(last);
             if self.ascii {
                 debug_assert!(other.ascii);
             } else if other.ascii {
@@ -817,14 +789,9 @@ fn mark_ascii_bytes(presence: &mut u128, bytes: &[u8]) {
 }
 
 fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_ALPHABET], text: &Text) {
-    if text.ascii {
-        *presence |= text.byte_presence;
-        for (merged, present) in word_pairs.iter_mut().zip(&text.word_pairs) {
-            *merged |= present;
-        }
-    } else {
-        mark_ascii_bytes(presence, text.folded.as_bytes());
-        scan_word_pairs(text.folded.as_bytes(), word_pairs);
+    *presence |= text.byte_presence;
+    for (merged, present) in word_pairs.iter_mut().zip(&text.word_pairs) {
+        *merged |= present;
     }
 }
 
@@ -971,8 +938,26 @@ fn find_ascii_case_insensitive(
     find_ascii_case_insensitive_scalar(bytes, needle_bytes, ascii)
 }
 
+#[inline(always)]
+fn ascii_word_index_value(byte: u8) -> u8 {
+    let lower = byte | 0x20;
+    let alpha = lower.wrapping_sub(b'a');
+    if alpha < 26 {
+        alpha
+    } else {
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            digit + 26
+        } else if byte == b'_' {
+            36
+        } else {
+            WORD_SENTINEL
+        }
+    }
+}
+
 fn ascii_word_index(byte: u8) -> Option<usize> {
-    let index = WORD_INDEX[byte as usize];
+    let index = ascii_word_index_value(byte);
     (index != WORD_SENTINEL).then_some(usize::from(index))
 }
 
@@ -992,7 +977,7 @@ fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_ALPHABET]) {
     let mut previous_token_end = None;
     let mut previous = WORD_SENTINEL;
     for byte in bytes.iter().copied() {
-        let index = WORD_INDEX[byte as usize];
+        let index = ascii_word_index_value(byte);
         if index != WORD_SENTINEL {
             if previous != WORD_SENTINEL {
                 mark_word_pair_indexes(pairs, previous, index);
@@ -1744,6 +1729,41 @@ mod tests {
         ascii_tail.push("MixedCase ASCII");
         text.extend(ascii_tail);
         assert_eq!(text.folded, fold_search_text(&text.original));
+    }
+
+    #[test]
+    fn ascii_word_index_values_match_the_ascii_word_alphabet() {
+        for byte in 0..=u8::MAX {
+            let expected = match byte {
+                b'a'..=b'z' => Some(byte - b'a'),
+                b'A'..=b'Z' => Some(byte - b'A'),
+                b'0'..=b'9' => Some(byte - b'0' + 26),
+                b'_' => Some(36),
+                _ => None,
+            };
+            assert_eq!(
+                ascii_word_index(byte),
+                expected.map(usize::from),
+                "byte={byte}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_text_presence_covers_unicode_and_later_ascii() {
+        let mut text = Text::default();
+        text.push("Æther");
+        assert!(word_pair_present(&text.word_pairs, b'a', b'e'));
+        text.push("zqxunique");
+        assert!(ascii_byte_present(text.byte_presence, b'z'));
+        assert!(ascii_byte_present(text.byte_presence, b'q'));
+        assert!(word_pair_present(&text.word_pairs, b'z', b'q'));
+
+        let mut tail = Text::default();
+        tail.push("qyzztail");
+        text.extend(tail);
+        assert!(word_pair_present(&text.word_pairs, b'q', b'y'));
+        assert!(word_pair_present(&text.word_pairs, b'z', b'z'));
     }
 
     fn find_indexed_ascii(text: &str, needle: &str, from: usize) -> Option<usize> {
