@@ -1749,7 +1749,12 @@ fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str, transcript_source
     if !(trimmed.starts_with('/') || trimmed.starts_with('!')) {
         return false;
     }
-    if transcript_source {
+    if transcript_source
+        && !state
+            .saved_prompts
+            .iter()
+            .any(|saved| saved.trim() == trimmed)
+    {
         return true;
     }
     let slash_command = trimmed
@@ -6947,6 +6952,38 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. })))
         );
+    }
+
+    #[test]
+    fn saved_shell_commands_still_run_when_the_current_chat_matches() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .push_user("!echo hi");
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("!echo hi"),
+            ])),
+        );
+
+        press(&mut state, "ctrl+r");
+        type_text(&mut state, "!echo hi");
+        press(&mut state, "enter");
+        assert!(!state.composer.suppress_input_shortcuts);
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::RunShellCommand {
+            session,
+            cwd: state.model.session(session).unwrap().cwd.clone(),
+            command: "echo hi".into(),
+            local_only: false,
+        }));
     }
 
     #[test]
