@@ -99,6 +99,7 @@ pub struct Prefs {
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_projects: Vec<ProjectId>,
     pub project_order: Vec<ProjectId>,
+    pub session_order: Vec<SessionId>,
     pub archived_projects: Vec<ProjectId>,
     pub pinned_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
@@ -137,6 +138,7 @@ impl Default for Prefs {
             collapsed_projects: Vec::new(),
             pinned_projects: Vec::new(),
             project_order: Vec::new(),
+            session_order: Vec::new(),
             archived_projects: Vec::new(),
             pinned_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
@@ -220,6 +222,7 @@ mod tests {
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_projects: vec![ProjectId::from_u128(8)],
             project_order: vec![ProjectId::from_u128(8), ProjectId::from_u128(7)],
+            session_order: vec![SessionId::from_u128(11), SessionId::from_u128(10)],
             archived_projects: vec![ProjectId::from_u128(12)],
             pinned_sessions: vec![SessionId::from_u128(11)],
             snoozed_sessions: BTreeMap::from([
