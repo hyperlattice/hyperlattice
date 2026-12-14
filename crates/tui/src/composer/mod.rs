@@ -1861,10 +1861,7 @@ fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action
     if !state.save_prompts || !prompt_history::should_save(input) {
         return None;
     }
-    if !state.suppress_input_shortcuts
-        && !text.contains(char::is_whitespace)
-        && resolve_slash_command(text, cx, cx.active, None).is_some()
-    {
+    if !text.contains(char::is_whitespace) && executable_slash_command(state, cx, text).is_some() {
         return None;
     }
     prompt_history::remember(&mut state.saved_prompts, text);
@@ -7018,6 +7015,26 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
         );
+    }
+
+    #[test]
+    fn attached_bare_commands_are_saved_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        save_prompts(&mut state);
+        type_text(&mut state, "/clear");
+        state
+            .composer
+            .attachments
+            .push(Attachment::File("/tmp/error.log".into()));
+        let effects = press(&mut state, "ctrl+enter");
+        assert!(effects.contains(&Effect::AppendPromptHistory("/clear".into(), true)));
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear".into(),
+            attachments: vec![Attachment::File("/tmp/error.log".into())],
+        })));
     }
 
     #[test]
