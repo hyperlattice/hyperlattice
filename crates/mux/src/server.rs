@@ -2268,7 +2268,7 @@ struct PaneHandle {
     output_subscriber_count: AtomicUsize,
     output_batch_pending: AtomicBool,
     output_flush_scheduled: AtomicBool,
-    output_pooled: bool,
+    output_pooled: AtomicBool,
     stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
@@ -3388,6 +3388,15 @@ impl PaneOutputHub {
 }
 
 #[cfg(unix)]
+fn output_batch_flush_wait(batch: &OutputBatchState, now: Instant) -> (bool, Option<Duration>) {
+    match batch.flush_at {
+        Some(deadline) if deadline <= now => (true, None),
+        Some(deadline) => (false, Some(deadline.saturating_duration_since(now))),
+        None => (false, None),
+    }
+}
+
+#[cfg(unix)]
 fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<Duration> {
     let mut wait = None;
     for registration in registrations {
@@ -3407,16 +3416,7 @@ fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<
                     .store(false, Ordering::Release);
                 continue;
             };
-            if let Some(last_write) = batch.last_write {
-                let elapsed = last_write.elapsed();
-                if elapsed >= OUTPUT_BATCH_IDLE {
-                    (true, None)
-                } else {
-                    (false, Some(OUTPUT_BATCH_IDLE - elapsed))
-                }
-            } else {
-                (false, None)
-            }
+            output_batch_flush_wait(batch, Instant::now())
         };
         if flush {
             registration.handle.flush_output_batch_locked(&mut output);
@@ -3491,9 +3491,12 @@ fn spawn_pane_output_lane(
                     continue;
                 }
                 let registration_index = index - 1;
-                let count = {
+                let count = loop {
                     let registration = &registrations[registration_index];
-                    rustix::io::read(&registration.reader, &mut bytes)
+                    match rustix::io::read(&registration.reader, &mut bytes) {
+                        Err(rustix::io::Errno::INTR) => continue,
+                        result => break result,
+                    }
                 };
                 match count {
                     Ok(count) if count > 0 => {
@@ -3557,7 +3560,9 @@ fn process_pane_output(
 ) {
     let mut output = handle.output_lock.lock().unwrap();
     handle.queue_output_locked(bytes, &mut output);
-    if !handle.output_pooled && handle.output_batch_pending.load(Ordering::Acquire) {
+    if !handle.output_pooled.load(Ordering::Acquire)
+        && handle.output_batch_pending.load(Ordering::Acquire)
+    {
         schedule_output_flush(state, handle);
     }
     let (replies, title, clipboard_copy, program_records) = {
@@ -6249,7 +6254,7 @@ fn spawn_process_with_id(
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
         output_batch_pending: AtomicBool::new(false),
         output_flush_scheduled: AtomicBool::new(false),
-        output_pooled,
+        output_pooled: AtomicBool::new(output_pooled),
         stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
@@ -6278,6 +6283,7 @@ fn spawn_process_with_id(
                 reader = None;
             }
             Err(registration) => {
+                handle.output_pooled.store(false, Ordering::Release);
                 reader = Some(Box::new(registration.0.reader));
             }
         }
@@ -6289,7 +6295,13 @@ fn spawn_process_with_id(
         std::thread::spawn(move || {
             let mut bytes = vec![0_u8; PTY_READ_BYTES];
             loop {
-                let count = match reader.read(&mut bytes) {
+                let count = loop {
+                    match reader.read(&mut bytes) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => break result,
+                    }
+                };
+                let count = match count {
                     Ok(0) | Err(_) => break,
                     Ok(count) => count,
                 };
@@ -10186,6 +10198,27 @@ mod tests {
         let negotiated =
             json_capture_for_capabilities(&[wire::CAPABILITY_STREAM_METADATA.into()]).await;
         assert_eq!(negotiated.scrollback_generation, Some(1_234));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pooled_output_batch_uses_original_flush_deadline() {
+        let start = Instant::now();
+        let batch = OutputBatchState {
+            flush_at: Some(start),
+            last_write: Some(start + OUTPUT_BATCH_IDLE),
+            ..OutputBatchState::default()
+        };
+        assert_eq!(output_batch_flush_wait(&batch, start), (true, None));
+
+        let batch = OutputBatchState {
+            flush_at: Some(start + OUTPUT_BATCH_IDLE),
+            last_write: Some(start + OUTPUT_BATCH_IDLE),
+            ..OutputBatchState::default()
+        };
+        let (flush, wait) = output_batch_flush_wait(&batch, start);
+        assert!(!flush);
+        assert_eq!(wait, Some(OUTPUT_BATCH_IDLE));
     }
 
     #[cfg(target_os = "linux")]
