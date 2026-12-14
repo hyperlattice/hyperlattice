@@ -201,6 +201,7 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
                 &state.keybinding_filter,
                 cx.language,
             );
+            state.cursor = state.cursor.min(rows.len().saturating_sub(1));
             if let Some(row) = rows.get(state.cursor) {
                 return vec![Action::OpenPicker(Spec {
                     title: format!("Rebind {} (e.g. ctrl+k, alt+p)", row.command.id),
@@ -823,6 +824,23 @@ mod tests {
             .find(|line| line.contains("composer.model") && !line.contains("Filter:"))
             .unwrap_or_else(|| panic!("no composer.model row in {screen}"));
         assert!(row.contains("Unassigned"), "{row}");
+    }
+
+    #[test]
+    fn keybinding_selection_stays_usable_after_a_row_becomes_bound() {
+        let mut state = booted(120, 35);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "keybindings")),
+        );
+        type_text(&mut state, "unassigned");
+        press(&mut state, "end");
+        press(&mut state, "enter");
+        type_text(&mut state, "f9");
+        press(&mut state, "enter");
+
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Rebind"));
     }
 
     #[test]
