@@ -1865,6 +1865,43 @@ Unstaged
     }
 
     #[test]
+    fn quote_into_queue_shell_or_commit_draft_suppresses_command_dispatch() {
+        for draft in ["/queue !echo hi", "/commit"] {
+            let mut app = booted(100, 30);
+            crate::testing::type_text(&mut app, draft);
+            if crate::composer::captures_input(&app.composer) {
+                press(&mut app, "esc");
+            }
+
+            let effects = update(&mut app, Action::Command(Command::new("review.open")));
+            let status_req = effects
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Review(req) => Some(req),
+                    _ => None,
+                })
+                .expect("review.open requests status");
+            load_files(&mut app, status_req.id);
+            open_patch(
+                &mut app,
+                "diff --git a/src/main.rs b/src/main.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+            );
+            press(&mut app, "q");
+            press(&mut app, "esc");
+            press(&mut app, "esc");
+
+            let effects = press(&mut app, "enter");
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [Effect::Engine(hl_core::EngineCommand::Prompt { .. })]
+                ),
+                "draft `{draft}` with diff quote must send a plain prompt, got: {effects:?}"
+            );
+        }
+    }
+
+    #[test]
     fn discarding_open_patch_returns_to_files_instead_of_quoting_wrong_file() {
         let (mut app, request) = open_review();
         let files = load_files(&mut app, request.id);

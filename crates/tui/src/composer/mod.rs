@@ -3037,7 +3037,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             state.input.insert_str(&normalized);
             state.slash = None;
-            if existing.trim_start().starts_with('!') {
+            let trimmed = existing.trim_start();
+            let is_plan = trimmed
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/plan"))
+                && trimmed
+                    .get(5..)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+            if trimmed.starts_with('!') || (trimmed.starts_with('/') && !is_plan) {
                 state.suppress_input_shortcuts = true;
             }
             return vec![Action::Focus(Focus::Composer)];
