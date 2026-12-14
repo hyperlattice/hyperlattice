@@ -292,6 +292,14 @@ pub(crate) enum Lookup {
     Unavailable(Problem),
 }
 
+fn api_hostname(url: &str) -> Option<&str> {
+    let host = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
+        .filter(|host| !host.is_empty())?;
+    (!host.eq_ignore_ascii_case("github.com")).then_some(host)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
     gh: PathBuf,
@@ -370,19 +378,24 @@ impl Client {
             "repos/{{owner}}/{{repo}}/pulls/{}/reviews",
             pull_request.number
         );
+        let mut args = vec!["api".to_owned()];
+        if let Some(hostname) = api_hostname(&pull_request.url) {
+            args.push("--hostname".into());
+            args.push(hostname.to_owned());
+        }
+        args.extend([
+            endpoint,
+            "--method".into(),
+            "POST".into(),
+            "-f".into(),
+            "event=APPROVE".into(),
+            "-f".into(),
+            format!("commit_id={head_sha}"),
+        ]);
         let mut command = hl_engine::process::command(&self.gh);
         command
             .current_dir(cwd)
-            .args([
-                "api",
-                &endpoint,
-                "--method",
-                "POST",
-                "-f",
-                "event=APPROVE",
-                "-f",
-            ])
-            .arg(format!("commit_id={head_sha}"))
+            .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
@@ -1383,6 +1396,28 @@ cat "$reply.out"
                 fixture.calls(),
                 [
                     "api repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn approve_uses_the_enterprise_host() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok("{}"));
+            let enterprise_json = pr_json("OPEN", "", PASSED).replace(
+                "https://github.com/acme/widgets/pull/42",
+                "https://ghe.acme.test/acme/widgets/pull/42",
+            );
+            let pull_request = PullRequest::parse(&enterprise_json).unwrap();
+            fixture
+                .client()
+                .approve(&fixture.repo, &pull_request)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.calls(),
+                [
+                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567"
                 ]
             );
         }
