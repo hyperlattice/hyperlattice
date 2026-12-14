@@ -3610,18 +3610,7 @@ mod tests {
 
         let effects = update(
             &mut state,
-            Action::Engine(hl_core::EngineEvent::Snapshot {
-                accounts: Vec::new(),
-                projects: Vec::new(),
-                sessions: Vec::new(),
-                usage: Vec::new(),
-                spend: Vec::new(),
-                capabilities: Vec::new(),
-                running: Vec::new(),
-                waiting: Vec::new(),
-                failed: Vec::new(),
-                worktree_owners: Vec::new(),
-            }),
+            Action::Engine(hl_core::EngineEvent::Snapshot(hl_core::Snapshot::default())),
         );
         assert!(!effects.contains(&Effect::SavePrefs));
         assert_eq!(state.prefs().session_order, vec![foreign]);
