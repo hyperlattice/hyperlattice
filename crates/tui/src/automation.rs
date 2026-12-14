@@ -202,6 +202,10 @@ fn active_marker(text: &str) -> Option<(u32, bool)> {
     Some((pid, !manual))
 }
 
+fn controlled_marker_pid(text: &str) -> Option<u32> {
+    text.lines().nth(2)?.trim().parse().ok()
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
@@ -557,7 +561,10 @@ impl ActiveRun {
 
 impl ActiveRun {
     fn update_pid(&self, pid: u32, kind: AutomationRunKind) {
-        let _ = write_private(&self.0, format!("{pid}\n{}\n", kind.marker()).as_bytes());
+        let _ = write_private(
+            &self.0,
+            format!("{}\n{}\n{pid}\n", std::process::id(), kind.marker()).as_bytes(),
+        );
     }
 }
 
@@ -1057,10 +1064,11 @@ fn signal_active_runs(paths: &Paths, force: bool) {
         return;
     };
     for entry in entries.flatten() {
-        let active = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| active_marker(&text));
-        if let Some((pid, true)) = active {
+        let active = std::fs::read_to_string(entry.path()).ok();
+        let controlled = active
+            .as_deref()
+            .and_then(|text| active_marker(text).zip(controlled_marker_pid(text)));
+        if let Some(((_, true), pid)) = controlled {
             let _ = signal_process_tree(pid, force);
         }
     }
@@ -1095,20 +1103,20 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
         bail!("automation scheduler is not running");
     };
     let stopped = stop_process_tree(pid);
-    if stopped {
-        for _ in 0..50 {
-            if !pid_alive(pid) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        stop_active_runs(paths);
-        let _ = std::fs::remove_file(pid_path(paths));
-        println!("stopped automation scheduler pid {pid}");
-        Ok(())
-    } else {
+    if !stopped {
         bail!("could not stop automation scheduler pid {pid}");
     }
+    for _ in 0..50 {
+        if !pid_alive(pid) {
+            if read_pid(paths) == Some(pid) {
+                let _ = std::fs::remove_file(pid_path(paths));
+            }
+            println!("stopped automation scheduler pid {pid}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("automation scheduler pid {pid} did not exit after SIGTERM")
 }
 
 fn print_status(paths: &Paths, json: bool) -> Result<()> {
@@ -1382,9 +1390,6 @@ async fn execute_automation(
         && let Some(gate) = &automation.gate
     {
         let (passed, reason, output) = run_gate(gate, &automation.cwd, active.as_ref()).await;
-        if let Some(active) = &active {
-            active.update_pid(std::process::id(), kind);
-        }
         if !passed {
             let log = log_dir.join(format!(
                 "{}-{}-gate-skipped.log",
@@ -1718,6 +1723,8 @@ mod tests {
         assert_eq!(active_marker("123\nmanual\n"), Some((123, false)));
         assert_eq!(active_marker("123\nscheduled\n"), Some((123, true)));
         assert_eq!(active_marker("123\n"), Some((123, true)));
+        assert_eq!(controlled_marker_pid("123\nscheduled\n456\n"), Some(456));
+        assert_eq!(controlled_marker_pid("123\nscheduled\n"), None);
     }
 
     #[test]

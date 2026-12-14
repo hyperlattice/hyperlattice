@@ -505,7 +505,7 @@ fn stopping_the_scheduler_stops_running_gate_processes() {
     add_gated_automation(
         dir.path(),
         "gated",
-        "printf '%s' $$ > gate-shell.pid; sleep 20 & printf '%s' $! > gate-sleep.pid; wait",
+        "trap 'exit 0' TERM; printf '%s' $$ > gate-shell.pid; sleep 20 & printf '%s' $! > gate-sleep.pid; wait",
     );
     let _scheduler = start_scheduler(dir.path());
     wait_for(
@@ -587,6 +587,60 @@ fn stopping_a_trapped_gate_does_not_launch_the_agent() {
 
 #[cfg(unix)]
 #[test]
+fn stopping_an_old_scheduler_does_not_disrupt_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data/automation-active")).unwrap();
+    let mut replacement = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut replacement_job = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid_file = dir.path().join("data/automation-daemon.pid");
+    let mut old_daemon = Command::new("sh")
+        .arg("-c")
+        .arg("trap 'echo \"$1\" > \"$2\"; exit 0' TERM; while :; do sleep 1; done")
+        .arg("sh")
+        .arg(replacement.id().to_string())
+        .arg(&pid_file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_file, format!("{}\n", old_daemon.id())).unwrap();
+    std::fs::write(
+        dir.path().join("data/automation-active/replacement.pid"),
+        format!(
+            "{}\nscheduled\n{}\n",
+            replacement.id(),
+            replacement_job.id()
+        ),
+    )
+    .unwrap();
+
+    let output = run(dir.path(), &["stop"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pid_file).unwrap().trim(),
+        replacement.id().to_string(),
+        "stop removed or replaced the replacement scheduler pid file"
+    );
+    assert!(
+        process_alive(replacement_job.id()),
+        "stop swept the replacement scheduler's active job"
+    );
+
+    let _ = old_daemon.kill();
+    let _ = replacement.kill();
+    let _ = replacement_job.kill();
+    let _ = old_daemon.wait();
+    let _ = replacement.wait();
+    let _ = replacement_job.wait();
+}
+
+#[cfg(unix)]
+#[test]
 fn interrupting_a_foreground_scheduler_stops_running_gate_processes() {
     let dir = tempfile::tempdir().unwrap();
     add_gated_automation(
@@ -637,13 +691,24 @@ fn interrupting_a_foreground_scheduler_stops_running_gate_processes() {
         .success();
     assert!(interrupted);
     let exit_start = std::time::Instant::now();
-    while daemon.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
         assert!(
             exit_start.elapsed() < Duration::from_secs(5),
             "timed out waiting for the foreground scheduler to exit"
         );
         std::thread::sleep(Duration::from_millis(100));
-    }
+    };
+    assert!(
+        status.success(),
+        "scheduler exited unsuccessfully: {status}"
+    );
+    assert!(
+        !dir.path().join("data/automation-daemon.pid").exists(),
+        "scheduler did not remove its pid file"
+    );
     wait_for(
         || !process_alive(shell_pid) && !process_alive(sleep_pid),
         Duration::from_secs(5),
