@@ -1271,6 +1271,7 @@ impl World {
                     SessionSetting::Mode(value) => config.mode = Some(value),
                     SessionSetting::Permission(value) => config.permission = Some(value),
                     SessionSetting::Fast(value) => config.fast = value,
+                    SessionSetting::UsageResume(reset) => config.usage_resume_reset = reset,
                 }
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });

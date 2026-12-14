@@ -5508,6 +5508,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("filter-tag", "sidebar.filterTag"),
     ("session", "session.info"),
     ("snooze", "session.snooze"),
+    ("resume-at-reset", "session.resumeAtReset"),
     ("wake", "session.wake"),
     ("archive", "session.archive"),
     ("unarchive", "session.unarchive"),

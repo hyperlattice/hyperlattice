@@ -991,6 +991,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze"),
+        (
+            "session.resumeAtReset",
+            "Session: resume a usage-limited chat at reset",
+        ),
         ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
@@ -2821,6 +2825,109 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "help" => vec![Action::Help(help::Msg::Command(command))],
         _ => app_command(state, command),
     }
+}
+
+fn looks_like_usage_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("rate limit")
+        || message.contains("usage limit")
+        || message.contains("quota exceeded")
+        || message.contains("insufficient quota")
+        || message.contains("too many requests")
+        || message.contains("429")
+}
+
+fn usage_limit_reset(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    let meta = state.model.session(session)?;
+    let usage = state.model.usage.get(&meta.account)?;
+    usage
+        .windows()
+        .iter()
+        .filter(|window| window.used_pct >= 99.0)
+        .filter_map(|window| window.resets_at)
+        .filter(|reset| *reset > state.model.now)
+        .max()
+}
+
+fn title_session(state: &AppState, session: SessionId) -> String {
+    state
+        .model
+        .session(session)
+        .map_or_else(|| "a chat".to_owned(), |meta| meta.title.clone())
+}
+
+fn scheduled_usage_resume(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    state
+        .model
+        .configs
+        .get(&session)
+        .and_then(|config| config.usage_resume_reset)
+}
+
+fn toggle_resume_at_reset(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    if scheduled_usage_resume(state, session).is_some() {
+        return vec![
+            Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            })),
+            notice(
+                NoticeLevel::Info,
+                format!(
+                    "Cancelled the scheduled reset resume for {}.",
+                    title_session(state, session)
+                ),
+            ),
+        ];
+    }
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Choose an unarchived chat before scheduling a reset resume.",
+        )];
+    }
+    if state.model.status_of(session) != SessionStatus::Failed {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Only a failed chat can be scheduled to resume at reset.",
+        )];
+    }
+    let limited = state
+        .model
+        .transcripts
+        .get(&session)
+        .and_then(|transcript| transcript.last_error())
+        .is_some_and(|error| looks_like_usage_limit(&error.message));
+    if !limited {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "That failure does not look like a usage limit.",
+        )];
+    }
+    let Some(reset) = usage_limit_reset(state, session) else {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "The provider has not reported a future usage reset for this account.",
+        )];
+    };
+    let when = reset.format("%Y-%m-%d %H:%M UTC");
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        })),
+        notice(
+            NoticeLevel::Info,
+            format!(
+                "Will resume {} at {when}. Run /resume-at-reset again to cancel.",
+                title_session(state, session)
+            ),
+        ),
+    ]
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
@@ -4724,6 +4831,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.resumeAtReset" => target_session(state, &command)
+            .map(|session| toggle_resume_at_reset(state, session)),
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
         "session.wake" => match &command.arg {
             Some(arg) => Some(match arg.parse::<SessionId>() {
@@ -6070,7 +6179,9 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
-    use hl_core::{AgentQuestion, QuestionOption, RequestId};
+    use hl_core::{
+        AgentQuestion, QuestionOption, RequestId, SessionConfig, UsageState, UsageWindow,
+    };
 
     #[test]
     fn ctrl_tab_returns_to_the_previous_chat() {
@@ -6814,6 +6925,126 @@ mod tests {
         );
 
         assert!(state.submitted_resolutions.is_empty());
+    }
+
+    #[test]
+    fn usage_limited_chat_schedules_an_engine_resume() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "usage limit reached; try again later".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+
+        type_text(&mut state, "/resume-at-reset");
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+    }
+
+    #[test]
+    fn resume_at_reset_toggles_off_and_rejects_other_failures() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "network offline".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::UsageResume(_),
+                ..
+            })
+        )));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "rate limit exceeded".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionConfig {
+                session,
+                config: SessionConfig {
+                    usage_resume_reset: Some(reset),
+                    ..SessionConfig::default()
+                },
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            }))
+        );
     }
 
     #[test]

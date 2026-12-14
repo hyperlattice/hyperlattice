@@ -121,6 +121,7 @@ pub fn default_config(capabilities: &Capabilities) -> SessionConfig {
             .first()
             .map(|mode| mode.id.clone()),
         fast: false,
+        usage_resume_reset: None,
     }
 }
 

@@ -43,4 +43,6 @@ pub struct SessionConfig {
     pub permission: Option<String>,
     #[serde(default)]
     pub fast: bool,
+    #[serde(default)]
+    pub usage_resume_reset: Option<DateTime<Utc>>,
 }

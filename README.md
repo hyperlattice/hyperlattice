@@ -37,6 +37,7 @@ Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+
 | `/` | List chat commands |
 | `Ctrl+P` | Find chats, projects, and commands |
 | `/accounts` | Connect accounts and check usage |
+| `/resume-at-reset` | Retry a usage-limited chat when its quota resets |
 | `/diff` | Review staged, unstaged, and untracked Git changes |
 | `/spawn [command]` | Open a shell or agent in a split pane |
 | `/clipboard` | Search and paste from local clipboard history |

@@ -294,6 +294,7 @@ pub enum SessionSetting {
     Mode(String),
     Permission(String),
     Fast(bool),
+    UsageResume(Option<chrono::DateTime<chrono::Utc>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +649,7 @@ mod tests {
             }),
             31
         );
+        assert_eq!(variant_index(&SessionSetting::UsageResume(None)), 5);
         assert_eq!(
             variant_index(&EngineEvent::PromptSuggestion {
                 session: SessionId::from_u128(1),

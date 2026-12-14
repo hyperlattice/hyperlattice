@@ -26,6 +26,8 @@ use tokio::time::{Instant, interval_at};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(1);
+const USAGE_RESUME_INTERVAL: Duration = Duration::from_secs(30);
+const USAGE_RESUME_FILE: &str = "usage-resume.json";
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
@@ -97,6 +99,23 @@ fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
 
 fn load_archived(data: &Path) -> BTreeSet<String> {
     read_archived(data).unwrap_or_default()
+}
+
+fn load_usage_resumes(data: &Path) -> Vec<(SessionId, DateTime<Utc>)> {
+    std::fs::read_to_string(data.join(USAGE_RESUME_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_usage_resumes(data: &Path, configs: &HashMap<SessionId, SessionConfig>) {
+    let resumes: Vec<_> = configs
+        .iter()
+        .filter_map(|(session, config)| config.usage_resume_reset.map(|reset| (*session, reset)))
+        .collect();
+    if let Ok(text) = serde_json::to_string_pretty(&resumes) {
+        let _ = write_atomic(&data.join(USAGE_RESUME_FILE), &text);
+    }
 }
 
 pub struct LiveOptions {
@@ -631,7 +650,18 @@ async fn run(
         capabilities: initial_capabilities,
         sessions: HashMap::new(),
         handoffs: HashMap::new(),
-        configs: HashMap::new(),
+        configs: load_usage_resumes(&options.data)
+            .into_iter()
+            .map(|(session, reset)| {
+                (
+                    session,
+                    SessionConfig {
+                        usage_resume_reset: Some(reset),
+                        ..SessionConfig::default()
+                    },
+                )
+            })
+            .collect(),
         goals: HashMap::new(),
         projects: HashMap::new(),
         owners,
@@ -716,6 +746,18 @@ async fn run(
             .collect(),
         workspace,
     }));
+    let resumed_configs: Vec<_> = live
+        .configs
+        .iter()
+        .filter_map(|(session, config)| {
+            config
+                .usage_resume_reset
+                .map(|_| (*session, config.clone()))
+        })
+        .collect();
+    for (session, config) in resumed_configs {
+        live.emit(EngineEvent::SessionConfig { session, config });
+    }
     if options.startup_usage {
         for id in account_ids {
             live.refresh(id);
@@ -728,6 +770,10 @@ async fn run(
     let mut handoff_inbox = interval_at(
         Instant::now() + HANDOFF_INBOX_INTERVAL,
         HANDOFF_INBOX_INTERVAL,
+    );
+    let mut usage_resume = interval_at(
+        Instant::now() + USAGE_RESUME_INTERVAL,
+        USAGE_RESUME_INTERVAL,
     );
     loop {
         tokio::select! {
@@ -750,6 +796,9 @@ async fn run(
             }
             _ = handoff_inbox.tick() => {
                 live.import_handoff_inbox();
+            }
+            _ = usage_resume.tick() => {
+                live.fire_usage_resumes();
             }
             _ = interval.tick() => {
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
@@ -1892,6 +1941,7 @@ impl Live {
                 text,
                 attachments,
             } => {
+                self.clear_usage_resume(session);
                 self.dispatch(session, SessionControl::Steer { text, attachments });
             }
             EngineCommand::StartReview { session, target } => {
@@ -1921,7 +1971,14 @@ impl Live {
                             Some(true),
                         );
                     }
+                    let had_usage_resume = self
+                        .configs
+                        .get(&session)
+                        .is_some_and(|config| config.usage_resume_reset.is_some());
                     self.configs.remove(&session);
+                    if had_usage_resume {
+                        save_usage_resumes(&self.data, &self.configs);
+                    }
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.resume_contexts.remove(&session);
@@ -1939,6 +1996,7 @@ impl Live {
                 text,
                 attachments,
             } => {
+                self.clear_usage_resume(session);
                 self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -1951,6 +2009,7 @@ impl Live {
                 text,
                 attachments,
             } => {
+                self.clear_usage_resume(session);
                 if self.active_turns.contains(&session) {
                     self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
                 } else {
@@ -2146,10 +2205,16 @@ impl Live {
                     SessionSetting::Mode(value) => config.mode = Some(value.clone()),
                     SessionSetting::Permission(value) => config.permission = Some(value.clone()),
                     SessionSetting::Fast(value) => config.fast = *value,
+                    SessionSetting::UsageResume(reset) => config.usage_resume_reset = *reset,
                 }
                 let config = config.clone();
+                let persist_usage_resume = matches!(&setting, SessionSetting::UsageResume(_));
                 self.emit(EngineEvent::SessionConfig { session, config });
-                self.forward(session, SessionControl::SetSetting(setting));
+                if persist_usage_resume {
+                    save_usage_resumes(&self.data, &self.configs);
+                } else {
+                    self.forward(session, SessionControl::SetSetting(setting));
+                }
             }
             EngineCommand::SignIn {
                 account,
@@ -2921,6 +2986,52 @@ impl Live {
         }
     }
 
+    fn clear_usage_resume(&mut self, session: SessionId) {
+        let Some(config) = self.configs.get_mut(&session) else {
+            return;
+        };
+        if config.usage_resume_reset.take().is_some() {
+            let config = config.clone();
+            self.emit(EngineEvent::SessionConfig { session, config });
+            save_usage_resumes(&self.data, &self.configs);
+        }
+    }
+
+    fn fire_usage_resumes(&mut self) {
+        let now = Utc::now();
+        let due: Vec<_> = self
+            .configs
+            .iter()
+            .filter_map(|(session, config)| {
+                config
+                    .usage_resume_reset
+                    .filter(|reset| *reset <= now)
+                    .map(|_| *session)
+            })
+            .collect();
+        for session in due {
+            self.clear_usage_resume(session);
+            if self
+                .sessions
+                .get(&session)
+                .is_some_and(|entry| !entry.meta.archived)
+            {
+                self.dispatch_or_queue(
+                    session,
+                    TurnQueueId::random(),
+                    SessionControl::Prompt {
+                        text: "Continue where you left off.".into(),
+                        attachments: Vec::new(),
+                    },
+                );
+                self.notice(
+                    NoticeLevel::Info,
+                    "Resumed a usage-limited chat after its reset.",
+                );
+            }
+        }
+    }
+
     fn save_options(&self) {
         let saved: Vec<SavedOptions> = self
             .capabilities
@@ -3435,7 +3546,11 @@ impl Live {
         }
         self.history_tail_fingerprints.remove(&session);
         if let Some(config) = self.configs.remove(&session) {
+            let had_usage_resume = config.usage_resume_reset.is_some();
             self.configs.insert(id, config);
+            if had_usage_resume {
+                save_usage_resumes(&self.data, &self.configs);
+            }
         }
         if let Some(goal) = self.goals.remove(&session) {
             self.goals.insert(id, goal);
@@ -4566,6 +4681,72 @@ mod tests {
         assert_eq!(queues.len(), 1);
         assert_eq!(queues[0].len(), 1);
         assert_eq!(queues[0][0].id, first);
+    }
+
+    #[test]
+    fn due_usage_resume_queues_the_continuation_once() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 82);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+
+        live.fire_usage_resumes();
+
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        let mut queue_state = Vec::new();
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert!(
+            queues
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off."),
+            "{queues:?}"
+        );
+
+        live.fire_usage_resumes();
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert!(queues.is_empty(), "{queues:?}");
+    }
+
+    #[tokio::test]
+    async fn manual_prompts_cancel_usage_resume_and_persistence_follows_the_setting() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 83);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        assert_eq!(
+            load_usage_resumes(data.path()),
+            vec![(session, reset)],
+            "scheduled reset should be durable"
+        );
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "retry now".into(),
+            attachments: Vec::new(),
+        });
+
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert!(load_usage_resumes(data.path()).is_empty());
     }
 
     #[tokio::test]

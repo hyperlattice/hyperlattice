@@ -518,6 +518,7 @@ impl Client {
             SessionSetting::Mode(value) => self.config.mode = Some(value),
             SessionSetting::Permission(value) => self.config.permission = Some(value),
             SessionSetting::Fast(value) => self.config.fast = value,
+            SessionSetting::UsageResume(reset) => self.config.usage_resume_reset = reset,
         }
     }
 
