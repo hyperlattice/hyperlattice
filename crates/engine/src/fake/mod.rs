@@ -161,7 +161,6 @@ async fn run(
         }
         world.emit(event);
     }
-    world.emit_archive_order();
     world.start_turn(waiting, None);
     world.start_turn(streaming, Some("profile the request path"));
 

@@ -1981,6 +1981,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            archive_order: Vec::new(),
         }));
 
         assert_eq!(
@@ -2021,6 +2022,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                archive_order: Vec::new(),
             })
         };
         let mut model = Model::new(Utc::now());
@@ -2064,6 +2066,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                archive_order: Vec::new(),
             })
         };
         let mut model = Model::new(base);
@@ -2138,6 +2141,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            archive_order: Vec::new(),
         }));
         assert_eq!(model.session(session_id).unwrap().title, "session-2");
         assert_eq!(model.project(project_id).unwrap().name, "first");
@@ -3710,6 +3714,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            archive_order: Vec::new(),
         }));
 
         model
@@ -3737,6 +3742,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            archive_order: Vec::new(),
         }));
         model.status.insert(first.id, SessionStatus::Running);
         model.unread.insert(first.id);
@@ -3805,6 +3811,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            archive_order: Vec::new(),
         }));
 
         assert!(model.add_tag(first.id, "#Urgent".into()));

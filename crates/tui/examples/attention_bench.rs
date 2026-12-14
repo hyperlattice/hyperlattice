@@ -37,6 +37,7 @@ fn main() {
         capabilities: Vec::new(),
         turn_queues: Vec::new(),
         workspace: None,
+        archive_order: Vec::new(),
     }));
     let session_ids: Vec<_> = model.sessions().map(|session| session.id).collect();
     for (index, session) in session_ids.iter().copied().enumerate() {

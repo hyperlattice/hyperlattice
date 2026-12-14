@@ -129,6 +129,7 @@ enum EngineClientFrameRef<'a> {
     Stop,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EngineServerFrame {
     HelloOk {
@@ -2080,6 +2081,7 @@ struct Hub {
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
     turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
+    archive_order: RwLock<Vec<SessionId>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
     session_native: RwLock<HashMap<SessionId, String>>,
@@ -2172,6 +2174,7 @@ impl Hub {
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
                 *self.turn_queues.write().unwrap() = snapshot.turn_queues.iter().cloned().collect();
+                *self.archive_order.write().unwrap() = snapshot.archive_order.clone();
                 *self.workspace.write().unwrap() = snapshot.workspace;
                 self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
@@ -2223,6 +2226,9 @@ impl Hub {
                     .write()
                     .unwrap()
                     .insert(session.id, session.clone());
+            }
+            EngineEvent::ArchiveOrder { sessions } => {
+                *self.archive_order.write().unwrap() = sessions.clone();
             }
             EngineEvent::SessionBound {
                 session, native_id, ..
@@ -2487,6 +2493,7 @@ impl Hub {
             capabilities,
             turn_queues,
             workspace: *self.workspace.read().unwrap(),
+            archive_order: self.archive_order.read().unwrap().clone(),
         }
     }
 
@@ -2681,6 +2688,7 @@ async fn serve_remote_engine_inner(
         capabilities: RwLock::new(capabilities),
         session_status: RwLock::new(HashMap::new()),
         turn_queues: RwLock::new(HashMap::new()),
+        archive_order: RwLock::new(Vec::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
         session_native: RwLock::new(HashMap::new()),
@@ -5018,6 +5026,7 @@ mod tests {
             capabilities: RwLock::new(local_capabilities()),
             session_status: RwLock::new(HashMap::new()),
             turn_queues: RwLock::new(HashMap::new()),
+            archive_order: RwLock::new(Vec::new()),
             sessions: RwLock::new(HashSet::new()),
             session_meta: RwLock::new(HashMap::new()),
             session_native: RwLock::new(HashMap::new()),
@@ -6831,7 +6840,7 @@ mod tests {
             cwd: "/tmp/project".into(),
             branch: None,
             updated_at: chrono::Utc::now(),
-            archived: false,
+            archived: true,
             worktree: false,
             parent: None,
         };
@@ -6844,6 +6853,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: Some(project.id),
+                archive_order: vec![session.id],
             }))
             .unwrap();
         engine_outbox
@@ -6918,6 +6928,7 @@ mod tests {
         assert_eq!(snapshot.projects, vec![project]);
         assert_eq!(snapshot.sessions, vec![session.clone()]);
         assert_eq!(snapshot.turn_queues, vec![(session.id, vec![queue_entry])]);
+        assert_eq!(snapshot.archive_order, vec![session.id]);
         let (seq, event) = read_replay_server_event(&mut stream, &mut replay_events).await;
         assert_eq!(seq, 3);
         assert!(matches!(
@@ -7931,6 +7942,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                archive_order: Vec::new(),
             }))
             .unwrap();
         engine_outbox
@@ -8210,6 +8222,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                archive_order: Vec::new(),
             }))
             .unwrap();
         let (imported_sender, mut imported) = mpsc::unbounded_channel();
@@ -8320,6 +8333,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                archive_order: Vec::new(),
             }))
             .unwrap();
         source_outbox

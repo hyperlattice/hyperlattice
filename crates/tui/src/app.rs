@@ -2524,6 +2524,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     };
     let authoritative_archive_order = match &event {
         EngineEvent::ArchiveOrder { sessions } => Some(sessions.clone()),
+        EngineEvent::Snapshot(snapshot) => Some(snapshot.archive_order.clone()),
         _ => None,
     };
     let archive_order_event = matches!(
@@ -9038,6 +9039,62 @@ mod tests {
                 sessions: vec![second, first],
             }),
         );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn snapshot_archive_order_controls_unarchive_last() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
+        let [first, second] = ids[..2] else {
+            panic!("fixture needs two sessions");
+        };
+        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        for meta in &mut snapshot.sessions {
+            if meta.id == first || meta.id == second {
+                meta.archived = true;
+            }
+        }
+        snapshot.archive_order = vec![second, first];
+        update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn unarchive_last_skips_sessions_in_archived_projects() {
+        let mut state = booted(120, 30);
+        let first = state.model.sessions().next().unwrap().id;
+        let first_project = state.model.session(first).unwrap().project;
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.project != first_project)
+            .unwrap()
+            .id;
+        let second_project = state.model.session(second).unwrap().project;
+        for session in [first, second] {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(meta)),
+            );
+        }
+        let mut prefs = state.prefs();
+        prefs.archived_projects.push(second_project);
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+
         assert_eq!(
             press(&mut state, "ctrl+shift+u"),
             vec![Effect::Engine(EngineCommand::UnarchiveSession {

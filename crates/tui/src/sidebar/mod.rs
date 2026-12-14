@@ -765,11 +765,15 @@ pub fn most_recent_archived(state: &State, model: &crate::model::Model) -> Optio
         .iter()
         .rev()
         .copied()
-        .find(|session| model.session(*session).is_some_and(|meta| meta.archived))
+        .find(|session| {
+            model
+                .session(*session)
+                .is_some_and(|meta| meta.archived && project_visible(state, meta.project))
+        })
         .or_else(|| {
             model
                 .sessions()
-                .find(|meta| meta.archived)
+                .find(|meta| meta.archived && project_visible(state, meta.project))
                 .map(|meta| meta.id)
         })
 }

@@ -548,6 +548,9 @@ pub struct Snapshot {
     pub workspace: Option<ProjectId>,
     #[serde(default)]
     pub turn_queues: Vec<(SessionId, Vec<TurnQueueEntry>)>,
+    /// Archived sessions ordered oldest to newest by archive time.
+    #[serde(default)]
+    pub archive_order: Vec<SessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

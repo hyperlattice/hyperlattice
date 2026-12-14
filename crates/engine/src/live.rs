@@ -281,6 +281,7 @@ struct Live {
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
     archived: ArchivedSessions,
+    archive_order_runtime: Vec<SessionId>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
@@ -678,6 +679,7 @@ async fn run(
         projects: HashMap::new(),
         owners,
         archived: load_archived(&options.data),
+        archive_order_runtime: Vec::new(),
         launches: HashMap::new(),
         agents: HashMap::new(),
         active_turns: HashSet::new(),
@@ -732,6 +734,7 @@ async fn run(
         }
     }
     live.import_handoff_inbox();
+    live.rebuild_archive_order();
     let mut sessions: Vec<SessionMeta> = live
         .sessions
         .values()
@@ -757,8 +760,8 @@ async fn run(
             .map(|(session, queue)| (*session, Live::queue_entries_for(queue)))
             .collect(),
         workspace,
+        archive_order: live.archive_order(),
     }));
-    live.emit_archive_order();
     if options.startup_usage {
         for id in account_ids {
             live.refresh(id);
@@ -810,7 +813,7 @@ impl Live {
         let _ = self.events.send(event);
     }
 
-    fn archive_order(&self) -> Vec<SessionId> {
+    fn rebuild_archive_order(&mut self) {
         let native_sessions: HashMap<&str, SessionId> = self
             .sessions
             .iter()
@@ -825,11 +828,74 @@ impl Live {
                 ordered.push(*session);
             }
         }
-        for entry in self.sessions.values() {
-            if entry.meta.archived && seen.insert(entry.meta.id) {
-                ordered.push(entry.meta.id);
+        let mut missing: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|entry| entry.meta.archived && !seen.contains(&entry.meta.id))
+            .map(|entry| entry.meta.id)
+            .collect();
+        missing.sort_unstable();
+        ordered.extend(missing);
+        self.archive_order_runtime = ordered;
+    }
+
+    fn reconcile_archive_order(&mut self) {
+        let native_sessions: HashMap<&str, SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| entry.native.as_deref().map(|native| (native, *session)))
+            .collect();
+        let mut persisted = Vec::new();
+        let mut persisted_known = HashSet::new();
+        for native in &self.archived.order {
+            if let Some(session) = native_sessions.get(native.as_str())
+                && persisted_known.insert(*session)
+            {
+                persisted.push(*session);
             }
         }
+        let persisted_set: HashSet<_> = persisted.iter().copied().collect();
+        let native_backed: HashSet<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| entry.native.as_ref().map(|_| *session))
+            .collect();
+        let mut merged = Vec::new();
+        let mut inserted = false;
+        for session in self.archive_order_runtime.drain(..) {
+            if persisted_set.contains(&session) {
+                if !inserted {
+                    merged.extend(persisted.iter().copied());
+                    inserted = true;
+                }
+            } else if !native_backed.contains(&session) {
+                merged.push(session);
+            }
+        }
+        if !inserted {
+            merged.extend(persisted);
+        }
+        let mut seen = HashSet::new();
+        merged.retain(|session| seen.insert(*session));
+        self.archive_order_runtime = merged;
+    }
+
+    fn archive_order(&self) -> Vec<SessionId> {
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for session in &self.archive_order_runtime {
+            if self.sessions.contains_key(session) && seen.insert(*session) {
+                ordered.push(*session);
+            }
+        }
+        let mut missing: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|entry| entry.meta.archived && !seen.contains(&entry.meta.id))
+            .map(|entry| entry.meta.id)
+            .collect();
+        missing.sort_unstable();
+        ordered.extend(missing);
         ordered
     }
 
@@ -1533,6 +1599,14 @@ impl Live {
             .and_then(|entry| entry.native.clone())
         {
             self.remember_archived(native, archived);
+            self.reconcile_archive_order();
+        }
+        if archived {
+            if !self.archive_order_runtime.contains(&session) {
+                self.archive_order_runtime.push(session);
+            }
+        } else {
+            self.archive_order_runtime.retain(|known| *known != session);
         }
         self.update(session, |meta| meta.archived = archived);
         self.emit_archive_order();
@@ -3125,6 +3199,7 @@ impl Live {
         }
         if let Some(native) = archived {
             self.remember_archived(native, true);
+            self.reconcile_archive_order();
             self.emit_archive_order();
         }
         if let Some(pending) = self.reverting.remove(&session) {
@@ -3522,6 +3597,13 @@ impl Live {
         }
         if let Some(context) = self.resume_contexts.remove(&session) {
             self.resume_contexts.insert(id, context);
+        }
+        if let Some(position) = self
+            .archive_order_runtime
+            .iter()
+            .position(|known| *known == session)
+        {
+            self.archive_order_runtime[position] = id;
         }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
@@ -4523,6 +4605,7 @@ mod tests {
             projects: HashMap::new(),
             owners: BTreeMap::new(),
             archived: ArchivedSessions::default(),
+            archive_order_runtime: Vec::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
             active_turns: HashSet::new(),
@@ -6727,9 +6810,69 @@ mod tests {
         drop(one);
         drop(two);
 
-        let (mut engine, snapshot) = snapshot_after_start(data.path()).await;
+        let (_engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| meta.archived));
-        assert_eq!(archive_order(&mut engine, 2).await, [second, first]);
+        assert_eq!(snapshot.archive_order, [second, first]);
+    }
+
+    #[tokio::test]
+    async fn archive_order_keeps_unbound_chats_in_archive_recency_order() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-11-29T10-00-00-native.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"native","cwd":"/code/api"}}"#,
+        )
+        .unwrap();
+        let native = history::session_id(&slug, "native");
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let unbound = loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) => break meta.id,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        };
+        let _ = spawned.try_recv();
+        for session in [unbound, native] {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine, session).await.archived);
+        }
+        assert_eq!(archive_order(&mut engine, 2).await, [unbound, native]);
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
     }
 
     #[tokio::test]
