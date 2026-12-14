@@ -215,11 +215,11 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::Japanese => "キーバインド",
         },
         Key::SettingsDefaultsTitle => match lang {
-            Language::English => "Default account",
-            Language::Spanish => "Cuenta predeterminada",
-            Language::French => "Compte par défaut",
-            Language::German => "Standardkonto",
-            Language::Japanese => "デフォルトアカウント",
+            Language::English => "Defaults",
+            Language::Spanish => "Valores predeterminados",
+            Language::French => "Valeurs par défaut",
+            Language::German => "Standardeinstellungen",
+            Language::Japanese => "デフォルト",
         },
         Key::SettingsNodesTitle => match lang {
             Language::English => "Nodes",

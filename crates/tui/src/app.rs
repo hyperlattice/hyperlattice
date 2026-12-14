@@ -1049,6 +1049,13 @@ fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
         run(state, resized, effects);
         state.relayout();
     }
+    if transcript::open_anchor_pending(&state.transcript) {
+        run(
+            state,
+            Action::Transcript(transcript::Msg::HistoryUpdated),
+            effects,
+        );
+    }
 }
 
 fn reconcile(state: &mut AppState) -> Vec<Action> {
@@ -1545,6 +1552,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             composer::apply_prefs(&mut state.composer, &prefs);
             composer::apply_prefs(&mut state.idle_composer, &prefs);
             transcript::apply_prefs(&mut state.transcript, &prefs);
+            transcript::apply_prefs(&mut state.idle_transcript, &prefs);
             terminal::apply_prefs(&mut state.terminal, &prefs);
             palette::apply_prefs(&mut state.palette, &prefs);
             state.model.apply_tag_prefs(&prefs);
@@ -1994,14 +2002,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.pending_carry_draft = None;
         }
         EngineEvent::History {
-            session, complete, ..
+            session,
+            complete,
+            has_more,
+            ..
         } => {
             touches_active = active == Some(*session);
             state.history_loading.remove(session);
             if *complete {
                 state.history_complete.insert(*session);
             }
-            if active == Some(*session) {
+            if active == Some(*session) && !*has_more {
                 follow_ups.push(Action::Transcript(transcript::Msg::HistoryUpdated));
             }
         }

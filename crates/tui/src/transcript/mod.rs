@@ -2047,7 +2047,16 @@ fn apply_open_anchor(state: &mut State, cx: &UpdateCx) {
     if cx.active_transcript().is_none() {
         return;
     }
+    if cx
+        .active
+        .is_some_and(|session| cx.model.forward_syncing(session))
+    {
+        return;
+    }
     let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
     if let Some(target) = rows
         .iter()
@@ -2060,6 +2069,10 @@ fn apply_open_anchor(state: &mut State, cx: &UpdateCx) {
         state.top = (target < limit).then_some(target);
     }
     state.open_anchor_pending = false;
+}
+
+pub(crate) fn open_anchor_pending(state: &State) -> bool {
+    state.open_anchor_pending
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -2079,6 +2092,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+            state.open_anchor_pending = false;
         }
         Msg::HistoryPrepended => {
             let before = state.rows_cache.borrow().as_ref().map(|cache| {
@@ -2306,6 +2320,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     | "transcript.lineUp"
                     | "transcript.scrollToTop"
             );
+            let navigates = upward
+                || matches!(
+                    command.id.as_str(),
+                    "transcript.scrollDown"
+                        | "transcript.pageDown"
+                        | "transcript.halfPageDown"
+                        | "transcript.lineDown"
+                        | "transcript.prevPrompt"
+                        | "transcript.nextPrompt"
+                        | "transcript.scrollToBottom"
+                        | "transcript.clearView"
+                        | "transcript.search"
+                );
+            if navigates {
+                state.open_anchor_pending = false;
+            }
             if command.id == "transcript.scrollToBottom" {
                 state.top = None;
                 state.selected = None;
@@ -3750,6 +3780,117 @@ mod tests {
         let mut plain = booted(100, 8);
         dispatch(&mut plain, Action::SelectSession(session));
         assert!(plain.transcript.top.is_none());
+    }
+
+    #[test]
+    fn opening_a_chat_while_the_panel_is_hidden_anchors_after_relayout() {
+        let prefs = Prefs {
+            save_prompt_history: false,
+            open_threads_at_last_user_message: true,
+            ..Prefs::default()
+        };
+        let mut state = booted_with_prefs(100, 8, prefs);
+        let plan = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .expect("fixture session")
+            .id;
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.id != plan)
+            .expect("another fixture session")
+            .id;
+        dispatch(&mut state, Action::SelectSession(plan));
+        dispatch(&mut state, Action::Command(Command::new("chat.toggle")));
+        dispatch(&mut state, Action::SelectSession(other));
+        dispatch(&mut state, Action::SelectSession(plan));
+        assert!(state.transcript.top.is_some());
+        assert!(render(&state).contains("Draw the model pipeline."));
+    }
+
+    #[test]
+    fn forward_synced_history_waits_for_the_latest_chunk_before_anchoring() {
+        let prefs = Prefs {
+            save_prompt_history: false,
+            open_threads_at_last_user_message: true,
+            ..Prefs::default()
+        };
+        let mut state = booted_with_prefs(100, 8, prefs);
+        let session = state.model.active.expect("active session");
+        state.model.transcripts.remove(&session);
+        dispatch(&mut state, Action::SelectSession(session));
+        assert!(state.transcript.open_anchor_pending);
+
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("first prompt".into()),
+                    AgentEvent::TextDelta("first answer\n".into()),
+                ],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: true,
+            }),
+        );
+        assert!(state.transcript.open_anchor_pending);
+
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("latest prompt".into()),
+                    AgentEvent::TextDelta("latest answer\n".repeat(24)),
+                ],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 22,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        assert!(!state.transcript.open_anchor_pending);
+        assert!(state.transcript.top.is_some());
+        let rendered = render(&state);
+        assert!(rendered.contains("latest prompt"));
+        assert!(!rendered.contains("first prompt"));
+    }
+
+    #[test]
+    fn explicit_follow_and_navigation_cancel_a_pending_open_anchor() {
+        let prefs = Prefs {
+            save_prompt_history: false,
+            open_threads_at_last_user_message: true,
+            ..Prefs::default()
+        };
+        let mut state = booted_with_prefs(100, 8, prefs.clone());
+        let session = state.model.active.expect("active session");
+        state.model.transcripts.remove(&session);
+        dispatch(&mut state, Action::SelectSession(session));
+        assert!(state.transcript.open_anchor_pending);
+        dispatch(&mut state, Action::Transcript(Msg::Follow));
+        assert!(!state.transcript.open_anchor_pending);
+
+        let mut state = booted_with_prefs(100, 8, prefs);
+        let session = state.model.active.expect("active session");
+        state.model.transcripts.remove(&session);
+        dispatch(&mut state, Action::SelectSession(session));
+        assert!(state.transcript.open_anchor_pending);
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.scrollUp")),
+        );
+        assert!(!state.transcript.open_anchor_pending);
     }
 
     #[test]

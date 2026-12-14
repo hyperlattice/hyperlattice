@@ -1126,15 +1126,10 @@ mod tests {
 
         press(&mut state, "esc");
         press(&mut state, "ctrl+p");
-        type_text(&mut state, "default account");
+        type_text(&mut state, "settings defaults");
         press(&mut state, "enter");
-        assert!(
-            render(&state)
-                .lines()
-                .next()
-                .unwrap()
-                .contains(" Default account ")
-        );
+        let first = render(&state).lines().next().unwrap().to_owned();
+        assert!(first.contains(" Defaults "), "{first}");
     }
     #[test]
     fn reopening_the_palette_reuses_its_entry_cache() {
