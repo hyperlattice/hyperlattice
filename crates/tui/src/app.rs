@@ -2396,9 +2396,6 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     {
         follow_ups.push(Action::Effect(Effect::SavePrefs));
     }
-    if is_snapshot && sidebar::prune_missing_sessions(&mut state.sidebar, &state.model) {
-        follow_ups.push(Action::Effect(Effect::SavePrefs));
-    }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
         && let Some(meta) = state.model.session(pending.session).cloned()

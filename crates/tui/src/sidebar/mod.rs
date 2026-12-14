@@ -190,21 +190,6 @@ pub(crate) fn replace_session(state: &mut State, old: SessionId, new: SessionId)
     changed
 }
 
-pub(crate) fn prune_missing_sessions(state: &mut State, model: &Model) -> bool {
-    if !model.snapshot_loaded || state.session_order.is_empty() {
-        return false;
-    }
-    let before = state.session_order.len();
-    state
-        .session_order
-        .retain(|&session| model.session(session).is_some());
-    if state.session_order.len() == before {
-        return false;
-    }
-    rebuild_session_rank(state);
-    true
-}
-
 fn order_sessions<'a>(
     state: &State,
     sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
@@ -3613,5 +3598,32 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         assert_eq!(account_sessions(&state), vec![before[1], before[0]]);
+    }
+
+    #[test]
+    fn snapshot_from_another_engine_preserves_saved_session_order() {
+        let mut state = booted(100, 30);
+        let foreign = SessionId::from_u128(0xdead_beef_9999);
+        let mut prefs = state.prefs();
+        prefs.session_order = vec![foreign];
+        apply_prefs(&mut state.sidebar, &prefs);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::Snapshot {
+                accounts: Vec::new(),
+                projects: Vec::new(),
+                sessions: Vec::new(),
+                usage: Vec::new(),
+                spend: Vec::new(),
+                capabilities: Vec::new(),
+                running: Vec::new(),
+                waiting: Vec::new(),
+                failed: Vec::new(),
+                worktree_owners: Vec::new(),
+            }),
+        );
+        assert!(!effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.prefs().session_order, vec![foreign]);
     }
 }
