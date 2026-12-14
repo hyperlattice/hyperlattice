@@ -461,6 +461,10 @@ pub enum EngineEvent {
         session: SessionId,
         entries: Vec<TurnQueueEntry>,
     },
+    PromptSuggestion {
+        session: SessionId,
+        suggestion: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +647,13 @@ mod tests {
                 load: None,
             }),
             31
+        );
+        assert_eq!(
+            variant_index(&EngineEvent::PromptSuggestion {
+                session: SessionId::from_u128(1),
+                suggestion: None,
+            }),
+            35
         );
     }
 }

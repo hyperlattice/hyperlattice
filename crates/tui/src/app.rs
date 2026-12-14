@@ -1333,9 +1333,21 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
+                session,
+                suggestion: None,
+            })];
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
+            state.model.prompt_suggestions.remove(&session);
+            for worker in &orchestrated {
+                state.model.prompt_suggestions.remove(worker);
+                actions.push(Action::Composer(composer::Msg::PromptSuggestion {
+                    session: *worker,
+                    suggestion: None,
+                }));
+            }
             state
                 .model
                 .transcripts
@@ -1376,10 +1388,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 }));
             }
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                actions.push(Action::Transcript(transcript::Msg::Follow));
             }
+            actions
         }
         Action::SteerTurn {
             session,
@@ -2034,6 +2045,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::SessionReverted { session, .. } => {
             state
@@ -2148,6 +2163,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     ));
                 }
             }
+        }
+        EngineEvent::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: suggestion.clone(),
+            }));
+        }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        } if state.model.status_of(*session) != SessionStatus::Running => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::TurnQueue { session, entries } => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
