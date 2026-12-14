@@ -541,3 +541,112 @@ fn stopping_the_scheduler_stops_running_gate_processes() {
         "the gate process tree to stop",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn stopping_a_trapped_gate_does_not_launch_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(
+        dir.path(),
+        "gated",
+        "trap 'exit 0' TERM; touch gate-ready; while :; do sleep 1; done",
+    );
+    let _scheduler = start_scheduler(dir.path());
+    wait_for(
+        || dir.path().join("gate-ready").exists(),
+        Duration::from_secs(5),
+        "the trapped gate to start",
+    );
+
+    let output = run(dir.path(), &["stop"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let logs = std::fs::read_dir(dir.path().join("data/automation-logs"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(
+        !logs.iter().any(|name| {
+            name.starts_with("gated-2")
+                && name.ends_with(".jsonl")
+                && !name.contains("-stopped")
+                && !name.contains("-overlap")
+                && !name.contains("-deferred")
+        }),
+        "the agent launched during scheduler shutdown: {logs:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_a_foreground_scheduler_stops_running_gate_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(
+        dir.path(),
+        "gated",
+        "printf '%s' $$ > gate-shell.pid; sleep 20 & printf '%s' $! > gate-sleep.pid; wait",
+    );
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("automation")
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(
+        || {
+            std::fs::read_to_string(dir.path().join("gate-shell.pid"))
+                .is_ok_and(|text| !text.is_empty())
+                && std::fs::read_to_string(dir.path().join("gate-sleep.pid"))
+                    .is_ok_and(|text| !text.is_empty())
+        },
+        Duration::from_secs(5),
+        "the foreground scheduler gate process tree to start",
+    );
+    let shell_pid: u32 = std::fs::read_to_string(dir.path().join("gate-shell.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let sleep_pid: u32 = std::fs::read_to_string(dir.path().join("gate-sleep.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let interrupted = Command::new("kill")
+        .arg("-INT")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap()
+        .success();
+    assert!(interrupted);
+    let exit_start = std::time::Instant::now();
+    while daemon.try_wait().unwrap().is_none() {
+        assert!(
+            exit_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the foreground scheduler to exit"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for(
+        || !process_alive(shell_pid) && !process_alive(sleep_pid),
+        Duration::from_secs(5),
+        "the foreground gate process tree to stop",
+    );
+}

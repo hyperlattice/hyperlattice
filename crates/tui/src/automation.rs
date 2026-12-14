@@ -7,10 +7,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
+
+static SCHEDULER_STOPPING: AtomicBool = AtomicBool::new(false);
+
+fn scheduler_stopping() -> bool {
+    SCHEDULER_STOPPING.load(Ordering::SeqCst)
+}
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -554,7 +563,9 @@ impl ActiveRun {
 
 impl Drop for ActiveRun {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !scheduler_stopping() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -811,6 +822,9 @@ async fn run_gate(gate: &str, cwd: &Path, active: Option<&ActiveRun>) -> (bool, 
                 let _ = stop_process_tree(pid);
             }
             let _ = child.kill().await;
+            if let Some(pid) = child.id() {
+                let _ = kill_process_tree(pid);
+            }
             child.wait().await.ok()
         }
     };
@@ -962,6 +976,12 @@ fn read_pid(paths: &Paths) -> Option<u32> {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((_, state)) = stat.rsplit_once(") ")
+            && state.starts_with('Z')
+        {
+            return false;
+        }
         std::process::Command::new("kill")
             .arg("-0")
             .arg(pid.to_string())
@@ -986,7 +1006,7 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-fn stop_process_tree(pid: u32) -> bool {
+fn signal_process_tree(pid: u32, force: bool) -> bool {
     #[cfg(unix)]
     {
         let Some(pid) = i32::try_from(pid)
@@ -995,13 +1015,19 @@ fn stop_process_tree(pid: u32) -> bool {
         else {
             return false;
         };
-        if rustix::process::kill_process_group(pid, rustix::process::Signal::TERM).is_ok() {
+        let signal = if force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        if rustix::process::kill_process_group(pid, signal).is_ok() {
             return true;
         }
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
+        rustix::process::kill_process(pid, signal).is_ok()
     }
     #[cfg(windows)]
     {
+        let _ = force;
         std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(std::process::Stdio::null())
@@ -1012,12 +1038,20 @@ fn stop_process_tree(pid: u32) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = pid;
+        let _ = (pid, force);
         false
     }
 }
 
-fn stop_active_runs(paths: &Paths) {
+fn stop_process_tree(pid: u32) -> bool {
+    signal_process_tree(pid, false)
+}
+
+fn kill_process_tree(pid: u32) -> bool {
+    signal_process_tree(pid, true)
+}
+
+fn signal_active_runs(paths: &Paths, force: bool) {
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
         return;
@@ -1027,7 +1061,31 @@ fn stop_active_runs(paths: &Paths) {
             .ok()
             .and_then(|text| active_marker(&text));
         if let Some((pid, true)) = active {
-            let _ = stop_process_tree(pid);
+            let _ = signal_process_tree(pid, force);
+        }
+    }
+}
+
+fn stop_active_runs(paths: &Paths) {
+    signal_active_runs(paths, false);
+}
+
+fn kill_active_runs(paths: &Paths) {
+    signal_active_runs(paths, true);
+}
+
+fn clear_scheduled_active_runs(paths: &Paths) {
+    let active = paths.data.join("automation-active");
+    let Ok(entries) = std::fs::read_dir(active) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let scheduled = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| active_marker(&text))
+            .is_some_and(|(_, scheduled)| scheduled);
+        if scheduled {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -1036,9 +1094,15 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
     let Some(pid) = read_pid(paths) else {
         bail!("automation scheduler is not running");
     };
-    stop_active_runs(paths);
     let stopped = stop_process_tree(pid);
     if stopped {
+        for _ in 0..50 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop_active_runs(paths);
         let _ = std::fs::remove_file(pid_path(paths));
         println!("stopped automation scheduler pid {pid}");
         Ok(())
@@ -1078,6 +1142,47 @@ fn print_status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("install SIGINT handling");
+    let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handling");
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    async {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn stop_tasks_and_runs(paths: &Paths, tasks: &mut JoinSet<RunOutcome>) {
+    SCHEDULER_STOPPING.store(true, Ordering::SeqCst);
+    stop_active_runs(paths);
+    let stop_grace = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while !tasks.is_empty() && tokio::time::Instant::now() < stop_grace {
+        match tokio::time::timeout(Duration::from_millis(100), tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => stop_active_runs(paths),
+        }
+    }
+    if !tasks.is_empty() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    stop_active_runs(paths);
+    kill_active_runs(paths);
+    clear_scheduled_active_runs(paths);
+    let _ = std::fs::remove_file(pid_path(paths));
+}
+
 async fn daemon(
     paths: &Paths,
     engine: &str,
@@ -1090,10 +1195,13 @@ async fn daemon(
     {
         bail!("automation scheduler is already running with pid {pid}");
     }
+    SCHEDULER_STOPPING.store(false, Ordering::SeqCst);
     std::fs::write(pid_path(paths), format!("{}\n", std::process::id()))?;
     std::fs::create_dir_all(automation_log_dir(paths))?;
     let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
     let mut active = HashSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         while let Some(joined) = tasks.try_join_next() {
             match joined {
@@ -1115,7 +1223,13 @@ async fn daemon(
             Ok(store) => store,
             Err(error) => {
                 eprintln!("could not load automations: {error}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                    _ = &mut shutdown => {
+                        stop_tasks_and_runs(paths, &mut tasks).await;
+                        return Ok(());
+                    },
+                }
                 continue;
             }
         };
@@ -1155,7 +1269,13 @@ async fn daemon(
                 .await
             });
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            _ = &mut shutdown => {
+                stop_tasks_and_runs(paths, &mut tasks).await;
+                return Ok(());
+            },
+        }
     }
 }
 
@@ -1262,6 +1382,9 @@ async fn execute_automation(
         && let Some(gate) = &automation.gate
     {
         let (passed, reason, output) = run_gate(gate, &automation.cwd, active.as_ref()).await;
+        if let Some(active) = &active {
+            active.update_pid(std::process::id(), kind);
+        }
         if !passed {
             let log = log_dir.join(format!(
                 "{}-{}-gate-skipped.log",
@@ -1288,6 +1411,25 @@ async fn execute_automation(
         }
     }
     started_at = Utc::now();
+    if kind == AutomationRunKind::Scheduled && scheduler_stopping() {
+        let log = log_dir.join(format!(
+            "{}-{}-stopped.jsonl",
+            name,
+            started_at.format("%Y%m%dT%H%M%SZ")
+        ));
+        return RunOutcome {
+            name,
+            started_at,
+            finished_at: Utc::now(),
+            success: false,
+            error: Some("automation scheduler is stopping".into()),
+            session: None,
+            log,
+            overlapped: false,
+            deferred: false,
+            gate_skipped: false,
+        };
+    }
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
