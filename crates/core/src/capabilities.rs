@@ -20,6 +20,8 @@ pub struct Capabilities {
     pub mcp_status: bool,
     pub in_app_login: bool,
     pub session_list: bool,
+    #[serde(default)]
+    pub prompt_suggestions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

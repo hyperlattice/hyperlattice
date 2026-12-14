@@ -1192,7 +1192,8 @@ impl Model {
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
-            | EngineEvent::HistoryMatchCounts { .. } => {}
+            | EngineEvent::HistoryMatchCounts { .. }
+            | EngineEvent::PromptSuggestion { .. } => {}
         }
     }
 

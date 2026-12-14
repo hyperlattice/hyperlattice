@@ -500,6 +500,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             stop_subagents: true,
             mcp_status: true,
             session_list: true,
+            prompt_suggestions: true,
             models: models(&["claude-large", "claude-medium", "claude-small"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
@@ -527,6 +528,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
+            prompt_suggestions: true,
             models: vec![
                 ModelInfo {
                     id: "codex-large".into(),

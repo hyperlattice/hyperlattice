@@ -85,6 +85,20 @@ fn plan(statuses: [PlanStatus; 3]) -> AgentEvent {
     )
 }
 
+pub fn suggested_next_prompt(prompt: &str) -> Option<String> {
+    let lower = prompt.to_lowercase();
+    if lower.contains("no suggestion") {
+        return None;
+    }
+    if lower.contains("review") {
+        return Some("Apply the suggested review fixes".into());
+    }
+    if lower.contains("plan") {
+        return Some("Implement the approved plan".into());
+    }
+    Some("Add a regression test for the retry backoff".into())
+}
+
 pub fn turn_events(prompt: &str, turn: u32) -> Vec<AgentEvent> {
     let lower = prompt.to_lowercase();
     if lower.contains("fail") {

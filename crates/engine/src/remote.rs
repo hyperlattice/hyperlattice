@@ -469,6 +469,7 @@ enum ReplayStateKey {
     SessionConfig(SessionId),
     SessionGoal(SessionId),
     PromptCommands(SessionId),
+    PromptSuggestion(SessionId),
     Capabilities(AccountId),
     Usage(AccountId),
     TokenSpend(AccountId),
@@ -484,6 +485,9 @@ fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
         EngineEvent::SessionGoal { session, .. } => Some(ReplayStateKey::SessionGoal(*session)),
         EngineEvent::PromptCommands { session, .. } => {
             Some(ReplayStateKey::PromptCommands(*session))
+        }
+        EngineEvent::PromptSuggestion { session, .. } => {
+            Some(ReplayStateKey::PromptSuggestion(*session))
         }
         EngineEvent::Capabilities { account, .. } => Some(ReplayStateKey::Capabilities(*account)),
         EngineEvent::Usage { account, .. } => Some(ReplayStateKey::Usage(*account)),

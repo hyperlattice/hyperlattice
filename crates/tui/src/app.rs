@@ -1295,7 +1295,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     attachments: attachments.clone(),
                 }));
             }
-            Vec::new()
+            vec![Action::Composer(composer::Msg::InvalidateSuggestion(
+                session,
+            ))]
         }
         Action::SubmitPrompt {
             session,
@@ -1345,11 +1347,13 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     attachments: attachments.clone(),
                 }));
             }
+            let mut follow_ups = vec![Action::Composer(composer::Msg::InvalidateSuggestion(
+                session,
+            ))];
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                follow_ups.push(Action::Transcript(transcript::Msg::Follow));
             }
+            follow_ups
         }
         Action::SteerTurn {
             session,
@@ -1364,11 +1368,13 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 text,
                 attachments,
             }));
+            let mut follow_ups = vec![Action::Composer(composer::Msg::InvalidateSuggestion(
+                session,
+            ))];
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                follow_ups.push(Action::Transcript(transcript::Msg::Follow));
             }
+            follow_ups
         }
         Action::AnswerQuestion {
             session,
@@ -1908,6 +1914,16 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         } => Some(*session),
         _ => None,
     };
+    if let EngineEvent::SessionUpserted(meta) = &event
+        && state
+            .model
+            .session(meta.id)
+            .is_some_and(|existing| existing.account != meta.account)
+    {
+        follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+            meta.id,
+        )));
+    }
     match &event {
         EngineEvent::Snapshot(snapshot) => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueueSnapshot {
@@ -2001,11 +2017,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+                *session,
+            )));
         }
         EngineEvent::SessionReverted { session, .. } => {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+                *session,
+            )));
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
@@ -2125,17 +2147,44 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 entries: entries.clone(),
             }));
         }
-        EngineEvent::SessionStatus {
+        EngineEvent::Capabilities {
+            account,
+            capabilities,
+        } if !capabilities.prompt_suggestions => {
+            follow_ups.push(Action::Composer(
+                composer::Msg::InvalidateAccountSuggestions(*account),
+            ));
+        }
+        EngineEvent::PromptSuggestion {
             session,
-            status: SessionStatus::WaitingPermission,
-        } if active != Some(*session)
-            && state.model.status_of(*session) != SessionStatus::WaitingPermission =>
-        {
-            follow_ups.push(Action::Effect(Effect::Alert));
+            suggestion,
+        } => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: suggestion.clone(),
+            }));
+        }
+        EngineEvent::SessionStatus { session, status } => {
+            if *status != SessionStatus::Idle {
+                follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+                    *session,
+                )));
+            }
+            if *status == SessionStatus::WaitingPermission
+                && active != Some(*session)
+                && state.model.status_of(*session) != SessionStatus::WaitingPermission
+            {
+                follow_ups.push(Action::Effect(Effect::Alert));
+            }
         }
         EngineEvent::Agent { session, event } => {
             touches_active = active == Some(*session);
             match event {
+                AgentEvent::UserMessage(_) => {
+                    follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+                        *session,
+                    )));
+                }
                 AgentEvent::TurnEnded(reason) => {
                     state
                         .submitted_resolutions
@@ -2143,7 +2192,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     if *reason == StopReason::Cancelled {
                         follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
                     } else {
-                        follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
+                        follow_ups.push(Action::Composer(composer::Msg::TurnEnded {
+                            session: *session,
+                            reason: *reason,
+                        }));
                     }
                     if !touches_active {
                         let attention = match reason {
@@ -2238,6 +2290,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     state
                         .submitted_resolutions
                         .retain(|(submitted_session, _), _| submitted_session != session);
+                    follow_ups.push(Action::Composer(composer::Msg::InvalidateSuggestion(
+                        *session,
+                    )));
                     if !touches_active {
                         follow_ups.push(Action::Effect(Effect::Alert));
                         follow_ups.push(notice(

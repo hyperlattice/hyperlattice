@@ -2,7 +2,9 @@ mod fixture;
 mod script;
 
 pub use fixture::{Fixture, default_config, fixture};
-pub use script::{after_permission, after_plan, after_question, review_events, turn_events};
+pub use script::{
+    after_permission, after_plan, after_question, review_events, suggested_next_prompt, turn_events,
+};
 
 use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -327,6 +329,21 @@ impl World {
             .map_or_else(|| "account".into(), |candidate| candidate.display_name())
     }
 
+    fn account_supports_prompt_suggestions(&self, session: SessionId) -> bool {
+        let Some(account) = self
+            .sessions
+            .iter()
+            .find(|candidate| candidate.id == session)
+            .map(|meta| meta.account)
+        else {
+            return false;
+        };
+        self.capabilities
+            .iter()
+            .find(|(id, _)| *id == account)
+            .is_some_and(|(_, capabilities)| capabilities.prompt_suggestions)
+    }
+
     fn emit_default_config(&mut self, session: &SessionMeta) {
         let config = self
             .capabilities
@@ -466,13 +483,18 @@ impl World {
                 AgentEvent::TurnEnded(StopReason::EndTurn),
             ],
             false,
+            None,
         );
     }
 
     fn start_review(&mut self, session: SessionId, target: ReviewTarget) {
         let events = review_events(&target);
         self.bump_tokens(session, 3_200, 850);
-        self.start_events(session, events, false);
+        let next_prompt = self
+            .account_supports_prompt_suggestions(session)
+            .then(|| suggested_next_prompt("review"))
+            .flatten();
+        self.start_events(session, events, false, next_prompt);
     }
 
     fn submit_prompt(&mut self, session: SessionId, text: String) {
@@ -524,7 +546,13 @@ impl World {
         }
     }
 
-    fn start_events(&mut self, session: SessionId, lead: Vec<AgentEvent>, parked: bool) {
+    fn start_events(
+        &mut self,
+        session: SessionId,
+        lead: Vec<AgentEvent>,
+        parked: bool,
+        next_prompt: Option<String>,
+    ) {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         self.turns.insert(session, control_tx);
         self.counter += 1;
@@ -538,12 +566,20 @@ impl World {
             parked,
             number,
             step_delay: self.step_delay,
+            next_prompt,
         }));
     }
 
     fn start_turn(&mut self, session: SessionId, prompt: Option<&str>) {
+        let supports_suggestions = self.account_supports_prompt_suggestions(session);
         let (lead, parked) = match prompt {
             Some(prompt) => {
+                if supports_suggestions {
+                    self.emit(EngineEvent::PromptSuggestion {
+                        session,
+                        suggestion: None,
+                    });
+                }
                 self.counter += 1;
                 let events = turn_events(prompt, self.counter);
                 self.histories
@@ -558,6 +594,14 @@ impl World {
             }
             None => (Vec::new(), true),
         };
+        let next_prompt = supports_suggestions
+            .then(|| {
+                prompt.map_or_else(
+                    || Some("Add a regression test for the retry backoff".into()),
+                    suggested_next_prompt,
+                )
+            })
+            .flatten();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         self.turns.insert(session, control_tx);
         let number = self.counter;
@@ -570,6 +614,7 @@ impl World {
             parked,
             number,
             step_delay: self.step_delay,
+            next_prompt,
         }));
     }
 
@@ -1609,6 +1654,7 @@ struct Turn {
     parked: bool,
     number: u32,
     step_delay: Duration,
+    next_prompt: Option<String>,
 }
 
 impl Drop for Turn {
@@ -1673,6 +1719,7 @@ async fn play_turn(mut turn: Turn) {
     } else {
         WaitKind::None
     };
+    let mut completed_cleanly = false;
     if !turn.parked {
         turn.status(SessionStatus::Running);
     }
@@ -1685,6 +1732,11 @@ async fn play_turn(mut turn: Turn) {
             Some(_) => {}
         }
         let failed = matches!(event, AgentEvent::Error(_));
+        match &event {
+            AgentEvent::TurnEnded(StopReason::EndTurn) => completed_cleanly = true,
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => completed_cleanly = false,
+            _ => {}
+        }
         wait = match &event {
             AgentEvent::PermissionRequest { .. } => WaitKind::Permission,
             AgentEvent::QuestionRequest { .. } => WaitKind::Question,
@@ -1707,6 +1759,9 @@ async fn play_turn(mut turn: Turn) {
                 if turn.pause().await.is_none() {
                     return;
                 }
+                if matches!(event, AgentEvent::TurnEnded(StopReason::EndTurn)) {
+                    completed_cleanly = true;
+                }
                 turn.agent(event);
             }
         }
@@ -1719,6 +1774,9 @@ async fn play_turn(mut turn: Turn) {
             for event in after_question(&answers) {
                 if turn.pause().await.is_none() {
                     return;
+                }
+                if matches!(event, AgentEvent::TurnEnded(StopReason::EndTurn)) {
+                    completed_cleanly = true;
                 }
                 turn.agent(event);
             }
@@ -1733,12 +1791,21 @@ async fn play_turn(mut turn: Turn) {
                 if turn.pause().await.is_none() {
                     return;
                 }
+                if matches!(event, AgentEvent::TurnEnded(StopReason::EndTurn)) {
+                    completed_cleanly = true;
+                }
                 turn.agent(event);
             }
         }
         WaitKind::None => {}
     }
     turn.status(SessionStatus::Idle);
+    if completed_cleanly && let Some(suggestion) = turn.next_prompt.take() {
+        let _ = turn.events.send(EngineEvent::PromptSuggestion {
+            session: turn.session,
+            suggestion: Some(suggestion),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2307,5 +2374,198 @@ mod tests {
         };
         assert_eq!(switched.account, codex_personal);
         assert_ne!(switched.id, with_history);
+    }
+
+    #[tokio::test]
+    async fn prompt_suggestion_emitted_only_for_supported_providers_after_clean_turn() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let claude_session = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        let devin_session = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.title == "tui-plan")
+            .unwrap()
+            .id;
+
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: claude_session,
+                text: "summarize the retry logic".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let EngineEvent::Agent {
+            event: AgentEvent::PermissionRequest { id, options, .. },
+            ..
+        } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::PermissionRequest { .. },
+                } if *session == claude_session
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::RespondPermission {
+                session: claude_session,
+                request: id,
+                option: options[0].id.clone(),
+            })
+            .unwrap();
+        let EngineEvent::PromptSuggestion {
+            session,
+            suggestion,
+        } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::PromptSuggestion {
+                    session,
+                    suggestion: Some(_),
+                } if *session == claude_session
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(session, claude_session);
+        assert_eq!(
+            suggestion.as_deref(),
+            Some("Add a regression test for the retry backoff")
+        );
+
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: devin_session,
+                text: "check ci logs".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let EngineEvent::Agent {
+            event: AgentEvent::PermissionRequest { id, options, .. },
+            ..
+        } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::PermissionRequest { .. },
+                } if *session == devin_session
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::RespondPermission {
+                session: devin_session,
+                request: id,
+                option: options[0].id.clone(),
+            })
+            .unwrap();
+        let _ = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                } if *session == devin_session
+            )
+        })
+        .await;
+        let unexpected = tokio::time::timeout(Duration::from_millis(50), async {
+            loop {
+                let event = engine.events.recv().await?;
+                if matches!(
+                    event,
+                    EngineEvent::PromptSuggestion { session, .. } if session == devin_session
+                ) {
+                    return Some(event);
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "unsupported provider must not emit prompt suggestions"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_suggestion_skipped_on_failed_or_cancelled_turn() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let claude_session = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: claude_session,
+                text: "please fail this turn".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let _ = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Failed,
+                } if *session == claude_session
+            )
+        })
+        .await;
+        let unexpected = tokio::time::timeout(Duration::from_millis(50), async {
+            loop {
+                let event = engine.events.recv().await?;
+                if matches!(
+                    event,
+                    EngineEvent::PromptSuggestion {
+                        session,
+                        suggestion: Some(_),
+                    } if session == claude_session
+                ) {
+                    return Some(event);
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "failed turn must not emit a prompt suggestion"
+        );
     }
 }

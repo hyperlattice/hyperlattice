@@ -10,9 +10,9 @@ use crate::theme::Role;
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
-    Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
-    TurnQueueChange, TurnQueueEntry, TurnQueueId, TurnQueueKind, apply_turn_queue_changes,
-    fold_search_text,
+    AccountId, Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting,
+    SessionStatus, StopReason, TurnQueueChange, TurnQueueEntry, TurnQueueId, TurnQueueKind,
+    apply_turn_queue_changes, fold_search_text,
 };
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
@@ -95,6 +95,12 @@ impl SharedEdit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptSuggestion {
+    text: String,
+    account: AccountId,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     input: TextArea<'static>,
@@ -132,6 +138,8 @@ pub struct State {
     pending_stash_restore: bool,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
+    suggestions: HashMap<SessionId, PromptSuggestion>,
+    suggestion_eligible: HashSet<SessionId>,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
 }
@@ -308,8 +316,17 @@ pub enum Msg {
         existing: Vec<PathBuf>,
         missing: Vec<PathBuf>,
     },
-    TurnEnded(SessionId),
+    TurnEnded {
+        session: SessionId,
+        reason: StopReason,
+    },
     TurnCancelled(SessionId),
+    PromptSuggestion {
+        session: SessionId,
+        suggestion: Option<String>,
+    },
+    InvalidateSuggestion(SessionId),
+    InvalidateAccountSuggestions(AccountId),
     TurnQueueSnapshot {
         entries: Vec<(SessionId, Vec<TurnQueueEntry>)>,
     },
@@ -336,6 +353,10 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
+        (
+            "composer.acceptSuggestion",
+            "Composer: accept suggested next prompt",
+        ),
         ("composer.cancelEdit", "Composer: cancel queued-prompt edit"),
         ("composer.stash", "Composer: stash or restore the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
@@ -566,12 +587,88 @@ fn host_queue_prompt(prompt: &mut Prompt, cx: &UpdateCx, session: SessionId) -> 
     true
 }
 
+fn invalidate_suggestion(state: &mut State, session: SessionId) {
+    state.suggestions.remove(&session);
+    state.suggestion_eligible.remove(&session);
+}
+
+fn invalidate_active_suggestion(state: &mut State, active: Option<SessionId>) {
+    if let Some(session) = active {
+        invalidate_suggestion(state, session);
+    }
+}
+
+fn normalize_suggestion(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn ghost_preview(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn session_has_draft(state: &State, session: SessionId, active: Option<SessionId>) -> bool {
+    if active == Some(session) {
+        !is_empty(state)
+    } else {
+        state
+            .drafts
+            .get(&session)
+            .is_some_and(|draft| !draft.input.is_empty() || !draft.attachments.is_empty())
+    }
+}
+
+fn active_suggestion<'a>(
+    state: &'a State,
+    model: &Model,
+    active: Option<SessionId>,
+) -> Option<&'a str> {
+    let session = active?;
+    if !is_empty(state) || queued(state, session) > 0 {
+        return None;
+    }
+    if model.status_of(session) != SessionStatus::Idle {
+        return None;
+    }
+    let meta = model.session(session)?;
+    let suggestion = state.suggestions.get(&session)?;
+    if suggestion.account != meta.account {
+        return None;
+    }
+    if !model
+        .capabilities
+        .get(&meta.account)
+        .is_some_and(|caps| caps.prompt_suggestions)
+    {
+        return None;
+    }
+    Some(suggestion.text.as_str())
+}
+
+fn accept_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
+    let Some(session) = cx.active else {
+        return false;
+    };
+    let Some(text) = active_suggestion(state, cx.model, Some(session)).map(str::to_owned) else {
+        return false;
+    };
+    invalidate_suggestion(state, session);
+    state.input.insert_str(text);
+    state.slash = None;
+    true
+}
+
 fn enqueue_prompt(
     state: &mut State,
     cx: &UpdateCx,
     session: SessionId,
     prompt: Prompt,
 ) -> Vec<Action> {
+    invalidate_suggestion(state, session);
     if cx.model.turn_running(session) {
         let mut prompt = prompt;
         let blocked_by_local_work = state
@@ -1859,6 +1956,10 @@ fn queued_prompt_kind(prompt: &Prompt, cx: &UpdateCx, session: SessionId) -> Que
 fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
+            "composer.acceptSuggestion" => {
+                accept_suggestion(state, cx);
+                return Vec::new();
+            }
             "composer.stash" => {
                 if command
                     .target
@@ -2717,6 +2818,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         },
         Msg::SessionChanged => {
             if state.session != cx.active {
+                if let Some(prev) = state.session {
+                    invalidate_suggestion(state, prev);
+                }
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
@@ -2743,6 +2847,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.history = draft.history;
                     state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
                     state.editing_shared = draft.editing_shared;
+                    if !is_empty(state) {
+                        invalidate_suggestion(state, session);
+                    }
                 }
             }
             state.slash = None;
@@ -2750,6 +2857,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.mention_request = None;
         }
         Msg::SessionReplaced { old, new } => {
+            invalidate_suggestion(state, old);
+            invalidate_suggestion(state, new);
             if let Some(queue) = state.queues.remove(&old) {
                 state.queues.insert(new, queue);
             }
@@ -2795,6 +2904,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::SessionRemoved(session) => {
+            invalidate_suggestion(state, session);
             state.queues.remove(&session);
             state.shared_queues.remove(&session);
             state
@@ -3017,10 +3127,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             ];
         }
         Msg::InsertText(text) => {
+            invalidate_active_suggestion(state, cx.active);
             state.input.insert_str(&text);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::SetText(text) => {
+            invalidate_active_suggestion(state, cx.active);
             reset_input(state);
             state
                 .input
@@ -3028,6 +3140,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::ExternalEdited(text) => {
+            invalidate_active_suggestion(state, cx.active);
             state.input = TextArea::default();
             state
                 .input
@@ -3054,15 +3167,18 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     text: format!("This session does not accept {kind}."),
                 })];
             }
+            invalidate_active_suggestion(state, cx.active);
             state.attachments.push(attachment);
         }
         Msg::Paste(text) => {
+            invalidate_active_suggestion(state, cx.active);
             state
                 .input
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             state.slash = None;
         }
         Msg::LargePaste { path, bytes } => {
+            invalidate_active_suggestion(state, cx.active);
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -3278,7 +3394,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.shared_queues.remove(&session);
             state.host_drain_pending.remove(&session);
         }
-        Msg::TurnEnded(session) => {
+        Msg::TurnEnded { session, reason } => {
+            invalidate_suggestion(state, session);
             if state
                 .shared_queues
                 .get(&session)
@@ -3287,9 +3404,17 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.host_drain_pending.insert(session);
                 return Vec::new();
             }
-            return drain_local_queue(state, cx, session);
+            let actions = drain_local_queue(state, cx, session);
+            if actions.is_empty()
+                && reason == StopReason::EndTurn
+                && !session_has_draft(state, session, cx.active)
+            {
+                state.suggestion_eligible.insert(session);
+            }
+            return actions;
         }
         Msg::TurnCancelled(session) => {
+            invalidate_suggestion(state, session);
             state.host_drain_pending.remove(&session);
             let mut cancelled = state.cancelled_shared.remove(&session).unwrap_or_default();
             if cancelled.is_empty()
@@ -3381,6 +3506,49 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     text: "Restored queued message(s) to that chat's draft.".into(),
                 })];
             }
+        }
+        Msg::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            let Some(text) = suggestion.as_deref().and_then(normalize_suggestion) else {
+                invalidate_suggestion(state, session);
+                return Vec::new();
+            };
+            if !state.suggestion_eligible.contains(&session)
+                || session_has_draft(state, session, cx.active)
+                || queued(state, session) > 0
+                || cx.model.status_of(session) != SessionStatus::Idle
+            {
+                return Vec::new();
+            }
+            let Some(account) = cx.model.session(session).map(|meta| meta.account) else {
+                return Vec::new();
+            };
+            if !cx
+                .model
+                .capabilities
+                .get(&account)
+                .is_some_and(|caps| caps.prompt_suggestions)
+            {
+                return Vec::new();
+            }
+            state
+                .suggestions
+                .insert(session, PromptSuggestion { text, account });
+        }
+        Msg::InvalidateSuggestion(session) => {
+            invalidate_suggestion(state, session);
+        }
+        Msg::InvalidateAccountSuggestions(account) => {
+            state
+                .suggestions
+                .retain(|_, suggestion| suggestion.account != account);
+            state.suggestion_eligible.retain(|session| {
+                cx.model
+                    .session(*session)
+                    .is_none_or(|meta| meta.account != account)
+            });
         }
         Msg::Key(key) => {
             if state.pending_stash_restore {
@@ -3474,6 +3642,10 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return Vec::new();
                 }
                 KeyCode::Esc if is_empty(state) => {
+                    if active_suggestion(state, cx.model, cx.active).is_some() {
+                        invalidate_active_suggestion(state, cx.active);
+                        return Vec::new();
+                    }
                     let now = cx.model.now;
                     if let Some(prev) = state.last_esc
                         && now - prev <= Duration::milliseconds(600)
@@ -3490,6 +3662,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     let mut actions = enqueue(state, cx, input.trim().to_owned());
                     actions.extend(remembered);
                     return actions;
+                }
+                KeyCode::Tab
+                    if key.modifiers.is_empty()
+                        && !running
+                        && is_empty(state)
+                        && accept_suggestion(state, cx) =>
+                {
+                    return Vec::new();
                 }
                 KeyCode::Enter
                     if key
@@ -3631,6 +3811,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input.input(key);
                 }
             }
+            invalidate_active_suggestion(state, cx.active);
             if state.slash.is_some() {
                 state.slash = slash_query(state).map(|_| 0);
             }
@@ -4806,7 +4987,10 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
+        let text = active_suggestion(state, cx.model, cx.active)
+            .map(ghost_preview)
+            .unwrap_or_else(|| placeholder(cx.model, cx.active, editor.width));
+        input.set_placeholder_text(text);
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     } else {
         input.set_placeholder_text("");
@@ -4850,6 +5034,7 @@ fn region_cells(buf: &Buffer, area: Rect) -> impl Iterator<Item = &[Cell]> {
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
+const SUGGESTION_HINT: &str = "Tab accept";
 const HINT: &str = "hint";
 const STATUS: &str = "status";
 const SEPARATOR: &str = " · ";
@@ -5025,7 +5210,12 @@ fn bar(
     if !status.is_empty() {
         present.push(entry(status, STATUS, false));
     }
-    present.push(entry(NEWLINE_HINT.to_owned(), HINT, false));
+    let hint = if active_suggestion(state, model, active).is_some() {
+        SUGGESTION_HINT
+    } else {
+        NEWLINE_HINT
+    };
+    present.push(entry(hint.to_owned(), HINT, false));
     let gap = |chip: &Chip| {
         if chip.left {
             SEPARATOR.width() as u16
@@ -10006,5 +10196,239 @@ mod tests {
         assert_eq!(send(&mut state), "Foreground draft");
         update(&mut state, Action::SelectSession(other));
         assert!(render(&state).contains("│ Plan before coding"));
+    }
+
+    fn complete_turn_with_suggestion(
+        state: &mut crate::app::AppState,
+        session: SessionId,
+        suggestion: &str,
+    ) {
+        update(
+            state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        update(
+            state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some(suggestion.into()),
+            }),
+        );
+    }
+
+    fn composer_text(state: &crate::app::AppState) -> String {
+        state.composer.input.lines().join("\n")
+    }
+
+    #[test]
+    fn prompt_suggestion_displays_ghost_and_tab_accepts_without_autosend() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        press(&mut state, "alt+4");
+
+        let suggestion = "Add a regression test for the retry backoff";
+        complete_turn_with_suggestion(&mut state, session, suggestion);
+
+        let before = render(&state);
+        assert!(before.contains(suggestion));
+        assert!(before.contains("Tab accept"));
+        assert!(super::is_empty(&state.composer));
+
+        let effects = press(&mut state, "tab");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "accepting a suggestion must never autosend"
+        );
+        assert_eq!(composer_text(&state), suggestion);
+        let accepted = render(&state);
+        assert!(accepted.contains("Alt+Enter new line"));
+
+        type_text(&mut state, " now");
+        assert_eq!(send(&mut state), format!("{suggestion} now"));
+    }
+
+    #[test]
+    fn prompt_suggestion_invalidated_by_typing_draft_switches_and_stale_turns() {
+        let mut state = booted(100, 30);
+        let claude = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != claude)
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(claude));
+        press(&mut state, "alt+4");
+
+        // Typing invalidates and clearing the input does not restore it.
+        complete_turn_with_suggestion(&mut state, claude, "Run the migration tests");
+        assert!(render(&state).contains("Run the migration tests"));
+        type_text(&mut state, "x");
+        press(&mut state, "backspace");
+        assert!(!render(&state).contains("Run the migration tests"));
+        press(&mut state, "tab");
+        assert!(!composer_text(&state).contains("Run the migration tests"));
+        press(&mut state, "ctrl+u");
+
+        // Esc dismisses the active suggestion.
+        complete_turn_with_suggestion(&mut state, claude, "Check error handling");
+        assert!(render(&state).contains("Check error handling"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Check error handling"));
+
+        // Switching sessions invalidates the suggestion.
+        complete_turn_with_suggestion(&mut state, claude, "Inspect logs");
+        assert!(render(&state).contains("Inspect logs"));
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::SelectSession(claude));
+        assert!(!render(&state).contains("Inspect logs"));
+
+        // Non-empty draft blocks showing a suggestion.
+        type_text(&mut state, "existing draft");
+        complete_turn_with_suggestion(&mut state, claude, "Should not show");
+        press(&mut state, "ctrl+u");
+        assert!(!render(&state).contains("Should not show"));
+
+        // Account/provider switch invalidates the suggestion.
+        complete_turn_with_suggestion(&mut state, claude, "Follow up on PR");
+        assert!(render(&state).contains("Follow up on PR"));
+        let mut updated = state.model.session(claude).unwrap().clone();
+        let devin_account = state
+            .model
+            .accounts
+            .iter()
+            .find(|account| {
+                !state
+                    .model
+                    .capabilities
+                    .get(&account.id)
+                    .is_some_and(|caps| caps.prompt_suggestions)
+            })
+            .unwrap()
+            .id;
+        updated.account = devin_account;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(updated)),
+        );
+        assert!(!render(&state).contains("Follow up on PR"));
+
+        // Stale suggestion (without clean EndTurn) is ignored.
+        let codex = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "Workspace")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(codex));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: codex,
+                suggestion: Some("Stale suggestion".into()),
+            }),
+        );
+        assert!(!render(&state).contains("Stale suggestion"));
+
+        // Cancelled turn does not allow a suggestion.
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: codex,
+                event: AgentEvent::TurnEnded(StopReason::Cancelled),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: codex,
+                suggestion: Some("After cancel".into()),
+            }),
+        );
+        assert!(!render(&state).contains("After cancel"));
+    }
+
+    #[test]
+    fn unsupported_provider_skips_suggestions_and_existing_tab_behaviors_stay_intact() {
+        let mut state = booted(100, 30);
+        let devin = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "tui-plan")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(devin));
+        press(&mut state, "alt+4");
+
+        complete_turn_with_suggestion(&mut state, devin, "Should not appear for devin");
+        let rendered = render(&state);
+        assert!(!rendered.contains("Should not appear for devin"));
+        assert!(!rendered.contains("Tab accept"));
+        press(&mut state, "tab");
+        assert!(!composer_text(&state).contains("Should not appear for devin"));
+        press(&mut state, "ctrl+u");
+
+        // Slash completion with Tab still works.
+        let claude = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(claude));
+        complete_turn_with_suggestion(&mut state, claude, "Ignored once slash starts");
+        type_text(&mut state, "/he");
+        press(&mut state, "tab");
+        assert_eq!(composer_text(&state), "/help ");
+
+        // Queueing with Tab while a turn is running still works.
+        press(&mut state, "ctrl+u");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: claude,
+                status: SessionStatus::Running,
+            }),
+        );
+        type_text(&mut state, "queued follow-up");
+        press(&mut state, "tab");
+        assert!(super::is_empty(&state.composer));
+        assert_eq!(super::queued(&state.composer, claude), 1);
     }
 }
