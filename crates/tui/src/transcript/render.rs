@@ -1387,35 +1387,117 @@ struct TableState {
     source: std::ops::Range<usize>,
 }
 
-fn clip_cell(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
+const MAX_TABLE_CELL_WIDTH: usize = 32;
+
+fn display_width_capped(text: &str, cap: usize) -> usize {
+    let bytes = text.as_bytes();
+    let prefix = bytes.len().min(cap);
+    if bytes[..prefix]
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        if bytes.len() < cap { prefix } else { cap }
+    } else {
+        text.width().min(cap)
     }
-    let mut clipped = String::new();
+}
+
+// Table columns are capped before clipping. A long prefix of plain ASCII
+// literal bytes is enough to establish that overflow, so later cell text cannot
+// affect the rendered prefix and only one extra byte is needed to trigger clipping.
+fn push_table_cell_text(cell: &mut String, text: &str) {
+    let prefix = MAX_TABLE_CELL_WIDTH + 1;
+    let visible_ascii_prefix = |cell: &str| {
+        cell.len() >= prefix
+            && cell.as_bytes()[..prefix]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-'))
+    };
+    if visible_ascii_prefix(cell) {
+        return;
+    }
+    cell.push_str(text);
+    if visible_ascii_prefix(cell) {
+        cell.truncate(prefix);
+    }
+}
+
+fn printable_ascii_prefix(text: &str, width: usize) -> bool {
+    text.len() >= width
+        && text.as_bytes()[..width]
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+}
+
+fn clipped_cell_width(text: &str, width: usize, printable_ascii: bool) -> usize {
+    if printable_ascii {
+        return width;
+    }
     let mut used = 0;
     for c in text.chars() {
         let cell = c.width().unwrap_or(0);
         if used + cell + 1 > width {
             break;
         }
-        clipped.push(c);
         used += cell;
     }
-    clipped.push('…');
-    clipped
+    used + 1
 }
 
-fn pad_cell(text: &str, width: usize, alignment: Alignment) -> String {
-    let text = clip_cell(text, width);
-    let padding = width.saturating_sub(text.width());
-    let spaces = |count| " ".repeat(count);
+fn push_clipped_cell(line: &mut String, text: &str, width: usize, printable_ascii: bool) {
+    if printable_ascii {
+        line.push_str(&text[..width - 1]);
+        line.push('…');
+        return;
+    }
+    let mut used = 0;
+    for c in text.chars() {
+        let cell = c.width().unwrap_or(0);
+        if used + cell + 1 > width {
+            break;
+        }
+        line.push(c);
+        used += cell;
+    }
+    line.push('…');
+}
+
+fn push_spaces(line: &mut String, count: usize) {
+    line.extend(std::iter::repeat_n(' ', count));
+}
+
+fn push_padded_cell(line: &mut String, text: &str, width: usize, alignment: Alignment) {
+    let text_width = display_width_capped(text, width + 1);
+    let clipped = text_width > width;
+    let printable_ascii = clipped && printable_ascii_prefix(text, width);
+    let cell_width = if clipped {
+        clipped_cell_width(text, width, printable_ascii)
+    } else {
+        text_width
+    };
+    let padding = width.saturating_sub(cell_width);
+    let push_content = |line: &mut String| {
+        if clipped {
+            push_clipped_cell(line, text, width, printable_ascii);
+        } else {
+            line.push_str(text);
+        }
+    };
     match alignment {
-        Alignment::Right => format!("{}{text}", spaces(padding)),
+        Alignment::Right => {
+            push_spaces(line, padding);
+            push_content(line);
+        }
         Alignment::Center => {
             let left = padding / 2;
-            format!("{}{text}{}", spaces(left), spaces(padding - left))
+            push_spaces(line, left);
+            push_content(line);
+            push_spaces(line, padding - left);
         }
-        Alignment::None | Alignment::Left => format!("{text}{}", spaces(padding)),
+        Alignment::None | Alignment::Left => {
+            push_content(line);
+            push_spaces(line, padding);
+        }
     }
 }
 
@@ -1427,7 +1509,9 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
     let mut widths = vec![1usize; columns];
     for row in rows {
         for (column, cell) in row.iter().enumerate() {
-            widths[column] = widths[column].max(cell.width().min(32)).max(1);
+            widths[column] = widths[column]
+                .max(display_width_capped(cell, MAX_TABLE_CELL_WIDTH))
+                .max(1);
         }
     }
     let overhead = columns * 3 + 1;
@@ -1447,21 +1531,24 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
         return None;
     }
 
+    let line_capacity = widths.iter().sum::<usize>() + overhead;
     let border = |left: char, middle: char, right: char| {
-        let mut line = String::from(left);
+        let mut line = String::with_capacity(line_capacity);
+        line.push(left);
         for (index, width) in widths.iter().enumerate() {
-            line.push_str(&"─".repeat(width + 2));
+            line.extend(std::iter::repeat_n('─', width + 2));
             line.push(if index + 1 == columns { right } else { middle });
         }
         line
     };
     let row_line = |row: &[String]| {
-        let mut line = String::from("│");
+        let mut line = String::with_capacity(line_capacity);
+        line.push('│');
         for (column, width) in widths.iter().enumerate() {
             let cell = row.get(column).map_or("", String::as_str);
             let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
             line.push(' ');
-            line.push_str(&pad_cell(cell, *width, alignment));
+            push_padded_cell(&mut line, cell, *width, alignment);
             line.push_str(" │");
         }
         line
@@ -1583,12 +1670,12 @@ fn markdown(
                     Event::Start(Tag::TableCell) => table.cell = Some(String::new()),
                     Event::Text(text) | Event::Code(text) => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push_str(&text);
+                            push_table_cell_text(cell, &text);
                         }
                     }
                     Event::FootnoteReference(label) => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push_str(&format!("[^{label}]"));
+                            push_table_cell_text(cell, &format!("[^{label}]"));
                         }
                     }
                     Event::InlineMath(source) => {
@@ -1603,9 +1690,9 @@ fn markdown(
                             .then(|| cached_math(state, &source, false))
                             .flatten();
                             if let Some(rows) = rendered {
-                                cell.push_str(&rows.join(" "));
+                                push_table_cell_text(cell, &rows.join(" "));
                             } else {
-                                cell.push_str(source_text);
+                                push_table_cell_text(cell, source_text);
                             }
                         }
                     }
@@ -1614,9 +1701,9 @@ fn markdown(
                             if let Some(rows) = cached_math(state, &source, false)
                                 .or_else(|| cached_math(state, &source, true))
                             {
-                                cell.push_str(&rows.join(" "));
+                                push_table_cell_text(cell, &rows.join(" "));
                             } else {
-                                cell.push_str(&text[range.clone()]);
+                                push_table_cell_text(cell, &text[range.clone()]);
                             }
                         }
                     }
@@ -1627,12 +1714,12 @@ fn markdown(
                             .eq_ignore_ascii_case("br")
                             && let Some(cell) = &mut table.cell
                         {
-                            cell.push(' ');
+                            push_table_cell_text(cell, " ");
                         }
                     }
                     Event::SoftBreak | Event::HardBreak => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push(' ');
+                            push_table_cell_text(cell, " ");
                         }
                     }
                     Event::End(TagEnd::TableCell) => {
@@ -2255,6 +2342,40 @@ mod tests {
         assert!(
             copies.iter().any(|copy| copy.as_deref() == Some(reply)),
             "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn long_ascii_table_cells_keep_their_clipping_boundary() {
+        let long = "x".repeat(100);
+        let reply = format!("| Detail |\n|---|\n| {long} |");
+        let lines = rendered(&reply, 40);
+        let clipped = format!("{}…", "x".repeat(31));
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
+        );
+        let copies: Vec<Option<String>> = markdown(&State::default(), &reply, &Theme::dark(), 40)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies
+                .iter()
+                .any(|copy| copy.as_deref() == Some(reply.as_str())),
+            "{copies:?}"
+        );
+
+        let exact = "x".repeat(32);
+        let lines = rendered(&format!("| Detail |\n|---|\n| {exact} |"), 40);
+        assert!(lines.iter().any(|line| line.contains(&exact)), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains('…')), "{lines:?}");
+
+        let spaced = format!("{} y", "x".repeat(31));
+        let lines = rendered(&format!("| Detail |\n|---|\n| {spaced} |"), 40);
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
         );
     }
 
