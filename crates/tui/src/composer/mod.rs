@@ -140,6 +140,7 @@ pub struct State {
     suppress_input_shortcuts: bool,
     suggestions: HashMap<SessionId, PromptSuggestion>,
     suggestion_eligible: HashSet<SessionId>,
+    suggestion_blocked: HashSet<SessionId>,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
 }
@@ -590,6 +591,7 @@ fn host_queue_prompt(prompt: &mut Prompt, cx: &UpdateCx, session: SessionId) -> 
 fn invalidate_suggestion(state: &mut State, session: SessionId) {
     state.suggestions.remove(&session);
     state.suggestion_eligible.remove(&session);
+    state.suggestion_blocked.insert(session);
 }
 
 fn invalidate_active_suggestion(state: &mut State, active: Option<SessionId>) {
@@ -1973,6 +1975,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: "composer.stash does not take arguments.".into(),
                     })];
                 }
+                invalidate_active_suggestion(state, cx.active);
                 return stash_or_restore(state);
             }
             "composer.cancelEdit" => {
@@ -1988,6 +1991,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return Vec::new();
             }
             "composer.clear" => {
+                invalidate_active_suggestion(state, cx.active);
                 state.editing_shared = None;
                 if !is_empty(state) {
                     reset_input(state);
@@ -3078,10 +3082,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Picked { tag, value } if tag == "prompt_stash" => {
             if let Ok(index) = value.parse::<usize>() {
+                invalidate_active_suggestion(state, cx.active);
                 return restore_stash(state, index);
             }
         }
         Msg::Picked { tag, value } if tag == "history" => {
+            invalidate_active_suggestion(state, cx.active);
             state.input = TextArea::default();
             state.input.insert_str(&value);
             return vec![Action::Focus(Focus::Composer)];
@@ -3096,6 +3102,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "template" || tag == "delete_template" => {
             if let Some(index) = find_template(&state.templates, &value) {
                 return if tag == "template" {
+                    invalidate_active_suggestion(state, cx.active);
                     insert_template(state, index, None)
                 } else {
                     delete_template(state, index)
@@ -3190,6 +3197,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             })];
         }
         Msg::TurnQueueSnapshot { entries } => {
+            state.suggestions.clear();
+            state.suggestion_eligible.clear();
+            state.suggestion_blocked.clear();
             let conflicted_sessions: HashSet<_> = entries
                 .iter()
                 .filter_map(|(session, entries)| {
@@ -3405,6 +3415,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && reason == StopReason::EndTurn
                 && !session_has_draft(state, session, cx.active)
             {
+                state.suggestion_blocked.remove(&session);
                 state.suggestion_eligible.insert(session);
             }
             return actions;
@@ -3511,10 +3522,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 invalidate_suggestion(state, session);
                 return Vec::new();
             };
-            if !state.suggestion_eligible.contains(&session)
+            let status = cx.model.status_of(session);
+            let status_ok = status == SessionStatus::Idle
+                || (status == SessionStatus::Running
+                    && state.suggestion_eligible.contains(&session));
+            if state.suggestion_blocked.contains(&session)
+                || !status_ok
                 || session_has_draft(state, session, cx.active)
                 || queued(state, session) > 0
-                || cx.model.status_of(session) != SessionStatus::Idle
             {
                 return Vec::new();
             }
@@ -4833,6 +4848,7 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
             state.input.undo();
         }
         KeyCode::Char('p') => {
+            invalidate_active_suggestion(state, cx.active);
             return vec![Action::Effect(Effect::ReadClipboard)];
         }
         KeyCode::Char(c @ ('d' | 'c' | 'g')) => {
@@ -10489,5 +10505,101 @@ mod tests {
         assert!(render(&state).contains(suggestion));
         press(&mut state, "tab");
         assert_eq!(composer_text(&state), suggestion);
+    }
+
+    #[test]
+    fn prompt_suggestion_invalidated_by_mention_clear_and_picker_paths() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        press(&mut state, "alt+4");
+
+        // Typing `@` triggers mention early-return; clearing back to empty must not resurrect it.
+        complete_turn_with_suggestion(&mut state, session, "Check schema diff");
+        type_text(&mut state, "@");
+        update(&mut state, Action::Command(Command::new("composer.clear")));
+        assert!(super::is_empty(&state.composer));
+        assert!(!render(&state).contains("Check schema diff"));
+
+        // Direct composer.clear on an empty composer invalidates the active suggestion.
+        complete_turn_with_suggestion(&mut state, session, "Inspect slow query");
+        update(&mut state, Action::Command(Command::new("composer.clear")));
+        assert!(!render(&state).contains("Inspect slow query"));
+
+        // History pick invalidates the active suggestion even if later cleared.
+        complete_turn_with_suggestion(&mut state, session, "Run benchmark");
+        update(
+            &mut state,
+            Action::Composer(Msg::Picked {
+                tag: "history".into(),
+                value: "previous prompt".into(),
+            }),
+        );
+        assert_eq!(composer_text(&state), "previous prompt");
+        update(&mut state, Action::Command(Command::new("composer.clear")));
+        assert!(!render(&state).contains("Run benchmark"));
+    }
+
+    #[test]
+    fn prompt_suggestion_supports_remote_replay_and_pre_idle_ordering() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        press(&mut state, "alt+4");
+
+        // Remote attach/reconnect replay delivers PromptSuggestion for an idle session without a
+        // preceding live TurnEnded event.
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Resume replayed follow-up".into()),
+            }),
+        );
+        assert!(render(&state).contains("Resume replayed follow-up"));
+
+        // Provider emitting TurnEnded(EndTurn) -> PromptSuggestion -> SessionStatus::Idle.
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Verify ordering tolerance".into()),
+            }),
+        );
+        assert!(!render(&state).contains("Verify ordering tolerance"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        assert!(render(&state).contains("Verify ordering tolerance"));
     }
 }

@@ -489,8 +489,14 @@ impl World {
     fn start_review(&mut self, session: SessionId, target: ReviewTarget) {
         let events = review_events(&target);
         self.bump_tokens(session, 3_200, 850);
-        let next_prompt = self
-            .account_supports_prompt_suggestions(session)
+        let supports_suggestions = self.account_supports_prompt_suggestions(session);
+        if supports_suggestions {
+            self.emit(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: None,
+            });
+        }
+        let next_prompt = supports_suggestions
             .then(|| suggested_next_prompt("review"))
             .flatten();
         self.start_events(session, events, false, next_prompt);
