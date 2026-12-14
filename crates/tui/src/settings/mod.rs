@@ -68,6 +68,7 @@ pub struct State {
     open: Option<Page>,
     cursor: usize,
     default_account: Option<AccountId>,
+    open_at_last_user_message: bool,
     versions: HashMap<ProviderId, String>,
 }
 
@@ -103,10 +104,12 @@ pub fn captures_input(state: &State) -> bool {
 
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.default_account = prefs.default_account;
+    state.open_at_last_user_message = prefs.open_threads_at_last_user_message;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.default_account = state.default_account;
+    prefs.open_threads_at_last_user_message = state.open_at_last_user_message;
 }
 
 pub(crate) fn default_account(state: &State) -> Option<AccountId> {
@@ -129,7 +132,7 @@ fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
             .model
             .session_accounts()
             .position(|account| Some(account.id) == state.default_account)
-            .map_or(0, |i| i + 1),
+            .map_or(1, |i| i + 2),
         _ => 0,
     };
     if page == Page::Providers && state.versions.is_empty() {
@@ -183,11 +186,15 @@ fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             .map(|lang| vec![Action::SetLanguage(lang), Action::Effect(Effect::SavePrefs)])
             .unwrap_or_default(),
         Some(Page::Defaults) => {
-            state.default_account = state
-                .cursor
-                .checked_sub(1)
-                .and_then(|index| cx.model.session_accounts().nth(index))
-                .map(|account| account.id);
+            if state.cursor == 0 {
+                state.open_at_last_user_message = !state.open_at_last_user_message;
+            } else {
+                state.default_account = state
+                    .cursor
+                    .checked_sub(2)
+                    .and_then(|index| cx.model.session_accounts().nth(index))
+                    .map(|account| account.id);
+            }
             vec![Action::Effect(Effect::SavePrefs)]
         }
         Some(Page::Keybindings) => {
@@ -300,7 +307,7 @@ fn count(page: Page, cx: &UpdateCx) -> usize {
         Page::Theme => cx.themes.len(),
         Page::Language => Language::ALL.len(),
         Page::Keybindings => cx.keymap.bindings().len(),
-        Page::Defaults => cx.model.session_accounts().count() + 1,
+        Page::Defaults => cx.model.session_accounts().count() + 2,
         Page::Nodes => node_lines(cx.model, cx.language).len(),
     }
 }
@@ -505,23 +512,34 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
             })
             .collect(),
         Page::Nodes => node_lines(cx.model, lang),
-        Page::Defaults => std::iter::once((
-            None,
-            i18n::t(lang, Key::SettingsNoPreferredAccount).to_owned(),
-        ))
-        .chain(
-            cx.model
-                .session_accounts()
-                .map(|account| (Some(account.id), account.display_name())),
-        )
-        .map(|(id, label)| {
-            if id == state.default_account {
-                format!("{label}  ·  {}", i18n::t(lang, Key::SettingsDefault))
+        Page::Defaults => {
+            let anchor = format!(
+                "{}  ·  {}",
+                i18n::t(lang, Key::SettingsOpenAtLastMessage),
+                if state.open_at_last_user_message {
+                    "[x]"
+                } else {
+                    "[ ]"
+                }
+            );
+            let no_preferred = i18n::t(lang, Key::SettingsNoPreferredAccount).to_owned();
+            let no_preferred = if state.default_account.is_none() {
+                format!("{no_preferred}  ·  {}", i18n::t(lang, Key::SettingsDefault))
             } else {
-                label
-            }
-        })
-        .collect(),
+                no_preferred
+            };
+            std::iter::once(anchor)
+                .chain(std::iter::once(no_preferred))
+                .chain(cx.model.session_accounts().map(|account| {
+                    let label = account.display_name();
+                    if state.default_account == Some(account.id) {
+                        format!("{label}  ·  {}", i18n::t(lang, Key::SettingsDefault))
+                    } else {
+                        label
+                    }
+                }))
+                .collect()
+        }
     }
 }
 
@@ -605,6 +623,20 @@ mod tests {
             panic!("the account picker did not create a session");
         };
         assert_eq!(state.model.account(account).unwrap().label, "work");
+    }
+
+    #[test]
+    fn defaults_page_toggles_opening_at_the_last_user_message() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "defaults")),
+        );
+        assert!(render(&state).contains("Open chats at your last message"));
+        press(&mut state, "home");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().open_threads_at_last_user_message);
+        assert!(render(&state).contains("Open chats at your last message  ·  [x]"));
     }
 
     #[test]

@@ -1447,6 +1447,8 @@ pub struct State {
     work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
+    open_at_last_user_message: bool,
+    open_anchor_pending: bool,
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
@@ -1533,6 +1535,8 @@ impl Default for State {
             work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
+            open_at_last_user_message: false,
+            open_anchor_pending: false,
             cleared_from: 0,
             search: None,
             selection: None,
@@ -1545,6 +1549,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
+    state.open_at_last_user_message = prefs.open_threads_at_last_user_message;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -1566,6 +1571,7 @@ pub enum Msg {
     SessionChanged,
     Follow,
     HistoryPrepended,
+    HistoryUpdated,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -2034,6 +2040,28 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn apply_open_anchor(state: &mut State, cx: &UpdateCx) {
+    if !state.open_anchor_pending {
+        return;
+    }
+    if cx.active_transcript().is_none() {
+        return;
+    }
+    let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+    let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+    if let Some(target) = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| row.user_marker.then_some(index))
+        .last()
+    {
+        let limit = rows.len().saturating_sub(usize::from(area.height));
+        let target = target.min(limit);
+        state.top = (target < limit).then_some(target);
+    }
+    state.open_anchor_pending = false;
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -2044,7 +2072,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.search = None;
             state.search_matches_cache.borrow_mut().take();
             state.selection = None;
+            state.open_anchor_pending = state.open_at_last_user_message;
+            apply_open_anchor(state, cx);
         }
+        Msg::HistoryUpdated => apply_open_anchor(state, cx),
         Msg::Follow => {
             state.top = None;
             state.selected = None;
@@ -2794,7 +2825,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::*;
     use crate::app::update as dispatch;
-    use crate::testing::{booted, press, render, type_text};
+    use crate::prefs::Prefs;
+    use crate::testing::{booted, booted_with_prefs, press, render, type_text};
     use hl_core::{EngineEvent, PermissionKind, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
@@ -3695,6 +3727,29 @@ mod tests {
         assert!(render(&state).contains("separator"));
         dispatch(&mut state, cycle());
         assert!(render(&state).contains("finished database migration"));
+    }
+
+    #[test]
+    fn opening_a_chat_can_start_at_the_last_user_message() {
+        let prefs = Prefs {
+            save_prompt_history: false,
+            open_threads_at_last_user_message: true,
+            ..Prefs::default()
+        };
+        let mut anchored = booted_with_prefs(100, 8, prefs);
+        let session = anchored
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .expect("fixture session")
+            .id;
+        dispatch(&mut anchored, Action::SelectSession(session));
+        assert!(anchored.transcript.top.is_some());
+        assert!(render(&anchored).contains("Draw the model pipeline."));
+
+        let mut plain = booted(100, 8);
+        dispatch(&mut plain, Action::SelectSession(session));
+        assert!(plain.transcript.top.is_none());
     }
 
     #[test]

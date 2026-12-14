@@ -1232,7 +1232,18 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             }
             actions
         }
-        Action::Settings(msg) => settings::update(&mut state.settings, msg, &cx!(state)),
+        Action::Settings(msg) => {
+            let actions = settings::update(&mut state.settings, msg, &cx!(state));
+            if actions
+                .iter()
+                .any(|action| matches!(action, Action::Effect(Effect::SavePrefs)))
+            {
+                let prefs = state.prefs();
+                transcript::apply_prefs(&mut state.transcript, &prefs);
+                transcript::apply_prefs(&mut state.idle_transcript, &prefs);
+            }
+            actions
+        }
         Action::Review(msg) => review::update(&mut state.review, msg, &cx!(state)),
         Action::Notices(msg) => notices::update(&mut state.notices, msg, &cx!(state)),
         Action::Help(msg) => help::update(&mut state.help, msg, &cx!(state)),
@@ -1989,6 +2000,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.history_loading.remove(session);
             if *complete {
                 state.history_complete.insert(*session);
+            }
+            if active == Some(*session) {
+                follow_ups.push(Action::Transcript(transcript::Msg::HistoryUpdated));
             }
         }
         EngineEvent::HistoryError { session, .. } => {
