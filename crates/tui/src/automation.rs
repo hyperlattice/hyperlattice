@@ -913,6 +913,7 @@ async fn daemon(
             signal = &mut shutdown => {
                 eprintln!("stopping automation scheduler after {signal}");
                 shutdown_active_runs(paths, &mut tasks).await;
+                let _ = std::fs::remove_file(pid_path(paths));
                 return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -1623,7 +1624,7 @@ mod tests {
         let active_dir = paths.data.join("automation-active");
         std::fs::create_dir_all(&active_dir).unwrap();
         let ready = temp.path().join("ready");
-        let mut command = tokio::process::Command::new("/bin/bash");
+        let mut command = tokio::process::Command::new("/bin/sh");
         command
             .args([
                 "-c",
