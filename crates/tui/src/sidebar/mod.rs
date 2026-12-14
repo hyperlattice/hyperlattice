@@ -742,16 +742,6 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.shape_revision += 1;
 }
 
-pub(crate) fn prune_project_order(state: &mut State, project: ProjectId) -> bool {
-    let before = state.project_order.len();
-    state.project_order.retain(|ordered| *ordered != project);
-    let changed = state.project_order.len() != before;
-    if changed {
-        state.shape_revision += 1;
-    }
-    changed
-}
-
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
@@ -2513,23 +2503,40 @@ mod tests {
     }
 
     #[test]
-    fn manual_project_order_is_deduped_and_pruned_when_projects_are_removed() {
+    fn manual_project_order_is_deduped_and_preserved_for_rediscovered_projects() {
         let mut state = booted(100, 30);
-        let projects: Vec<_> = state.model.projects().map(|project| project.id).collect();
+        let projects: Vec<_> = state
+            .model
+            .projects()
+            .map(|project| (project.id, project.clone()))
+            .collect();
         assert!(projects.len() >= 2);
         let prefs = crate::prefs::Prefs {
-            project_order: vec![projects[0], projects[1], projects[0]],
+            project_order: vec![projects[0].0, projects[1].0, projects[0].0],
             ..crate::prefs::Prefs::default()
         };
         crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
-        assert_eq!(state.prefs().project_order, vec![projects[0], projects[1]]);
-
-        let effects = update(
-            &mut state,
-            Action::Engine(hl_core::EngineEvent::ProjectRemoved(projects[0])),
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
         );
-        assert!(effects.contains(&Effect::SavePrefs));
-        assert_eq!(state.prefs().project_order, vec![projects[1]]);
+
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::ProjectRemoved(projects[0].0)),
+        );
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
+        );
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::ProjectUpserted(projects[0].1.clone())),
+        );
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
+        );
     }
 
     #[test]
