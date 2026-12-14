@@ -1741,16 +1741,15 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
 }
 
 fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
-    let text = text.trim();
-    state.literal_prompt_entries.contains(text)
-        || (text.starts_with('/') || text.starts_with('!'))
+    let trimmed = text.trim();
+    state.literal_prompt_entries.contains(trimmed)
+        || (trimmed.starts_with('/') || trimmed.starts_with('!'))
             && cx.active_transcript().is_some_and(|transcript| {
                 transcript
                     .user_messages()
-                    .any(|prompt| prompt.trim() == text)
+                    .any(|prompt| prompt == text || (text != trimmed && prompt.trim() == trimmed))
             })
 }
-
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     let next = match (&state.history, older) {
         (None, true) => 0,
@@ -6770,6 +6769,44 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn saved_commands_expand_despite_an_indented_transcript_match() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        {
+            let transcript = state.model.transcripts.get_mut(&session).unwrap();
+            transcript.items.clear();
+            transcript.push_user("  /audit this change");
+        }
+        state
+            .composer
+            .saved_prompts
+            .push_back("/audit this change".into());
+
+        press(&mut state, "up");
+        press(&mut state, "up");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
         );
     }
 
