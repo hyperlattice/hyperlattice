@@ -1476,19 +1476,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             });
         }
         Msg::SessionReplaced { old, new } => {
-            state.manual_order.retain(|session| *session != new);
-            let mut changed = false;
-            for session in &mut state.manual_order {
-                if *session == old {
-                    *session = new;
-                    changed = true;
-                }
+            if old == new {
+                return Vec::new();
             }
-            dedup_manual_order(state);
-            if changed {
-                reindex_manual_order(state);
-                state.shape_revision += 1;
-                return vec![Action::Effect(Effect::SavePrefs)];
+            if state.manual_order.contains(&old) {
+                state.manual_order.retain(|session| *session != new);
+                let mut changed = false;
+                for session in &mut state.manual_order {
+                    if *session == old {
+                        *session = new;
+                        changed = true;
+                    }
+                }
+                dedup_manual_order(state);
+                if changed {
+                    reindex_manual_order(state);
+                    state.shape_revision += 1;
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
             }
         }
         Msg::Key(key) => match key.code {
@@ -2723,6 +2728,18 @@ mod tests {
         );
         assert!(!state.sidebar.manual_order.contains(&pricing));
         assert!(state.sidebar.manual_order.contains(&replacement.id));
+
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionReplaced {
+                old: pricing,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(
+            state.sidebar.manual_order.contains(&replacement.id),
+            "a replacement event for an unknown old session must not drop an existing new id"
+        );
     }
 
     #[test]
