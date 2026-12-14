@@ -139,6 +139,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "paths.rs",
             "prefs.rs",
             "prompt_history.rs",
+            "pull_request.rs",
             "runtime.rs",
             "settings_transfer.rs",
             "setup.rs",
