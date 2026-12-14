@@ -1740,8 +1740,11 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
     advance_after_submit(state, cx, queued_before, actions)
 }
 
-fn prompt_is_literal(state: &State, text: &str) -> bool {
+fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
     state.literal_prompt_entries.contains(text)
+        || cx
+            .active_transcript()
+            .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text))
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -1770,7 +1773,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         let mut recalled = TextArea::default();
         recalled.insert_str(&text);
         let previous_suppress = state.suppress_input_shortcuts;
-        state.suppress_input_shortcuts = prompt_is_literal(state, &text);
+        state.suppress_input_shortcuts = prompt_is_literal(state, cx, &text);
         let previous = std::mem::replace(&mut state.input, recalled);
         if let Some((index, _, _)) = &mut state.history {
             *index = next;
@@ -3064,7 +3067,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
             state.input.insert_str(&value);
-            state.suppress_input_shortcuts = prompt_is_literal(state, &value);
+            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
@@ -6711,6 +6714,32 @@ mod tests {
                 text: "Audit this change carefully".into(),
                 attachments: Vec::new(),
             })]
+        );
+    }
+
+    #[test]
+    fn active_transcript_slash_prompts_recall_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .push_user("/clear");
+
+        press(&mut state, "up");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
         );
     }
 
