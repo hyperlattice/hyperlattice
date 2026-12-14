@@ -174,13 +174,54 @@ impl AutomationRunKind {
     }
 }
 
-fn active_marker(text: &str) -> Option<(u32, bool)> {
+#[derive(Debug, PartialEq, Eq)]
+struct ActiveMarker {
+    owner_pid: u32,
+    scheduled: bool,
+    child_pid: Option<u32>,
+    token: Option<String>,
+}
+
+impl ActiveMarker {
+    fn is_live(&self) -> bool {
+        pid_alive(self.owner_pid) || self.child_pid.is_some_and(pid_alive)
+    }
+
+    fn stop_target_pid(&self) -> u32 {
+        self.child_pid.unwrap_or(self.owner_pid)
+    }
+}
+
+fn parse_active_marker(text: &str) -> Option<ActiveMarker> {
     let mut lines = text.lines();
-    let pid = lines.next()?.trim().parse().ok()?;
+    let owner_pid = lines.next()?.trim().parse().ok()?;
     let manual = lines
         .next()
         .is_some_and(|kind| kind.trim() == AutomationRunKind::Manual.marker());
-    Some((pid, !manual))
+    let mut child_pid = None;
+    let mut token = None;
+    for line in lines {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("child=") {
+            child_pid = value.parse().ok();
+        } else if let Some(value) = line.strip_prefix("token=")
+            && !value.is_empty()
+        {
+            token = Some(value.to_owned());
+        }
+    }
+    Some(ActiveMarker {
+        owner_pid,
+        scheduled: !manual,
+        child_pid,
+        token,
+    })
+}
+
+#[cfg(test)]
+fn active_marker(text: &str) -> Option<(u32, bool)> {
+    let marker = parse_active_marker(text)?;
+    Some((marker.stop_target_pid(), marker.scheduled))
 }
 
 #[derive(Debug)]
@@ -475,7 +516,33 @@ impl Drop for StoreLock {
     }
 }
 
-struct ActiveRun(PathBuf);
+fn format_active_marker(
+    owner_pid: u32,
+    kind: AutomationRunKind,
+    token: &str,
+    child_pid: Option<u32>,
+) -> String {
+    let mut text = format!("{owner_pid}\n{}\ntoken={token}\n", kind.marker());
+    if let Some(child_pid) = child_pid {
+        text.push_str(&format!("child={child_pid}\n"));
+    }
+    text
+}
+
+fn temp_marker_path(path: &Path, token: &str) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("active");
+    path.with_file_name(format!(".{file_name}.{token}.tmp"))
+}
+
+struct ActiveRun {
+    path: PathBuf,
+    owner_pid: u32,
+    kind: AutomationRunKind,
+    token: String,
+}
 
 impl ActiveRun {
     fn acquire(paths: &Paths, name: &str, kind: AutomationRunKind) -> Option<Self> {
@@ -484,40 +551,76 @@ impl ActiveRun {
             .join("automation-active")
             .join(format!("{name}.pid"));
         std::fs::create_dir_all(path.parent()?).ok()?;
-        for _ in 0..2 {
-            let mut options = std::fs::OpenOptions::new();
-            match options.create_new(true).write(true).open(&path) {
-                Ok(mut file) => {
-                    use std::io::Write as _;
-                    writeln!(file, "{}\n{}", std::process::id(), kind.marker()).ok()?;
-                    return Some(Self(path));
+        let owner_pid = std::process::id();
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let contents = format_active_marker(owner_pid, kind, &token, None);
+        let tmp = temp_marker_path(&path, &token);
+        write_private(&tmp, contents.as_bytes()).ok()?;
+        for _ in 0..4 {
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Some(Self {
+                        path,
+                        owner_pid,
+                        kind,
+                        token,
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let live = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|text| active_marker(&text))
-                        .is_some_and(|(pid, _)| pid_alive(pid));
-                    if live {
-                        return None;
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let live =
+                                parse_active_marker(&text).is_some_and(|marker| marker.is_live());
+                            if live {
+                                let _ = std::fs::remove_file(&tmp);
+                                return None;
+                            }
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return None;
+                        }
                     }
-                    let _ = std::fs::remove_file(&path);
                 }
-                Err(_) => return None,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return None;
+                }
             }
         }
+        let _ = std::fs::remove_file(&tmp);
         None
     }
-}
 
-impl ActiveRun {
-    fn update_pid(&self, pid: u32, kind: AutomationRunKind) {
-        let _ = write_private(&self.0, format!("{pid}\n{}\n", kind.marker()).as_bytes());
+    fn is_owned(&self) -> bool {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| parse_active_marker(&text))
+            .is_some_and(|marker| marker.token.as_deref() == Some(self.token.as_str()))
+    }
+
+    fn set_child_pid(&self, child_pid: Option<u32>) {
+        if !self.is_owned() {
+            return;
+        }
+        let tmp = temp_marker_path(&self.path, &self.token);
+        let contents = format_active_marker(self.owner_pid, self.kind, &self.token, child_pid);
+        if write_private(&tmp, contents.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, &self.path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
 impl Drop for ActiveRun {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.is_owned() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -721,17 +824,28 @@ fn kill_process_tree_hard(pid: u32) -> bool {
     }
 }
 
-fn stop_active_runs(paths: &Paths) {
+fn stop_active_runs(paths: &Paths, daemon_pid: u32) {
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
         return;
     };
     for entry in entries.flatten() {
-        let active = std::fs::read_to_string(entry.path())
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("pid") {
+            continue;
+        }
+        let Some(marker) = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| active_marker(&text));
-        if let Some((pid, true)) = active {
-            let _ = stop_process_tree(pid);
+            .and_then(|text| parse_active_marker(&text))
+        else {
+            continue;
+        };
+        if !marker.scheduled {
+            continue;
+        }
+        let target_pid = marker.stop_target_pid();
+        if target_pid != daemon_pid {
+            let _ = stop_process_tree(target_pid);
         }
     }
 }
@@ -740,7 +854,7 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
     let Some(pid) = read_pid(paths) else {
         bail!("automation scheduler is not running");
     };
-    stop_active_runs(paths);
+    stop_active_runs(paths, pid);
     let stopped = stop_process_tree(pid);
     if stopped {
         let _ = std::fs::remove_file(pid_path(paths));
@@ -864,6 +978,7 @@ fn automation_branch_name(branch: Option<&str>, started_at: DateTime<Utc>) -> St
 }
 
 const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+const GATE_KILL_WAIT: Duration = Duration::from_secs(5);
 
 enum GateOutcome {
     Passed,
@@ -871,23 +986,27 @@ enum GateOutcome {
     Failed(String),
 }
 
+async fn terminate_timed_out_gate(
+    child: &mut tokio::process::Child,
+    kill_tree: impl FnOnce(u32) -> bool,
+    wait_timeout: Duration,
+) {
+    let killed = child.id().is_some_and(kill_tree);
+    if !killed {
+        let _ = child.kill().await;
+    }
+    let _ = tokio::time::timeout(wait_timeout, child.wait()).await;
+}
+
 #[cfg(test)]
 async fn check_gate(cwd: &Path, script: &str) -> GateOutcome {
-    check_gate_inner(
-        cwd,
-        script,
-        None,
-        AutomationRunKind::Scheduled,
-        GATE_TIMEOUT,
-    )
-    .await
+    check_gate_inner(cwd, script, None, GATE_TIMEOUT).await
 }
 
 async fn check_gate_inner(
     cwd: &Path,
     script: &str,
     active: Option<&ActiveRun>,
-    kind: AutomationRunKind,
     timeout_duration: Duration,
 ) -> GateOutcome {
     let mut command =
@@ -913,22 +1032,24 @@ async fn check_gate_inner(
     if let Some(pid) = child.id()
         && let Some(active) = active
     {
-        active.update_pid(pid, kind);
+        active.set_child_pid(Some(pid));
     }
-    match tokio::time::timeout(timeout_duration, child.wait()).await {
+    let outcome = match tokio::time::timeout(timeout_duration, child.wait()).await {
         Ok(Ok(status)) if status.success() => GateOutcome::Passed,
-        Ok(Ok(status)) => GateOutcome::Skipped(format!("gate script exited with {status}")),
+        Ok(Ok(status)) if status.code().is_some() => {
+            GateOutcome::Skipped(format!("gate script exited with {status}"))
+        }
+        Ok(Ok(status)) => GateOutcome::Failed(format!("gate script terminated ({status})")),
         Ok(Err(error)) => GateOutcome::Failed(format!("gate script could not finish: {error}")),
         Err(_) => {
-            if let Some(pid) = child.id() {
-                let _ = kill_process_tree_hard(pid);
-            } else {
-                let _ = child.kill().await;
-            }
-            let _ = child.wait().await;
+            terminate_timed_out_gate(&mut child, kill_process_tree_hard, GATE_KILL_WAIT).await;
             GateOutcome::Failed("gate script timed out after 60 seconds".into())
         }
+    };
+    if let Some(active) = active {
+        active.set_child_pid(None);
     }
+    outcome
 }
 
 fn gate_log_path(log_dir: &Path, name: &str, started_at: DateTime<Utc>) -> PathBuf {
@@ -980,16 +1101,11 @@ async fn execute_automation(
         && let Some(script) = automation.gate_script.as_deref()
     {
         let outcome =
-            match check_gate_inner(&automation.cwd, script, active.as_ref(), kind, GATE_TIMEOUT)
-                .await
-            {
+            match check_gate_inner(&automation.cwd, script, active.as_ref(), GATE_TIMEOUT).await {
                 GateOutcome::Passed => None,
                 GateOutcome::Skipped(message) => Some((message, true)),
                 GateOutcome::Failed(message) => Some((message, false)),
             };
-        if let Some(active) = &active {
-            active.update_pid(std::process::id(), kind);
-        }
         if let Some((message, skipped)) = outcome {
             let finished_at = Utc::now();
             let log = gate_log_path(&log_dir, &name, started_at);
@@ -1062,7 +1178,7 @@ async fn execute_automation(
             if let Some(pid) = child.id()
                 && let Some(active) = &active
             {
-                active.update_pid(pid, kind);
+                active.set_child_pid(Some(pid));
             }
             let prompt = automation.prompt.clone();
             if let Some(mut stdin) = child.stdin.take() {
@@ -1070,7 +1186,11 @@ async fn execute_automation(
                     let _ = stdin.write_all(prompt.as_bytes()).await;
                 });
             }
-            child.wait_with_output().await
+            let output = child.wait_with_output().await;
+            if let Some(active) = &active {
+                active.set_child_pid(None);
+            }
+            output
         }
         Err(error) => Err(error),
     };
@@ -1296,14 +1416,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let child_pid = temp.path().join("child.pid");
         let script = format!("sleep 30 & echo $! > {}; wait", child_pid.display());
-        let outcome = check_gate_inner(
-            temp.path(),
-            &script,
-            None,
-            AutomationRunKind::Scheduled,
-            Duration::from_millis(500),
-        )
-        .await;
+        let outcome =
+            check_gate_inner(temp.path(), &script, None, Duration::from_millis(500)).await;
         assert!(matches!(outcome, GateOutcome::Failed(_)));
         let pid: u32 = std::fs::read_to_string(child_pid)
             .unwrap()
@@ -1380,5 +1494,93 @@ mod tests {
             .unwrap();
         let outcome = runtime.block_on(check_gate(&missing, "exit 0"));
         assert!(matches!(outcome, GateOutcome::Failed(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_terminated_gate_is_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let outcome = check_gate(temp.path(), "kill -9 $$").await;
+        assert!(matches!(outcome, GateOutcome::Failed(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_does_not_self_kill_through_post_gate_active_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(paths.data.join("automation-active")).unwrap();
+        let mut daemon = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let daemon_pid = daemon.id().unwrap();
+        std::fs::write(pid_path(&paths), format!("{daemon_pid}\n")).unwrap();
+        std::fs::write(
+            paths.data.join("automation-active/gated.pid"),
+            format_active_marker(daemon_pid, AutomationRunKind::Scheduled, "tok1", None),
+        )
+        .unwrap();
+
+        stop_daemon(&paths).unwrap();
+        assert!(!pid_path(&paths).exists());
+        let _ = tokio::time::timeout(Duration::from_secs(2), daemon.wait()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_timeout_falls_back_to_child_kill_and_bounds_wait() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        terminate_timed_out_gate(&mut child, |_| false, Duration::from_secs(2)).await;
+        assert!(!pid_alive(pid));
+
+        let mut stuck = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        terminate_timed_out_gate(&mut stuck, |_| true, Duration::from_millis(100)).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let _ = stuck.kill().await;
+        let _ = stuck.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_run_blocks_overlap_across_gate_exit_and_checks_token_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let active = ActiveRun::acquire(&paths, "gated", AutomationRunKind::Scheduled).unwrap();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap();
+        active.set_child_pid(Some(child_pid));
+        let _ = child.wait().await;
+
+        assert!(ActiveRun::acquire(&paths, "gated", AutomationRunKind::Manual).is_none());
+        active.set_child_pid(None);
+        assert!(ActiveRun::acquire(&paths, "gated", AutomationRunKind::Manual).is_none());
+
+        let marker_path = paths.data.join("automation-active/gated.pid");
+        let parsed = parse_active_marker(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+        assert_eq!(parsed.owner_pid, std::process::id());
+        assert_eq!(parsed.child_pid, None);
+        assert!(parsed.scheduled);
+
+        drop(active);
+        assert!(!marker_path.exists());
+        assert!(ActiveRun::acquire(&paths, "gated", AutomationRunKind::Manual).is_some());
     }
 }
