@@ -34,7 +34,7 @@ pub struct RefreshStats {
 pub struct SearchIndex {
     docs: HashMap<SessionId, Doc>,
     byte_presence: u128,
-    word_pairs: [u64; WORD_PAIR_WORDS],
+    word_pairs: [u64; WORD_ALPHABET],
 }
 
 impl Default for SearchIndex {
@@ -42,7 +42,7 @@ impl Default for SearchIndex {
         Self {
             docs: HashMap::new(),
             byte_presence: 0,
-            word_pairs: [0; WORD_PAIR_WORDS],
+            word_pairs: [0; WORD_ALPHABET],
         }
     }
 }
@@ -58,9 +58,8 @@ enum Revision {
     Missing,
 }
 
-const WORD_PAIR_STRIDE: usize = 38;
-const WORD_SENTINEL: u8 = 37;
-const WORD_PAIR_WORDS: usize = (WORD_PAIR_STRIDE * WORD_PAIR_STRIDE).div_ceil(64);
+const WORD_ALPHABET: usize = 37;
+const WORD_SENTINEL: u8 = WORD_ALPHABET as u8;
 
 const fn word_index_table() -> [u8; 256] {
     let mut table = [WORD_SENTINEL; 256];
@@ -85,6 +84,18 @@ const fn word_index_table() -> [u8; 256] {
 
 static WORD_INDEX: [u8; 256] = word_index_table();
 
+const fn ascii_byte_bits() -> [u128; 256] {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 128 {
+        table[byte] = 1_u128 << byte;
+        byte += 1;
+    }
+    table
+}
+
+static ASCII_BYTE_BITS: [u128; 256] = ascii_byte_bits();
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Text {
     original: String,
@@ -92,7 +103,7 @@ struct Text {
     // ASCII byte and ordered word-character-pair presence let case-insensitive
     // searches skip transcripts that cannot contain a query.
     byte_presence: u128,
-    word_pairs: [u64; WORD_PAIR_WORDS],
+    word_pairs: [u64; WORD_ALPHABET],
     first_word_index: Option<u8>,
     last_word_index: Option<u8>,
     ascii: bool,
@@ -104,7 +115,7 @@ impl Default for Text {
             original: String::new(),
             folded: String::new(),
             byte_presence: 0,
-            word_pairs: [0; WORD_PAIR_WORDS],
+            word_pairs: [0; WORD_ALPHABET],
             first_word_index: None,
             last_word_index: None,
             ascii: true,
@@ -146,15 +157,14 @@ impl Text {
         let mut last_word_index = self.last_word_index;
         let mut previous = WORD_SENTINEL;
         for byte in text.bytes() {
-            if byte.is_ascii() {
-                self.byte_presence |= 1_u128 << byte;
-            } else {
-                ascii = false;
-            }
+            let byte_bit = ASCII_BYTE_BITS[byte as usize];
+            self.byte_presence |= byte_bit;
+            ascii &= byte_bit != 0;
             let index = WORD_INDEX[byte as usize];
-            mark_word_pair_indexes(&mut self.word_pairs, previous, index);
             if index != WORD_SENTINEL {
-                if previous == WORD_SENTINEL {
+                if previous != WORD_SENTINEL {
+                    mark_word_pair_indexes(&mut self.word_pairs, previous, index);
+                } else {
                     if first_word_index.is_none() {
                         first_word_index = Some(index);
                     }
@@ -345,7 +355,7 @@ impl SearchIndex {
 
     fn rebuild_byte_presence(&mut self) {
         self.byte_presence = 0;
-        self.word_pairs = [0; WORD_PAIR_WORDS];
+        self.word_pairs = [0; WORD_ALPHABET];
         for doc in self.docs.values() {
             merge_text_presence(
                 &mut self.byte_presence,
@@ -771,7 +781,7 @@ fn mark_ascii_bytes(presence: &mut u128, bytes: &[u8]) {
     }
 }
 
-fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_PAIR_WORDS], text: &Text) {
+fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_ALPHABET], text: &Text) {
     if text.ascii {
         *presence |= text.byte_presence;
         for (merged, present) in word_pairs.iter_mut().zip(&text.word_pairs) {
@@ -786,7 +796,7 @@ fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_PAIR_WOR
 fn requirements_impossible(
     requirements: &[Requirement],
     presence: u128,
-    word_pairs: &[u64; WORD_PAIR_WORDS],
+    word_pairs: &[u64; WORD_ALPHABET],
 ) -> bool {
     requirements.iter().any(|requirement| match requirement {
         Requirement::Term(term) => {
@@ -917,33 +927,27 @@ fn ascii_word_index(byte: u8) -> Option<usize> {
     (index != WORD_SENTINEL).then_some(usize::from(index))
 }
 
-fn word_pair_position(first: u8, second: u8) -> Option<usize> {
-    Some(ascii_word_index(first)? * WORD_PAIR_STRIDE + ascii_word_index(second)?)
-}
-
 #[inline(always)]
-fn mark_word_pair_indexes(pairs: &mut [u64; WORD_PAIR_WORDS], first: u8, second: u8) {
-    let first = usize::from(first.min(WORD_SENTINEL));
-    let second = usize::from(second.min(WORD_SENTINEL));
-    let position = first * WORD_PAIR_STRIDE + second;
-    pairs[position / 64] |= 1_u64 << (position % 64);
+fn mark_word_pair_indexes(pairs: &mut [u64; WORD_ALPHABET], first: u8, second: u8) {
+    pairs[usize::from(first.min(WORD_SENTINEL - 1))] |= 1_u64 << second.min(WORD_SENTINEL - 1);
 }
 
-fn word_pair_present(pairs: &[u64; WORD_PAIR_WORDS], first: u8, second: u8) -> bool {
-    word_pair_position(first, second)
-        .is_some_and(|position| pairs[position / 64] & (1_u64 << (position % 64)) != 0)
+fn word_pair_present(pairs: &[u64; WORD_ALPHABET], first: u8, second: u8) -> bool {
+    match (ascii_word_index(first), ascii_word_index(second)) {
+        (Some(first), Some(second)) => pairs[first] & (1_u64 << second) != 0,
+        _ => false,
+    }
 }
 
-fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_PAIR_WORDS]) {
+fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_ALPHABET]) {
     let mut previous_token_end = None;
     let mut previous = WORD_SENTINEL;
     for byte in bytes.iter().copied() {
         let index = WORD_INDEX[byte as usize];
-        mark_word_pair_indexes(pairs, previous, index);
         if index != WORD_SENTINEL {
-            if previous == WORD_SENTINEL
-                && let Some(last) = previous_token_end
-            {
+            if previous != WORD_SENTINEL {
+                mark_word_pair_indexes(pairs, previous, index);
+            } else if let Some(last) = previous_token_end {
                 mark_word_pair_indexes(pairs, last, index);
             }
         } else if previous != WORD_SENTINEL {
@@ -953,7 +957,7 @@ fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_PAIR_WORDS]) {
     }
 }
 
-fn ascii_term_pairs_present(pairs: &[u64; WORD_PAIR_WORDS], needle: &[u8]) -> bool {
+fn ascii_term_pairs_present(pairs: &[u64; WORD_ALPHABET], needle: &[u8]) -> bool {
     if !needle.is_ascii() {
         return true;
     }
@@ -966,11 +970,7 @@ fn ascii_term_pairs_present(pairs: &[u64; WORD_PAIR_WORDS], needle: &[u8]) -> bo
     })
 }
 
-fn ascii_phrase_parts_present(
-    pairs: &[u64; WORD_PAIR_WORDS],
-    first: &str,
-    rest: &[String],
-) -> bool {
+fn ascii_phrase_parts_present(pairs: &[u64; WORD_ALPHABET], first: &str, rest: &[String]) -> bool {
     if !ascii_term_pairs_present(pairs, first.as_bytes()) {
         return false;
     }
@@ -995,7 +995,7 @@ fn ascii_phrase_parts_present(
     true
 }
 
-fn ascii_phrase_pairs_present(pairs: &[u64; WORD_PAIR_WORDS], words: &[String]) -> bool {
+fn ascii_phrase_pairs_present(pairs: &[u64; WORD_ALPHABET], words: &[String]) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return true;
     };
