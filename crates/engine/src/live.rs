@@ -2416,6 +2416,7 @@ impl Live {
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
                 self.pending_replacements.remove(&session);
+                self.handoffs.remove(&session);
                 self.resume_contexts.remove(&session);
                 self.pending_switch_contexts.remove(&session);
                 self.clear_turn_queue(session);
@@ -8390,7 +8391,8 @@ command = "isolated-command"
             "[binary attachment omitted]\nNever touch production"
         );
 
-        let quoted_json = r#"{"api_key": "raw_secret_val_987654", "OPENAI_API_KEY": "other_secret_123456"}"#;
+        let quoted_json =
+            r#"{"api_key": "raw_secret_val_987654", "OPENAI_API_KEY": "other_secret_123456"}"#;
         let redacted_json = redact_secrets(quoted_json);
         assert!(!redacted_json.contains("raw_secret_val_987654"));
         assert!(!redacted_json.contains("other_secret_123456"));
@@ -8790,13 +8792,28 @@ command = "isolated-command"
         assert!(!live.resume_contexts.contains_key(&session));
 
         let (cleared, _) = insert_test_session(&mut live, 9106);
+        live.handoffs.insert(
+            cleared,
+            HandoffState {
+                id: "cleared-handoff".into(),
+                transcript: live.data.join("cleared-transcript.jsonl"),
+                context: Some("stale handoff context".into()),
+            },
+        );
         live.resume_contexts
             .insert(cleared, ResumeContext::account_switch("User: stale".into()));
         live.pending_switch_contexts
             .insert(cleared, VecDeque::new());
         live.handle(EngineCommand::ClearSession { session: cleared });
+        assert!(!live.handoffs.contains_key(&cleared));
         assert!(!live.resume_contexts.contains_key(&cleared));
         assert!(!live.pending_switch_contexts.contains_key(&cleared));
+        live.handle(EngineCommand::SwitchAccount {
+            session: cleared,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        assert!(live.resume_contexts.is_empty());
+        assert!(live.pending_switch_contexts.is_empty());
     }
 
     #[tokio::test]
