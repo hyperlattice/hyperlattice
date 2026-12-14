@@ -414,3 +414,44 @@ fn compressed_scrollback_blocks_preserve_order_wrapping_unicode_styles_and_resiz
         &before_shrink[before_shrink.len() - 80..]
     );
 }
+
+#[test]
+fn untrimmed_full_vt_capture_decodes_archived_blocks_once() {
+    let mut parser = vt100::Parser::new(8, 80, 400);
+    for i in 0..320usize {
+        let line = format!(
+            "line-{i:04} \x1b[32mok\x1b[0m payload-{}",
+            "abcdef0123456789".repeat((i % 3) + 1)
+        );
+        parser.process(line.as_bytes());
+        parser.process(b"\r\n");
+    }
+
+    let archived_blocks = parser.screen().scrollback_archived_blocks();
+    assert!(
+        archived_blocks >= 4,
+        "expected multiple archived blocks, got {archived_blocks}"
+    );
+
+    let before = vt100::scrollback_block_decode_count();
+    let captured = hl_mux::render::capture_vt_limited(parser.screen(), false, false, None);
+    let decodes = vt100::scrollback_block_decode_count() - before;
+    assert_eq!(
+        decodes, archived_blocks as u64,
+        "full untrimmed VT capture should decode each archived block once"
+    );
+
+    let mut replay = vt100::Parser::new(8, 80, 400);
+    replay.process(&captured);
+    assert_eq!(
+        replay
+            .screen()
+            .scrollback_rows_detailed(0, 80)
+            .collect::<Vec<_>>(),
+        parser
+            .screen()
+            .scrollback_rows_detailed(0, 80)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(replay.screen().contents(), parser.screen().contents());
+}

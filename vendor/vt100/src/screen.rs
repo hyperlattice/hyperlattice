@@ -132,6 +132,12 @@ impl ScrollbackRow<'_> {
     pub fn wrapped(&self) -> bool {
         self.row.as_row().wrapped()
     }
+
+    /// Returns whether the row has a cell at or beyond `width`.
+    #[must_use]
+    pub fn exceeds(&self, width: u16) -> bool {
+        self.row.as_row().get(width).is_some()
+    }
 }
 
 
@@ -392,6 +398,13 @@ impl Screen {
     #[must_use]
     pub fn scrollback_rows(&self) -> usize {
         self.grid().scrollback_rows()
+    }
+
+    /// Returns the number of compressed archived scrollback blocks currently retained.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn scrollback_archived_blocks(&self) -> usize {
+        self.grid().scrollback_archived_blocks()
     }
 
     /// Returns the number of rows ever archived into the primary screen's

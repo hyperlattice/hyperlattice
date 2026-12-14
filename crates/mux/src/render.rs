@@ -807,9 +807,8 @@ fn full_capture_vt_capacity(screen: &vt100::Screen, rows: u16, cols: u16) -> usi
         len.unwrap_or(usize::from(cols)) + capture_vt_line_ending_len(wrapped)
     };
     let scrollback = screen
-        .scrollback_row_views()
-        .map(|row| row_len(row.plain_contents_len(cols), row.wrapped()))
-        .sum::<usize>();
+        .scrollback_rows()
+        .saturating_mul(usize::from(cols) + 2);
     let visible = (0..rows)
         .map(|row| {
             row_len(

@@ -1,7 +1,16 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::row::Row;
+
+thread_local! {
+    static BLOCK_DECODES: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn block_decode_count() -> u64 {
+    BLOCK_DECODES.with(Cell::get)
+}
 
 /// Number of distinct scrollback entries packed into one compressed block.
 /// Flushing 63 entries when `hot` reaches 64 keeps 1 entry in `hot` for
@@ -24,6 +33,7 @@ impl CompressedBlock {
     }
 
     fn decode(&self) -> DecodedBlock {
+        BLOCK_DECODES.with(|count| count.set(count.get().wrapping_add(1)));
         let rows = if let Some(uncompressed_len) = self.uncompressed_len {
             let raw = lz4_flex::block::decompress(
                 &self.data,
@@ -155,6 +165,10 @@ impl Scrollback {
 
     pub(crate) fn len(&self) -> usize {
         self.row_count
+    }
+
+    pub(crate) fn archived_block_count(&self) -> usize {
+        self.archived.len()
     }
 
     pub(crate) fn capacity(&self) -> usize {

@@ -308,6 +308,10 @@ impl Grid {
         self.scrollback.len()
     }
 
+    pub fn scrollback_archived_blocks(&self) -> usize {
+        self.scrollback.archived_block_count()
+    }
+
     pub fn scrollback_generation(&self) -> u64 {
         self.scrollback.generation()
     }
