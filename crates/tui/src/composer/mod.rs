@@ -149,6 +149,14 @@ struct InputRenderCache {
     frame: Option<RenderedInput>,
 }
 
+pub(crate) fn mirror_dismissed_suggestions(target: &mut State, source: &State) {
+    if target.dismissed_suggestions != source.dismissed_suggestions {
+        target
+            .dismissed_suggestions
+            .clone_from(&source.dismissed_suggestions);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct RenderKey {
     style: Style,

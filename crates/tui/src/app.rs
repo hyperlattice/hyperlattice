@@ -1257,7 +1257,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Composer(msg) => {
             let layout = state.surface_layout();
-            composer::update(&mut state.composer, msg, &cx!(state, layout))
+            let actions = composer::update(&mut state.composer, msg, &cx!(state, layout));
+            composer::mirror_dismissed_suggestions(&mut state.idle_composer, &state.composer);
+            actions
         }
         Action::Dialog(msg) => dialog::update(&mut state.dialog, msg, &cx!(state)),
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
@@ -9371,6 +9373,53 @@ mod tests {
             click(correct.composer.x + 2, correct.composer.y),
         );
         assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn dismissed_suggestions_stay_hidden_in_unfocused_split_surfaces() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        let main_session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != main_session)
+            .expect("a second session")
+            .id;
+        state
+            .model
+            .status
+            .insert(main_session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: main_session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Run tests · Tab"));
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat)
+            .expect("a chat pane");
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane: pane.id,
+                session: Some(other),
+            }),
+        );
+        state.model.active = Some(other);
+
+        assert!(!render(&state).contains("Run tests · Tab"));
     }
 
     #[test]
