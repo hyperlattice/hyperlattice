@@ -1056,7 +1056,12 @@ fn full_section_order(state: &State, model: &Model, session: SessionId) -> Vec<S
             }
         })
         .collect();
-    sessions.sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+    sessions.sort_by(|first, second| {
+        second
+            .updated_at
+            .cmp(&first.updated_at)
+            .then_with(|| first.title.cmp(&second.title))
+    });
     pinned_first(state, sessions)
         .into_iter()
         .map(|meta| meta.id)
@@ -1069,36 +1074,56 @@ fn dedup_manual_order(state: &mut State) {
 }
 
 fn replace_section_manual_order(state: &mut State, section_order: Vec<SessionId>) {
+    dedup_manual_order(state);
     let section: HashSet<_> = section_order.iter().copied().collect();
-    state
-        .manual_order
-        .retain(|session| !section.contains(session));
-    state.manual_order.extend(section_order);
+    let mut replacements = section_order.into_iter();
+    let mut merged = Vec::with_capacity(state.manual_order.len() + section.len());
+    for existing in state.manual_order.drain(..) {
+        if section.contains(&existing) {
+            if let Some(replacement) = replacements.next() {
+                merged.push(replacement);
+            }
+        } else {
+            merged.push(existing);
+        }
+    }
+    merged.extend(replacements);
+    state.manual_order = merged;
     dedup_manual_order(state);
 }
 
 fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) -> Vec<Action> {
-    let visible: Vec<_> = rows(state, cx.model)
-        .iter()
-        .filter_map(|row| match row {
-            Row::Session(session) => Some(*session),
-            _ => None,
-        })
-        .collect();
-    let Some(index) = visible.iter().position(|id| *id == session) else {
+    let filtering = !state.filter.trim().is_empty() || state.tag_filter.is_some();
+    let ordered_section = full_section_order(state, cx.model, session);
+    let candidates: Vec<_> = if filtering {
+        rows(state, cx.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) => Some(*session),
+                _ => None,
+            })
+            .collect()
+    } else {
+        ordered_section
+            .iter()
+            .copied()
+            .filter(|session| !state.snoozed.contains_key(session))
+            .collect()
+    };
+    let Some(index) = candidates.iter().position(|id| *id == session) else {
         return vec![notify(
             NoticeLevel::Info,
             "Select a visible chat before moving it.",
         )];
     };
     let neighbor = if up {
-        visible[..index]
+        candidates[..index]
             .iter()
             .rev()
             .copied()
             .find(|candidate| same_sidebar_section(state, cx.model, session, *candidate))
     } else {
-        visible[index + 1..]
+        candidates[index + 1..]
             .iter()
             .copied()
             .find(|candidate| same_sidebar_section(state, cx.model, session, *candidate))
@@ -1113,7 +1138,7 @@ fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) 
             },
         )];
     };
-    let mut ordered = full_section_order(state, cx.model, session);
+    let mut ordered = ordered_section;
     let (Some(first), Some(second)) = (
         ordered.iter().position(|id| *id == session),
         ordered.iter().position(|id| *id == neighbor),
@@ -2787,6 +2812,98 @@ mod tests {
                 .is_some_and(|meta| meta.archived)
                 || state.sidebar.manual_order.contains(session)
         }));
+    }
+
+    #[test]
+    fn manual_chat_order_can_move_the_last_preview_chat_down() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let website = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let visible: Vec<_> = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session)
+                    if state.model.session(*session).unwrap().project == website =>
+                {
+                    Some(*session)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible.len(), INITIAL_SESSIONS);
+        let tenth = visible[INITIAL_SESSIONS - 1];
+        let eleventh = super::full_section_order(&state.sidebar, &state.model, tenth)
+            .into_iter()
+            .filter(|session| !state.sidebar.snoozed.contains_key(session))
+            .nth(INITIAL_SESSIONS)
+            .expect("the website fixture has a chat behind Show more");
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.moveDown", tenth.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let ordered = super::full_section_order(&state.sidebar, &state.model, tenth);
+        assert!(
+            ordered.iter().position(|session| *session == eleventh)
+                < ordered.iter().position(|session| *session == tenth)
+        );
+    }
+
+    #[test]
+    fn manual_chat_order_matches_the_sidebar_timestamp_tiebreak() {
+        let mut state = booted(100, 30);
+        let landing = state
+            .model
+            .sessions()
+            .find(|session| session.title == "landing-copy")
+            .unwrap()
+            .clone();
+        let timestamp = chrono::Utc::now();
+        let mut zulu = landing.clone();
+        zulu.id = hl_core::SessionId::random();
+        zulu.title = "zulu-tie".into();
+        zulu.updated_at = timestamp;
+        let mut alpha = landing;
+        alpha.id = hl_core::SessionId::random();
+        alpha.title = "alpha-tie".into();
+        alpha.updated_at = timestamp;
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionUpserted(zulu.clone())),
+        );
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionUpserted(alpha.clone())),
+        );
+
+        let ordered = super::full_section_order(&state.sidebar, &state.model, alpha.id);
+        assert!(
+            ordered.iter().position(|session| *session == alpha.id)
+                < ordered.iter().position(|session| *session == zulu.id)
+        );
+    }
+
+    #[test]
+    fn replacing_a_manual_section_reuses_existing_rank_slots() {
+        let mut sidebar = crate::sidebar::State::default();
+        let a1 = hl_core::SessionId::from_u128(0xA1);
+        let a2 = hl_core::SessionId::from_u128(0xA2);
+        let a3 = hl_core::SessionId::from_u128(0xA3);
+        let b1 = hl_core::SessionId::from_u128(0xB11);
+        let b2 = hl_core::SessionId::from_u128(0xB12);
+        sidebar.manual_order = vec![a2, a1, b2, b1];
+
+        super::replace_section_manual_order(&mut sidebar, vec![a1, a2, a3]);
+
+        assert_eq!(sidebar.manual_order, vec![a1, a2, b2, b1, a3]);
     }
 
     #[test]
