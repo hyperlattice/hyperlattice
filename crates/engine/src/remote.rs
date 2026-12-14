@@ -469,6 +469,7 @@ enum ReplayStateKey {
     SessionConfig(SessionId),
     SessionGoal(SessionId),
     PromptCommands(SessionId),
+    PromptSuggestion(SessionId),
     Capabilities(AccountId),
     Usage(AccountId),
     TokenSpend(AccountId),
@@ -484,6 +485,9 @@ fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
         EngineEvent::SessionGoal { session, .. } => Some(ReplayStateKey::SessionGoal(*session)),
         EngineEvent::PromptCommands { session, .. } => {
             Some(ReplayStateKey::PromptCommands(*session))
+        }
+        EngineEvent::PromptSuggestion { session, .. } => {
+            Some(ReplayStateKey::PromptSuggestion(*session))
         }
         EngineEvent::Capabilities { account, .. } => Some(ReplayStateKey::Capabilities(*account)),
         EngineEvent::Usage { account, .. } => Some(ReplayStateKey::Usage(*account)),
@@ -7446,6 +7450,45 @@ mod tests {
         let compacted = compact_replay(entries);
         let seqs: Vec<_> = compacted.iter().map(|entry| entry.seq).collect();
         assert_eq!(seqs, vec![3, 4]);
+    }
+
+    #[test]
+    fn replay_compaction_keeps_only_the_latest_prompt_suggestion() {
+        let session = SessionId::from_u128(94);
+        let frame = |seq: u64, event: EngineEvent| {
+            Arc::new(JournalEntry::new(
+                seq,
+                Arc::new(
+                    encode_frame(&EngineServerFrameRef::Event { seq, event: &event }).unwrap(),
+                ),
+            ))
+        };
+        let entries = vec![
+            frame(
+                1,
+                EngineEvent::PromptSuggestion {
+                    session,
+                    suggestion: Some("first".into()),
+                },
+            ),
+            frame(
+                2,
+                EngineEvent::PromptSuggestion {
+                    session,
+                    suggestion: Some("latest".into()),
+                },
+            ),
+            frame(
+                3,
+                EngineEvent::PromptSuggestion {
+                    session,
+                    suggestion: None,
+                },
+            ),
+        ];
+        let compacted = compact_replay(entries);
+        let seqs: Vec<_> = compacted.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs, vec![3]);
     }
 
     #[test]

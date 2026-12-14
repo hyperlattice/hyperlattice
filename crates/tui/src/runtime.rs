@@ -2707,6 +2707,19 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<En
             None
         }
         (
+            EngineEvent::PromptSuggestion {
+                session,
+                suggestion,
+            },
+            EngineEvent::PromptSuggestion {
+                session: next_session,
+                suggestion: next_suggestion,
+            },
+        ) if session == &next_session => {
+            *suggestion = next_suggestion;
+            None
+        }
+        (
             EngineEvent::Agent {
                 session,
                 event: AgentEvent::ToolUpdate(update),
@@ -4538,6 +4551,27 @@ mod tests {
             event: AgentEvent::ThoughtDelta("thinking".into()),
         };
         assert!(merge_engine_event(&mut current, other).is_some());
+    }
+
+    #[test]
+    fn adjacent_prompt_suggestions_coalesce() {
+        let session = SessionId::random();
+        let mut current = EngineEvent::PromptSuggestion {
+            session,
+            suggestion: Some("first".into()),
+        };
+        let next = EngineEvent::PromptSuggestion {
+            session,
+            suggestion: None,
+        };
+        assert!(merge_engine_event(&mut current, next).is_none());
+        assert!(matches!(
+            current,
+            EngineEvent::PromptSuggestion {
+                suggestion: None,
+                ..
+            }
+        ));
     }
 
     #[test]

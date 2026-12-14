@@ -2054,6 +2054,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);

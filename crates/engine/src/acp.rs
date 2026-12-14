@@ -1259,21 +1259,7 @@ impl AcpClient {
                 });
             }
             "prompt_suggestions_update" if !suppress_replay => {
-                let suggestion = update
-                    .get("suggestions")
-                    .and_then(Value::as_array)
-                    .and_then(|suggestions| {
-                        suggestions.iter().find_map(|suggestion| {
-                            let parts = suggestion.get("prompt")?.as_array()?;
-                            let text: String = parts
-                                .iter()
-                                .filter_map(extract_content_text)
-                                .collect::<Vec<_>>()
-                                .join("");
-                            let text = text.trim();
-                            (!text.is_empty()).then(|| text.to_owned())
-                        })
-                    });
+                let suggestion = prompt_suggestion_text(update);
                 let _ = self.events.send(EngineEvent::PromptSuggestion {
                     session: self.session,
                     suggestion,
@@ -1711,6 +1697,31 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn prompt_suggestion_text(update: &Value) -> Option<String> {
+    let suggestions = update.get("suggestions")?.as_array()?;
+    for suggestion in suggestions {
+        let Some(blocks) = suggestion.get("prompt").and_then(Value::as_array) else {
+            continue;
+        };
+        if blocks.is_empty()
+            || !blocks.iter().all(|block| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").and_then(Value::as_str).is_some()
+            })
+        {
+            continue;
+        }
+        let text = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<String>();
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
 fn extract_content_text(block: &Value) -> Option<String> {
     match block {
         Value::String(text) => Some(text.clone()),
@@ -2031,6 +2042,42 @@ mod tests {
                 Some("src/main.rs"),
             ),
             "Edit `src/main.rs`?"
+        );
+    }
+
+    #[test]
+    fn prompt_suggestions_require_well_formed_text_only_blocks() {
+        let update = json!({
+            "suggestions": [
+                {
+                    "prompt": [
+                        { "type": "text", "text": "partial" },
+                        { "type": "text" }
+                    ]
+                },
+                {
+                    "prompt": [
+                        { "type": "resource_link", "uri": "file:///tmp/example", "text": "example" }
+                    ]
+                },
+                {
+                    "prompt": [
+                        { "type": "text", "text": "run tests" },
+                        { "type": "text", "text": " now" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            prompt_suggestion_text(&update).as_deref(),
+            Some("run tests now")
+        );
+        assert_eq!(prompt_suggestion_text(&json!({ "suggestions": [] })), None);
+        assert_eq!(
+            prompt_suggestion_text(&json!({
+                "suggestions": [{ "prompt": [{ "type": "text", "text": "   " }] }]
+            })),
+            None
         );
     }
 

@@ -768,6 +768,7 @@ impl Model {
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionReverted { session, turn } => {
+                self.prompt_suggestions.remove(&session);
                 if let Some(transcript) = self.transcripts.get_mut(&session) {
                     transcript.truncate_to_turn(turn);
                 }
@@ -2178,6 +2179,15 @@ mod tests {
             |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")
         ));
 
+        model.apply(EngineEvent::PromptSuggestion {
+            session: id,
+            suggestion: Some("stale follow-up".into()),
+        });
+        model.apply(EngineEvent::SessionReverted {
+            session: id,
+            turn: 0,
+        });
+        assert!(!model.prompt_suggestions.contains_key(&id));
         model.apply(EngineEvent::PromptSuggestion {
             session: id,
             suggestion: Some("stale follow-up".into()),
