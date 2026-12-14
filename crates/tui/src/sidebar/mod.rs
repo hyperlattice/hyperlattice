@@ -1006,9 +1006,14 @@ fn move_session_order(
         return Err("Pinned chats stay above unpinned chats.");
     }
     if state.session_order.is_empty() {
-        let mut sessions: Vec<_> = model.sessions().collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        state.session_order = pinned_first(state, sessions)
+        let mut sessions: Vec<_> = model.sessions().enumerate().collect();
+        sessions.sort_by(|(a_index, a), (b_index, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a_index.cmp(b_index))
+        });
+        state.session_order = pinned_first(state, sessions.into_iter().map(|(_, session)| session))
             .into_iter()
             .map(|session| session.id)
             .collect();
@@ -2948,6 +2953,41 @@ mod tests {
     }
 
     #[test]
+    fn first_session_move_swaps_adjacent_chats_with_equal_timestamps() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let timestamp = state.model.sessions().next().unwrap().updated_at;
+        for session in state.model.sessions_mut() {
+            if session.project == project {
+                session.updated_at = timestamp;
+            }
+        }
+        state.sidebar.shape_revision += 1;
+        let before = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == before[0])
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                first.to_string(),
+            )),
+        );
+        let after = visible_project_session_titles(&state, "website");
+        assert_eq!(after[0], before[1]);
+        assert_eq!(after[1], before[0]);
+    }
+
+    #[test]
     fn first_session_move_ranks_every_existing_session_in_activity_order() {
         let mut state = booted(100, 30);
         let initial = visible_project_session_titles(&state, "website");
@@ -3004,13 +3044,22 @@ mod tests {
                 pair[0].to_string(),
             )),
         );
-        let mut expected: Vec<_> = state
+        let expected: Vec<_> = state
             .model
             .sessions()
             .filter(|session| !pair.contains(&session.id))
             .collect();
-        expected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let expected: Vec<_> = expected.into_iter().map(|session| session.id).collect();
+        let mut expected: Vec<_> = expected.into_iter().enumerate().collect();
+        expected.sort_by(|(a_index, a), (b_index, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a_index.cmp(b_index))
+        });
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(_, session)| session.id)
+            .collect();
         let actual: Vec<_> = state
             .sidebar
             .session_order
