@@ -2441,7 +2441,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         } => {
             let mut suppress = false;
             if let Some(pending) = state.pending_prompt_echoes.get_mut(session)
-                && pending.front() == Some(text)
+                && pending
+                    .front()
+                    .is_some_and(|expected| prompt_echo_matches(expected, text))
             {
                 pending.pop_front();
                 suppress = true;
@@ -2647,6 +2649,10 @@ fn prompt_history_text<'a>(text: &'a str, attachments: &[Attachment]) -> &'a str
     } else {
         text
     }
+}
+
+fn prompt_echo_matches(expected: &str, echoed: &str) -> bool {
+    expected == echoed || (expected == "[attachment]" && echoed.trim().is_empty())
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -6981,6 +6987,46 @@ mod tests {
         );
 
         assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn an_empty_live_echo_for_an_image_only_prompt_is_suppressed() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage(String::new()),
+            }),
+        );
+
+        let transcript = &state.model.transcripts[&session];
+        let visible = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "[attachment]")
+            })
+            .count();
+        let blank = transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text.is_empty()))
+            .count();
+        assert_eq!((visible, blank), (1, 0));
     }
 
     #[test]
