@@ -1740,13 +1740,8 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
     advance_after_submit(state, cx, queued_before, actions)
 }
 
-fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
+fn prompt_is_literal(state: &State, text: &str) -> bool {
     state.literal_prompt_entries.contains(text)
-        || cx
-            .model
-            .transcripts
-            .values()
-            .any(|transcript| transcript.user_messages().any(|prompt| prompt == text))
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -1775,7 +1770,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         let mut recalled = TextArea::default();
         recalled.insert_str(&text);
         let previous_suppress = state.suppress_input_shortcuts;
-        state.suppress_input_shortcuts = prompt_is_literal(state, cx, &text);
+        state.suppress_input_shortcuts = prompt_is_literal(state, &text);
         let previous = std::mem::replace(&mut state.input, recalled);
         if let Some((index, _, _)) = &mut state.history {
             *index = next;
@@ -3069,7 +3064,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
             state.input.insert_str(&value);
-            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value);
+            state.suppress_input_shortcuts = prompt_is_literal(state, &value);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
@@ -6707,6 +6702,57 @@ mod tests {
             .unwrap()
             .items
             .clear();
+
+        press(&mut state, "up");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn literal_text_in_another_chat_does_not_block_project_command_expansion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        state
+            .composer
+            .saved_prompts
+            .push_back("/audit this change".into());
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .items
+            .clear();
+        state
+            .model
+            .transcripts
+            .get_mut(&other)
+            .unwrap()
+            .push_user("/audit this change");
 
         press(&mut state, "up");
         assert_eq!(
