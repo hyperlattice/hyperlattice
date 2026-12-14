@@ -38,6 +38,9 @@ fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project)
 }
 
 fn color_for_project(state: &State, project: &hl_core::Project) -> Option<ProjectHue> {
+    if state.project_colors.is_empty() {
+        return None;
+    }
     state
         .project_colors
         .get(&project.id)
@@ -1264,10 +1267,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 } else {
                     None
                 };
-                let mut parts = command.arg.as_deref().unwrap_or("").split_whitespace();
-                let first = parts.next();
-                let second = parts.next();
+                let parts: Vec<_> = command
+                    .arg
+                    .as_deref()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                let first = parts.first().copied();
+                let second = parts.get(1).copied();
                 let explicit_project = first.and_then(|value| value.parse::<ProjectId>().ok());
+                if parts.len() > usize::from(explicit_project.is_some()) + 1 {
+                    return vec![notify(
+                        NoticeLevel::Warning,
+                        "Unexpected extra arguments; use /project-color [project] <color>.",
+                    )];
+                }
                 let project = explicit_project
                     .or(target_project)
                     .or(selected_project)
@@ -2659,6 +2673,46 @@ mod tests {
             project_text_color(&state, &project_name),
             Some(crate::theme::Theme::dark().color(Role::SidebarHeading))
         );
+    }
+
+    #[test]
+    fn invalid_or_extra_project_color_arguments_leave_state_unchanged() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+
+        type_text(&mut state, "/project-color orange");
+        press(&mut state, "enter");
+        assert!(state.prefs().project_colors.is_empty());
+        assert!(render(&state).contains("Unknown project color"));
+
+        type_text(&mut state, "/project-color green bogus");
+        press(&mut state, "enter");
+        assert!(state.prefs().project_colors.is_empty());
+        assert!(render(&state).contains("Unexpected extra arguments"));
+    }
+
+    #[test]
+    fn project_context_menu_opens_the_project_color_picker() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let project = rows(&state.sidebar, &state.model)
+            .iter()
+            .copied()
+            .find_map(|row| match row {
+                Row::Project(project) => Some(project),
+                _ => None,
+            })
+            .unwrap();
+        state.focus = crate::app::Focus::Sidebar;
+        state.sidebar.cursor = Some(Row::Project(project));
+
+        update(&mut state, Action::Command(Command::new("sidebar.context")));
+        assert!(state.sidebar.menu.is_some());
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+
+        assert!(crate::picker::captures_input(&state.picker));
     }
 
     #[test]

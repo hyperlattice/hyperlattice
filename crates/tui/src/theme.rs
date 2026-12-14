@@ -104,6 +104,19 @@ pub fn project_color(color: crate::prefs::ProjectHue) -> Color {
     }
 }
 
+fn project_color_shades(color: crate::prefs::ProjectHue) -> [Color; 2] {
+    match color {
+        crate::prefs::ProjectHue::Red => [Color::Red, Color::LightRed],
+        crate::prefs::ProjectHue::Green => [Color::Green, Color::LightGreen],
+        crate::prefs::ProjectHue::Yellow => [Color::Yellow, Color::LightYellow],
+        crate::prefs::ProjectHue::Blue => [Color::Blue, Color::LightBlue],
+        crate::prefs::ProjectHue::Magenta => [Color::Magenta, Color::LightMagenta],
+        crate::prefs::ProjectHue::Cyan => [Color::Cyan, Color::LightCyan],
+        crate::prefs::ProjectHue::Gray => [Color::Gray, Color::DarkGray],
+        crate::prefs::ProjectHue::White => [Color::White, Color::Gray],
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorDepth {
     TrueColor,
@@ -248,22 +261,38 @@ impl Theme {
         background: Color,
     ) -> Color {
         let chosen = project_color(color);
-        if contrast_ratio(chosen, background) >= 2.0 {
-            return chosen;
+        let shade = project_color_shades(color)
+            .into_iter()
+            .max_by(|first, second| {
+                contrast_ratio(*first, background)
+                    .partial_cmp(&contrast_ratio(*second, background))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(chosen);
+        if contrast_ratio(shade, background) >= 2.0 {
+            return shade;
         }
-        [
+        let fallbacks = [
             self.color(Role::SidebarHeading),
             self.color(Role::Text),
             Color::Black,
             Color::White,
-        ]
-        .into_iter()
-        .max_by(|first, second| {
-            contrast_ratio(*first, background)
-                .partial_cmp(&contrast_ratio(*second, background))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(chosen)
+        ];
+        if let Some(fallback) = fallbacks
+            .iter()
+            .copied()
+            .find(|candidate| contrast_ratio(*candidate, background) >= 2.0)
+        {
+            return fallback;
+        }
+        fallbacks
+            .into_iter()
+            .max_by(|first, second| {
+                contrast_ratio(*first, background)
+                    .partial_cmp(&contrast_ratio(*second, background))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(chosen)
     }
 
     pub fn color(&self, role: Role) -> Color {
@@ -462,6 +491,25 @@ mod tests {
             light.project_heading_color(crate::prefs::ProjectHue::White, background),
             Color::White
         );
+    }
+
+    #[test]
+    fn project_heading_color_preserves_distinguishable_hues_on_dark_backgrounds() {
+        let dark = Theme::dark().for_terminal(ColorDepth::Basic);
+        let background = dark.color(Role::SidebarBg);
+        let colors = [
+            crate::prefs::ProjectHue::Red,
+            crate::prefs::ProjectHue::Blue,
+            crate::prefs::ProjectHue::Magenta,
+        ]
+        .map(|hue| dark.project_heading_color(hue, background));
+        for color in colors {
+            assert_ne!(color, Color::White);
+            assert!(contrast_ratio(color, background) >= 2.0);
+        }
+        assert_ne!(colors[0], colors[1]);
+        assert_ne!(colors[0], colors[2]);
+        assert_ne!(colors[1], colors[2]);
     }
 
     #[test]
