@@ -1533,6 +1533,9 @@ impl Selection {
         if index < start.0 || index > end.0 {
             return None;
         }
+        if row.copy.as_ref().is_some_and(|copy| copy.is_empty()) {
+            return None;
+        }
         if row.copy.is_some() {
             return Some((0, u16::MAX));
         }
@@ -2976,6 +2979,8 @@ mod tests {
             dragging: false,
         };
         assert_eq!(selected_text(&rows, selection), "fn main() {}");
+        assert_eq!(selection.columns(&rows.middle[0], 0), None);
+        assert_eq!(selection.columns(&rows.middle[1], 1), Some((0, u16::MAX)));
     }
 
     #[test]

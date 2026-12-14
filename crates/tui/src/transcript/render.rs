@@ -1485,7 +1485,7 @@ fn filename_token(token: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first == '@' || first == '_' || first.is_alphanumeric()) {
+    if !(first == '@' || first == '_' || first == '.' || first.is_alphanumeric()) {
         return false;
     }
     if !token.chars().all(|char| {
@@ -1500,7 +1500,9 @@ fn filename_token(token: &str) -> bool {
     }
     basename.contains('.')
         && basename.rsplit('.').next().is_some_and(|extension| {
-            !extension.is_empty() && extension.chars().all(|char| char.is_ascii_alphanumeric())
+            !extension.is_empty()
+                && extension.chars().all(|char| char.is_ascii_alphanumeric())
+                && (token.contains('/') || extension.chars().any(|char| char.is_ascii_alphabetic()))
         })
 }
 
@@ -2658,6 +2660,14 @@ mod tests {
                 "yaml".to_owned(),
                 Some(".github/workflows/ci.yml".to_owned())
             )
+        );
+        assert_eq!(
+            split_code_fence_info("text .eslintrc.json"),
+            ("text".to_owned(), Some(".eslintrc.json".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("text v1.2"),
+            ("text".to_owned(), None)
         );
         assert_eq!(split_code_fence_info("rust"), ("rust".to_owned(), None));
     }
