@@ -258,6 +258,12 @@ pub enum Effect {
     },
     StopPullRequestWatch {
         session: SessionId,
+        reason: Option<&'static str>,
+    },
+    MovePullRequestWatch {
+        old: SessionId,
+        new: SessionId,
+        cwd: PathBuf,
     },
     ListProjectFiles {
         session: SessionId,
@@ -2038,6 +2044,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             }
             follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
                 session: *session,
+                reason: None,
             }));
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
@@ -2097,6 +2104,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Effect(Effect::MovePullRequestWatch {
+                old: *old,
+                new: new.id,
+                cwd: new.cwd.clone(),
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionReplaced {
                 old: *old,
                 new: new.id,
@@ -2332,6 +2344,23 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         _ => None,
     };
+    if let EngineEvent::SessionUpserted(meta) = &event
+        && let Some(previous) = state.model.session(meta.id)
+    {
+        let reason = if meta.archived && !previous.archived {
+            Some("the chat was archived")
+        } else if meta.cwd != previous.cwd {
+            Some("the chat moved to another directory")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: meta.id,
+                reason,
+            }));
+        }
+    }
     let check_due = is_snapshot
         || matches!(
             &event,
@@ -6081,7 +6110,75 @@ mod tests {
             Action::Engine(EngineEvent::SessionRemoved(session)),
         );
         assert!(
-            effects.contains(&Effect::StopPullRequestWatch { session }),
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: None
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn moving_or_archiving_a_chat_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "Renamed".into();
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::StopPullRequestWatch { .. })),
+            "{effects:?}"
+        );
+        meta.cwd = meta.cwd.join("elsewhere");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat moved to another directory")
+            }),
+            "{effects:?}"
+        );
+        meta.archived = true;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat was archived")
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_moves_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let old = state.model.active.expect("active session");
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(0x5e55);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::MovePullRequestWatch {
+                old,
+                new: replacement.id,
+                cwd: replacement.cwd,
+            }),
             "{effects:?}"
         );
     }

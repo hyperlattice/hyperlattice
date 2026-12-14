@@ -92,13 +92,26 @@ fn check_identity(entry: &Value) -> Option<String> {
     })
 }
 
-/// Not-yet-started attempts sort after started ones because they are the newer rerun.
+/// A queued attempt without a start time is the newer rerun; a finished one without it is not.
 fn check_started(entry: &Value) -> &str {
-    ["startedAt", "createdAt"]
+    let started = ["startedAt", "createdAt"]
         .into_iter()
         .find_map(|name| entry.get(name).and_then(Value::as_str))
-        .filter(|at| !at.is_empty() && !at.starts_with("0001-"))
-        .unwrap_or("~")
+        .filter(|at| !at.is_empty() && !at.starts_with("0001-"));
+    let field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    let status = field("status");
+    let waiting = if status.is_empty() {
+        matches!(field("state").as_str(), "PENDING" | "EXPECTED")
+    } else {
+        status != "COMPLETED"
+    };
+    started.unwrap_or(if waiting { "~" } else { "" })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +256,7 @@ pub(crate) enum Problem {
     NotRepository,
     DetachedHead,
     TimedOut,
+    MissingDirectory(PathBuf),
     Failed(String),
 }
 
@@ -257,6 +271,9 @@ impl Problem {
             Self::NotRepository => "this chat's folder is not a Git repository".into(),
             Self::DetachedHead => "HEAD is detached; check out a branch first".into(),
             Self::TimedOut => "gh did not answer in time".into(),
+            Self::MissingDirectory(cwd) => {
+                format!("this chat's folder {} no longer exists", cwd.display())
+            }
             Self::Failed(message) => message.clone(),
         }
     }
@@ -294,6 +311,9 @@ impl Client {
     }
 
     pub async fn lookup(&self, cwd: &Path) -> Lookup {
+        if !cwd.is_dir() {
+            return Lookup::Unavailable(Problem::MissingDirectory(cwd.to_owned()));
+        }
         let branch = match self.current_branch(cwd).await {
             Ok(branch) => branch,
             Err(problem) => return Lookup::Unavailable(problem),
@@ -633,7 +653,9 @@ fn changes(before: &PullRequest, after: &PullRequest) -> Option<(NoticeLevel, St
         worse |= after.review.as_deref() == Some("CHANGES_REQUESTED");
         better |= after.review.as_deref() == Some("APPROVED");
     }
-    if before.checks != after.checks {
+    if before.checks.failed != after.checks.failed
+        || (before.checks.pending > 0) != (after.checks.pending > 0)
+    {
         parts.push(format!(
             "checks {} → {}",
             before.checks.summary(),
@@ -642,8 +664,10 @@ fn changes(before: &PullRequest, after: &PullRequest) -> Option<(NoticeLevel, St
         worse |= after.checks.failed > 0 && after.checks.failed != before.checks.failed;
         better |= after.checks.settled_green();
     }
-    if let (Some(old), Some(new)) = (before.known_mergeable(), after.known_mergeable())
-        && old != new
+    if let Some(new) = after.known_mergeable()
+        && before
+            .known_mergeable()
+            .map_or(new == "CONFLICTING", |old| old != new)
     {
         parts.push(format!(
             "{} → {}",
@@ -715,6 +739,15 @@ impl Watches {
         let task = tokio::spawn(watch(client, cwd.clone(), interval, notify));
         self.tasks.insert(session, (cwd, task));
         true
+    }
+
+    pub fn rename(&mut self, old: SessionId, new: SessionId) {
+        if old != new
+            && let Some(watch) = self.tasks.remove(&old)
+        {
+            self.stop(new);
+            self.tasks.insert(new, watch);
+        }
     }
 
     pub fn stop(&mut self, session: SessionId) -> bool {
@@ -815,6 +848,13 @@ mod tests {
         .join(",");
         let pull_request = PullRequest::parse(&pr_json("OPEN", "", &rerun_queued)).unwrap();
         assert_eq!(pull_request.checks.summary(), "1 pending");
+        let skipped_without_time = [
+            r#"{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"SKIPPED","startedAt":null}"#.to_owned(),
+            attempt("FAILURE", "2026-12-14T16:10:00Z"),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "", &skipped_without_time)).unwrap();
+        assert_eq!(pull_request.checks.summary(), "1 failed");
     }
 
     #[test]
@@ -953,6 +993,67 @@ mod tests {
             notice
                 .text
                 .contains("mergeable (blocked) → has conflicts (blocked)")
+        );
+    }
+
+    #[test]
+    fn tracker_reports_conflicts_found_after_unknown_mergeability() {
+        let interval = Duration::from_secs(120);
+        let mut tracker = Tracker::default();
+        let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
+        tracker.observe(
+            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            interval,
+        );
+        let mergeable = pr_json("OPEN", "", PASSED);
+        let step = tracker.observe(
+            Lookup::Found(PullRequest::parse(&mergeable).unwrap()),
+            interval,
+        );
+        assert_eq!(step.notice, None);
+        let mut tracker = Tracker::default();
+        tracker.observe(
+            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            interval,
+        );
+        let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
+        let notice = tracker
+            .observe(
+                Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
+                interval,
+            )
+            .notice
+            .unwrap();
+        assert_eq!(notice.level, NoticeLevel::Warning);
+        assert!(notice.text.contains("→ has conflicts"), "{}", notice.text);
+    }
+
+    #[test]
+    fn tracker_stays_quiet_while_pending_checks_progress() {
+        let interval = Duration::from_secs(120);
+        let mut tracker = Tracker::default();
+        let lint_pending = PENDING.replace("\"test\"", "\"lint\"");
+        let lint_passed = PASSED.replace("\"test\"", "\"lint\"");
+        tracker.observe(
+            found("OPEN", "", &[PENDING, lint_pending.as_str()].join(",")),
+            interval,
+        );
+        let step = tracker.observe(
+            found("OPEN", "", &[PENDING, lint_passed.as_str()].join(",")),
+            interval,
+        );
+        assert_eq!(step.notice, None);
+        let notice = tracker
+            .observe(
+                found("OPEN", "", &[PASSED, lint_passed.as_str()].join(",")),
+                interval,
+            )
+            .notice
+            .unwrap();
+        assert_eq!(notice.level, NoticeLevel::Success);
+        assert_eq!(
+            notice.text,
+            "PR #42 Add watcher: checks 1 pending, 1 passed → 2 passed."
         );
     }
 
@@ -1196,6 +1297,13 @@ cat "$reply.out"
                 Lookup::Unavailable(Problem::NotRepository)
             );
 
+            let gone = fixture.dir.path().join("gone");
+            assert_eq!(
+                fixture.client().lookup(&gone).await,
+                Lookup::Unavailable(Problem::MissingDirectory(gone.clone()))
+            );
+            assert!(!Problem::MissingDirectory(gone).transient());
+
             std::fs::write(fixture.dir.path().join("sleep"), "").unwrap();
             let slow = fixture.client().with_timeout(Duration::from_millis(300));
             assert_eq!(
@@ -1292,6 +1400,31 @@ cat "$reply.out"
             tokio::time::sleep(interval * 5).await;
             assert_eq!(first.calls().len(), calls);
             assert!(!second.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn renaming_a_watch_keeps_one_task_under_the_new_session() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok(&pr_json("OPEN", "", PENDING)));
+            let mut watches = Watches::default();
+            let old = SessionId::from_u128(0x9e);
+            let new = SessionId::from_u128(0x9f);
+            let interval = Duration::from_millis(20);
+            assert!(watches.start(
+                old,
+                fixture.repo.clone(),
+                fixture.client(),
+                interval,
+                |_| {}
+            ));
+            watches.rename(old, new);
+            assert!(!watches.is_watching(old));
+            assert!(watches.is_watching_dir(new, &fixture.repo));
+            assert!(watches.stop(new));
+            tokio::time::sleep(interval * 2).await;
+            let calls = fixture.calls().len();
+            tokio::time::sleep(interval * 5).await;
+            assert_eq!(fixture.calls().len(), calls);
         }
 
         #[tokio::test]

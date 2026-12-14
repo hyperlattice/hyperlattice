@@ -936,7 +936,7 @@ async fn event_loop(
                 }
                 Effect::PullRequestStatus { session, cwd } => {
                     let actions = actions.clone();
-                    let watching = pull_request_watches.is_watching(session);
+                    let watching = pull_request_watches.is_watching_dir(session, &cwd);
                     tokio::spawn(async move {
                         let lookup = pull_request::Client::new(executable("gh"))
                             .lookup(&cwd)
@@ -981,8 +981,22 @@ async fn event_loop(
                     }));
                     None
                 }
-                Effect::StopPullRequestWatch { session } => {
-                    pull_request_watches.stop(session);
+                Effect::StopPullRequestWatch { session, reason } => {
+                    if pull_request_watches.stop(session)
+                        && let Some(reason) = reason
+                    {
+                        notify_watch_stopped(&actions, reason);
+                    }
+                    None
+                }
+                Effect::MovePullRequestWatch { old, new, cwd } => {
+                    pull_request_watches.rename(old, new);
+                    if pull_request_watches.is_watching(new)
+                        && !pull_request_watches.is_watching_dir(new, &cwd)
+                        && pull_request_watches.stop(new)
+                    {
+                        notify_watch_stopped(&actions, "the chat moved to another directory");
+                    }
                     None
                 }
                 Effect::CopyText(text) => {
@@ -3300,6 +3314,13 @@ async fn edit_in_external_editor(
             editor.display()
         )),
     }
+}
+
+fn notify_watch_stopped(actions: &ActionSender, reason: &str) {
+    let _ = actions.send(Action::Notify(Notice {
+        level: NoticeLevel::Info,
+        text: format!("Stopped watching the pull request: {reason}."),
+    }));
 }
 
 fn run_git_action(git_action: GitAction, actions: &ActionSender) {
