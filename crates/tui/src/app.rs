@@ -1116,6 +1116,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
     if state.target == target {
         return Vec::new();
     }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     let mut actions = Vec::new();
     match state.target {
         None => state.main_session = state.model.active,
@@ -4537,7 +4540,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.next" => step_session(1).map(|action| vec![action]),
         "session.recent" => state
             .model
-            .previous_recent_session()
+            .previous_recent_session(|session| {
+                state.model.session(session).is_some_and(|meta| {
+                    !meta.archived
+                        && visible_project(state, meta.project)
+                        && !sidebar::is_snoozed(&state.sidebar, session)
+                })
+            })
             .map(|session| vec![Action::SelectSession(session)]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
@@ -6066,6 +6075,66 @@ mod tests {
 
         press(&mut state, "ctrl+tab");
         assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_snoozed_and_archived_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(4)
+            .map(|session| session.id)
+            .collect();
+        let [first, snoozed, archived, current] = sessions.as_slice() else {
+            panic!("fixture has four sessions");
+        };
+        for session in [*first, *snoozed, *archived, *current] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        sidebar::snooze(&mut state.sidebar, &state.model, *snoozed, None);
+        let mut meta = state.model.session(*archived).unwrap().clone();
+        meta.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn retargeting_a_chat_pane_records_the_chat_it_leaves() {
+        let mut state = booted(220, 50);
+        let first = state.model.active.unwrap();
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat && Some(pane.id) != state.target)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane,
+                session: Some(second),
+            }),
+        );
+
+        update(&mut state, Action::Retarget(Some(pane)));
+        assert_eq!(state.model.active, Some(second));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(first));
     }
 
     #[test]

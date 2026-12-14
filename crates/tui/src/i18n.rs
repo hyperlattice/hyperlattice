@@ -135,6 +135,7 @@ pub enum Key {
     HelpFindChatsFoldersCommands,
     HelpToggleChatsList,
     HelpNextPrevChat,
+    HelpReturnPreviousChat,
     HelpJumpToChatByNumber,
     HelpConversationTree,
     HelpHandoffToNode,
@@ -579,6 +580,13 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::French => "Chat suivant / précédent",
             Language::German => "Nächster / vorheriger Chat",
             Language::Japanese => "次 / 前のチャット",
+        },
+        Key::HelpReturnPreviousChat => match lang {
+            Language::English => "Return to the previous chat",
+            Language::Spanish => "Volver al chat anterior",
+            Language::French => "Revenir au chat précédent",
+            Language::German => "Zum vorherigen Chat zurückkehren",
+            Language::Japanese => "前のチャットに戻る",
         },
         Key::HelpJumpToChatByNumber => match lang {
             Language::English => "Jump to a chat by number",

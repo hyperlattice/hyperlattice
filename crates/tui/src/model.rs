@@ -1270,11 +1270,13 @@ impl Model {
         self.recent_sessions.truncate(64);
     }
 
-    pub fn previous_recent_session(&self) -> Option<SessionId> {
-        self.recent_sessions
-            .iter()
-            .copied()
-            .find(|session| Some(*session) != self.active && self.session(*session).is_some())
+    pub fn previous_recent_session(
+        &self,
+        mut available: impl FnMut(SessionId) -> bool,
+    ) -> Option<SessionId> {
+        self.recent_sessions.iter().copied().find(|session| {
+            Some(*session) != self.active && self.session(*session).is_some() && available(*session)
+        })
     }
 
     pub fn account(&self, id: AccountId) -> Option<&Account> {
