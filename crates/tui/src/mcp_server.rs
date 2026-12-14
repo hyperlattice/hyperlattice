@@ -1,6 +1,7 @@
 use crate::orchestrate::parse_duration;
 use crate::paths::Paths;
 use eyre::{Result, bail, eyre};
+use hl_engine::orchestrator::{self, OrchestratorStore};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ fn request_key(id: &Value) -> String {
 }
 
 fn valid_request_id(id: &Value) -> bool {
-    id.as_str().is_some_and(|id| !id.is_empty()) || id.as_i64().is_some() || id.as_u64().is_some()
+    id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()
 }
 
 fn cancel_pending(params: &Value, pending: &PendingRequests) {
@@ -80,6 +81,36 @@ fn cancel_pending(params: &Value, pending: &PendingRequests) {
 
 fn send_response(responses: &ResponseSender, response: Value) {
     let _ = responses.send(response);
+}
+
+fn pin_implicit_wait_run(options: &McpServerOptions, method: &str, params: &mut Value) {
+    if method != "tools/call"
+        || params.get("name").and_then(Value::as_str) != Some("hyperlattice_worker_wait")
+    {
+        return;
+    }
+    let needs_run = match params.get("arguments") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(arguments)) => arguments
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|run| run.is_empty()),
+        Some(_) => false,
+    };
+    if !needs_run {
+        return;
+    }
+    let root = options.paths.data.join("orchestrator");
+    let Ok(run) = orchestrator::resolve_run(&root, None) else {
+        return;
+    };
+    if matches!(params.get("arguments"), None | Some(Value::Null)) {
+        params["arguments"] = json!({});
+    }
+    if let Some(arguments) = params.get_mut("arguments").and_then(Value::as_object_mut) {
+        arguments.insert("run".into(), Value::String(run.to_string()));
+    }
 }
 
 async fn handle_incoming(
@@ -123,7 +154,7 @@ async fn handle_incoming(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let mut params = request.get("params").cloned().unwrap_or(Value::Null);
     if method.starts_with("notifications/") {
         if method == "notifications/cancelled" {
             cancel_pending(&params, pending);
@@ -138,6 +169,7 @@ async fn handle_incoming(
     let is_wait = method == "tools/call"
         && params.get("name").and_then(Value::as_str) == Some("hyperlattice_worker_wait");
     if is_wait {
+        pin_implicit_wait_run(options, &method, &mut params);
         let key = request_key(&id);
         let (cancel, cancelled) = oneshot::channel();
         pending
@@ -223,10 +255,11 @@ async fn handle_method(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| rpc_error(-32602, "tools/call requires a tool name"))?;
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(value) if value.is_object() => value.clone(),
+                Some(_) => return Err(rpc_error(-32602, "tools/call arguments must be an object")),
+            };
             Ok(call_tool(options, name, arguments).await)
         }
         _ => Err(rpc_error(-32601, format!("method not found: {method}"))),
@@ -794,23 +827,18 @@ async fn worker_wait(
     arguments: &Value,
 ) -> Result<(String, Option<Value>)> {
     let labels = strings_arg(arguments, "labels")?;
-    let mut args = vec!["orchestrate".into(), "wait".into(), "--json".into()];
-    run_selector(arguments, &mut args)?;
-    if bool_arg(arguments, "any") {
-        args.push("--any".into());
-    }
     let wait_limit = string_arg(arguments, "timeout")?.unwrap_or("10m");
-    push_option(&mut args, "--timeout", wait_limit);
-    if !labels.is_empty() {
-        args.push("--".into());
-        args.extend(labels);
-    }
-    let cli_limit = parse_duration(wait_limit)
-        .ok()
-        .and_then(|duration| duration.checked_add(Duration::from_secs(15)))
-        .unwrap_or(CLI_TIMEOUT);
-    let stdout = run_cli(options, &args, cli_limit).await?;
-    let workers = json_lines(&stdout)?;
+    let wait_limit = parse_duration(wait_limit)?;
+    let root = options.paths.data.join("orchestrator");
+    let run = orchestrator::resolve_run(&root, string_arg(arguments, "run")?)?;
+    let mut store = OrchestratorStore::open(&root, run)?;
+    let workers = crate::orchestrate::wait_workers(
+        &mut store,
+        &labels,
+        bool_arg(arguments, "any"),
+        Some(wait_limit),
+    )
+    .await?;
     let count = workers.len();
     let result = json!({"workers":workers,"count":count});
     Ok((json_text(&result)?, Some(result)))

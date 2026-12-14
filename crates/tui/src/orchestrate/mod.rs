@@ -3,7 +3,7 @@ mod print;
 mod spawn;
 mod wait;
 
-pub(crate) use wait::parse_duration;
+pub(crate) use wait::{parse_duration, wait_workers};
 
 use crate::daemon;
 use crate::paths::Paths;

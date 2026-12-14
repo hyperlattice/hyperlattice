@@ -8,25 +8,13 @@ pub(super) struct RunLock {
     _file: File,
 }
 
-#[cfg(unix)]
 pub(super) fn lock_file(path: &Path) -> Result<RunLock> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(std::io::Error::from)?;
-    Ok(RunLock { _file: file })
-}
-
-#[cfg(not(unix))]
-pub(super) fn lock_file(path: &Path) -> Result<RunLock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
+    file.lock()?;
     Ok(RunLock { _file: file })
 }
 

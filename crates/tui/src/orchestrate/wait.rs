@@ -26,7 +26,7 @@ pub(super) async fn wait_command(
     Ok(())
 }
 
-async fn wait_workers(
+pub(crate) async fn wait_workers(
     store: &mut OrchestratorStore,
     labels: &[String],
     any: bool,

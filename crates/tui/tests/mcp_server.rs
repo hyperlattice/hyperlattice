@@ -161,6 +161,13 @@ impl ServerConversation {
         serde_json::from_str(&line).unwrap()
     }
 
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).unwrap();
+        assert!(read > 0, "server closed stdout");
+        serde_json::from_str(&line).unwrap()
+    }
+
     fn finish(self) -> Output {
         drop(self.stdin);
         self.child.wait_with_output().unwrap()
@@ -298,6 +305,113 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
     assert!(
         output.status.success(),
         "server failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn empty_string_request_ids_are_preserved() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = serve(
+        temporary.path(),
+        &[json!({"jsonrpc":"2.0","id":"","method":"ping","params":{}})],
+    );
+    let rows = responses(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "");
+    assert_eq!(rows[0]["result"], json!({}));
+}
+
+#[test]
+fn non_object_tool_arguments_are_rejected_without_mutating_state() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = serve(
+        temporary.path(),
+        &[tool_request(
+            1,
+            "hyperlattice_run_create",
+            json!(["not", "an", "object"]),
+        )],
+    );
+    let rows = responses(&output);
+    let error = rows[0].get("error").unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(error["code"], -32602);
+    assert!(!temporary.path().join("data/orchestrator").exists());
+}
+
+#[test]
+fn pipelined_waits_stay_bound_to_their_original_run() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut server = start_server(temporary.path());
+    let run_a = server.call(tool_request(
+        1,
+        "hyperlattice_run_create",
+        json!({"name":"run-a"}),
+    ));
+    assert!(!one_result(&run_a)["isError"].as_bool().unwrap());
+    let started = server.call(tool_request(
+        2,
+        "hyperlattice_worker_start",
+        json!({"label":"worker-a","prompt":"- test the orchestrator"}),
+    ));
+    assert!(!one_result(&started)["isError"].as_bool().unwrap());
+
+    writeln!(
+        server.stdin,
+        "{}",
+        serde_json::to_string(&request(
+            10,
+            "tools/call",
+            json!({"name":"hyperlattice_worker_wait"}),
+        ))
+        .unwrap()
+    )
+    .unwrap();
+    writeln!(
+        server.stdin,
+        "{}",
+        serde_json::to_string(&tool_request(
+            11,
+            "hyperlattice_run_create",
+            json!({"name":"run-b"})
+        ))
+        .unwrap()
+    )
+    .unwrap();
+    server.stdin.flush().unwrap();
+
+    let mut wait_response = None;
+    let mut create_response = None;
+    for _ in 0..2 {
+        let response = server.read_response();
+        if response["id"] == 10 {
+            wait_response = Some(response);
+        } else if response["id"] == 11 {
+            create_response = Some(response);
+        }
+    }
+    assert!(create_response.is_some(), "missing run creation response");
+    let wait_response = wait_response.expect("missing wait response");
+    let result = one_result(&wait_response);
+    assert!(
+        !result["isError"].as_bool().unwrap(),
+        "{}",
+        result["content"][0]["text"]
+    );
+    assert_eq!(
+        result["structuredContent"]["workers"][0]["label"],
+        "worker-a"
+    );
+
+    let output = server.finish();
+    assert!(
+        output.status.success(),
+        "server failed
+stdout:
+{}
+stderr:
+{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
