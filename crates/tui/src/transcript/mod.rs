@@ -280,6 +280,32 @@ impl Transcript {
         }
     }
 
+    fn fill_pending_tool_update(pending: &mut ToolUpdate, update: ToolUpdate) {
+        if pending.status.is_none() {
+            pending.status = update.status;
+        }
+        if pending.title.is_none() {
+            pending.title = update.title;
+        }
+        if pending.content.is_none() {
+            pending.content = update.content;
+        }
+    }
+
+    pub(crate) fn take_pending_tool_updates(&mut self) -> HashMap<ToolCallId, ToolUpdate> {
+        std::mem::take(&mut self.pending_tool_updates)
+    }
+
+    pub(crate) fn prepend_pending_tool_update(&mut self, update: ToolUpdate) {
+        if self.tool_mut(&update.id).is_some() {
+            return;
+        }
+        self.pending_tool_updates
+            .entry(update.id.clone())
+            .and_modify(|pending| Self::fill_pending_tool_update(pending, update.clone()))
+            .or_insert(update);
+    }
+
     fn record_tool_update(&mut self, update: &ToolUpdate) {
         if let Some(call) = self.tool_mut(&update.id) {
             Self::apply_tool_update(call, update);
