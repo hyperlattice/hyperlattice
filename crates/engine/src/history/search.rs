@@ -47,10 +47,16 @@ enum Revision {
     Missing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Text {
     original: String,
+    // ASCII text is matched case-insensitively in place. Only non-ASCII text
+    // needs this separate losslessly folded copy because Unicode folding can
+    // change byte lengths.
     folded: String,
+    // ASCII byte frequencies, used to anchor case-insensitive search at the
+    // rarest byte in each query without duplicating the transcript in lowercase.
+    byte_counts: [u16; 256],
     ascii: bool,
 }
 
@@ -59,6 +65,7 @@ impl Default for Text {
         Self {
             original: String::new(),
             folded: String::new(),
+            byte_counts: [0; 256],
             ascii: true,
         }
     }
@@ -72,13 +79,18 @@ impl Text {
         }
         self.original.push_str(text);
         self.original.push('\n');
+        if self.ascii {
+            self.count_bytes(text);
+        }
         if text.is_ascii() {
-            let start = self.folded.len();
-            self.folded.push_str(text);
-            self.folded.push('\n');
-            self.folded[start..].make_ascii_lowercase();
-        } else {
+            if !self.ascii {
+                push_ascii_lowercase(&mut self.folded, text);
+                self.folded.push('\n');
+            }
+        } else if self.ascii {
             self.ascii = false;
+            self.folded = fold_search_text(&self.original);
+        } else {
             self.folded.push_str(&fold_search_text(text));
             self.folded.push('\n');
         }
@@ -87,10 +99,22 @@ impl Text {
     fn extend(&mut self, other: Text) {
         if self.original.is_empty() {
             *self = other;
-        } else {
-            self.ascii &= other.ascii;
-            self.original.push_str(&other.original);
-            self.folded.push_str(&other.folded);
+            return;
+        }
+        let merge_counts = self.ascii && other.ascii;
+        self.original.push_str(&other.original);
+        if merge_counts {
+            self.merge_byte_counts(&other);
+        }
+        self.ascii &= other.ascii;
+        if !self.ascii {
+            if other.ascii {
+                push_ascii_lowercase(&mut self.folded, &other.original);
+            } else if self.folded.is_empty() {
+                self.folded = fold_search_text(&self.original);
+            } else {
+                self.folded.push_str(&other.folded);
+            }
         }
     }
 
@@ -98,10 +122,29 @@ impl Text {
         self.original.len()
     }
 
+    fn count_bytes(&mut self, text: &str) {
+        for byte in text.bytes() {
+            let count = &mut self.byte_counts[byte as usize];
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn merge_byte_counts(&mut self, other: &Text) {
+        for (count, addition) in self.byte_counts.iter_mut().zip(other.byte_counts) {
+            *count = count.saturating_add(addition);
+        }
+    }
+
     fn compact(&mut self) {
         self.original.shrink_to_fit();
         self.folded.shrink_to_fit();
     }
+}
+
+fn push_ascii_lowercase(out: &mut String, text: &str) {
+    let start = out.len();
+    out.push_str(text);
+    out[start..].make_ascii_lowercase();
 }
 
 #[derive(Debug)]
@@ -499,10 +542,12 @@ enum Requirement {
 enum CompiledRequirement {
     Term {
         finder: Finder<'static>,
+        term: String,
         len: usize,
     },
     Phrase {
         first_finder: Finder<'static>,
+        first: String,
         first_len: usize,
         rest: Vec<String>,
     },
@@ -510,16 +555,17 @@ enum CompiledRequirement {
 
 struct Matcher {
     requirements: Vec<CompiledRequirement>,
-    exact_unquoted: Option<(Finder<'static>, usize)>,
+    exact_unquoted: Option<(Finder<'static>, String, usize)>,
 }
 
 fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
+    let original = indexed.original.as_str();
     let (start, stop) = if indexed.ascii {
         (at, end)
     } else {
-        original_span_for_folded_match(&indexed.original, at, end).unwrap_or((at, end))
+        original_span_for_folded_match(original, at, end).unwrap_or((at, end))
     };
-    make_snippet(&indexed.original, start, stop.saturating_sub(start))
+    make_snippet(original, start, stop.saturating_sub(start))
 }
 
 impl Matcher {
@@ -532,7 +578,7 @@ impl Matcher {
         .then(|| {
             let folded = fold_search_text(query.trim());
             let len = folded.len();
-            (Finder::new(folded.as_bytes()).into_owned(), len)
+            (Finder::new(folded.as_bytes()).into_owned(), folded, len)
         });
         let requirements = parsed
             .into_iter()
@@ -541,6 +587,7 @@ impl Matcher {
                     let len = term.len();
                     Some(CompiledRequirement::Term {
                         finder: Finder::new(term.as_bytes()).into_owned(),
+                        term,
                         len,
                     })
                 }
@@ -552,6 +599,7 @@ impl Matcher {
                     let first_len = first.len();
                     Some(CompiledRequirement::Phrase {
                         first_finder: Finder::new(first.as_bytes()).into_owned(),
+                        first,
                         first_len,
                         rest: words,
                     })
@@ -566,25 +614,28 @@ impl Matcher {
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
         let mut title_match = true;
-        let committed_folded = &doc.committed.folded;
-        let pending_folded = &doc.pending.folded;
 
         // Delay Unicode offset conversion and formatting until every term matched.
         let mut candidate = None;
         for requirement in &self.requirements {
             let title_hit = find_requirement(&doc.title_folded, requirement).is_some();
             title_match &= title_hit;
-            if let Some((at, end)) = find_requirement(committed_folded, requirement) {
+            if let Some((at, end)) = find_indexed_requirement(&doc.committed, requirement) {
                 candidate.get_or_insert((&doc.committed, at, end));
-            } else if let Some((at, end)) = find_requirement(pending_folded, requirement) {
+            } else if let Some((at, end)) = find_indexed_requirement(&doc.pending, requirement) {
                 candidate.get_or_insert((&doc.pending, at, end));
             } else if !title_hit {
                 return None;
             }
         }
-        if let Some((finder, len)) = &self.exact_unquoted {
+        if let Some((finder, query, len)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
-                if let Some(at) = finder.find(text.folded.as_bytes()) {
+                let at = if text.ascii {
+                    ascii_indexed_find(text, query.as_bytes(), 0)
+                } else {
+                    finder.find(text.folded.as_bytes())
+                };
+                if let Some(at) = at {
                     candidate = Some((text, at, at + *len));
                     break;
                 }
@@ -652,17 +703,157 @@ fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
     current.clear();
 }
 
+fn find_indexed_requirement(
+    indexed: &Text,
+    requirement: &CompiledRequirement,
+) -> Option<(usize, usize)> {
+    if indexed.ascii {
+        return find_ascii_requirement(indexed, requirement);
+    }
+    find_requirement(&indexed.folded, requirement)
+}
+
 fn find_requirement(text: &str, requirement: &CompiledRequirement) -> Option<(usize, usize)> {
     match requirement {
-        CompiledRequirement::Term { finder, len } => {
+        CompiledRequirement::Term { finder, len, .. } => {
             finder.find(text.as_bytes()).map(|at| (at, at + *len))
         }
         CompiledRequirement::Phrase {
             first_finder,
             first_len,
             rest,
+            ..
         } => find_phrase(text, first_finder, *first_len, rest),
     }
+}
+
+fn find_ascii_requirement(
+    indexed: &Text,
+    requirement: &CompiledRequirement,
+) -> Option<(usize, usize)> {
+    match requirement {
+        CompiledRequirement::Term { term, len, .. } => {
+            ascii_indexed_find(indexed, term.as_bytes(), 0).map(|at| (at, at + *len))
+        }
+        CompiledRequirement::Phrase {
+            first,
+            first_len,
+            rest,
+            ..
+        } => find_ascii_phrase(indexed, first, *first_len, rest),
+    }
+}
+
+fn ascii_indexed_find(indexed: &Text, needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(from.min(indexed.original.len()));
+    }
+    if !needle.is_ascii() || from >= indexed.original.len() {
+        return None;
+    }
+    let anchor = needle
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, byte)| {
+            (
+                ascii_byte_count(indexed, **byte),
+                byte.is_ascii_alphabetic(),
+            )
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    if ascii_byte_count(indexed, needle[anchor]) == 0 {
+        return None;
+    }
+
+    let haystack = &indexed.original.as_bytes()[from..];
+    let byte = needle[anchor].to_ascii_lowercase();
+    let positions = if byte.is_ascii_alphabetic() {
+        BytePositions::Two(memchr::memchr2_iter(
+            byte,
+            byte.to_ascii_uppercase(),
+            haystack,
+        ))
+    } else {
+        BytePositions::One(memchr::memchr_iter(byte, haystack))
+    };
+    for at in positions {
+        if at < anchor {
+            continue;
+        }
+        let start = at - anchor;
+        if haystack.len() - start < needle.len() {
+            break;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(from + start);
+        }
+    }
+    None
+}
+
+fn ascii_byte_count(indexed: &Text, byte: u8) -> u32 {
+    if byte.is_ascii_alphabetic() {
+        u32::from(indexed.byte_counts[byte.to_ascii_lowercase() as usize])
+            + u32::from(indexed.byte_counts[byte.to_ascii_uppercase() as usize])
+    } else {
+        u32::from(indexed.byte_counts[byte as usize])
+    }
+}
+
+enum BytePositions<'a> {
+    One(memchr::Memchr<'a>),
+    Two(memchr::Memchr2<'a>),
+}
+
+impl Iterator for BytePositions<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(iter) => iter.next(),
+            Self::Two(iter) => iter.next(),
+        }
+    }
+}
+
+fn find_ascii_phrase(
+    indexed: &Text,
+    first: &str,
+    first_len: usize,
+    rest: &[String],
+) -> Option<(usize, usize)> {
+    let text = indexed.original.as_str();
+    let mut offset = 0;
+    while let Some(start) = ascii_indexed_find(indexed, first.as_bytes(), offset) {
+        if !word_boundary_before(text, start) {
+            offset = start + first_len.max(1);
+            continue;
+        }
+        let mut end = start + first_len;
+        let mut matched = word_boundary_after(text, end);
+        if matched {
+            for word in rest {
+                end = skip_non_word(text, end);
+                if text.len() - end < word.len()
+                    || !text.as_bytes()[end..end + word.len()].eq_ignore_ascii_case(word.as_bytes())
+                {
+                    matched = false;
+                    break;
+                }
+                end += word.len();
+                if !word_boundary_after(text, end) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return Some((start, end));
+        }
+        offset = start + first_len.max(1);
+    }
+    None
 }
 
 fn find_phrase(
@@ -1212,7 +1403,90 @@ mod tests {
         tail.push("\u{301}Resume\u{301} Σίγμα");
         tail.push("ASCII");
         text.extend(tail);
-        assert_eq!(text.folded, fold_search_text(&text.original));
+        let expected = fold_search_text(&text.original);
+        assert_eq!(text.folded, expected);
+    }
+
+    #[test]
+    fn ascii_content_matches_case_insensitively_without_a_folded_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        std::fs::write(&path, codex_line("user", "Alpha OMEGA stays Mixed")).unwrap();
+        let list = vec![found(Source::Codex(path), "mixed", "Mixed case")];
+        let mut index = SearchIndex::new();
+        index.refresh(&list);
+        assert!(
+            index.docs[&list[0].session_id()]
+                .committed
+                .folded
+                .is_empty()
+        );
+        for query in ["alpha omega", "\"alpha omega\"", "ALPHA mixed"] {
+            let hits = index.search(query, 10);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(
+                hits[0]
+                    .snippet
+                    .as_deref()
+                    .is_some_and(|snippet| snippet.contains("Alpha OMEGA")),
+                "{query}: {:?}",
+                hits[0].snippet
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_search_returns_an_earlier_mixed_case_match_before_a_lowercase_match() {
+        let mut text = Text::default();
+        let prefix = "x".repeat(70);
+        text.push(&format!("{prefix}aBc filler abc"));
+        assert_eq!(
+            ascii_indexed_find(&text, b"abc", 0),
+            Some(70),
+            "mixed-case match must win over the later lowercase match"
+        );
+        assert_eq!(ascii_indexed_find(&text, b"abc", 71), Some(81));
+    }
+
+    #[test]
+    fn ascii_indexed_find_matches_a_naive_scan_on_mixed_case_inputs() {
+        let alphabet = b"aAbBxX z";
+        let mut state = 0x9e3779b97f4a7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..500 {
+            let text_len = (random() % 80) as usize + 1;
+            let text: String = (0..text_len)
+                .map(|_| alphabet[(random() % alphabet.len() as u64) as usize] as char)
+                .collect();
+            let needle_len = (random() % 5) as usize + 1;
+            let needle: String = (0..needle_len)
+                .map(|_| b"abxz"[(random() % 4) as usize] as char)
+                .collect();
+            let from = (random() % (text_len as u64 + 1)) as usize;
+            let mut indexed = Text {
+                original: text.clone(),
+                ..Text::default()
+            };
+            indexed.count_bytes(&text);
+            let expected = (needle.len() <= text.len())
+                .then(|| {
+                    (from..=text.len() - needle.len()).find(|start| {
+                        text.as_bytes()[*start..*start + needle.len()]
+                            .eq_ignore_ascii_case(needle.as_bytes())
+                    })
+                })
+                .flatten();
+            assert_eq!(
+                ascii_indexed_find(&indexed, needle.as_bytes(), from),
+                expected,
+                "case={case} text={text:?} needle={needle:?} from={from}"
+            );
+        }
     }
 
     #[test]
