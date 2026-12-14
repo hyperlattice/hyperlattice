@@ -136,6 +136,7 @@ pub enum Key {
     HelpNewChatInFolder,
     HelpFindChatsFoldersCommands,
     HelpToggleChatsList,
+    HelpRestoreArchivedChat,
     HelpNextPrevChat,
     HelpReturnPreviousChat,
     HelpJumpToChatByNumber,
@@ -599,6 +600,13 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::French => "Afficher ou masquer les chats",
             Language::German => "Chatliste ein- oder ausblenden",
             Language::Japanese => "チャット一覧の表示/非表示",
+        },
+        Key::HelpRestoreArchivedChat => match lang {
+            Language::English => "Restore the most recently archived chat",
+            Language::Spanish => "Restaurar el chat archivado más reciente",
+            Language::French => "Restaurer le chat archivé le plus récent",
+            Language::German => "Zuletzt archivierten Chat wiederherstellen",
+            Language::Japanese => "最近アーカイブしたチャットを復元",
         },
         Key::HelpNextPrevChat => match lang {
             Language::English => "Next / previous chat",

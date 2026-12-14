@@ -52,6 +52,7 @@ pub struct State {
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
+    archived_order: Vec<SessionId>,
     snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
@@ -75,6 +76,7 @@ impl Default for State {
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
             pinned: HashSet::new(),
+            archived_order: Vec::new(),
             snoozed: HashMap::new(),
             tag_filter: None,
             menu: None,
@@ -675,6 +677,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
+    state.archived_order = prefs.archived_session_order.clone();
     state.snoozed = prefs
         .snoozed_sessions
         .iter()
@@ -703,6 +706,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.archived_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
+    prefs.archived_session_order = state.archived_order.clone();
     prefs.snoozed_sessions = state
         .snoozed
         .iter()
@@ -718,6 +722,50 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
         .collect();
     prefs.sidebar_by_account = state.by_account;
     prefs.recent_chat_filters = state.recent_chat_filters.clone();
+}
+
+pub fn sync_archive_order(state: &mut State, model: &crate::model::Model) -> bool {
+    let before = state.archived_order.clone();
+    state
+        .archived_order
+        .retain(|session| model.session(*session).is_some_and(|meta| meta.archived));
+    let mut known: HashSet<_> = state.archived_order.iter().copied().collect();
+    let missing: Vec<_> = model
+        .sessions()
+        .filter(|meta| meta.archived && !known.contains(&meta.id))
+        .map(|meta| meta.id)
+        .collect();
+    for session in missing.into_iter().rev() {
+        if known.insert(session) {
+            state.archived_order.push(session);
+        }
+    }
+    before != state.archived_order
+}
+
+pub fn replace_archived_session(state: &mut State, old: SessionId, new: SessionId) {
+    if let Some(position) = state
+        .archived_order
+        .iter()
+        .position(|session| *session == old)
+    {
+        state.archived_order[position] = new;
+    }
+}
+
+pub fn most_recent_archived(state: &State, model: &crate::model::Model) -> Option<SessionId> {
+    state
+        .archived_order
+        .iter()
+        .rev()
+        .copied()
+        .find(|session| model.session(*session).is_some_and(|meta| meta.archived))
+        .or_else(|| {
+            model
+                .sessions()
+                .find(|meta| meta.archived)
+                .map(|meta| meta.id)
+        })
 }
 
 fn cmd(id: &str, arg: impl ToString) -> Action {

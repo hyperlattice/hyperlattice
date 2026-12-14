@@ -603,6 +603,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("!terminalFocus"),
     ),
+    (
+        "ctrl+shift+u",
+        "session.unarchiveLast",
+        None,
+        Some("!terminalFocus"),
+    ),
     ("alt+s", "accounts.switch", None, Some("composerFocus")),
     ("ctrl+,", "settings.open", None, None),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
