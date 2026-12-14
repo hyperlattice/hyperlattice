@@ -967,6 +967,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: show session information and statistics",
         ),
         ("session.next", "Session: next"),
+        ("session.nextSidebar", "Session: next in sidebar"),
         (
             "session.nextAttention",
             "Session: next chat needing attention",
@@ -4750,6 +4751,22 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.next" => step_mru_session(state, 1),
+        "session.nextSidebar" => {
+            let sessions = sessions();
+            let count = sessions.len() as isize;
+            let current = state
+                .model
+                .active
+                .and_then(|active| sessions.iter().position(|id| *id == active));
+            let next = match current {
+                Some(index) => (index as isize + 1).rem_euclid(count.max(1)) as usize,
+                None => 0,
+            };
+            sessions
+                .get(next)
+                .copied()
+                .map(|session| vec![Action::SelectSession(session)])
+        }
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -10348,5 +10365,22 @@ mod tests {
 
         update(&mut state, Action::Command(Command::new("session.next")));
         assert_eq!(state.model.active, Some(replaced.id));
+    }
+
+    #[test]
+    fn send_and_advance_walks_sidebar_order_instead_of_bouncing_in_mru() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 3);
+        let (s0, s1, s2) = (sidebar_order[0], sidebar_order[1], sidebar_order[2]);
+
+        update(&mut state, Action::SelectSession(s0));
+        type_text(&mut state, "first prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s1));
+
+        type_text(&mut state, "second prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s2));
     }
 }

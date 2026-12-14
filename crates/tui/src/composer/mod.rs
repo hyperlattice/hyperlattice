@@ -1693,7 +1693,7 @@ fn advance_after_submit(
                 *select = false;
             }
         }
-        actions.push(Action::Command(Command::new("session.next")));
+        actions.push(Action::Command(Command::new("session.nextSidebar")));
     }
     actions
 }
