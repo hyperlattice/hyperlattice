@@ -802,14 +802,23 @@ fn split_project_arg(arg: &str) -> (&str, Option<ProjectId>) {
     (arg, None)
 }
 
-fn command_value_project(explicit: Option<ProjectId>, cx: &UpdateCx) -> Option<ProjectId> {
+fn command_value_project(
+    explicit: Option<ProjectId>,
+    target: Option<hl_core::SessionId>,
+    state: &State,
+    cx: &UpdateCx,
+) -> Option<ProjectId> {
+    let session_project =
+        |session: hl_core::SessionId| cx.model.session(session).map(|meta| meta.project);
+    let selected_project = match state.cursor {
+        Some(Row::Project(project) | Row::More(project)) => Some(project),
+        Some(Row::Session(session)) => session_project(session),
+        Some(Row::Account(_)) | None => None,
+    };
     explicit
-        .or_else(|| {
-            cx.model
-                .active
-                .and_then(|session| cx.model.session(session))
-                .map(|meta| meta.project)
-        })
+        .or_else(|| target.and_then(session_project))
+        .or(selected_project)
+        .or_else(|| cx.model.active.and_then(session_project))
         .filter(|&project| cx.model.project(project).is_some())
 }
 
@@ -1374,7 +1383,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "sidebar.projectIcon" => {
                 let arg = command.arg.as_deref().unwrap_or_default();
                 let (value, explicit) = split_project_arg(arg);
-                let Some(project) = command_value_project(explicit, cx) else {
+                let Some(project) = command_value_project(explicit, command.target, state, cx)
+                else {
                     return vec![notify(
                         NoticeLevel::Warning,
                         "Choose an existing project first.",
@@ -1388,7 +1398,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "sidebar.projectColor" => {
                 let arg = command.arg.as_deref().unwrap_or_default();
                 let (value, explicit) = split_project_arg(arg);
-                let Some(project) = command_value_project(explicit, cx) else {
+                let Some(project) = command_value_project(explicit, command.target, state, cx)
+                else {
                     return vec![notify(
                         NoticeLevel::Warning,
                         "Choose an existing project first.",
@@ -2640,6 +2651,70 @@ mod tests {
         type_text(&mut state, "/project-icon clear");
         press(&mut state, "enter");
         assert!(!state.prefs().project_appearances.contains_key(&project));
+    }
+
+    #[test]
+    fn targeted_project_appearance_commands_use_the_originating_chat() {
+        let mut state = booted(100, 30);
+        let active_project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+        let origin = state
+            .model
+            .sessions()
+            .find(|session| session.project != active_project)
+            .expect("a session in another project")
+            .clone();
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.projectIcon", "zz").for_session(origin.id)),
+        );
+
+        let prefs = state.prefs();
+        assert_eq!(
+            prefs
+                .project_appearances
+                .get(&origin.project)
+                .and_then(|appearance| appearance.icon.as_deref()),
+            Some("zz")
+        );
+        assert!(!prefs.project_appearances.contains_key(&active_project));
+    }
+
+    #[test]
+    fn untargeted_project_appearance_commands_use_the_highlighted_project() {
+        let mut state = booted(100, 30);
+        let active_project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+        let highlighted = state
+            .model
+            .projects_newest_first()
+            .iter()
+            .map(|project| project.id)
+            .find(|project| *project != active_project)
+            .expect("another project");
+        state.sidebar.cursor = Some(Row::Project(highlighted));
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.projectColor", "cyan")),
+        );
+
+        let prefs = state.prefs();
+        assert_eq!(
+            prefs
+                .project_appearances
+                .get(&highlighted)
+                .and_then(|appearance| appearance.color),
+            Some(crate::prefs::ProjectTint::Cyan)
+        );
+        assert!(!prefs.project_appearances.contains_key(&active_project));
     }
 
     #[test]
