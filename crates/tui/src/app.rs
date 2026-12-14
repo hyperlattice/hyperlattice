@@ -372,6 +372,12 @@ struct PendingHandoffArchive {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionMruCycle {
+    order: Vec<SessionId>,
+    index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SubmittedResolution {
     Permission(String),
     Question(hl_core::QuestionAnswers),
@@ -463,6 +469,8 @@ pub struct AppState {
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
     open_at_last_layout_pending: bool,
+    session_mru: Vec<SessionId>,
+    mru_cycle: Option<SessionMruCycle>,
 }
 
 macro_rules! cx {
@@ -566,6 +574,8 @@ impl AppState {
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
             open_at_last_layout_pending: false,
+            session_mru: Vec::new(),
+            mru_cycle: None,
         };
         state.relayout();
         state
@@ -1132,7 +1142,11 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             state.target_pane().and_then(|view| view.session)
         }
     };
+    commit_mru_cycle(state);
     state.model.active = session.filter(|id| state.model.session(*id).is_some());
+    if let Some(session) = state.model.active {
+        record_session_mru(state, session);
+    }
     state.focus_after_permission = None;
     actions.extend([
         Action::Transcript(transcript::Msg::SessionChanged),
@@ -1222,7 +1236,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => {
+            commit_mru_cycle(state);
+            on_paste(state, text)
+        }
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()
@@ -1292,6 +1309,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
             select,
         } => {
+            commit_mru_cycle(state);
             let actions = start_session(state, text, attachments);
             if !select {
                 state.select_created_session = false;
@@ -1304,6 +1322,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
             state
                 .last_prompts
@@ -1332,6 +1351,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
             let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
                 session,
@@ -1697,6 +1717,7 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if let Some(command) = &bound
         && command.id == "app.quit"
     {
+        commit_mru_cycle(state);
         return vec![Action::Command(command.clone())];
     }
     let key = if state.captures_input()
@@ -1707,41 +1728,81 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     } else {
         key
     };
+    let is_modifier = matches!(key.code, KeyCode::Modifier(_));
     if help::captures_input(&state.help) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Help(help::Msg::Key(key))];
     }
     if picker::captures_input(&state.picker) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Picker(picker::Msg::Key(key))];
     }
     if settings::captures_input(&state.settings) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Settings(settings::Msg::Key(key))];
     }
     if dialog::captures_input(&state.dialog) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Dialog(dialog::Msg::Key(key))];
     }
     if inspector::captures_input(&state.inspector) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Inspector(inspector::Msg::Key(key))];
     }
     if palette::captures_input(&state.palette) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Palette(palette::Msg::Key(key))];
     }
     if tree::captures_input(&state.tree) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Tree(tree::Msg::Key(key))];
     }
     if sidebar::captures_input(&state.sidebar) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Sidebar(sidebar::Msg::Key(key))];
     }
     if composer::captures_input(&state.composer) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Composer(composer::Msg::Key(key))];
     }
     if review::captures_input(&state.review) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Review(review::Msg::Key(key))];
     }
     if transcript::captures_input(&state.transcript) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
     if let Some(command) = bound {
+        if !is_mru_cycle_command(&command.id) {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Command(command)];
+    }
+    if !is_modifier {
+        commit_mru_cycle(state);
     }
     vec![match state.focus {
         Focus::Sidebar => Action::Sidebar(sidebar::Msg::Key(key)),
@@ -1752,6 +1813,9 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 }
 
 fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
+    if !matches!(mouse.kind, MouseEventKind::Moved) {
+        commit_mru_cycle(state);
+    }
     if help::captures_input(&state.help) {
         return vec![Action::Help(help::Msg::Mouse(mouse))];
     }
@@ -2124,6 +2188,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 })
                 .collect();
             terminal::replace_session(&mut state.terminal, *old, new.id);
+            replace_session_mru(state, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
             {
@@ -2471,6 +2536,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     if !suppress_prompt_echo {
         state.model.apply(event);
     }
+    if check_due {
+        prune_session_mru(state);
+    }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
         && let Some(meta) = state.model.session(pending.session).cloned()
@@ -2632,9 +2700,171 @@ pub(crate) fn chat_session_settled(state: &AppState) -> bool {
     state.model.snapshot_loaded && !state.select_created_session
 }
 
+fn is_mru_cycle_command(id: &str) -> bool {
+    matches!(id, "session.next" | "session.prev")
+}
+
+fn record_session_mru(state: &mut AppState, session: SessionId) {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return;
+    }
+    state.session_mru.retain(|id| *id != session);
+    state.session_mru.insert(0, session);
+}
+
+fn commit_mru_cycle(state: &mut AppState) {
+    if state.mru_cycle.take().is_some()
+        && let Some(active) = state.model.active
+    {
+        record_session_mru(state, active);
+    }
+}
+
+fn prune_session_mru(state: &mut AppState) {
+    let is_live = |id: SessionId| state.model.session(id).is_some_and(|meta| !meta.archived);
+    state.session_mru.retain(|id| is_live(*id));
+    if let Some(cycle) = &mut state.mru_cycle {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = is_live(*id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle
+                .index
+                .saturating_sub(removed_before)
+                .min(cycle.order.len() - 1);
+        }
+    }
+}
+
+fn replace_session_mru(state: &mut AppState, old: SessionId, new: SessionId) {
+    let replace_vec = |ids: &mut Vec<SessionId>| {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.retain_mut(|id| {
+            if *id == old {
+                *id = new;
+            }
+            seen.insert(*id)
+        });
+    };
+    replace_vec(&mut state.session_mru);
+    if let Some(cycle) = &mut state.mru_cycle {
+        replace_vec(&mut cycle.order);
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle.index.min(cycle.order.len() - 1);
+        }
+    }
+}
+
+fn mru_switch_order(state: &AppState) -> Vec<SessionId> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let mut order = Vec::with_capacity(visible.len());
+    let mut seen = HashSet::with_capacity(visible.len());
+    if let Some(active) = state.model.active
+        && visible_set.contains(&active)
+        && seen.insert(active)
+    {
+        order.push(active);
+    }
+    for &id in &state.session_mru {
+        if visible_set.contains(&id) && seen.insert(id) {
+            order.push(id);
+        }
+    }
+    for &id in visible.iter() {
+        if seen.insert(id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+fn step_mru_session(state: &mut AppState, offset: isize) -> Option<Vec<Action>> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    if visible.is_empty() {
+        state.mru_cycle = None;
+        return None;
+    }
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let (mut order, removed_before, prev_index) = if let Some(mut cycle) = state.mru_cycle.take() {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = visible_set.contains(id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        let existing: HashSet<SessionId> = cycle.order.iter().copied().collect();
+        for &id in visible.iter() {
+            if !existing.contains(&id) {
+                cycle.order.push(id);
+            }
+        }
+        (cycle.order, removed_before, Some(cycle.index))
+    } else {
+        (mru_switch_order(state), 0, None)
+    };
+    if order.is_empty() {
+        return None;
+    }
+    let count = order.len() as isize;
+    let current = state
+        .model
+        .active
+        .and_then(|active| order.iter().position(|id| *id == active));
+    let next = match (current, prev_index) {
+        (Some(index), _) => (index as isize + offset).rem_euclid(count) as usize,
+        (None, Some(index)) => {
+            let base = index.saturating_sub(removed_before);
+            if offset >= 0 {
+                base % order.len()
+            } else {
+                (base as isize - 1).rem_euclid(count) as usize
+            }
+        }
+        (None, None) => {
+            if offset >= 0 {
+                0
+            } else {
+                order.len() - 1
+            }
+        }
+    };
+    let target = order[next];
+    order.shrink_to_fit();
+    state.mru_cycle = Some(SessionMruCycle { order, index: next });
+    Some(select_session_inner(state, target, false))
+}
+
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    select_session_inner(state, session, true)
+}
+
+fn select_session_inner(state: &mut AppState, session: SessionId, record_mru: bool) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
+    }
+    if record_mru {
+        commit_mru_cycle(state);
+        record_session_mru(state, session);
     }
     state.model.active = Some(session);
     state.model.unread.remove(&session);
@@ -2754,6 +2984,9 @@ fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment
 }
 
 fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
+    if !is_mru_cycle_command(&command.id) {
+        commit_mru_cycle(state);
+    }
     if command.id == "session.tree" {
         return vec![Action::Tree(tree::Msg::Command(command))];
     }
@@ -3797,19 +4030,6 @@ fn wake_picker(state: &AppState) -> Vec<Action> {
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
-    let step_session = |offset: isize| {
-        let sessions = sessions();
-        let count = sessions.len() as isize;
-        let current = state
-            .model
-            .active
-            .and_then(|active| sessions.iter().position(|id| *id == active));
-        let next = match current {
-            Some(index) => (index as isize + offset).rem_euclid(count.max(1)) as usize,
-            None => 0,
-        };
-        sessions.get(next).copied().map(Action::SelectSession)
-    };
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
@@ -4529,7 +4749,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 enable,
             })]
         }),
-        "session.next" => step_session(1).map(|action| vec![action]),
+        "session.next" => step_mru_session(state, 1),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -4547,7 +4767,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ResumeSession,
             })],
         }),
-        "session.prev" => step_session(-1).map(|action| vec![action]),
+        "session.prev" => step_mru_session(state, -1),
         "session.search" => match command.arg.as_deref().map(str::trim) {
             Some(query) if !query.is_empty() => Some(start_global_search(state, query)),
             _ => Some(vec![Action::OpenPicker(picker::Spec {
@@ -9980,5 +10200,153 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert_eq!(state.model.session_tags(active), &["dev"]);
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_sessions_in_mru_order_and_commits_on_interaction() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            sidebar_order.len() >= 4,
+            "expected at least 4 fixture sessions, got {}",
+            sidebar_order.len()
+        );
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s3));
+        assert_eq!(state.model.active, Some(s3));
+
+        // Repeated Ctrl+Tab walks MRU order [s3, s0, s2, s1, ...] without ping-ponging,
+        // even when background ticks arrive between presses.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        let later = state.model.now + chrono::Duration::seconds(1);
+        update(&mut state, Action::Tick(later));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+
+        // Ctrl+Shift+Tab steps backward within the same MRU cycle.
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Interacting in the landed chat commits it to the front of MRU,
+        // so the next Ctrl+Tab toggles back to the previous chat (s3).
+        type_text(&mut state, "hello");
+        assert!(state.mru_cycle.is_none());
+        assert_eq!(state.session_mru.first().copied(), Some(s0));
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+    }
+
+    #[test]
+    fn mru_updates_from_sidebar_command_and_created_sessions_while_preserving_positional_select() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 3);
+        let (s0, s1, s2) = (sidebar_order[0], sidebar_order[1], sidebar_order[2]);
+
+        // Positional session.select still uses sidebar order (1-based) and updates MRU.
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", "3")),
+        );
+        assert_eq!(state.model.active, Some(s2));
+        assert_eq!(state.session_mru.first().copied(), Some(s2));
+
+        // Sidebar keyboard navigation + Enter selects via sidebar path and updates MRU.
+        if state.layout.sidebar.is_none() {
+            update(&mut state, Action::Command(Command::new("sidebar.toggle")));
+        }
+        update(&mut state, Action::Command(Command::new("focus.sidebar")));
+        assert_eq!(state.focus, Focus::Sidebar);
+        update(&mut state, Action::Sidebar(sidebar::Msg::Reveal(s0)));
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(s0));
+        assert_eq!(state.session_mru[0], s0);
+        assert_eq!(state.session_mru[1], s2);
+
+        // Creating and selecting a new session places it at the front of MRU.
+        let mut created = state.model.session(s1).unwrap().clone();
+        created.id = SessionId::from_u128(4242);
+        created.title = "brand-new-chat".into();
+        state.select_created_session = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created.clone())),
+        );
+        assert_eq!(state.model.active, Some(created.id));
+        assert_eq!(state.session_mru[0], created.id);
+        assert_eq!(state.session_mru[1], s0);
+
+        // Ctrl+Tab immediately returns to s0, then s2.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_prunes_archived_and_removed_sessions_and_remaps_replaced_sessions() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build MRU: [s3, s2, s1, s0]
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Archive s2 -> pruned from MRU; session.next from s3 skips s2 and lands on s1.
+        let mut archived = state.model.session(s2).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        assert!(!state.session_mru.contains(&s2));
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(s1));
+
+        // Replace s0 with a new SessionId mid-cycle -> remapped in MRU and cycle.
+        let mut replaced = state.model.session(s0).unwrap().clone();
+        replaced.id = SessionId::from_u128(7777);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: s0,
+                new: replaced.clone(),
+            }),
+        );
+        assert!(!state.session_mru.contains(&s0));
+        assert!(state.session_mru.contains(&replaced.id));
+
+        // Remove currently active session s1 mid-cycle -> active becomes None,
+        // next session.next still advances cleanly to replaced s0 without panicking.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s1)));
+        assert!(!state.session_mru.contains(&s1));
+        assert_eq!(state.model.active, None);
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(replaced.id));
     }
 }
