@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -54,11 +55,25 @@ fn wait_for(condition: impl Fn() -> bool, timeout: Duration, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
-fn runs_count(dir: &Path) -> u64 {
+fn runs_count(dir: &Path, name: &str) -> u64 {
     let output = run(dir, &["ls", "--json"]);
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    json["nightly"]["runs"].as_u64().unwrap()
+    json[name]["runs"].as_u64().unwrap()
+}
+
+fn lock_slot(dir: &Path, pool: &str, index: u64) -> File {
+    let pool_dir = dir.join("data/automation-pools").join(pool);
+    std::fs::create_dir_all(&pool_dir).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(pool_dir.join(format!("{index}.pid")))
+        .unwrap();
+    file.try_lock().unwrap();
+    file
 }
 
 struct SchedulerGuard<'a> {
@@ -75,10 +90,7 @@ impl Drop for SchedulerGuard<'_> {
 fn the_scheduler_defers_due_automations_until_a_pool_opens() {
     let dir = tempfile::tempdir().unwrap();
     add_pooled_automation(dir.path());
-    let pool = dir.path().join("data/automation-pools/builders");
-    std::fs::create_dir_all(&pool).unwrap();
-    let slot = pool.join("0.pid");
-    std::fs::write(&slot, format!("{}\n", std::process::id())).unwrap();
+    let slot = lock_slot(dir.path(), "builders", 0);
 
     let output = run(dir.path(), &["start"]);
     assert!(
@@ -93,11 +105,11 @@ fn the_scheduler_defers_due_automations_until_a_pool_opens() {
         "the scheduler to start",
     );
     std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(runs_count(dir.path()), 0);
+    assert_eq!(runs_count(dir.path(), "nightly"), 0);
 
-    std::fs::remove_file(&slot).unwrap();
+    drop(slot);
     wait_for(
-        || runs_count(dir.path()) == 1,
+        || runs_count(dir.path(), "nightly") == 1,
         Duration::from_secs(8),
         "the queued automation to run",
     );
@@ -129,10 +141,7 @@ fn pooled_automations_are_stored_and_listed() {
 fn a_manual_run_waits_for_a_full_pool_then_runs() {
     let dir = tempfile::tempdir().unwrap();
     add_pooled_automation(dir.path());
-    let pool = dir.path().join("data/automation-pools/builders");
-    std::fs::create_dir_all(&pool).unwrap();
-    let slot = pool.join("0.pid");
-    std::fs::write(&slot, format!("{}\n", std::process::id())).unwrap();
+    let slot = lock_slot(dir.path(), "builders", 0);
 
     let mut waiting = command(dir.path())
         .args(["run", "nightly"])
@@ -143,11 +152,9 @@ fn a_manual_run_waits_for_a_full_pool_then_runs() {
         waiting.try_wait().unwrap().is_none(),
         "automation run did not wait for the full pool"
     );
-    waiting.kill().unwrap();
-    waiting.wait().unwrap();
 
-    std::fs::remove_file(&slot).unwrap();
-    let output = run(dir.path(), &["run", "nightly"]);
+    drop(slot);
+    let output = waiting.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -159,4 +166,122 @@ fn a_manual_run_waits_for_a_full_pool_then_runs() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["nightly"]["runs"], 1);
     assert_eq!(json["nightly"]["last_success"], true);
+}
+
+#[test]
+fn pool_limits_are_shared_and_pool_names_cannot_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = [
+        "add",
+        "first",
+        "summarize the repository",
+        "--every",
+        "1h",
+        "--cwd",
+        dir.path().to_str().unwrap(),
+        "--pool",
+        "shared",
+        "--pool-limit",
+        "3",
+    ];
+    let output = run(dir.path(), &base);
+    assert!(output.status.success());
+
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "second",
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--pool",
+            "shared",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(dir.path(), &["ls", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["second"]["pool_limit"], 3);
+
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "conflicting",
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--pool",
+            "shared",
+            "--pool-limit",
+            "2",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already uses limit 3"));
+
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "dotdot",
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--pool",
+            "..",
+        ],
+    );
+    assert!(!output.status.success());
+}
+
+#[test]
+fn the_scheduler_runs_never_started_automations_before_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha", "beta"] {
+        let output = run(
+            dir.path(),
+            &[
+                "add",
+                name,
+                "summarize the repository",
+                "--every",
+                "1s",
+                "--cwd",
+                dir.path().to_str().unwrap(),
+                "--pool",
+                "fair",
+                "--pool-limit",
+                "1",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = run(dir.path(), &["start"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _scheduler = SchedulerGuard { dir: dir.path() };
+    wait_for(
+        || runs_count(dir.path(), "alpha") >= 1 && runs_count(dir.path(), "beta") >= 1,
+        Duration::from_secs(12),
+        "both pooled automations to run",
+    );
 }

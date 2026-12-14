@@ -45,7 +45,7 @@ pub enum AutomationCommand {
         #[arg(
             long,
             requires = "pool",
-            help = "Maximum concurrent runs in --pool (default 1); the lowest limit in a pool wins"
+            help = "Maximum concurrent runs in --pool (default 1); all automations in a pool share one limit"
         )]
         pool_limit: Option<u64>,
         #[arg(long, help = "Create the automation without enabling it")]
@@ -270,6 +270,10 @@ pub async fn run(
             if store.automations.contains_key(&name) {
                 bail!("automation already exists: {name}");
             }
+            let pool_limit = pool
+                .as_deref()
+                .map(|pool| configure_pool_limit(&store, pool, pool_limit))
+                .transpose()?;
             store.automations.insert(
                 name.clone(),
                 Automation {
@@ -303,7 +307,7 @@ pub async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&store.automations)?);
             } else {
-                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tPOOL\tCWD");
+                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD\tPOOL");
                 for (name, automation) in &store.automations {
                     println!(
                         "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
@@ -321,10 +325,10 @@ pub async fn run(
                             (Some(false), None) => "error".into(),
                             (None, _) => "never run".into(),
                         },
+                        automation.cwd.display(),
                         automation.pool.as_deref().map_or("-".into(), |pool| {
-                            format!("{pool}/{}", automation.pool_limit.unwrap_or(1))
-                        }),
-                        automation.cwd.display()
+                            format!("{pool}/{}", effective_pool_limit(&store, pool))
+                        })
                     );
                 }
             }
@@ -542,6 +546,7 @@ fn validate_name(name: &str) -> Result<()> {
 
 fn validate_pool_name(name: &str) -> Result<()> {
     if !name.is_empty()
+        && !matches!(name, "." | "..")
         && name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
@@ -561,36 +566,86 @@ fn effective_pool_limit(store: &AutomationStore, pool: &str) -> u64 {
         .unwrap_or(1)
 }
 
-struct PoolSlot(PathBuf);
+fn configure_pool_limit(
+    store: &AutomationStore,
+    pool: &str,
+    requested: Option<u64>,
+) -> Result<u64> {
+    let existing = store
+        .automations
+        .values()
+        .filter(|automation| automation.pool.as_deref() == Some(pool))
+        .map(|automation| automation.pool_limit.unwrap_or(1))
+        .min();
+    match (existing, requested) {
+        (Some(existing), Some(requested)) if existing != requested => bail!(
+            "automation pool `{pool}` already uses limit {existing}; remove its automations before changing the limit"
+        ),
+        (Some(existing), _) => Ok(existing),
+        (None, requested) => Ok(requested.unwrap_or(1)),
+    }
+}
+
+struct PoolSlot {
+    file: std::fs::File,
+}
 
 impl PoolSlot {
     fn try_acquire(paths: &Paths, pool: &str, limit: u64) -> Option<Self> {
         let dir = paths.data.join("automation-pools").join(pool);
         std::fs::create_dir_all(&dir).ok()?;
-        for _ in 0..2 {
-            for index in 0..limit.max(1) {
-                let path = dir.join(format!("{index}.pid"));
-                let mut options = std::fs::OpenOptions::new();
-                match options.create_new(true).write(true).open(&path) {
-                    Ok(mut file) => {
-                        use std::io::Write as _;
-                        writeln!(file, "{}", std::process::id()).ok()?;
-                        return Some(Self(path));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let live = std::fs::read_to_string(&path)
-                            .ok()
-                            .and_then(|text| text.lines().next()?.trim().parse::<u32>().ok())
-                            .is_some_and(pid_alive);
-                        if !live {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                    Err(_) => {}
+        let coordinator = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("lock"))
+            .ok()?;
+        if coordinator.try_lock().is_err() {
+            return None;
+        }
+        let limit = limit.max(1);
+        let mut max_index = limit - 1;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if let Some(index) = name
+                    .strip_suffix(".pid")
+                    .and_then(|stem| stem.parse::<u64>().ok())
+                {
+                    max_index = max_index.max(index);
                 }
             }
         }
-        None
+        let mut active = 0_u64;
+        let mut candidate = None;
+        for index in 0..=max_index {
+            let path = dir.join(format!("{index}.pid"));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .ok()?;
+            match file.try_lock() {
+                Ok(()) => {
+                    if candidate.is_none() {
+                        candidate = Some(file);
+                    }
+                }
+                Err(_) => active += 1,
+            }
+        }
+        if active + u64::from(candidate.is_some()) > limit {
+            return None;
+        }
+        let file = candidate?;
+        write_pool_pid(&file, std::process::id());
+        Some(Self { file })
     }
 
     async fn wait(paths: &Paths, pool: &str, limit: u64) -> Self {
@@ -607,13 +662,18 @@ impl PoolSlot {
     }
 
     fn update_pid(&self, pid: u32) {
-        let _ = write_private(&self.0, format!("{pid}\n").as_bytes());
+        write_pool_pid(&self.file, pid);
     }
 }
 
-impl Drop for PoolSlot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+fn write_pool_pid(file: &std::fs::File, pid: u32) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    if file.set_len(0).is_err() {
+        return;
+    }
+    let mut file = file;
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = writeln!(file, "{pid}");
     }
 }
 
@@ -877,10 +937,20 @@ async fn daemon(
                 continue;
             }
         };
-        for (name, automation) in &store.automations {
-            if !automation.enabled || active.contains(name) || !due(automation, now) {
-                continue;
-            }
+        let mut due_automations: Vec<_> = store
+            .automations
+            .iter()
+            .filter(|(name, automation)| {
+                automation.enabled && !active.contains(*name) && due(automation, now)
+            })
+            .collect();
+        due_automations.sort_by(|(first_name, first), (second_name, second)| {
+            first
+                .last_started_at
+                .cmp(&second.last_started_at)
+                .then_with(|| first_name.cmp(second_name))
+        });
+        for (name, automation) in due_automations {
             let pool_limit = automation
                 .pool
                 .as_deref()
@@ -936,7 +1006,7 @@ async fn execute_automation(
     explicit_data: bool,
     kind: AutomationRunKind,
 ) -> RunOutcome {
-    let started_at = Utc::now();
+    let mut started_at = Utc::now();
     let finished_at = started_at;
     let log_dir = automation_log_dir(paths);
     let _ = std::fs::create_dir_all(&log_dir);
@@ -991,6 +1061,7 @@ async fn execute_automation(
             };
         }
     }
+    started_at = Utc::now();
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
@@ -1251,5 +1322,51 @@ mod tests {
         assert_eq!(active_marker("123\nmanual\n"), Some((123, false)));
         assert_eq!(active_marker("123\nscheduled\n"), Some((123, true)));
         assert_eq!(active_marker("123\n"), Some((123, true)));
+    }
+
+    #[test]
+    fn pool_names_reject_current_and_parent_directories() {
+        assert!(validate_pool_name("workers").is_ok());
+        assert!(validate_pool_name("workers.v2").is_ok());
+        assert!(validate_pool_name(".").is_err());
+        assert!(validate_pool_name("..").is_err());
+    }
+
+    #[test]
+    fn pool_slots_ignore_pid_litter_and_are_exclusive() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let dir = paths.data.join("automation-pools/workers");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0.pid"), "0\n").unwrap();
+        let first = PoolSlot::try_acquire(&paths, "workers", 1).unwrap();
+        assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_none());
+        drop(first);
+        assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_some());
+    }
+
+    #[test]
+    fn reduced_pool_limits_count_locked_high_index_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let dir = paths.data.join("automation-pools/workers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let high = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("1.pid"))
+            .unwrap();
+        high.try_lock().unwrap();
+        assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_none());
+        drop(high);
+        assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_some());
     }
 }
