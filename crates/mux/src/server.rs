@@ -6121,6 +6121,21 @@ fn spawn_process(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn duplicate_pty_master_for_output(master: &dyn MasterPty) -> Option<std::fs::File> {
+    // Linux /dev/fd reopens /dev/ptmx instead of duplicating the existing master.
+    // pidfd_getfd duplicates the live descriptor without requiring unsafe fd borrowing.
+    let fd = master.as_raw_fd()?;
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok()?;
+    rustix::process::pidfd_getfd(&pidfd, fd, rustix::process::PidfdGetfdFlags::empty())
+        .ok()
+        .map(std::fs::File::from)
+}
+
 fn spawn_process_with_id(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -6138,13 +6153,14 @@ fn spawn_process_with_id(
             pixel_height: 0,
         })
         .map_err(|err| eyre!(err.to_string()))?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    let output_file = duplicate_pty_master_for_output(pty.master.as_ref());
+    #[cfg(target_os = "macos")]
     let output_file = pty
         .master
         .as_raw_fd()
-        .filter(|_| cfg!(target_os = "macos"))
         .and_then(|fd| std::fs::File::open(format!("/dev/fd/{fd}")).ok());
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let output_file: Option<std::fs::File> = None;
     let output_pooled = output_file.is_some();
     let reader = if output_pooled {
@@ -10170,6 +10186,39 @@ mod tests {
         let negotiated =
             json_capture_for_capabilities(&[wire::CAPABILITY_STREAM_METADATA.into()]).await;
         assert_eq!(negotiated.scrollback_generation, Some(1_234));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_output_duplicate_reads_existing_pty_master() {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg("printf pooled");
+        let mut child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let mut output = duplicate_pty_master_for_output(pty.master.as_ref()).unwrap();
+        let timeout = rustix::event::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let mut poll_fds = [rustix::event::PollFd::new(
+            &output,
+            rustix::event::PollFlags::IN,
+        )];
+        assert_eq!(rustix::event::poll(&mut poll_fds, Some(&timeout)), Ok(1));
+        let mut bytes = [0_u8; 6];
+        output.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pooled");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
