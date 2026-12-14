@@ -2060,6 +2060,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             }));
         }
         EngineEvent::SessionReverted { session, .. } => {
+            state.last_prompts.remove(session);
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
@@ -4448,6 +4449,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })
                 .cloned()
                 .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
+            if (text.trim().is_empty() || text == "[attachment]") && attachments.is_empty() {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "The original attachment is no longer available; resend it before retrying.",
+                )];
+            }
             vec![Action::SubmitPrompt {
                 session,
                 text,
@@ -7077,6 +7084,49 @@ mod tests {
                 attachments: vec![attachment],
             })]
         );
+    }
+
+    #[test]
+    fn retry_after_rewinding_an_attachment_only_prompt_does_not_reuse_the_removed_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            update(
+                &mut state,
+                Action::SubmitPrompt {
+                    session,
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 2 }),
+        );
+        assert_eq!(state.model.transcripts[&session].user_messages().count(), 2);
+
+        type_text(&mut state, "/retry");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "unexpected retry effects: {effects:?}"
+        );
+        assert!(render(&state).contains("attachment is no longer available"));
     }
 
     #[test]
