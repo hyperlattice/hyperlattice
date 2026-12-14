@@ -349,7 +349,7 @@ fn pipelined_waits_stay_bound_to_their_original_run() {
         "hyperlattice_run_create",
         json!({"name":"run-a"}),
     ));
-    assert!(!one_result(&run_a)["isError"].as_bool().unwrap());
+    let run_a_id = one_structured(&run_a)["id"].as_str().unwrap().to_owned();
     let started = server.call(tool_request(
         2,
         "hyperlattice_worker_start",
@@ -374,7 +374,7 @@ fn pipelined_waits_stay_bound_to_their_original_run() {
         serde_json::to_string(&tool_request(
             11,
             "hyperlattice_run_create",
-            json!({"name":"run-b"})
+            json!({"name":run_a_id})
         ))
         .unwrap()
     )
@@ -489,6 +489,11 @@ fn wrongly_typed_run_selectors_are_rejected() {
                 json!({"label":"typed-run","run":1}),
             ),
             tool_request(
+                5,
+                "hyperlattice_worker_wait",
+                json!({"labels":["typed-run"],"run":1,"timeout":"1s"}),
+            ),
+            tool_request(
                 4,
                 "hyperlattice_worker_cancel",
                 json!({"label":"typed-run"}),
@@ -504,6 +509,15 @@ fn wrongly_typed_run_selectors_are_rejected() {
             .unwrap()
             .contains("argument run must be a string"),
         "{invalid}"
+    );
+    let invalid_wait = result(&rows, 5);
+    assert!(invalid_wait["isError"].as_bool().unwrap());
+    assert!(
+        invalid_wait["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("argument run must be a string"),
+        "{invalid_wait}"
     );
     assert_eq!(structured(&rows, 4)["status"], "cancelled");
 }
