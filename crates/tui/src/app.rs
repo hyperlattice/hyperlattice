@@ -444,6 +444,7 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_at_last_layout_pending: bool,
 }
 
 macro_rules! cx {
@@ -546,6 +547,7 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_at_last_layout_pending: false,
         };
         state.relayout();
         state
@@ -1052,6 +1054,10 @@ fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
 }
 
 fn reconcile(state: &mut AppState) -> Vec<Action> {
+    if state.open_at_last_layout_pending {
+        state.open_at_last_layout_pending = false;
+        return vec![Action::Transcript(transcript::Msg::LayoutSettled)];
+    }
     let panes = terminal::panes(&state.terminal, &state.layout);
     if state.focus == Focus::Terminal
         && let Some((id, terminal::PaneKind::Chat)) = terminal::active_pane(&state.terminal)
@@ -2554,6 +2560,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
+    state.open_at_last_layout_pending = true;
     let mut actions = vec![
         Action::Transcript(transcript::Msg::SessionChanged),
         Action::Composer(composer::Msg::SessionChanged),

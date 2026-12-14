@@ -1573,6 +1573,7 @@ pub enum Msg {
     Follow,
     HistoryLoaded,
     HistoryPrepended,
+    LayoutSettled,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -2046,7 +2047,7 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
-fn position_at_last_prompt(state: &mut State, cx: &UpdateCx) {
+fn position_at_last_prompt(state: &mut State, cx: &UpdateCx, provisional: bool) -> Vec<Action> {
     let area = body(cx.layout.transcript, cx.focus, state.raw_output);
     let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
     if let Some(index) = (0..rows.len())
@@ -2055,9 +2056,14 @@ fn position_at_last_prompt(state: &mut State, cx: &UpdateCx) {
     {
         let max = rows.len().saturating_sub(usize::from(area.height));
         state.top = Some(index.min(max));
-        state.open_at_last_pending = false;
+        let synchronizing = cx
+            .active
+            .is_some_and(|session| cx.model.forward_syncing(session));
+        state.open_at_last_pending = provisional || synchronizing;
+        Vec::new()
     } else {
         state.open_at_last_pending = true;
+        load_earlier(cx)
     }
 }
 
@@ -2073,7 +2079,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selection = None;
             state.open_at_last_pending = false;
             if state.open_at_last_message {
-                position_at_last_prompt(state, cx);
+                return position_at_last_prompt(state, cx, true);
             }
         }
         Msg::Follow => {
@@ -2081,9 +2087,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selected = None;
             state.open_at_last_pending = false;
         }
-        Msg::HistoryLoaded => {
+        Msg::HistoryLoaded | Msg::LayoutSettled => {
             if state.open_at_last_pending {
-                position_at_last_prompt(state, cx);
+                return position_at_last_prompt(state, cx, false);
             }
         }
         Msg::HistoryPrepended => {
@@ -2306,12 +2312,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Command(command) => {
             if command.id == "transcript.openAtLastMessage" {
                 state.open_at_last_message = !state.open_at_last_message;
-                if state.open_at_last_message {
-                    position_at_last_prompt(state, cx);
+                let mut actions = if state.open_at_last_message {
+                    position_at_last_prompt(state, cx, false)
                 } else {
                     state.open_at_last_pending = false;
-                }
-                return vec![
+                    Vec::new()
+                };
+                actions.extend([
                     Action::Effect(Effect::SavePrefs),
                     Action::Notify(Notice {
                         level: NoticeLevel::Info,
@@ -2321,7 +2328,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             "Chats will open at the latest output.".into()
                         },
                     }),
-                ];
+                ]);
+                return actions;
             }
             let upward = matches!(
                 command.id.as_str(),
@@ -3988,6 +3996,12 @@ mod tests {
             )),
         );
 
+        dispatch(
+            &mut state,
+            Action::Composer(crate::composer::Msg::SetText(
+                "draft line 1\ndraft line 2\ndraft line 3\ndraft line 4".into(),
+            )),
+        );
         press(&mut state, "alt+2");
         press(&mut state, "alt+1");
         assert!(!render(&state).contains("final prompt"));
@@ -4001,6 +4015,113 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("final prompt"), "{screen}");
         assert!(!screen.contains("final reply line 29"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_waits_for_forward_synced_prompts() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("cached older prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("cached reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                ],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(render(&state).contains("cached older prompt"));
+
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("forward synced prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("synced reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                ],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 12,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_loads_earlier_history_when_the_tail_has_no_prompt() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::TextDelta(
+                    "tail output without its prompt".into(),
+                )],
+                complete: false,
+                base_seq: 300,
+                next_seq: 301,
+                cursor_hash: 21,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let effects = dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::app::Effect::Engine(hl_core::EngineCommand::SyncBefore {
+                    session: effect_session,
+                    before_seq: 300,
+                    ..
+                }) if *effect_session == session
+            )),
+            "{effects:?} session={session:?} base={:?} cursor={:?} transcript={}",
+            state.model.history_base_seq(session),
+            state.model.history_cursor(session),
+            state.model.transcripts.contains_key(&session)
+        );
     }
 
     #[test]
