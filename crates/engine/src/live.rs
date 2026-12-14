@@ -87,15 +87,57 @@ fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
+#[derive(Clone, Debug, Default)]
+struct ArchivedSessions {
+    order: Vec<String>,
+    set: BTreeSet<String>,
+}
+
+impl ArchivedSessions {
+    fn from_ordered(ids: Vec<String>) -> Self {
+        let mut archived = Self::default();
+        for id in ids {
+            archived.insert(id);
+        }
+        archived
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if self.set.insert(id.clone()) {
+            self.order.push(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.set.remove(id) {
+            self.order.retain(|known| known != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+fn read_archived(data: &Path) -> std::io::Result<ArchivedSessions> {
     match std::fs::read_to_string(data.join(ARCHIVED_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Ok(text) => serde_json::from_str::<Vec<String>>(&text)
+            .map(ArchivedSessions::from_ordered)
+            .map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ArchivedSessions::default())
+        }
         Err(error) => Err(error),
     }
 }
 
-fn load_archived(data: &Path) -> BTreeSet<String> {
+fn load_archived(data: &Path) -> ArchivedSessions {
     read_archived(data).unwrap_or_default()
 }
 
@@ -238,7 +280,7 @@ struct Live {
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
-    archived: BTreeSet<String>,
+    archived: ArchivedSessions,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
@@ -716,6 +758,7 @@ async fn run(
             .collect(),
         workspace,
     }));
+    live.emit_archive_order();
     if options.startup_usage {
         for id in account_ids {
             live.refresh(id);
@@ -765,6 +808,35 @@ async fn run(
 impl Live {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn archive_order(&self) -> Vec<SessionId> {
+        let native_sessions: HashMap<&str, SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| entry.native.as_deref().map(|native| (native, *session)))
+            .collect();
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for native in &self.archived.order {
+            if let Some(session) = native_sessions.get(native.as_str())
+                && seen.insert(*session)
+            {
+                ordered.push(*session);
+            }
+        }
+        for entry in self.sessions.values() {
+            if entry.meta.archived && seen.insert(entry.meta.id) {
+                ordered.push(entry.meta.id);
+            }
+        }
+        ordered
+    }
+
+    fn emit_archive_order(&self) {
+        self.emit(EngineEvent::ArchiveOrder {
+            sessions: self.archive_order(),
+        });
     }
 
     fn queue_entry(work: &QueuedWork) -> TurnQueueEntry {
@@ -1463,6 +1535,7 @@ impl Live {
             self.remember_archived(native, archived);
         }
         self.update(session, |meta| meta.archived = archived);
+        self.emit_archive_order();
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
@@ -1486,7 +1559,7 @@ impl Live {
         self.archived = set;
         if !readable
             || changed
-                && serde_json::to_string_pretty(&self.archived).is_ok_and(|text| {
+                && serde_json::to_string_pretty(&self.archived.order).is_ok_and(|text| {
                     write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text).is_err()
                 })
         {
@@ -3052,6 +3125,7 @@ impl Live {
         }
         if let Some(native) = archived {
             self.remember_archived(native, true);
+            self.emit_archive_order();
         }
         if let Some(pending) = self.reverting.remove(&session) {
             if let Some(entry) = self.sessions.get(&session) {
@@ -3453,6 +3527,7 @@ impl Live {
             old: session,
             new: meta,
         });
+        self.emit_archive_order();
         if let Some(native_id) = native_id {
             self.emit(EngineEvent::SessionBound {
                 session: id,
@@ -4447,7 +4522,7 @@ mod tests {
             goals: HashMap::new(),
             projects: HashMap::new(),
             owners: BTreeMap::new(),
-            archived: BTreeSet::new(),
+            archived: ArchivedSessions::default(),
             launches: HashMap::new(),
             agents: HashMap::new(),
             active_turns: HashSet::new(),
@@ -6525,6 +6600,18 @@ mod tests {
         }
     }
 
+    async fn archive_order(engine: &mut EngineHandle, expected_len: usize) -> Vec<SessionId> {
+        loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::ArchiveOrder { sessions }) if sessions.len() == expected_len => {
+                    return sessions;
+                }
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn archived_chats_stay_archived_across_restarts_until_unarchived() {
         let data = tempfile::tempdir().unwrap();
@@ -6621,15 +6708,28 @@ mod tests {
             .send(EngineCommand::ArchiveSession { session: first })
             .unwrap();
         assert!(upserted(&mut one, first).await.archived);
+        assert_eq!(archive_order(&mut one, 1).await, [first]);
         two.commands
             .send(EngineCommand::ArchiveSession { session: second })
             .unwrap();
         assert!(upserted(&mut two, second).await.archived);
+        assert_eq!(archive_order(&mut two, 2).await, [first, second]);
+        two.commands
+            .send(EngineCommand::UnarchiveSession { session: first })
+            .unwrap();
+        assert!(!upserted(&mut two, first).await.archived);
+        assert_eq!(archive_order(&mut two, 1).await, [second]);
+        two.commands
+            .send(EngineCommand::ArchiveSession { session: first })
+            .unwrap();
+        assert!(upserted(&mut two, first).await.archived);
+        assert_eq!(archive_order(&mut two, 2).await, [second, first]);
         drop(one);
         drop(two);
 
-        let (_engine, snapshot) = snapshot_after_start(data.path()).await;
+        let (mut engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| meta.archived));
+        assert_eq!(archive_order(&mut engine, 2).await, [second, first]);
     }
 
     #[tokio::test]

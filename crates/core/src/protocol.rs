@@ -465,6 +465,10 @@ pub enum EngineEvent {
         session: SessionId,
         suggestion: Option<String>,
     },
+    /// Ordered oldest to newest by when each chat was archived.
+    ArchiveOrder {
+        sessions: Vec<SessionId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

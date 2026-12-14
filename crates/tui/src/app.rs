@@ -2522,6 +2522,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         EngineEvent::SessionReplaced { old, new } => Some((*old, new.id)),
         _ => None,
     };
+    let authoritative_archive_order = match &event {
+        EngineEvent::ArchiveOrder { sessions } => Some(sessions.clone()),
+        _ => None,
+    };
     let archive_order_event = matches!(
         &event,
         EngineEvent::Snapshot(_)
@@ -2532,13 +2536,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     if !suppress_prompt_echo {
         state.model.apply(event);
     }
-    if archive_order_event {
+    if let Some(sessions) = authoritative_archive_order {
+        sidebar::set_archive_order(&mut state.sidebar, sessions);
+    } else if archive_order_event {
         if let Some((old, new)) = archive_replacement {
             sidebar::replace_archived_session(&mut state.sidebar, old, new);
         }
-        if sidebar::sync_archive_order(&mut state.sidebar, &state.model) {
-            follow_ups.push(Action::Effect(Effect::SavePrefs));
-        }
+        sidebar::sync_archive_order(&mut state.sidebar, &state.model);
     }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
@@ -9028,11 +9032,11 @@ mod tests {
                 session: second
             })]
         );
-        let mut meta = state.model.session(second).unwrap().clone();
-        meta.archived = false;
         update(
             &mut state,
-            Action::Engine(EngineEvent::SessionUpserted(meta)),
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![second, first],
+            }),
         );
         assert_eq!(
             press(&mut state, "ctrl+shift+u"),
@@ -9043,11 +9047,11 @@ mod tests {
     }
 
     #[test]
-    fn archive_restore_order_survives_preferences_and_rearchiving() {
+    fn archive_restore_order_moves_rearchived_sessions_to_the_end() {
         let mut state = booted(120, 30);
-        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
-        let [first, second] = ids[..2] else {
-            panic!("fixture needs two sessions");
+        let ids: Vec<_> = state.model.sessions().take(3).map(|meta| meta.id).collect();
+        let [first, second, third] = ids[..3] else {
+            panic!("fixture needs three sessions");
         };
         let set_archived = |state: &mut crate::app::AppState, session, archived| {
             let mut meta = state.model.session(session).unwrap().clone();
@@ -9056,12 +9060,22 @@ mod tests {
         };
         set_archived(&mut state, first, true);
         set_archived(&mut state, second, true);
-        assert_eq!(state.prefs().archived_session_order, [first, second]);
+        set_archived(&mut state, third, true);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: third
+            })]
+        );
 
         set_archived(&mut state, second, false);
-        assert_eq!(state.prefs().archived_session_order, [first]);
         set_archived(&mut state, second, true);
-        assert_eq!(state.prefs().archived_session_order, [first, second]);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: second
+            })]
+        );
     }
 
     #[test]

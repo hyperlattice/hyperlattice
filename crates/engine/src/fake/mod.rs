@@ -85,6 +85,7 @@ struct World {
     accounts: Vec<hl_core::Account>,
     projects: Vec<Project>,
     sessions: Vec<SessionMeta>,
+    archive_order: Vec<SessionId>,
     configs: HashMap<SessionId, SessionConfig>,
     goals: HashMap<SessionId, SessionGoal>,
     histories: HashMap<SessionId, Vec<AgentEvent>>,
@@ -120,6 +121,13 @@ async fn run(
         events,
         accounts: fixture.snapshot.accounts.clone(),
         projects: fixture.snapshot.projects.clone(),
+        archive_order: fixture
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|meta| meta.archived)
+            .map(|meta| meta.id)
+            .collect(),
         sessions: fixture.snapshot.sessions.clone(),
         configs: HashMap::new(),
         goals: HashMap::new(),
@@ -153,6 +161,7 @@ async fn run(
         }
         world.emit(event);
     }
+    world.emit_archive_order();
     world.start_turn(waiting, None);
     world.start_turn(streaming, Some("profile the request path"));
 
@@ -297,6 +306,12 @@ fn search_fake_histories(
 impl World {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn emit_archive_order(&self) {
+        self.emit(EngineEvent::ArchiveOrder {
+            sessions: self.archive_order.clone(),
+        });
     }
 
     fn emit_history(&self, session: SessionId, events: Vec<AgentEvent>, complete: bool) {
@@ -999,12 +1014,19 @@ impl World {
             }
             EngineCommand::ArchiveSession { session } => {
                 self.update_session(session, |meta| meta.archived = true);
+                if !self.archive_order.contains(&session) {
+                    self.archive_order.push(session);
+                }
+                self.emit_archive_order();
             }
             EngineCommand::UnarchiveSession { session } => {
                 self.update_session(session, |meta| meta.archived = false);
+                self.archive_order.retain(|known| *known != session);
+                self.emit_archive_order();
             }
             EngineCommand::DeleteSession { session } => {
                 self.sessions.retain(|meta| meta.id != session);
+                self.archive_order.retain(|known| *known != session);
                 self.turns.remove(&session);
                 self.turn_queues.remove(&session);
                 self.histories.remove(&session);

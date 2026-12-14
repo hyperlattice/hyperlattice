@@ -677,7 +677,6 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
-    state.archived_order = prefs.archived_session_order.clone();
     state.snoozed = prefs
         .snoozed_sessions
         .iter()
@@ -706,7 +705,6 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.archived_projects.sort_unstable();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
-    prefs.archived_session_order = state.archived_order.clone();
     prefs.snoozed_sessions = state
         .snoozed
         .iter()
@@ -724,8 +722,17 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.recent_chat_filters = state.recent_chat_filters.clone();
 }
 
-pub fn sync_archive_order(state: &mut State, model: &crate::model::Model) -> bool {
-    let before = state.archived_order.clone();
+pub fn set_archive_order(state: &mut State, sessions: Vec<SessionId>) {
+    state.archived_order.clear();
+    let mut known = HashSet::new();
+    for session in sessions {
+        if known.insert(session) {
+            state.archived_order.push(session);
+        }
+    }
+}
+
+pub fn sync_archive_order(state: &mut State, model: &crate::model::Model) {
     state
         .archived_order
         .retain(|session| model.session(*session).is_some_and(|meta| meta.archived));
@@ -740,7 +747,6 @@ pub fn sync_archive_order(state: &mut State, model: &crate::model::Model) -> boo
             state.archived_order.push(session);
         }
     }
-    before != state.archived_order
 }
 
 pub fn replace_archived_session(state: &mut State, old: SessionId, new: SessionId) {
