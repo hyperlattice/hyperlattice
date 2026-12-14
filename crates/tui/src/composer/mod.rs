@@ -6393,6 +6393,26 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_git_review_before_dismissing_a_prompt_suggestion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        update(&mut state, Action::Command(Command::new("review.open")));
+        assert!(crate::review::captures_input(&state.review));
+
+        press(&mut state, "esc");
+        assert!(!crate::review::captures_input(&state.review));
+        assert!(render(&state).contains("Run tests · Tab"));
+    }
+
+    #[test]
     fn repeated_prompt_suggestions_reappear_after_withdrawal_or_new_turn() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");

@@ -1748,6 +1748,12 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if composer::captures_input(&state.composer) {
         return vec![Action::Composer(composer::Msg::Key(key))];
     }
+    if review::captures_input(&state.review) {
+        return vec![Action::Review(review::Msg::Key(key))];
+    }
+    if transcript::captures_input(&state.transcript) {
+        return vec![Action::Transcript(transcript::Msg::Key(key))];
+    }
     if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.focus == Focus::Composer {
         let layout = state.surface_layout();
         if composer::prompt_suggestion_visible(
@@ -1758,12 +1764,6 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         ) {
             return vec![Action::Composer(composer::Msg::Key(key))];
         }
-    }
-    if review::captures_input(&state.review) {
-        return vec![Action::Review(review::Msg::Key(key))];
-    }
-    if transcript::captures_input(&state.transcript) {
-        return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
     if let Some(command) = bound {
         return vec![Action::Command(command)];
