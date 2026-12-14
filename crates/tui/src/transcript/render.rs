@@ -1717,7 +1717,7 @@ fn write_simple_table_row(
 // markdown parser below. Once a long literal prefix proves the cell is clipped,
 // its tail cannot affect the rendered prefix and does not need width validation.
 fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
-    if memchr::memchr2(b'\\', b'`', text.as_bytes()).is_some() {
+    if memchr::memchr3(b'\\', b'`', b'$', text.as_bytes()).is_some() {
         return None;
     }
     let lines: Vec<&str> = text.lines().collect();
