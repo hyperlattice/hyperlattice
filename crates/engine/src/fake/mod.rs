@@ -1739,6 +1739,12 @@ async fn play_turn(mut turn: Turn) {
         WaitKind::None => {}
     }
     turn.status(SessionStatus::Idle);
+    if std::env::var_os("HL_FAKE_PROMPT_SUGGESTIONS").is_some() {
+        let _ = turn.events.send(EngineEvent::PromptSuggestion {
+            session: turn.session,
+            suggestion: Some("Inspect the changes and run the tests".into()),
+        });
+    }
 }
 
 #[cfg(test)]

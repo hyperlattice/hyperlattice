@@ -2244,6 +2244,58 @@ impl OutputJournal {
     }
 }
 
+struct PaneInput {
+    sender: std::sync::mpsc::SyncSender<bytes::Bytes>,
+    receiver: Option<std::sync::mpsc::Receiver<bytes::Bytes>>,
+    writer: Option<Box<dyn std::io::Write + Send>>,
+}
+
+impl PaneInput {
+    fn new(writer: Box<dyn std::io::Write + Send>) -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+        Self {
+            sender,
+            receiver: Some(receiver),
+            writer: Some(writer),
+        }
+    }
+
+    fn send(&mut self, bytes: bytes::Bytes) -> std::result::Result<(), ()> {
+        if self.receiver.is_some() {
+            let receiver = self.receiver.take().unwrap();
+            let writer = self.writer.take().unwrap();
+            let pending = Arc::new(Mutex::new(Some((receiver, writer))));
+            let thread_pending = Arc::clone(&pending);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let Some((receiver, mut writer)) = thread_pending.lock().unwrap().take() else {
+                        return;
+                    };
+                    drop(thread_pending);
+                    for bytes in receiver {
+                        if writer
+                            .write_all(&bytes)
+                            .and_then(|()| writer.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let Some((receiver, writer)) = pending.lock().unwrap().take() else {
+                    return Err(());
+                };
+                self.receiver = Some(receiver);
+                self.writer = Some(writer);
+                return Err(());
+            }
+        }
+        self.sender.try_send(bytes).map_err(|_| ())
+    }
+}
+
 struct PaneHandle {
     id: PaneId,
     session: PaneMutex<SessionId>,
@@ -2255,7 +2307,7 @@ struct PaneHandle {
     resume: bool,
     scrollback: Option<usize>,
     core: PaneMutex<PaneCore>,
-    input: PaneMutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
+    input: PaneMutex<Option<PaneInput>>,
     master: PaneMutex<Option<Box<dyn MasterPty + Send>>>,
     killer: PaneMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -2531,17 +2583,25 @@ impl PaneHandle {
         }
     }
 
+    fn queue_input(&self, bytes: bytes::Bytes) -> Result<()> {
+        let mut input = self.input.lock().unwrap();
+        let Some(input) = input.as_mut() else {
+            bail!("pane {} is closed", self.id);
+        };
+        input
+            .send(bytes)
+            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+    }
+
     fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
         }
-        let input = self.input.lock().unwrap().clone();
-        let Some(input) = input else {
-            bail!("pane {} is closed", self.id);
-        };
-        input
-            .try_send(bytes)
-            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+        self.queue_input(bytes)
+    }
+
+    fn write_terminal_reply(&self, bytes: bytes::Bytes) -> Result<()> {
+        self.queue_input(bytes)
     }
 
     fn queue_output_locked(&self, bytes: &[u8], output: &mut OutputSerialization) {
@@ -3361,7 +3421,6 @@ struct PaneOutputRegistration {
     pane: PaneId,
     handle: Arc<PaneHandle>,
     state: Arc<ServerState>,
-    input: std::sync::mpsc::SyncSender<bytes::Bytes>,
 }
 
 #[cfg(unix)]
@@ -3505,7 +3564,6 @@ fn spawn_pane_output_lane(
                             &registration.state,
                             &registration.handle,
                             &registration.pane,
-                            &registration.input,
                             &bytes[..count],
                         );
                     }
@@ -3555,7 +3613,6 @@ fn process_pane_output(
     state: &Arc<ServerState>,
     handle: &Arc<PaneHandle>,
     pane: &PaneId,
-    input: &std::sync::mpsc::SyncSender<bytes::Bytes>,
     bytes: &[u8],
 ) {
     let mut output = handle.output_lock.lock().unwrap();
@@ -3597,7 +3654,7 @@ fn process_pane_output(
     };
     drop(output);
     for reply in replies {
-        if input.try_send(reply).is_err() {
+        if handle.write_terminal_reply(reply).is_err() {
             tracingless_eprintln(format_args!(
                 "dropped terminal reply for pane {pane}: input queue is full or closed\n"
             ));
@@ -6177,7 +6234,7 @@ fn spawn_process_with_id(
                 .map_err(|err| eyre!(err.to_string()))?,
         )
     };
-    let mut writer = pty
+    let writer = pty
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -6196,19 +6253,7 @@ fn spawn_process_with_id(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
-    std::thread::spawn(move || {
-        for bytes in input_rx {
-            if writer
-                .write_all(&bytes)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    let read_input = input.clone();
+    let input = PaneInput::new(writer);
     let journal_output = stream_output.is_some();
     let output_subscribers: Vec<_> = stream_output.into_iter().collect();
     let output_subscriber_count = output_subscribers.len();
@@ -6276,7 +6321,6 @@ fn spawn_process_with_id(
             pane: id.clone(),
             handle: Arc::clone(&handle),
             state: Arc::clone(state),
-            input: read_input.clone(),
         };
         match state.output_queue.register(registration) {
             Ok(()) => {
@@ -6309,7 +6353,6 @@ fn spawn_process_with_id(
                     &state_for_read,
                     &handle_for_read,
                     &pane_for_read,
-                    &read_input,
                     &bytes[..count],
                 );
             }
@@ -10252,6 +10295,48 @@ mod tests {
         assert_eq!(&bytes, b"pooled");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    struct SharedTestWriter {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for SharedTestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pane_input_starts_writer_on_first_send_and_preserves_order() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut input = PaneInput::new(Box::new(SharedTestWriter {
+            bytes: Arc::clone(&written),
+        }));
+        assert!(input.receiver.is_some());
+        assert!(input.writer.is_some());
+
+        input.send(bytes::Bytes::from_static(b"first")).unwrap();
+        input.send(bytes::Bytes::from_static(b"second")).unwrap();
+        assert!(input.receiver.is_none());
+        assert!(input.writer.is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if written.lock().unwrap().as_slice() == b"firstsecond" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!(
+            "input writer did not receive ordered bytes: {:?}",
+            written.lock().unwrap()
+        );
     }
 
     #[test]

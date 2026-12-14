@@ -5,6 +5,7 @@ use crate::prefs::{CommandUse, Prefs};
 use crate::settings::Page;
 use crate::theme::Role;
 use crate::ui;
+use compact_str::CompactString;
 use hl_core::{ProjectId, SessionId};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
@@ -152,7 +153,7 @@ enum EntrySearch {
 
 #[derive(Clone, Debug)]
 struct Entry {
-    label: String,
+    label: CompactString,
     detail: Arc<str>,
     search: EntrySearch,
     action: EntryAction,
@@ -260,6 +261,44 @@ fn position_ascii_case_insensitive_detail_and_label(
     None
 }
 
+fn ascii_subsequence_in_parts(parts: &[&str], query: &[u8]) -> bool {
+    let mut part = 0;
+    let mut offset = 0;
+    for &needle in query {
+        let upper = needle.to_ascii_uppercase();
+        loop {
+            let Some(bytes) = parts.get(part).map(|text| text.as_bytes()) else {
+                return false;
+            };
+            if let Some(found) = memchr::memchr2(needle, upper, &bytes[offset..]) {
+                offset += found + 1;
+                break;
+            }
+            part += 1;
+            offset = 0;
+        }
+    }
+    true
+}
+
+fn ascii_fuzzy_atoms_possible(parts: &[&str], query: &[u8]) -> bool {
+    query
+        .split(|byte| *byte == b' ')
+        .filter(|atom| !atom.is_empty())
+        .all(|atom| ascii_subsequence_in_parts(parts, atom))
+}
+
+fn ascii_fuzzy_possible(text: &str, query: &[u8]) -> bool {
+    !text.is_ascii() || ascii_fuzzy_atoms_possible(&[text], query)
+}
+
+fn ascii_fuzzy_possible_detail_and_label(detail: &str, label: &str, query: &[u8]) -> bool {
+    if !detail.is_ascii() || !label.is_ascii() {
+        return true;
+    }
+    ascii_fuzzy_atoms_possible(&[detail, " ", label], query)
+}
+
 fn direct_rank(entry: &Entry, query: &[u8], first_lower: u8, first_upper: u8) -> Option<u32> {
     let positioned = |text: &str, base: u32| {
         position_ascii_case_insensitive_bytes(text.as_bytes(), query, first_lower, first_upper)
@@ -319,7 +358,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         {
             let order = entries.len();
             entries.push(Entry {
-                label: spec.title.clone(),
+                label: spec.title.as_str().into(),
                 detail: Arc::clone(&empty_detail),
                 search: EntrySearch::None,
                 action: EntryAction::Command(Command::new(&spec.id)),
@@ -330,7 +369,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             let order = entries.len();
             entries.push(Entry {
                 search: EntrySearch::DetailAndLabel,
-                label: project.name.clone(),
+                label: project.name.as_str().into(),
                 detail: Arc::clone(&project_detail),
                 action: EntryAction::Project(project.id),
                 order,
@@ -362,7 +401,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                     let order = entries.len();
                     entries.push(Entry {
                         search,
-                        label: session.title.clone(),
+                        label: session.title.as_str().into(),
                         detail: entry_detail,
                         action: EntryAction::Session(session.id),
                         order,
@@ -464,14 +503,32 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     let mut fuzzy = false;
     if keys.is_empty() && matches.is_empty() {
         fuzzy = true;
+        let query_lower: Vec<u8> = state
+            .query
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .collect();
         let score = |entry: &Entry, matcher: &mut Matcher, chars: &mut Vec<char>| {
-            let rank = pattern
-                .score(Utf32Str::new(&entry.label, chars), matcher)
-                .or_else(|| pattern.score(Utf32Str::new(entry.action.command_id(), chars), matcher))
+            let score_text = |text: &str, matcher: &mut Matcher, chars: &mut Vec<char>| {
+                (!plain_fuzzy || ascii_fuzzy_possible(text, &query_lower))
+                    .then(|| pattern.score(Utf32Str::new(text, chars), matcher))
+                    .flatten()
+            };
+            let rank = score_text(&entry.label, matcher, chars)
+                .or_else(|| score_text(entry.action.command_id(), matcher, chars))
                 .or_else(|| match &entry.search {
                     EntrySearch::None => None,
-                    EntrySearch::Text(text) => pattern.score(Utf32Str::new(text, chars), matcher),
+                    EntrySearch::Text(text) => score_text(text, matcher, chars),
                     EntrySearch::DetailAndLabel => {
+                        if plain_fuzzy
+                            && !ascii_fuzzy_possible_detail_and_label(
+                                &entry.detail,
+                                &entry.label,
+                                &query_lower,
+                            )
+                        {
+                            return None;
+                        }
                         chars.clear();
                         chars.extend(entry.detail.chars());
                         chars.push(' ');
@@ -731,11 +788,15 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECENT_LIMIT, State, matches};
+    use super::{
+        Entry, EntrySearch, RECENT_LIMIT, State, ascii_fuzzy_possible_detail_and_label, matches,
+    };
     use crate::app::{Action, AppState, Effect, update};
     use crate::commands::Registry;
     use crate::prefs::{CommandUse, Prefs};
     use crate::testing::{booted, booted_with_prefs, press, render, type_text};
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+    use nucleo_matcher::{Matcher, Utf32Str};
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -1037,6 +1098,118 @@ mod tests {
             .collect();
         assert!(fresh.len() >= 600);
         assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn fuzzy_prefilter_preserves_unfiltered_nucleo_results() {
+        fn unfiltered_orders(entries: &[Entry], query: &str) -> Vec<usize> {
+            let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+            let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+            let mut chars = Vec::new();
+            let mut scored: Vec<(u32, usize)> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let rank = pattern
+                        .score(Utf32Str::new(&entry.label, &mut chars), &mut matcher)
+                        .or_else(|| {
+                            pattern.score(
+                                Utf32Str::new(entry.action.command_id(), &mut chars),
+                                &mut matcher,
+                            )
+                        })
+                        .or_else(|| match &entry.search {
+                            EntrySearch::None => None,
+                            EntrySearch::Text(text) => {
+                                pattern.score(Utf32Str::new(text, &mut chars), &mut matcher)
+                            }
+                            EntrySearch::DetailAndLabel => {
+                                chars.clear();
+                                chars.extend(entry.detail.chars());
+                                chars.push(' ');
+                                chars.extend(entry.label.chars());
+                                pattern.score(Utf32Str::Unicode(&chars), &mut matcher)
+                            }
+                        })?;
+                    Some((rank, entry.order))
+                })
+                .collect();
+            scored.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
+            scored.into_iter().map(|(_, order)| order).collect()
+        }
+
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        for (session, title) in
+            sessions
+                .into_iter()
+                .zip(["quick zero xenon", "x zero quick", "qüzero xenon"])
+        {
+            let mut renamed = state.model.session(session).unwrap().clone();
+            renamed.title = title.into();
+            state
+                .model
+                .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        }
+        let account = state.model.accounts[0].id;
+        let project = state.model.projects().next().unwrap().id;
+        for index in 0..600u128 {
+            let title = match index % 97 {
+                0 => "fix login retries".into(),
+                1 => "refactor database indexes".into(),
+                2 => "proxy settings worker 12".into(),
+                3 => "quality xylophone 9".into(),
+                _ => format!("fuzzy fixture {index}"),
+            };
+            state.model.apply(hl_core::EngineEvent::SessionUpserted(
+                hl_core::SessionMeta {
+                    id: hl_core::SessionId::from_u128(index + 100_000),
+                    account,
+                    project,
+                    title,
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    branch: None,
+                    updated_at: crate::testing::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+            ));
+        }
+        let registry = Registry::builtin();
+        for query in [
+            "qzx xen", "QZX Xen", "fxlgn", "rfctr db", "zzq", "qx 9", "prstw 12",
+        ] {
+            let palette = State {
+                query: query.into(),
+                ..State::default()
+            };
+            let actual: Vec<_> = matches(&palette, &registry, &state.model)
+                .indices
+                .as_ref()
+                .clone();
+            let cache = palette.entries.borrow();
+            let entries = &cache.as_ref().unwrap().entries;
+            assert_eq!(actual, unfiltered_orders(entries, query), "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn fuzzy_prefilter_allows_independent_multiword_atoms() {
+        assert!(ascii_fuzzy_possible_detail_and_label(
+            "Usage: open accounts and usage",
+            "Session: open accounts",
+            b"accounts usage"
+        ));
+        assert!(!ascii_fuzzy_possible_detail_and_label(
+            "Usage: open accounts and usage",
+            "Session: open accounts",
+            "accounts zebra".as_bytes()
+        ));
     }
 
     #[test]

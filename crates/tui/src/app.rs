@@ -672,7 +672,16 @@ impl AppState {
                 } else {
                     &self.composer
                 };
-                composer::wrapped_height(composer, chat_w)
+                composer::wrapped_height(
+                    composer,
+                    chat_w,
+                    &self.model,
+                    if self.target.is_some() {
+                        self.main_session
+                    } else {
+                        self.model.active
+                    },
+                )
             } else {
                 1
             },
@@ -710,7 +719,12 @@ impl AppState {
             layout::surface(
                 &self.layout,
                 pane.area,
-                composer::wrapped_height(&self.composer, pane.area.width),
+                composer::wrapped_height(
+                    &self.composer,
+                    pane.area.width,
+                    &self.model,
+                    self.model.active,
+                ),
             )
         })
     }
@@ -957,6 +971,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: show session information and statistics",
         ),
         ("session.next", "Session: next"),
+        ("session.recent", "Session: return to previous"),
         (
             "session.nextAttention",
             "Session: next chat needing attention",
@@ -1115,6 +1130,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
     if state.target == target {
         return Vec::new();
     }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     let mut actions = Vec::new();
     match state.target {
         None => state.main_session = state.model.active,
@@ -1243,7 +1261,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Composer(msg) => {
             let layout = state.surface_layout();
-            composer::update(&mut state.composer, msg, &cx!(state, layout))
+            let actions = composer::update(&mut state.composer, msg, &cx!(state, layout));
+            composer::mirror_dismissed_suggestions(&mut state.idle_composer, &state.composer);
+            actions
         }
         Action::Dialog(msg) => dialog::update(&mut state.dialog, msg, &cx!(state)),
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
@@ -1740,6 +1760,17 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if transcript::captures_input(&state.transcript) {
         return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
+    if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.focus == Focus::Composer {
+        let layout = state.surface_layout();
+        if composer::prompt_suggestion_visible(
+            &state.composer,
+            &state.model,
+            state.model.active,
+            &layout,
+        ) {
+            return vec![Action::Composer(composer::Msg::Key(key))];
+        }
+    }
     if let Some(command) = bound {
         return vec![Action::Command(command)];
     }
@@ -1809,10 +1840,18 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
         actions.push(Action::Retarget(surface));
     }
     let chat = chat_pane.map_or(layout, |pane| {
+        let (composer_state, active) = if state.target == Some(pane.id) {
+            (&state.composer, state.model.active)
+        } else {
+            (
+                &state.idle_composer,
+                pane.session.filter(|id| state.model.session(*id).is_some()),
+            )
+        };
         layout::surface(
             &layout,
             pane.area,
-            composer::wrapped_height(&state.composer, pane.area.width),
+            composer::wrapped_height(composer_state, pane.area.width, &state.model, active),
         )
     });
     let (focus, action) = if layout.sidebar.is_some_and(at) {
@@ -2636,7 +2675,11 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
     }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     state.model.active = Some(session);
+    state.model.note_session_visit(session);
     state.model.unread.remove(&session);
     state.chat_open = true;
     state.model.acknowledge_failure(session);
@@ -4530,6 +4573,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.next" => step_session(1).map(|action| vec![action]),
+        "session.recent" => state
+            .model
+            .previous_recent_session(|session| {
+                state.model.session(session).is_some_and(|meta| {
+                    !meta.archived
+                        && visible_project(state, meta.project)
+                        && !sidebar::is_snoozed(&state.sidebar, session)
+                })
+            })
+            .map(|session| vec![Action::SelectSession(session)]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -5964,7 +6017,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         let surface = layout::surface(
             layout,
             pane.area,
-            composer::wrapped_height(composer_state, pane.area.width),
+            composer::wrapped_height(composer_state, pane.area.width, &state.model, active),
         );
         let pane_cx = ViewCx {
             layout: &surface,
@@ -6011,6 +6064,113 @@ mod tests {
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
     use hl_core::{AgentQuestion, QuestionOption, RequestId};
+
+    #[test]
+    fn ctrl_tab_returns_to_the_previous_chat() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        assert_eq!(state.model.active, Some(*third));
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*second));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*third));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_removed_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(*second)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_snoozed_and_archived_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(4)
+            .map(|session| session.id)
+            .collect();
+        let [first, snoozed, archived, current] = sessions.as_slice() else {
+            panic!("fixture has four sessions");
+        };
+        for session in [*first, *snoozed, *archived, *current] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        sidebar::snooze(&mut state.sidebar, &state.model, *snoozed, None);
+        let mut meta = state.model.session(*archived).unwrap().clone();
+        meta.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn retargeting_a_chat_pane_records_the_chat_it_leaves() {
+        let mut state = booted(220, 50);
+        let first = state.model.active.unwrap();
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat && Some(pane.id) != state.target)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane,
+                session: Some(second),
+            }),
+        );
+
+        update(&mut state, Action::Retarget(Some(pane)));
+        assert_eq!(state.model.active, Some(second));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(first));
+    }
 
     #[test]
     fn retargeting_a_chat_pane_repositions_after_layout_settles() {
@@ -9269,6 +9429,122 @@ mod tests {
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("paneFocus"));
         assert!(render(&state).contains("[1] fix-auth-bug · claude-large · Claude main"));
+    }
+
+    #[test]
+    fn clicking_an_inactive_split_suggestion_uses_the_inactive_composer_height() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        let main_session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != main_session)
+            .expect("a second session")
+            .id;
+        type_text(&mut state, "draft in the main chat");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let main_composer = state.layout.composer;
+        update(&mut state, click(main_composer.x + 2, main_composer.y + 1));
+        assert_eq!(state.target, None);
+        assert_eq!(state.model.active, Some(main_session));
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat)
+            .expect("a chat pane");
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane: pane.id,
+                session: Some(other),
+            }),
+        );
+        let suggestion = "Inspect the changes and run the tests, then commit the fix and open the pull request with every detail included";
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: other,
+                suggestion: Some(suggestion.into()),
+            }),
+        );
+        let correct = layout::surface(
+            &state.layout,
+            pane.area,
+            composer::wrapped_height(
+                &state.idle_composer,
+                pane.area.width,
+                &state.model,
+                Some(other),
+            ),
+        );
+        let active_draft = layout::surface(
+            &state.layout,
+            pane.area,
+            composer::wrapped_height(
+                &state.composer,
+                pane.area.width,
+                &state.model,
+                state.model.active,
+            ),
+        );
+        assert!(correct.composer.height > active_draft.composer.height);
+
+        update(
+            &mut state,
+            click(correct.composer.x + 2, correct.composer.y),
+        );
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn dismissed_suggestions_stay_hidden_in_unfocused_split_surfaces() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        let main_session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != main_session)
+            .expect("a second session")
+            .id;
+        state
+            .model
+            .status
+            .insert(main_session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: main_session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Run tests · Tab"));
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat)
+            .expect("a chat pane");
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane: pane.id,
+                session: Some(other),
+            }),
+        );
+        state.model.active = Some(other);
+
+        assert!(!render(&state).contains("Run tests · Tab"));
     }
 
     #[test]

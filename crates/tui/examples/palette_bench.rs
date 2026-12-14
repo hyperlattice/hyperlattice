@@ -1,47 +1,18 @@
-use chrono::{Duration, Utc};
-use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+#[path = "support/palette_fixture.rs"]
+mod palette_fixture;
+
 use hyperlattice::testing::{booted, press, render, type_text};
-use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
     let iterations = 20;
+    let entries = std::env::args()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10_000);
     let mut state = booted(120, 40);
-    let account = state.model.accounts[0].id;
-    let now = Utc::now();
-    let projects = (0..100)
-        .map(|i| Project {
-            id: ProjectId::from_u128(i + 1),
-            root: PathBuf::from(format!("/project-{i}")),
-            name: format!("project-{i}"),
-        })
-        .collect();
-    let sessions = (0..10_000u128)
-        .map(|i| SessionMeta {
-            id: SessionId::from_u128(i + 10_000),
-            account,
-            project: ProjectId::from_u128(i % 100 + 1),
-            title: format!("session-{i}"),
-            cwd: PathBuf::from("/tmp"),
-            branch: None,
-            updated_at: now - Duration::minutes((i % 100000) as i64),
-            archived: false,
-            worktree: false,
-            parent: None,
-        })
-        .collect();
-    state
-        .model
-        .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
-            accounts: state.model.accounts.clone(),
-            projects,
-            sessions,
-            usage: state.model.usage.clone().into_iter().collect(),
-            capabilities: state.model.capabilities.clone().into_iter().collect(),
-            turn_queues: Vec::new(),
-            workspace: state.model.workspace,
-        }));
-    for query in ["", "zzz-no-match", "session"] {
+    palette_fixture::apply(&mut state, entries);
+    for query in ["", "zzz-no-match", "session", "fxlgn", "rfctr db"] {
         state.palette = Default::default();
         press(&mut state, "ctrl+p");
         if !query.is_empty() {
@@ -69,11 +40,11 @@ fn main() {
     let reopen_start = Instant::now();
     let _ = render(&state);
     println!(
-        "reopen_ms={:.3}",
+        "reopen reopen_ms={:.3}",
         reopen_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    for query in ["session", "session-9999"] {
+    for query in ["session", "session-9999", "fxlgn", "rfctr db"] {
         let repetitions = 20;
         let mut typing = 0.0;
         let mut keystrokes = 0;
@@ -89,7 +60,7 @@ fn main() {
             }
         }
         println!(
-            "typing={query} keystrokes={keystrokes} total_ms={:.3} avg_ms={:.3}",
+            "typing={query:?} keystrokes={keystrokes} total_ms={:.3} avg_ms={:.3}",
             typing * 1000.0,
             typing * 1000.0 / keystrokes as f64
         );
