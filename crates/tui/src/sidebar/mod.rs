@@ -879,6 +879,60 @@ fn areas(sidebar: Rect, accounts: usize, filtered: bool) -> Areas {
     }
 }
 
+fn status_glyph(mark: StatusMark) -> (char, Role) {
+    match mark {
+        StatusMark::Idle => (' ', Role::StatusIdle),
+        StatusMark::Running => ('●', Role::StatusRunning),
+        StatusMark::Waiting => ('?', Role::StatusWaiting),
+        StatusMark::Failed => ('!', Role::StatusFailed),
+        StatusMark::Unread => ('●', Role::StatusUnread),
+    }
+}
+
+fn status_urgency(mark: StatusMark) -> u8 {
+    match mark {
+        StatusMark::Waiting => 4,
+        StatusMark::Failed => 3,
+        StatusMark::Unread => 2,
+        StatusMark::Running => 1,
+        StatusMark::Idle => 0,
+    }
+}
+
+fn collapsed_project_statuses(
+    model: &Model,
+    collapsed: &HashSet<ProjectId>,
+) -> HashMap<ProjectId, (char, Role)> {
+    let collapsed_projects: HashSet<_> = model
+        .projects()
+        .filter(|project| project_pref_contains(collapsed, project))
+        .map(|project| project.id)
+        .collect();
+    if collapsed_projects.is_empty() {
+        return HashMap::new();
+    }
+    let mut best: HashMap<ProjectId, (u8, (char, Role))> = HashMap::new();
+    for session in model.sessions() {
+        if session.archived || !collapsed_projects.contains(&session.project) {
+            continue;
+        }
+        let mark = model.mark(session.id);
+        let urgency = status_urgency(mark);
+        if urgency == 0 {
+            continue;
+        }
+        let replace = best
+            .get(&session.project)
+            .is_none_or(|(existing, _)| urgency > *existing);
+        if replace {
+            best.insert(session.project, (urgency, status_glyph(mark)));
+        }
+    }
+    best.into_iter()
+        .map(|(project, (_, glyph))| (project, glyph))
+        .collect()
+}
+
 fn collapse_button(title: Rect) -> Rect {
     let width = 3.min(title.width);
     Rect::new(title.right() - width, title.y, width, title.height)
@@ -1591,6 +1645,11 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         );
     }
     let selected = cursor(state, cx.model, &rows);
+    let collapsed_statuses = if state.filter.is_empty() {
+        collapsed_project_statuses(cx.model, &state.collapsed)
+    } else {
+        HashMap::new()
+    };
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
     if rows.is_empty() && !state.filter.is_empty() && !tree.is_empty() {
@@ -1627,13 +1686,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty()
-                        && project_pref_contains(&state.collapsed, project)
-                    {
-                        '▸'
-                    } else {
-                        '▾'
-                    };
+                    let collapsed =
+                        state.filter.is_empty() && project_pref_contains(&state.collapsed, project);
+                    let caret = if collapsed { '▸' } else { '▾' };
                     buf.set_stringn(
                         area.x,
                         y,
@@ -1641,8 +1696,20 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         width,
                         style.fg(theme.color(Role::TextFaint)),
                     );
+                    let status = collapsed
+                        .then(|| collapsed_statuses.get(&project.id).copied())
+                        .flatten();
+                    if let Some((mark, role)) = status {
+                        buf.set_stringn(
+                            area.x + 2,
+                            y,
+                            mark.to_string(),
+                            1,
+                            style.fg(theme.color(role)),
+                        );
+                    }
                     buf.set_stringn(
-                        area.x + 3,
+                        area.x + if status.is_some() { 4 } else { 3 },
                         y,
                         &project.name,
                         width.saturating_sub(6),
@@ -1672,13 +1739,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 let Some(session) = cx.model.session(session) else {
                     continue;
                 };
-                let (mark, role) = match cx.model.mark(session.id) {
-                    StatusMark::Idle => (' ', Role::StatusIdle),
-                    StatusMark::Running => ('●', Role::StatusRunning),
-                    StatusMark::Waiting => ('?', Role::StatusWaiting),
-                    StatusMark::Failed => ('!', Role::StatusFailed),
-                    StatusMark::Unread => ('●', Role::StatusUnread),
-                };
+                let (mark, role) = status_glyph(cx.model.mark(session.id));
                 buf.set_stringn(
                     area.x + 2,
                     y,
@@ -2272,6 +2333,67 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn a_collapsed_project_heading_shows_the_most_urgent_member_status() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "hyperlattice")
+            .unwrap()
+            .id;
+        let sessions = state.model.sessions_of(project);
+        assert!(sessions.len() >= 2);
+        let failed = sessions[0].id;
+        let waiting = sessions[1].id;
+        for (session, status) in [
+            (failed, hl_core::SessionStatus::Failed),
+            (waiting, hl_core::SessionStatus::WaitingPermission),
+        ] {
+            update(
+                &mut state,
+                Action::Engine(hl_core::EngineEvent::SessionStatus { session, status }),
+            );
+        }
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.expand", project.to_string())),
+        );
+        let line = render(&state)
+            .lines()
+            .find(|line| line.contains("hyperlattice"))
+            .unwrap()
+            .to_owned();
+        assert!(line.contains("▸? hyperlattice"), "{line}");
+
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionStatus {
+                session: waiting,
+                status: hl_core::SessionStatus::Idle,
+            }),
+        );
+        let line = render(&state)
+            .lines()
+            .find(|line| line.contains("hyperlattice"))
+            .unwrap()
+            .to_owned();
+        assert!(line.contains("▸! hyperlattice"), "{line}");
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.expand", project.to_string())),
+        );
+        let line = render(&state)
+            .lines()
+            .find(|line| line.contains("hyperlattice"))
+            .unwrap()
+            .to_owned();
+        assert!(line.contains("▾ hyperlattice"), "{line}");
     }
 
     #[test]
