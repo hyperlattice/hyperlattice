@@ -825,11 +825,12 @@ async fn run_gate(gate: &str, cwd: &Path, active: Option<&ActiveRun>) -> (bool, 
         Ok(status) => status.ok(),
         Err(_) => {
             timed_out = true;
-            if let Some(pid) = child.id() {
+            let pid = child.id();
+            if let Some(pid) = pid {
                 let _ = stop_process_tree(pid);
             }
             let _ = child.kill().await;
-            if let Some(pid) = child.id() {
+            if let Some(pid) = pid {
                 let _ = kill_process_tree(pid);
             }
             child.wait().await.ok()
