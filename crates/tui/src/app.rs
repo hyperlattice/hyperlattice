@@ -425,6 +425,9 @@ struct QueuedPromptSubmission {
     acknowledged: bool,
 }
 
+// Queue removal does not say whether an entry was cancelled or dispatched. A
+// dispatched prompt emits Running before its user echo, so removed entries are
+// kept only across that short sequence.
 #[derive(Clone, Debug)]
 struct DequeuedPromptSubmission {
     prompt: PromptSubmission,
@@ -633,9 +636,7 @@ impl AppState {
             attachments: attachments.to_vec(),
             attachments_evicted: false,
         };
-        if prompt_submission_bytes(&prompt) > MAX_CACHED_PROMPT_BYTES {
-            evict_image_attachments(&mut prompt);
-        }
+        bound_prompt_submission(&mut prompt);
         self.queued_prompt_submissions.insert(
             (session, id),
             QueuedPromptSubmission {
@@ -723,6 +724,7 @@ impl AppState {
             queued.prompt.attachments = attachments.to_vec();
             queued.prompt.attachments_evicted = false;
             queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            bound_prompt_submission(&mut queued.prompt);
         }
     }
 
@@ -761,6 +763,7 @@ impl AppState {
         );
         queued.prompt.attachments_evicted = false;
         queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+        bound_prompt_submission(&mut queued.prompt);
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -1879,6 +1882,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                         *remove,
                         insert,
                     ),
+                    EngineCommand::RemoveQueuedPrompt { session, id } => {
+                        state.cancel_queued_prompt_submission(*session, *id);
+                    }
                     _ => {}
                 }
             }
@@ -3019,7 +3025,11 @@ fn prompt_echo_matches(expected: &str, echoed: &str) -> bool {
 }
 
 fn prompt_submission_matches(prompt: &PromptSubmission, message: &str) -> bool {
-    prompt.text == message || prompt_history_text(&prompt.text, &prompt.attachments) == message
+    prompt.text == message
+        || prompt_history_text(&prompt.text, &prompt.attachments) == message
+        || (prompt.attachments_evicted
+            && prompt.text.trim().is_empty()
+            && message == "[attachment]")
 }
 
 fn aligned_prompt_turns(
@@ -3055,6 +3065,12 @@ fn prompt_submission_bytes(prompt: &PromptSubmission) -> usize {
                 Attachment::File(_) => 0,
             })
             .sum::<usize>()
+}
+
+fn bound_prompt_submission(prompt: &mut PromptSubmission) {
+    if prompt_submission_bytes(prompt) > MAX_CACHED_PROMPT_BYTES {
+        evict_image_attachments(prompt);
+    }
 }
 
 fn evict_image_attachments(prompt: &mut PromptSubmission) {
@@ -4886,9 +4902,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             } else {
                 submissions.and_then(|prompts| prompts.last())
             }
-            .filter(|prompt| {
-                prompt.text == latest || prompt_history_text(&prompt.text, &prompt.attachments) == latest
-            });
+            .filter(|prompt| prompt_submission_matches(prompt, latest));
             let cache_missing = cached.is_none();
             let attachments_evicted = cached.is_some_and(|prompt| prompt.attachments_evicted);
             let (text, attachments) = cached
@@ -7630,6 +7644,80 @@ mod tests {
     }
 
     #[test]
+    fn an_evicted_queued_attachment_warns_instead_of_retrying_an_earlier_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8, len: usize| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte; len].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1, 1)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        let queued = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id: queued,
+                text: String::new(),
+                attachments: vec![attachment(2, MAX_CACHED_PROMPT_BYTES + 1)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![TurnQueueChange::Removed { id: queued }],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("[attachment]".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "unexpected retry effects: {effects:?}"
+        );
+        assert!(render(&state).contains("attachment is no longer available"));
+    }
+
+    #[test]
     fn a_cancelled_queued_attachment_does_not_capture_retry() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -7655,6 +7743,13 @@ mod tests {
                 text: String::new(),
                 attachments: vec![attachment(2)],
             },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::RemoveQueuedPrompt {
+                session,
+                id: queued,
+            })),
         );
         update(
             &mut state,

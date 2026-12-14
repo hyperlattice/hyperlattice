@@ -542,6 +542,10 @@ impl World {
     }
 
     fn start_turn(&mut self, session: SessionId, prompt: Option<&str>) {
+        self.emit(EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        });
         let (lead, parked) = match prompt {
             Some(prompt) => {
                 self.counter += 1;
