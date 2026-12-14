@@ -247,6 +247,18 @@ pub enum Effect {
         when: Option<String>,
     },
     Git(GitAction),
+    PullRequestStatus {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    WatchPullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        enable: Option<bool>,
+    },
+    StopPullRequestWatch {
+        session: SessionId,
+    },
     ListProjectFiles {
         session: SessionId,
         cwd: PathBuf,
@@ -970,6 +982,11 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
+        ("git.prStatus", "Git: show the linked pull request status"),
+        (
+            "git.prWatch",
+            "Git: watch the linked pull request for changes (on/off)",
+        ),
         ("project.add", "Project: add a directory"),
         ("project.select", "Project: switch"),
         ("project.remove", "Project: remove"),
@@ -2019,6 +2036,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: *session,
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
         EngineEvent::SessionReplaced { old, new } => {
@@ -4413,6 +4433,29 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
+        "git.prStatus" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PullRequestStatus {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
+        "git.prWatch" => command_session_meta(state, &command).map(|meta| {
+            let enable = match command.arg.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(arg) if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("start") => {
+                    Some(true)
+                }
+                Some(arg) if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("stop") => {
+                    Some(false)
+                }
+                Some(_) => return vec![notice(NoticeLevel::Warning, "Usage: /pr-watch [on|off]")],
+            };
+            vec![Action::Effect(Effect::WatchPullRequest {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+                enable,
+            })]
+        }),
         "session.next" => step_session(1).map(|action| vec![action]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
@@ -6027,6 +6070,20 @@ mod tests {
             Action::Engine(EngineEvent::SessionCleared { session }),
         );
         assert!(!state.context_alerts.contains_key(&session));
+    }
+
+    #[test]
+    fn removing_a_session_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(session)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch { session }),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -8712,6 +8769,34 @@ mod tests {
         assert!(render(&state).contains("src/auth.rs"));
         press(&mut state, "esc");
         press(&mut state, "esc");
+
+        type_text(&mut state, "/pr-status");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PullRequestStatus {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        for (input, enable) in [
+            ("/pr-watch", None),
+            ("/pr-watch on", Some(true)),
+            ("/pr-watch OFF", Some(false)),
+        ] {
+            type_text(&mut state, input);
+            assert_eq!(
+                press(&mut state, "enter"),
+                vec![Effect::WatchPullRequest {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    enable,
+                }],
+                "{input}"
+            );
+        }
+        type_text(&mut state, "/pr-watch sometimes");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Usage: /pr-watch [on|off]"));
 
         type_text(&mut state, "/pull");
         assert_eq!(
