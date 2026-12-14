@@ -15,6 +15,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -37,7 +38,10 @@ struct QuestionDialog {
     cursor: usize,
     selected: Vec<HashSet<usize>>,
     custom: Vec<String>,
+    attachments: Vec<Vec<PathBuf>>,
+    attachment_input: String,
     typing_other: bool,
+    typing_attachment: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +116,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         cursor: 0,
                         selected: vec![HashSet::new(); count],
                         custom: vec![String::new(); count],
+                        attachments: vec![Vec::new(); count],
+                        attachment_input: String::new(),
                         typing_other: false,
+                        typing_attachment: false,
                     }));
                 } else if let Some(proposal) = transcript.pending_plan() {
                     state.open = Some(Dialog::Plan(PlanDialog {
@@ -144,7 +151,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     cursor: 0,
                     selected: vec![HashSet::new(); count],
                     custom: vec![String::new(); count],
+                    attachments: vec![Vec::new(); count],
+                    attachment_input: String::new(),
                     typing_other: false,
+                    typing_attachment: false,
                 }));
             }
             Vec::new()
@@ -184,6 +194,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Paste(text) => {
             match &mut state.open {
+                Some(Dialog::Question(dialog)) if dialog.typing_attachment => {
+                    dialog
+                        .attachment_input
+                        .extend(text.chars().filter(|c| !c.is_control()));
+                }
                 Some(Dialog::Question(dialog)) if dialog.typing_other => {
                     dialog.custom[dialog.step].extend(text.chars().filter(|c| !c.is_control()));
                 }
@@ -202,7 +217,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             };
             match &mut dialog {
                 Dialog::Question(q) => {
-                    if let Some(actions) = update_question_key(q, key) {
+                    if let Some(actions) = update_question_key(q, key, cx) {
                         return actions;
                     }
                     state.open = Some(dialog);
@@ -232,10 +247,91 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     }
 }
 
-fn update_question_key(dialog: &mut QuestionDialog, key: KeyEvent) -> Option<Vec<Action>> {
+fn attachment_path(input: &str, dialog: &QuestionDialog, cx: &UpdateCx) -> PathBuf {
+    let input = input.trim();
+    let input = if input.len() >= 2
+        && ((input.starts_with('"') && input.ends_with('"'))
+            || (input.starts_with('\'') && input.ends_with('\'')))
+    {
+        &input[1..input.len() - 1]
+    } else {
+        input
+    };
+    let expanded = if input == "~" || input.starts_with("~/") {
+        dirs::home_dir()
+            .map(|home| home.join(input.strip_prefix("~/").unwrap_or_default()))
+            .unwrap_or_else(|| PathBuf::from(input))
+    } else {
+        PathBuf::from(input)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cx.model
+            .session(dialog.session)
+            .map(|session| session.cwd.join(&expanded))
+            .unwrap_or(expanded)
+    }
+}
+
+fn finish_attachment_input(dialog: &mut QuestionDialog, cx: &UpdateCx) {
+    let input = dialog.attachment_input.trim().to_owned();
+    if !input.is_empty() && dialog.attachments[dialog.step].len() < 100 {
+        let path = attachment_path(&input, dialog, cx);
+        if !dialog.attachments[dialog.step].contains(&path) {
+            dialog.attachments[dialog.step].push(path);
+        }
+    }
+    dialog.attachment_input.clear();
+    dialog.typing_attachment = false;
+}
+
+fn update_question_key(
+    dialog: &mut QuestionDialog,
+    key: KeyEvent,
+    cx: &UpdateCx,
+) -> Option<Vec<Action>> {
     let question = &dialog.questions[dialog.step];
     let option_count = question.options.len() + 1;
     let other_index = question.options.len();
+    if dialog.typing_attachment {
+        match key.code {
+            KeyCode::Esc => {
+                dialog.attachment_input.clear();
+                dialog.typing_attachment = false;
+            }
+            KeyCode::Backspace => {
+                dialog.attachment_input.pop();
+            }
+            KeyCode::Enter => finish_attachment_input(dialog, cx),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                dialog.attachment_input.push(c);
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        dialog.typing_attachment = true;
+        dialog.attachment_input.clear();
+        return None;
+    }
+    if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        dialog.attachments[dialog.step].pop();
+        return None;
+    }
+    if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if dialog.typing_other && !dialog.custom[dialog.step].trim().is_empty() {
+            dialog.typing_other = false;
+            dialog.selected[dialog.step].clear();
+            dialog.selected[dialog.step].insert(other_index);
+        }
+        return advance_or_submit_question(dialog);
+    }
     if dialog.typing_other {
         match key.code {
             KeyCode::Esc => {
@@ -340,6 +436,29 @@ fn selected_answer_parts(
     parts
 }
 
+fn attachments_answer(attachments: &[PathBuf]) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut answer = String::from("Attached files:");
+    for path in attachments {
+        answer.push_str("\n- ");
+        answer.push_str(&path.display().to_string());
+    }
+    Some(answer)
+}
+
+fn answer_with_attachments(answer: String, attachments: &[PathBuf]) -> String {
+    let Some(files) = attachments_answer(attachments) else {
+        return answer;
+    };
+    if answer.is_empty() {
+        files
+    } else {
+        format!("{answer}\n\n{files}")
+    }
+}
+
 fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
     let multiple = dialog.questions.len() > 1;
     let lines: Vec<_> = dialog
@@ -353,10 +472,10 @@ fn unfinished_question_draft(dialog: &QuestionDialog) -> Option<String> {
             if !custom.is_empty() && !chosen.contains(&question.options.len()) {
                 parts.push(custom.to_owned());
             }
-            if parts.is_empty() {
+            if parts.is_empty() && dialog.attachments[index].is_empty() {
                 None
             } else {
-                let answer = parts.join(", ");
+                let answer = answer_with_attachments(parts.join(", "), &dialog.attachments[index]);
                 Some(if multiple {
                     format!("{}: {answer}", question.header)
                 } else {
@@ -381,14 +500,14 @@ fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>
         .map(|(index, question)| {
             let chosen = &dialog.selected[index];
             let parts = selected_answer_parts(question, chosen, &dialog.custom[index]);
-            let value = if parts.is_empty() {
+            let value = if parts.is_empty() && dialog.attachments[index].is_empty() {
                 question
                     .options
                     .first()
                     .map(|o| o.label.clone())
                     .unwrap_or_default()
             } else {
-                parts.join(", ")
+                answer_with_attachments(parts.join(", "), &dialog.attachments[index])
             };
             (question.header.clone(), value)
         })
@@ -574,9 +693,56 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 };
                 buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
                 buf.set_stringn(inner.x, y, label, width, style);
+                y += 1;
+            }
+            let attachments = &q.attachments[q.step];
+            if y < inner.bottom().saturating_sub(1) && !attachments.is_empty() {
+                let names: Vec<_> = attachments
+                    .iter()
+                    .take(3)
+                    .map(|path| {
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                let extra = attachments.len().saturating_sub(names.len());
+                let suffix = if extra > 0 {
+                    format!(" +{extra}")
+                } else {
+                    String::new()
+                };
+                buf.set_stringn(
+                    inner.x,
+                    y,
+                    format!(" Attachments: {}{suffix}", names.join(", ")),
+                    width,
+                    cx.theme.fg(Role::TextMuted),
+                );
+                y += 1;
+            }
+            if y < inner.bottom().saturating_sub(1) && q.typing_attachment {
+                buf.set_style(
+                    Rect::new(inner.x, y, inner.width, 1),
+                    cx.theme.fg(Role::Accent),
+                );
+                buf.set_stringn(
+                    inner.x,
+                    y,
+                    format!(
+                        " {}: {}_",
+                        i18n::t(cx.language, Key::DialogAttachFilePrompt),
+                        q.attachment_input
+                    ),
+                    width,
+                    cx.theme.fg(Role::Accent),
+                );
             }
             if inner.height > 1 {
-                let hint = if q.typing_other {
+                let hint = if q.typing_attachment {
+                    i18n::t(cx.language, Key::DialogAttachFileHint)
+                } else if q.typing_other {
                     i18n::t(cx.language, Key::DialogConfirmCustomAnswer)
                 } else if question.multi_select {
                     i18n::t(cx.language, Key::DialogQuestionMultiHint)
@@ -725,6 +891,141 @@ mod tests {
             })]
         );
         assert!(render(&state).contains("Retry: Linear"));
+    }
+
+    #[test]
+    fn question_dialog_submits_file_attachments_without_an_answer() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-files"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "src/main.rs");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Attachments: main.rs"));
+
+        let expected = format!("Attached files:\n- {}", cwd.join("src/main.rs").display());
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-files"),
+                answers: vec![("Retry".into(), expected)].into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn question_dialog_combines_custom_answers_and_file_attachments() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-custom-files"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "2");
+        type_text(&mut state, "use jittered retries");
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "fixtures/example folder");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-custom-files"),
+                answers: vec![(
+                    "Retry".into(),
+                    format!(
+                        "use jittered retries\n\nAttached files:\n- {}",
+                        cwd.join("fixtures/example folder").display()
+                    ),
+                )]
+                .into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn remote_question_resolution_preserves_attachments_in_the_composer() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        let request = RequestId::new("shared-files-q1");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        press(&mut state, "ctrl+o");
+        type_text(&mut state, "notes.txt");
+        press(&mut state, "enter");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionResolved {
+                    id: request,
+                    answers: vec![("Retry".into(), "Exponential".into())].into(),
+                },
+            }),
+        );
+
+        let expected = format!("Attached files:\n- {}", cwd.join("notes.txt").display());
+        assert_eq!(
+            crate::composer::draft_text(&state.composer).as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[test]
