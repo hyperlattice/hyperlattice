@@ -557,7 +557,16 @@ impl ActiveRun {
         let tmp = temp_marker_path(&path, &token);
         write_private(&tmp, contents.as_bytes()).ok()?;
         for _ in 0..4 {
-            match std::fs::hard_link(&tmp, &path) {
+            let link_result = match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+                Err(_) => std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, contents.as_bytes())),
+            };
+            match link_result {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&tmp);
                     return Some(Self {
