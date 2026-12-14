@@ -867,8 +867,14 @@ fn load_switch_account_context(
             .find(|found| found.native_id == native_id)
             .map(|found| found.source)
     });
-    let source_events =
-        resolved_source.and_then(|source| history::load_complete(&source, false).ok());
+    let source_events = resolved_source.and_then(|source| {
+        history::load_complete(&source, false)
+            .ok()
+            .map(|events| match cutoff {
+                Some(turn) => history::truncate(&events, turn),
+                None => events,
+            })
+    });
     let events = match (handoff_events, source_events) {
         (Some(mut handoff), Some(local)) => {
             handoff.extend(local.into_iter().map(|event| match event {
@@ -880,14 +886,13 @@ fn load_switch_account_context(
             }));
             Some(handoff)
         }
-        (Some(handoff), None) => Some(handoff),
+        (Some(handoff), None) => Some(match cutoff {
+            Some(turn) => history::truncate(&handoff, turn),
+            None => handoff,
+        }),
         (None, Some(local)) => Some(local),
         (None, None) => None,
-    }
-    .map(|events| match cutoff {
-        Some(turn) => history::truncate(&events, turn),
-        None => events,
-    });
+    };
     match events {
         Some(events) => compact_handoff_context(&events),
         None if cutoff.is_none() => fallback_context,
@@ -9102,7 +9107,7 @@ command = "isolated-command"
         .unwrap();
         let combined = load_switch_account_context(
             Some(handoff_transcript),
-            Some(Source::Codex(local_rollout)),
+            Some(Source::Codex(local_rollout.clone())),
             None,
             None,
             None,
@@ -9142,7 +9147,7 @@ command = "isolated-command"
         assert!(!truncated_handoff.contains("handoff reverted turn one"));
         assert!(
             load_switch_account_context(
-                Some(rewound_handoff),
+                Some(rewound_handoff.clone()),
                 None,
                 None,
                 None,
@@ -9151,6 +9156,21 @@ command = "isolated-command"
             )
             .is_none()
         );
+
+        // Rewinding a continued handoff to local turn 0 must keep the imported handoff
+        // transcript while dropping local turns at or after the checkpoint.
+        let rewound_continued = load_switch_account_context(
+            Some(rewound_handoff),
+            Some(Source::Codex(local_rollout)),
+            None,
+            None,
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert!(rewound_continued.contains("handoff turn zero"));
+        assert!(rewound_continued.contains("handoff reverted turn one"));
+        assert!(!rewound_continued.contains("new local turn after handoff"));
 
         // Chat with > 4000 events must still preserve its opening request in the head.
         let long_rollout = dir.path().join("very-long.jsonl");
