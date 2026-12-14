@@ -807,24 +807,20 @@ fn selected_project(rows: &[Row], selected: usize, model: &Model) -> Option<Proj
 fn move_project_order(
     state: &mut State,
     model: &Model,
+    rows: &[Row],
     project: ProjectId,
     down: bool,
 ) -> Result<(), &'static str> {
-    let display: Vec<_> = visible_project_groups(state, model)
-        .into_iter()
-        .map(|(project, _)| project.id)
+    let display: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Project(project) => Some(*project),
+            _ => None,
+        })
         .collect();
     let Some(display_index) = display.iter().position(|id| *id == project) else {
         return Err("Select a visible project before moving it.");
     };
-    if state.project_order.is_empty() {
-        state.project_order = display.clone();
-    }
-    for id in &display {
-        if !state.project_order.contains(id) {
-            state.project_order.push(*id);
-        }
-    }
     let neighbor_index = if down {
         display_index + 1
     } else {
@@ -843,6 +839,17 @@ fn move_project_order(
     };
     if state.pinned_projects.contains(&project) != state.pinned_projects.contains(&neighbor) {
         return Err("Pinned projects stay above unpinned projects.");
+    }
+    if state.project_order.is_empty() {
+        state.project_order = visible_project_groups(state, model)
+            .into_iter()
+            .map(|(project, _)| project.id)
+            .collect();
+    }
+    for id in &display {
+        if !state.project_order.contains(id) {
+            state.project_order.push(*id);
+        }
     }
     let project_position = state
         .project_order
@@ -1281,8 +1288,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "sidebar.moveProjectUp" | "sidebar.moveProjectDown" => {
                 let down = command.id == "sidebar.moveProjectDown";
                 if let Some(project) = project_for_command(&command, &rows, selected, cx) {
-                    return match move_project_order(state, cx.model, project, down) {
-                        Ok(()) => vec![Action::Effect(Effect::SavePrefs)],
+                    return match move_project_order(state, cx.model, &rows, project, down) {
+                        Ok(()) => {
+                            state.cursor = Some(Row::Project(project));
+                            vec![Action::Effect(Effect::SavePrefs)]
+                        }
                         Err(message) => vec![notify(NoticeLevel::Info, message)],
                     };
                 }
@@ -2539,6 +2549,26 @@ mod tests {
     }
 
     #[test]
+    fn rejected_project_moves_do_not_freeze_activity_ordering() {
+        let mut state = booted(100, 30);
+        let first = rows(&state.sidebar, &state.model)
+            .iter()
+            .find_map(|row| match row {
+                Row::Project(project) => Some(*project),
+                _ => None,
+            })
+            .unwrap();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveProjectUp",
+                first.to_string(),
+            )),
+        );
+        assert!(state.prefs().project_order.is_empty());
+    }
+
+    #[test]
     fn alt_arrows_move_the_selected_project() {
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+b");
@@ -2559,6 +2589,18 @@ mod tests {
         let moved = project_names(&state);
         assert_eq!(moved[0], initial[1]);
         assert_eq!(moved[1], initial[0]);
+        let first = rows(&state.sidebar, &state.model)
+            .iter()
+            .find_map(|row| match row {
+                Row::Project(project)
+                    if state.model.project(*project).unwrap().name == initial[0] =>
+                {
+                    Some(*project)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state.sidebar.cursor, Some(Row::Project(first)));
         press(&mut state, "alt+up");
         assert_eq!(project_names(&state), initial);
     }
