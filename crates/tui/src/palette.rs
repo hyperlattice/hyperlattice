@@ -1155,19 +1155,47 @@ mod tests {
                 .model
                 .apply(hl_core::EngineEvent::SessionUpserted(renamed));
         }
+        let account = state.model.accounts[0].id;
+        let project = state.model.projects().next().unwrap().id;
+        for index in 0..600u128 {
+            let title = match index % 97 {
+                0 => "fix login retries".into(),
+                1 => "refactor database indexes".into(),
+                2 => "proxy settings worker 12".into(),
+                3 => "quality xylophone 9".into(),
+                _ => format!("fuzzy fixture {index}"),
+            };
+            state.model.apply(hl_core::EngineEvent::SessionUpserted(
+                hl_core::SessionMeta {
+                    id: hl_core::SessionId::from_u128(index + 100_000),
+                    account,
+                    project,
+                    title,
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    branch: None,
+                    updated_at: crate::testing::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+            ));
+        }
         let registry = Registry::builtin();
-        let query = "qzx xen";
-        let palette = State {
-            query: query.into(),
-            ..State::default()
-        };
-        let actual: Vec<_> = matches(&palette, &registry, &state.model)
-            .indices
-            .as_ref()
-            .clone();
-        let cache = palette.entries.borrow();
-        let entries = &cache.as_ref().unwrap().entries;
-        assert_eq!(actual, unfiltered_orders(entries, query));
+        for query in [
+            "qzx xen", "QZX Xen", "fxlgn", "rfctr db", "zzq", "qx 9", "prstw 12",
+        ] {
+            let palette = State {
+                query: query.into(),
+                ..State::default()
+            };
+            let actual: Vec<_> = matches(&palette, &registry, &state.model)
+                .indices
+                .as_ref()
+                .clone();
+            let cache = palette.entries.borrow();
+            let entries = &cache.as_ref().unwrap().entries;
+            assert_eq!(actual, unfiltered_orders(entries, query), "query {query:?}");
+        }
     }
 
     #[test]

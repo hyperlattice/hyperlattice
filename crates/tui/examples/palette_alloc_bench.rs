@@ -1,9 +1,9 @@
-use chrono::{Duration, Utc};
-use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+#[path = "support/palette_fixture.rs"]
+mod palette_fixture;
+
 use hyperlattice::testing::{booted, press, render, type_text};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use std::alloc::System;
-use std::path::PathBuf;
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -19,39 +19,23 @@ fn digest(text: &str) -> u64 {
 
 fn main() {
     let mut state = booted(120, 40);
-    let account = state.model.accounts[0].id;
-    let now = Utc::now();
-    state
-        .model
-        .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
-            accounts: state.model.accounts.clone(),
-            projects: (0..100)
-                .map(|i| Project {
-                    id: ProjectId::from_u128(i + 1),
-                    root: PathBuf::from(format!("/project-{i}")),
-                    name: format!("project-{i}"),
-                })
-                .collect(),
-            sessions: (0..10_000u128)
-                .map(|i| SessionMeta {
-                    id: SessionId::from_u128(i + 10_000),
-                    account,
-                    project: ProjectId::from_u128(i % 100 + 1),
-                    title: format!("session-{i}"),
-                    cwd: PathBuf::from("/tmp"),
-                    branch: None,
-                    updated_at: now - Duration::minutes((i % 100000) as i64),
-                    archived: false,
-                    worktree: false,
-                    parent: None,
-                })
-                .collect(),
-            usage: state.model.usage.clone().into_iter().collect(),
-            capabilities: state.model.capabilities.clone().into_iter().collect(),
-            turn_queues: Vec::new(),
-            workspace: state.model.workspace,
-        }));
-    for query in ["", "zzz-no-match", "session", "session-9999"] {
+    let entries = std::env::args()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10_000);
+    palette_fixture::apply(&mut state, entries);
+    for query in [
+        "",
+        "fxlgn",
+        "rfctr db",
+        "qx 9",
+        "prstw 12",
+        "zzz-no-match",
+        "résumé",
+        "^fix",
+        "!x y",
+        "'login",
+    ] {
         state.palette = Default::default();
         press(&mut state, "ctrl+p");
         if !query.is_empty() {
@@ -61,12 +45,11 @@ fn main() {
         let screen = render(&state);
         let stats = region.change();
         println!(
-            "query={query:?} len={} digest={:016x} allocations={} reallocations={} bytes_allocated={}",
+            "query={query:?} len={} digest={:016x} allocations={} reallocations={}",
             screen.len(),
             digest(&screen),
             stats.allocations,
-            stats.reallocations,
-            stats.bytes_allocated
+            stats.reallocations
         );
     }
 }
