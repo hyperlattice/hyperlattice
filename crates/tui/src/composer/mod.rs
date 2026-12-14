@@ -1851,6 +1851,9 @@ fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action
             || executable_slash_command(state, cx, text).is_some());
     let literal = state.suppress_input_shortcuts
         || ((text.starts_with('!') || text.starts_with('/')) && !shortcut);
+    if !text.contains(char::is_whitespace) && executable_slash_command(state, cx, text).is_some() {
+        return None;
+    }
     if !text.is_empty() {
         if literal {
             state.literal_prompt_entries.insert(text.to_owned());
@@ -1859,9 +1862,6 @@ fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action
         }
     }
     if !state.save_prompts || !prompt_history::should_save(input) {
-        return None;
-    }
-    if !text.contains(char::is_whitespace) && executable_slash_command(state, cx, text).is_some() {
         return None;
     }
     prompt_history::remember(&mut state.saved_prompts, text);
@@ -7035,6 +7035,30 @@ mod tests {
             text: "/clear".into(),
             attachments: vec![Attachment::File("/tmp/error.log".into())],
         })));
+    }
+
+    #[test]
+    fn executable_bare_commands_do_not_erase_literal_history_evidence() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        type_text(&mut state, "/clear");
+        state
+            .composer
+            .attachments
+            .push(Attachment::File("/tmp/error.log".into()));
+        let effects = press(&mut state, "ctrl+enter");
+        assert!(effects.contains(&Effect::AppendPromptHistory("/clear".into(), true)));
+        assert!(state.composer.literal_prompt_entries.contains("/clear"));
+
+        type_text(&mut state, "/clear");
+        let effects = press(&mut state, "ctrl+enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::ClearSession {
+                session: state.model.active.unwrap(),
+            }))
+        );
+        assert!(state.composer.literal_prompt_entries.contains("/clear"));
     }
 
     #[test]
