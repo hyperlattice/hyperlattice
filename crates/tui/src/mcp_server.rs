@@ -2,10 +2,13 @@ use crate::orchestrate::parse_duration;
 use crate::paths::Paths;
 use eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(45);
@@ -18,55 +21,156 @@ pub struct McpServerOptions {
     pub engine: &'static str,
     pub engine_server: Option<String>,
     pub engine_token: Option<String>,
+    pub explicit_config_path: bool,
+    pub explicit_data_path: bool,
 }
 
 pub async fn run(options: McpServerOptions) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
-    let mut out = tokio::io::BufWriter::new(stdout);
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = handle_line(&options, &line).await {
+    let (responses, mut response_rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut out = tokio::io::BufWriter::new(stdout);
+        while let Some(response) = response_rx.recv().await {
             let mut text = serde_json::to_string(&response)?;
             text.push('\n');
             out.write_all(text.as_bytes()).await?;
             out.flush().await?;
         }
+        out.flush().await?;
+        Ok::<(), eyre::Error>(())
+    });
+    let options = Arc::new(options);
+    let pending = PendingRequests::default();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        handle_incoming(&options, &line, &responses, &pending).await;
     }
-    out.flush().await?;
+    drop(responses);
+    writer.await??;
     Ok(())
 }
 
-async fn handle_line(options: &McpServerOptions, line: &str) -> Option<Value> {
+type ResponseSender = mpsc::UnboundedSender<Value>;
+type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
+
+fn request_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn valid_request_id(id: &Value) -> bool {
+    id.as_str().is_some_and(|id| !id.is_empty()) || id.as_i64().is_some() || id.as_u64().is_some()
+}
+
+fn cancel_pending(params: &Value, pending: &PendingRequests) {
+    let Some(id) = params.get("requestId").filter(|id| valid_request_id(id)) else {
+        return;
+    };
+    if let Some(cancel) = pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&request_key(id))
+    {
+        let _ = cancel.send(());
+    }
+}
+
+fn send_response(responses: &ResponseSender, response: Value) {
+    let _ = responses.send(response);
+}
+
+async fn handle_incoming(
+    options: &Arc<McpServerOptions>,
+    line: &str,
+    responses: &ResponseSender,
+    pending: &PendingRequests,
+) {
     let request = match serde_json::from_str::<Value>(line) {
         Ok(request) => request,
         Err(error) => {
-            return Some(error_response(
-                Value::Null,
-                -32700,
-                format!("parse error: {error}"),
-            ));
+            send_response(
+                responses,
+                error_response(Value::Null, -32700, format!("parse error: {error}")),
+            );
+            return;
         }
     };
-    let method = request.get("method").and_then(Value::as_str);
     let id = request.get("id").cloned();
-    let Some(method) = method else {
-        return Some(error_response(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "invalid request: method must be a string".into(),
-        ));
-    };
+    let has_valid_id = id.as_ref().is_some_and(valid_request_id);
+    let malformed = request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || (id.is_some() && !has_valid_id)
+        || request.get("method").and_then(Value::as_str).is_none();
+    if malformed {
+        send_response(
+            responses,
+            error_response(
+                if has_valid_id {
+                    id.clone().unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                },
+                -32600,
+                "invalid request".into(),
+            ),
+        );
+        return;
+    }
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
-    let result = handle_method(options, method, params).await;
-    let id = id?;
-    Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(error) => error_response(id, error.code, error.message),
-    })
+    if method.starts_with("notifications/") {
+        if method == "notifications/cancelled" {
+            cancel_pending(&params, pending);
+        }
+        return;
+    }
+    let Some(id) = id else {
+        // Requests such as tools/call must carry an id. Without one they are
+        // notifications, so they must not mutate orchestration state.
+        return;
+    };
+    let is_wait = method == "tools/call"
+        && params.get("name").and_then(Value::as_str) == Some("hyperlattice_worker_wait");
+    if is_wait {
+        let key = request_key(&id);
+        let (cancel, cancelled) = oneshot::channel();
+        pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), cancel);
+        let options = options.clone();
+        let responses = responses.clone();
+        let pending = pending.clone();
+        tokio::spawn(async move {
+            let response = tokio::select! {
+                result = handle_method(&options, &method, params) => match result {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    Err(error) => error_response(id, error.code, error.message),
+                },
+                _ = cancelled => error_response(id, -32800, "request cancelled".into()),
+            };
+            send_response(&responses, response);
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        });
+        return;
+    }
+    let result = handle_method(options, &method, params).await;
+    send_response(
+        responses,
+        match result {
+            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Err(error) => error_response(id, error.code, error.message),
+        },
+    );
 }
 
 struct RpcError {
@@ -233,7 +337,8 @@ fn tools() -> Vec<Value> {
                     "run":{"type":"string"},
                     "label":{"type":"string"},
                     "tail":{"type":"integer","minimum":1,"maximum":2000,"default":200},
-                    "diff":{"type":"boolean","default":false}
+                    "diff":{"type":"boolean","default":false},
+                    "maxChars":{"type":"integer","minimum":1000,"maximum":1000000,"default":100000,"description":"Maximum diff characters returned when diff is true"}
                 },
                 "required":["label"]
             }),
@@ -325,16 +430,21 @@ async fn execute_tool(
     }
 }
 
-fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
-    arguments
-        .get(name)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+fn string_arg<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    let Some(value) = arguments.get(name) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(value) = value.as_str() else {
+        bail!("argument {name} must be a string");
+    };
+    Ok(Some(value.trim()).filter(|value| !value.is_empty()))
 }
 
 fn required_string<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
-    string_arg(arguments, name).ok_or_else(|| eyre!("missing required string argument {name}"))
+    string_arg(arguments, name)?.ok_or_else(|| eyre!("missing required string argument {name}"))
 }
 
 fn bool_arg(arguments: &Value, name: &str) -> bool {
@@ -382,13 +492,14 @@ fn strings_arg(arguments: &Value, name: &str) -> Result<Vec<String>> {
 fn cli_command(options: &McpServerOptions) -> Result<Command> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
+    command.arg("--engine").arg(options.engine);
+    if options.explicit_config_path {
+        command.arg("--config-dir").arg(&options.paths.config);
+    }
+    if options.explicit_data_path {
+        command.arg("--data-dir").arg(&options.paths.data);
+    }
     command
-        .arg("--engine")
-        .arg(options.engine)
-        .arg("--config-dir")
-        .arg(&options.paths.config)
-        .arg("--data-dir")
-        .arg(&options.paths.data)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null())
@@ -450,11 +561,11 @@ async fn session_list(
     if bool_arg(arguments, "includeArchived") {
         args.push("--archived".into());
     }
-    if let Some(query) = string_arg(arguments, "query") {
+    if let Some(query) = string_arg(arguments, "query")? {
         push_option(&mut args, "--search", query);
     }
     for (flag, name) in [("--account", "account"), ("--project", "project")] {
-        if let Some(value) = string_arg(arguments, name) {
+        if let Some(value) = string_arg(arguments, name)? {
             push_option(&mut args, flag, value);
         }
     }
@@ -498,7 +609,7 @@ async fn session_read(
     arguments: &Value,
 ) -> Result<(String, Option<Value>)> {
     let session = required_string(arguments, "session")?;
-    let format = string_arg(arguments, "format").unwrap_or("markdown");
+    let format = string_arg(arguments, "format")?.unwrap_or("markdown");
     if !matches!(format, "markdown" | "jsonl") {
         bail!("format must be markdown or jsonl");
     }
@@ -528,10 +639,11 @@ async fn session_read(
     Ok((text, Some(structured)))
 }
 
-fn run_selector(arguments: &Value, args: &mut Vec<String>) {
-    if let Some(run) = string_arg(arguments, "run") {
+fn run_selector(arguments: &Value, args: &mut Vec<String>) -> Result<()> {
+    if let Some(run) = string_arg(arguments, "run")? {
         push_option(args, "--run", run);
     }
+    Ok(())
 }
 
 async fn run_create(
@@ -539,10 +651,10 @@ async fn run_create(
     arguments: &Value,
 ) -> Result<(String, Option<Value>)> {
     let mut args = vec!["orchestrate".into(), "init".into(), "--json".into()];
-    if let Some(name) = string_arg(arguments, "name") {
+    if let Some(name) = string_arg(arguments, "name")? {
         push_option(&mut args, "--name", name);
     }
-    if let Some(goal) = string_arg(arguments, "goal") {
+    if let Some(goal) = string_arg(arguments, "goal")? {
         push_option(&mut args, "--goal", goal);
     }
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
@@ -556,8 +668,8 @@ async fn worker_start(
 ) -> Result<(String, Option<Value>)> {
     let label = required_string(arguments, "label")?;
     let mut args = vec!["orchestrate".into(), "spawn".into(), "--json".into()];
-    run_selector(arguments, &mut args);
-    if let Some(prompt) = string_arg(arguments, "prompt") {
+    run_selector(arguments, &mut args)?;
+    if let Some(prompt) = string_arg(arguments, "prompt")? {
         push_option(&mut args, "--prompt", prompt);
     }
     for (flag, name) in [
@@ -568,11 +680,11 @@ async fn worker_start(
         ("--branch", "branch"),
         ("--node", "node"),
     ] {
-        if let Some(value) = string_arg(arguments, name) {
+        if let Some(value) = string_arg(arguments, name)? {
             push_option(&mut args, flag, value);
         }
     }
-    if let Some(cwd) = string_arg(arguments, "cwd") {
+    if let Some(cwd) = string_arg(arguments, "cwd")? {
         let path = PathBuf::from(cwd);
         if !path.is_dir() {
             bail!("worker cwd does not exist or is not a directory: {cwd}");
@@ -598,7 +710,7 @@ async fn worker_send(
     let label = required_string(arguments, "label")?;
     let prompt = required_string(arguments, "prompt")?;
     let mut args = vec!["orchestrate".into(), "send".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     args.extend(["--".into(), label.into(), prompt.into()]);
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
     if !stdout
@@ -616,7 +728,7 @@ async fn worker_list(
     arguments: &Value,
 ) -> Result<(String, Option<Value>)> {
     let mut args = vec!["orchestrate".into(), "ls".into(), "--json".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
     let workers = json_lines(&stdout)?;
     let count = workers.len();
@@ -630,7 +742,7 @@ async fn worker_status(
 ) -> Result<(String, Option<Value>)> {
     let label = required_string(arguments, "label")?;
     let mut args = vec!["orchestrate".into(), "status".into(), "--json".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     args.extend(["--".into(), label.into()]);
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
     let worker = first_json(&stdout)?;
@@ -649,14 +761,26 @@ async fn worker_read(
         option_arg("--tail", tail.to_string()),
         "--json".into(),
     ];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     if bool_arg(arguments, "diff") {
         args.push("--diff".into());
     }
     args.extend(["--".into(), label.into()]);
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
     if bool_arg(arguments, "diff") {
-        let value = first_json(&stdout)?;
+        let max_chars =
+            usize_arg(arguments, "maxChars", DEFAULT_READ_CHARS)?.clamp(1000, MAX_READ_CHARS);
+        let mut value = first_json(&stdout)?;
+        let diff = value
+            .get("diff")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let total_chars = diff.chars().count();
+        if total_chars > max_chars {
+            value["diff"] = Value::String(diff.chars().take(max_chars).collect());
+            value["diffTruncated"] = Value::Bool(true);
+            value["diffTotalChars"] = json!(total_chars);
+        }
         return Ok((json_text(&value)?, Some(value)));
     }
     let rows = json_lines(&stdout)?;
@@ -671,11 +795,11 @@ async fn worker_wait(
 ) -> Result<(String, Option<Value>)> {
     let labels = strings_arg(arguments, "labels")?;
     let mut args = vec!["orchestrate".into(), "wait".into(), "--json".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     if bool_arg(arguments, "any") {
         args.push("--any".into());
     }
-    let wait_limit = string_arg(arguments, "timeout").unwrap_or("10m");
+    let wait_limit = string_arg(arguments, "timeout")?.unwrap_or("10m");
     push_option(&mut args, "--timeout", wait_limit);
     if !labels.is_empty() {
         args.push("--".into());
@@ -698,7 +822,7 @@ async fn worker_cancel(
 ) -> Result<(String, Option<Value>)> {
     let label = required_string(arguments, "label")?;
     let mut args = vec!["orchestrate".into(), "cancel".into(), "--json".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     args.extend(["--".into(), label.into()]);
     let stdout = run_cli(options, &args, CLI_TIMEOUT).await?;
     let worker = first_json(&stdout)?;
@@ -710,7 +834,7 @@ async fn run_events(
     arguments: &Value,
 ) -> Result<(String, Option<Value>)> {
     let mut args = vec!["orchestrate".into(), "events".into(), "--json".into()];
-    run_selector(arguments, &mut args);
+    run_selector(arguments, &mut args)?;
     if arguments.get("tail").is_some() {
         let tail = usize_arg(arguments, "tail", 1)?.min(2000);
         push_option(&mut args, "--tail", tail.to_string());
@@ -735,5 +859,43 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(names.insert(tool["name"].as_str().unwrap().to_owned()));
         }
+    }
+
+    #[test]
+    fn cli_commands_only_forward_explicit_paths() {
+        let paths = Paths {
+            config: PathBuf::from("/tmp/hyperlattice-config"),
+            data: PathBuf::from("/tmp/hyperlattice-data"),
+        };
+        let options = McpServerOptions {
+            paths: paths.clone(),
+            engine: "fake",
+            engine_server: None,
+            engine_token: None,
+            explicit_config_path: false,
+            explicit_data_path: false,
+        };
+        let command = cli_command(&options).unwrap();
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!args.iter().any(|arg| arg == "--config-dir"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--data-dir"), "{args:?}");
+
+        let options = McpServerOptions {
+            explicit_config_path: true,
+            explicit_data_path: true,
+            ..options
+        };
+        let command = cli_command(&options).unwrap();
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--config-dir"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "--data-dir"), "{args:?}");
     }
 }

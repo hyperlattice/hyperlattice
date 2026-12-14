@@ -973,6 +973,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 engine,
                 engine_server,
                 engine_token,
+                explicit_config_path,
+                explicit_data_path,
             })
             .await;
         }

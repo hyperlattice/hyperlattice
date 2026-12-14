@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
 fn serve(home: &Path, requests: &[Value]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
@@ -124,69 +124,131 @@ fn stdio_server_negotiates_and_reports_jsonrpc_errors() {
     assert!(result(&rows, 5)["isError"].as_bool().unwrap());
 }
 
+struct ServerConversation {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+fn start_server(home: &Path) -> ServerConversation {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--home")
+        .arg(home)
+        .arg("mcp-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    ServerConversation {
+        child,
+        stdin,
+        stdout,
+    }
+}
+
+impl ServerConversation {
+    fn call(&mut self, request: Value) -> Value {
+        writeln!(self.stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).unwrap();
+        assert!(read > 0, "server closed stdout while awaiting {request}");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn finish(self) -> Output {
+        drop(self.stdin);
+        self.child.wait_with_output().unwrap()
+    }
+}
+
+fn one_result(response: &Value) -> &Value {
+    response
+        .get("result")
+        .unwrap_or_else(|| panic!("missing result in {response}"))
+}
+
+fn one_structured(response: &Value) -> Value {
+    let result = one_result(response);
+    assert!(
+        !result["isError"].as_bool().unwrap(),
+        "{}",
+        result["content"][0]["text"]
+    );
+    result["structuredContent"].clone()
+}
+
 #[test]
 fn stdio_server_controls_a_fake_worker_lifecycle() {
     let temporary = tempfile::tempdir().unwrap();
-    let output = serve(
-        temporary.path(),
-        &[
-            request(
-                1,
-                "initialize",
-                json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}),
-            ),
-            tool_request(
-                2,
-                "hyperlattice_run_create",
-                json!({"name":"mcp-test","goal":"verify the worker lifecycle"}),
-            ),
-            tool_request(
-                3,
-                "hyperlattice_worker_start",
-                json!({"label":"worker-a","prompt":"- test the orchestrator"}),
-            ),
-            tool_request(
-                4,
-                "hyperlattice_worker_wait",
-                json!({"labels":["worker-a"],"timeout":"20s"}),
-            ),
-            tool_request(5, "hyperlattice_worker_status", json!({"label":"worker-a"})),
-            tool_request(12, "hyperlattice_worker_start", json!({"label":"worker-b"})),
-            tool_request(
-                9,
-                "hyperlattice_worker_send",
-                json!({"label":"worker-b","prompt":"--help"}),
-            ),
-            tool_request(
-                10,
-                "hyperlattice_worker_wait",
-                json!({"labels":["worker-b"],"timeout":"20s"}),
-            ),
-            tool_request(
-                6,
-                "hyperlattice_worker_read",
-                json!({"label":"worker-a","tail":120}),
-            ),
-            tool_request(7, "hyperlattice_run_events", json!({"tail":20})),
-            tool_request(8, "hyperlattice_session_list", json!({"limit":20})),
-            tool_request(
-                11,
-                "hyperlattice_session_read",
-                json!({"session":"Workspace","maxChars":1000}),
-            ),
-        ],
-    );
-    let rows = responses(&output);
-    let run = structured(&rows, 2);
+    let mut server = start_server(temporary.path());
+    let initialize = server.call(request(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}),
+    ));
+    assert_eq!(one_result(&initialize)["protocolVersion"], "2025-06-18");
+
+    let run_response = server.call(tool_request(
+        2,
+        "hyperlattice_run_create",
+        json!({"name":"mcp-test","goal":"verify the worker lifecycle"}),
+    ));
+    let run = one_structured(&run_response);
     assert_eq!(run["name"], "mcp-test");
-    assert_eq!(structured(&rows, 3)["label"], "worker-a");
-    let waited = structured(&rows, 4);
+
+    let started = server.call(tool_request(
+        3,
+        "hyperlattice_worker_start",
+        json!({"label":"worker-a","prompt":"- test the orchestrator"}),
+    ));
+    assert_eq!(one_structured(&started)["label"], "worker-a");
+    let waited = server.call(tool_request(
+        4,
+        "hyperlattice_worker_wait",
+        json!({"labels":["worker-a"],"timeout":"20s"}),
+    ));
+    let waited = one_structured(&waited);
     assert_eq!(waited["workers"][0]["label"], "worker-a");
     assert_eq!(waited["workers"][0]["status"], "done");
-    assert_eq!(structured(&rows, 5)["status"], "done");
-    assert_eq!(structured(&rows, 9)["sent"], true);
-    assert_eq!(structured(&rows, 10)["workers"][0]["status"], "done");
-    let read = structured(&rows, 6);
+
+    let status = server.call(tool_request(
+        5,
+        "hyperlattice_worker_status",
+        json!({"label":"worker-a"}),
+    ));
+    assert_eq!(one_structured(&status)["status"], "done");
+
+    let started_b = server.call(tool_request(
+        12,
+        "hyperlattice_worker_start",
+        json!({"label":"worker-b"}),
+    ));
+    assert_eq!(one_structured(&started_b)["label"], "worker-b");
+    let sent = server.call(tool_request(
+        9,
+        "hyperlattice_worker_send",
+        json!({"label":"worker-b","prompt":"--help"}),
+    ));
+    assert_eq!(one_structured(&sent)["sent"], true);
+    let waited_b = server.call(tool_request(
+        10,
+        "hyperlattice_worker_wait",
+        json!({"labels":["worker-b"],"timeout":"20s"}),
+    ));
+    assert_eq!(one_structured(&waited_b)["workers"][0]["status"], "done");
+
+    let read = server.call(tool_request(
+        6,
+        "hyperlattice_worker_read",
+        json!({"label":"worker-a","tail":120}),
+    ));
+    let read = one_structured(&read);
     assert!(read["count"].as_u64().unwrap() > 0);
     assert!(
         serde_json::to_string(&read)
@@ -194,15 +256,32 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
             .contains("token refresh"),
         "{read}"
     );
-    let events = structured(&rows, 7);
+
+    let events = server.call(tool_request(
+        7,
+        "hyperlattice_run_events",
+        json!({"tail":20}),
+    ));
+    let events = one_structured(&events);
     assert!(
         serde_json::to_string(&events)
             .unwrap()
             .contains("worker_completed"),
         "{events}"
     );
-    assert!(structured(&rows, 8)["count"].as_u64().unwrap() > 0);
-    let export = result(&rows, 11);
+
+    let sessions = server.call(tool_request(
+        8,
+        "hyperlattice_session_list",
+        json!({"limit":20}),
+    ));
+    assert!(one_structured(&sessions)["count"].as_u64().unwrap() > 0);
+    let export = server.call(tool_request(
+        11,
+        "hyperlattice_session_read",
+        json!({"session":"Workspace","maxChars":1000}),
+    ));
+    let export = one_result(&export);
     assert!(
         !export["isError"].as_bool().unwrap(),
         "{}",
@@ -214,4 +293,169 @@ fn stdio_server_controls_a_fake_worker_lifecycle() {
             .unwrap()
             .starts_with("# Workspace")
     );
+
+    let output = server.finish();
+    assert!(
+        output.status.success(),
+        "server failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn worker_waits_are_cancellable_and_do_not_block_control() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = serve(
+        temporary.path(),
+        &[
+            tool_request(10, "hyperlattice_run_create", json!({"name":"cancel-test"})),
+            tool_request(
+                11,
+                "hyperlattice_worker_start",
+                json!({"label":"idle-worker"}),
+            ),
+            tool_request(
+                1,
+                "hyperlattice_worker_wait",
+                json!({"labels":["idle-worker"],"timeout":"10m"}),
+            ),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+            request(2, "ping", json!({})),
+            tool_request(
+                3,
+                "hyperlattice_worker_cancel",
+                json!({"label":"idle-worker"}),
+            ),
+        ],
+    );
+    let rows = responses(&output);
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    let error = rows
+        .iter()
+        .find(|row| row["id"] == 1)
+        .and_then(|row| row.get("error"))
+        .unwrap_or_else(|| panic!("missing cancellation error in {rows:?}"));
+    assert_eq!(error["code"], -32800);
+    assert_eq!(result(&rows, 2), &json!({}));
+    assert_eq!(structured(&rows, 3)["status"], "cancelled");
+}
+
+#[test]
+fn malformed_tool_requests_do_not_mutate_orchestration_state() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = serve(
+        temporary.path(),
+        &[
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"hyperlattice_run_create","arguments":{"name":"bad"}}}),
+            json!({"jsonrpc":"1.0","id":20,"method":"tools/call","params":{"name":"hyperlattice_run_create","arguments":{"name":"bad"}}}),
+            json!({"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"hyperlattice_run_create","arguments":{"name":"bad"}}}),
+        ],
+    );
+    let rows = responses(&output);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row.get("error").is_some()));
+    assert!(
+        !temporary.path().join("data/orchestrator").exists(),
+        "malformed requests created orchestration state"
+    );
+}
+
+#[test]
+fn wrongly_typed_run_selectors_are_rejected() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = serve(
+        temporary.path(),
+        &[
+            tool_request(1, "hyperlattice_run_create", json!({})),
+            tool_request(2, "hyperlattice_worker_start", json!({"label":"typed-run"})),
+            tool_request(
+                3,
+                "hyperlattice_worker_cancel",
+                json!({"label":"typed-run","run":1}),
+            ),
+            tool_request(
+                4,
+                "hyperlattice_worker_cancel",
+                json!({"label":"typed-run"}),
+            ),
+        ],
+    );
+    let rows = responses(&output);
+    let invalid = result(&rows, 3);
+    assert!(invalid["isError"].as_bool().unwrap());
+    assert!(
+        invalid["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("argument run must be a string"),
+        "{invalid}"
+    );
+    assert_eq!(structured(&rows, 4)["status"], "cancelled");
+}
+
+fn init_git_repo(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+    for args in [
+        vec!["add", "tracked.txt"],
+        vec!["commit", "-q", "-m", "base"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+}
+
+#[test]
+fn worker_diffs_honor_max_chars() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().join("home");
+    let repo = temporary.path().join("repo");
+    std::fs::create_dir(&home).unwrap();
+    init_git_repo(&repo);
+    let mut large = String::from("base\n");
+    for index in 0..180 {
+        large.push_str(&format!("changed line {index:04}\n"));
+    }
+    std::fs::write(repo.join("tracked.txt"), large).unwrap();
+
+    let output = serve(
+        &home,
+        &[
+            tool_request(1, "hyperlattice_run_create", json!({})),
+            tool_request(
+                2,
+                "hyperlattice_worker_start",
+                json!({"label":"diff-worker","cwd":repo.to_str().unwrap()}),
+            ),
+            tool_request(
+                3,
+                "hyperlattice_worker_read",
+                json!({"label":"diff-worker","diff":true,"maxChars":1000}),
+            ),
+        ],
+    );
+    let rows = responses(&output);
+    let diff = structured(&rows, 3);
+    assert_eq!(diff["diff"].as_str().unwrap().chars().count(), 1000);
+    assert_eq!(diff["diffTruncated"], true);
+    assert!(diff["diffTotalChars"].as_u64().unwrap() > 1000);
+    let text = result(&rows, 3)["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("changed line 0179"), "{text}");
 }
