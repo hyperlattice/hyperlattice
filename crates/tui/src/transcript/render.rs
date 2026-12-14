@@ -1766,9 +1766,12 @@ fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
         return None;
     }
 
-    let line_capacity = widths.iter().sum::<usize>() + overhead;
+    let width_sum = widths.iter().sum::<usize>();
+    let border_capacity = 3 * width_sum + 9 * columns + 3;
+    // A clipped cell can replace one display column with the three-byte ellipsis.
+    let row_capacity = width_sum + 7 * columns + 3;
     let border = |left: char, middle: char, right: char| {
-        let mut line = String::with_capacity(line_capacity);
+        let mut line = String::with_capacity(border_capacity);
         line.push(left);
         for (index, width) in widths.iter().enumerate() {
             line.extend(std::iter::repeat_n('─', width + 2));
@@ -1779,12 +1782,12 @@ fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
 
     let mut output = Vec::with_capacity(lines.len() + 2);
     output.push(border('┌', '┬', '┐'));
-    let mut header = String::with_capacity(line_capacity);
+    let mut header = String::with_capacity(row_capacity);
     write_simple_table_row(&mut header, lines[0], &widths, &alignments);
     output.push(header);
     output.push(border('├', '┼', '┤'));
     for row in &lines[2..] {
-        let mut line = String::with_capacity(line_capacity);
+        let mut line = String::with_capacity(row_capacity);
         write_simple_table_row(&mut line, row, &widths, &alignments);
         output.push(line);
     }
