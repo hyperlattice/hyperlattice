@@ -352,13 +352,14 @@ fn sanitize_context_text(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i..].starts_with(b"data:") {
             let scan_end = (i + 128).min(bytes.len());
-            if let Some(rel) = text[i..scan_end].find(";base64,") {
+            if let Some(rel) = bytes[i..scan_end]
+                .windows(b";base64,".len())
+                .position(|window| window == b";base64,")
+                && !bytes[i..i + rel].iter().any(u8::is_ascii_whitespace)
+            {
                 let payload_start = i + rel + ";base64,".len();
                 let mut payload_end = payload_start;
-                while payload_end < bytes.len()
-                    && (is_base64_char(bytes[payload_end])
-                        || matches!(bytes[payload_end], b'\n' | b'\r'))
-                {
+                while payload_end < bytes.len() && is_base64_char(bytes[payload_end]) {
                     payload_end += 1;
                 }
                 if payload_end.saturating_sub(payload_start) >= 64 {
@@ -8348,6 +8349,19 @@ command = "isolated-command"
         let bounded = compact_handoff_context(&huge_line).unwrap();
         assert!(bounded.chars().count() <= MAX_HANDOFF_MESSAGE_CHARS + 128);
         assert!(bounded.contains("characters omitted"));
+
+        let data_with_unicode_boundary = format!("data:{}ééé", "a".repeat(122));
+        assert_eq!(
+            sanitize_context_text(&data_with_unicode_boundary),
+            data_with_unicode_boundary
+        );
+
+        let data_then_instruction =
+            format!("data:image/png;base64,{base64_blob}\nNever touch production");
+        assert_eq!(
+            sanitize_context_text(&data_then_instruction),
+            "[binary attachment omitted]\nNever touch production"
+        );
     }
 
     #[tokio::test]
