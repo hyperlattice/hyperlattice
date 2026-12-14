@@ -340,11 +340,15 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     });
     rows.reserve(estimated);
     visit_visible_project_groups(state, model, |project, session_indices| {
+        let sessions: Vec<&hl_core::SessionMeta> = session_indices
+            .iter()
+            .map(|&idx| model.session_at(idx))
+            .collect();
+        let sessions = pinned_first(state, sessions);
         if filtering {
             let start = rows.len();
             rows.push(Row::Project(project.id));
-            for &idx in session_indices {
-                let session = model.session_at(idx);
+            for session in sessions {
                 if matches(session) {
                     rows.push(Row::Session(session.id));
                 }
@@ -358,53 +362,19 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         if project_pref_contains(&state.collapsed, project) {
             return;
         }
-        if state.pinned.is_empty() {
-            let expanded = project_pref_contains(&state.expanded, project);
-            if state.snoozed.is_empty() {
-                let show_more = session_indices.len() > INITIAL_SESSIONS && !expanded;
-                let limit = if show_more {
-                    INITIAL_SESSIONS
-                } else {
-                    session_indices.len()
-                };
-                for &idx in &session_indices[..limit] {
-                    rows.push(Row::Session(model.session_at(idx).id));
-                }
-                if show_more {
-                    rows.push(Row::More(project.id));
-                }
-                return;
-            }
-            let mut visible = 0usize;
-            let mut has_more = false;
-            for &idx in session_indices {
-                let id = model.session_at(idx).id;
-                if state.snoozed.contains_key(&id) {
-                    continue;
-                }
-                if !expanded && visible == INITIAL_SESSIONS {
-                    has_more = true;
-                    break;
-                }
-                rows.push(Row::Session(id));
-                visible += 1;
-            }
-            if has_more {
-                rows.push(Row::More(project.id));
-            }
-            return;
-        }
-        let mut sessions: Vec<&hl_core::SessionMeta> = session_indices
-            .iter()
-            .map(|&idx| model.session_at(idx))
-            .filter(|session| state.snoozed.is_empty() || !state.snoozed.contains_key(&session.id))
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|session| !state.snoozed.contains_key(&session.id))
             .collect();
-        sessions = pinned_first(state, sessions);
         let pinned = sessions
             .iter()
             .take_while(|session| state.pinned.contains(&session.id))
             .count();
-        let initial = pinned.max(INITIAL_SESSIONS);
+        let initial = if state.pinned.is_empty() {
+            INITIAL_SESSIONS
+        } else {
+            pinned.max(INITIAL_SESSIONS)
+        };
         let show_more =
             sessions.len() > initial && !project_pref_contains(&state.expanded, project);
         let limit = if show_more { initial } else { sessions.len() };
@@ -1072,8 +1042,49 @@ fn reindex_manual_order(state: &mut State) {
         .collect();
 }
 
+fn full_section_order(state: &State, model: &Model, session: SessionId) -> Vec<SessionId> {
+    let Some(target) = model.session(session) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<_> = model
+        .sessions()
+        .filter(|meta| {
+            if state.by_account {
+                meta.account == target.account
+            } else {
+                meta.project == target.project
+            }
+        })
+        .collect();
+    sessions.sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+    pinned_first(state, sessions)
+        .into_iter()
+        .map(|meta| meta.id)
+        .collect()
+}
+
+fn dedup_manual_order(state: &mut State) {
+    let mut seen = HashSet::new();
+    state.manual_order.retain(|session| seen.insert(*session));
+}
+
+fn replace_section_manual_order(state: &mut State, section_order: Vec<SessionId>) {
+    let section: HashSet<_> = section_order.iter().copied().collect();
+    state
+        .manual_order
+        .retain(|session| !section.contains(session));
+    state.manual_order.extend(section_order);
+    dedup_manual_order(state);
+}
+
 fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) -> Vec<Action> {
-    let visible = sessions_in_order(state, cx.model).as_ref().clone();
+    let visible: Vec<_> = rows(state, cx.model)
+        .iter()
+        .filter_map(|row| match row {
+            Row::Session(session) => Some(*session),
+            _ => None,
+        })
+        .collect();
     let Some(index) = visible.iter().position(|id| *id == session) else {
         return vec![notify(
             NoticeLevel::Info,
@@ -1102,7 +1113,7 @@ fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) 
             },
         )];
     };
-    let mut ordered = sessions_in_order_filtered(state, cx.model, false);
+    let mut ordered = full_section_order(state, cx.model, session);
     let (Some(first), Some(second)) = (
         ordered.iter().position(|id| *id == session),
         ordered.iter().position(|id| *id == neighbor),
@@ -1110,7 +1121,7 @@ fn move_session(state: &mut State, cx: &UpdateCx, session: SessionId, up: bool) 
         return Vec::new();
     };
     ordered.swap(first, second);
-    state.manual_order = ordered;
+    replace_section_manual_order(state, ordered);
     reindex_manual_order(state);
     state.shape_revision += 1;
     state.cursor = Some(Row::Session(session));
@@ -1465,6 +1476,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             });
         }
         Msg::SessionReplaced { old, new } => {
+            state.manual_order.retain(|session| *session != new);
             let mut changed = false;
             for session in &mut state.manual_order {
                 if *session == old {
@@ -1472,7 +1484,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     changed = true;
                 }
             }
-            state.manual_order.dedup();
+            dedup_manual_order(state);
             if changed {
                 reindex_manual_order(state);
                 state.shape_revision += 1;
@@ -2647,7 +2659,35 @@ mod tests {
             reordered.iter().position(|id| *id == pricing)
                 < reordered.iter().position(|id| *id == landing)
         );
+        let rendered: Vec<_> = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) => Some(*session),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered.iter().position(|id| *id == pricing)
+                < rendered.iter().position(|id| *id == landing),
+            "rendered sidebar rows must follow the manual order"
+        );
         assert!(state.prefs().session_order.contains(&pricing));
+        state.sidebar.filter = "ing".into();
+        state.sidebar.shape_revision += 1;
+        let filtered: Vec<_> = rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) => Some(*session),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            filtered.iter().position(|id| *id == pricing)
+                < filtered.iter().position(|id| *id == landing),
+            "filtered sidebar rows must follow the manual order"
+        );
+        state.sidebar.filter.clear();
+        state.sidebar.shape_revision += 1;
 
         let prefs = state.prefs();
         let mut restarted = booted(100, 30);
@@ -2683,6 +2723,53 @@ mod tests {
         );
         assert!(!state.sidebar.manual_order.contains(&pricing));
         assert!(state.sidebar.manual_order.contains(&replacement.id));
+    }
+
+    #[test]
+    fn manual_chat_order_is_scoped_and_preserves_hidden_sessions() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let pricing = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        let project = state.model.session(pricing).unwrap().project;
+        let section: Vec<_> = state
+            .model
+            .sessions()
+            .filter(|session| session.project == project)
+            .map(|session| session.id)
+            .collect();
+        let hidden = section
+            .iter()
+            .copied()
+            .find(|session| *session != pricing)
+            .unwrap();
+        snooze(&mut state.sidebar, &state.model, hidden, None);
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.moveDown", pricing.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(state.sidebar.manual_order.contains(&hidden));
+        assert!(state.sidebar.manual_order.iter().all(|session| {
+            state
+                .model
+                .session(*session)
+                .is_some_and(|meta| meta.project == project)
+        }));
+        assert!(section.iter().all(|session| {
+            state
+                .model
+                .session(*session)
+                .is_some_and(|meta| meta.archived)
+                || state.sidebar.manual_order.contains(session)
+        }));
     }
 
     #[test]
