@@ -1007,12 +1007,16 @@ fn move_session_order(
     }
     if state.session_order.is_empty() {
         let mut sessions: Vec<_> = model.sessions().enumerate().collect();
-        sessions.sort_by(|(a_index, a), (b_index, b)| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a_index.cmp(b_index))
-        });
+        if state.by_account {
+            sessions.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at));
+        } else {
+            sessions.sort_by(|(a_index, a), (b_index, b)| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.title.cmp(&b.title))
+                    .then_with(|| a_index.cmp(b_index))
+            });
+        }
         state.session_order = pinned_first(state, sessions.into_iter().map(|(_, session)| session))
             .into_iter()
             .map(|session| session.id)
@@ -2985,6 +2989,50 @@ mod tests {
         let after = visible_project_session_titles(&state, "website");
         assert_eq!(after[0], before[1]);
         assert_eq!(after[1], before[0]);
+    }
+
+    #[test]
+    fn first_account_move_swaps_adjacent_chats_with_equal_timestamps() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let initial = visible_row_sessions(&state);
+        let pair = initial
+            .windows(2)
+            .find(|pair| {
+                let first = state.model.session(pair[0]).unwrap();
+                let second = state.model.session(pair[1]).unwrap();
+                first.account == second.account
+            })
+            .expect("fixture has adjacent chats in one account")
+            .to_vec();
+        let timestamp = state.model.session(pair[0]).unwrap().updated_at;
+        for session in state.model.sessions_mut() {
+            if session.id == pair[0] {
+                session.updated_at = timestamp;
+                session.title = "zulu-tie".into();
+            } else if session.id == pair[1] {
+                session.updated_at = timestamp;
+                session.title = "alpha-tie".into();
+            }
+        }
+        state.sidebar.shape_revision += 1;
+        let before = visible_row_sessions(&state);
+        assert!(
+            before.iter().position(|id| *id == pair[0]).unwrap()
+                < before.iter().position(|id| *id == pair[1]).unwrap()
+        );
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                pair[0].to_string(),
+            )),
+        );
+        let after = visible_row_sessions(&state);
+        assert!(
+            after.iter().position(|id| *id == pair[1]).unwrap()
+                < after.iter().position(|id| *id == pair[0]).unwrap()
+        );
     }
 
     #[test]
