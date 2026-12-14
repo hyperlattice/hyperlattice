@@ -166,6 +166,15 @@ fn session_order_positions(state: &State) -> SessionOrderPositions {
     positions
 }
 
+fn sort_sessions_by_activity(sessions: &mut [(usize, &hl_core::SessionMeta)]) {
+    sessions.sort_by(|(a_index, a), (b_index, b)| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a_index.cmp(b_index))
+    });
+}
+
 fn pinned_first<'a>(
     state: &State,
     sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
@@ -269,10 +278,13 @@ fn sessions_in_order_filtered(
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project) && keep(meta.id))
+            .enumerate()
+            .filter(|(_, meta)| {
+                !meta.archived && project_visible(state, meta.project) && keep(meta.id)
+            })
             .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
+        sort_sessions_by_activity(&mut sessions);
+        let sessions = pinned_first(state, sessions.into_iter().map(|(_, session)| session));
         let mut ordered = Vec::new();
         for account in model.session_accounts() {
             ordered.extend(
@@ -364,12 +376,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
             .enumerate()
             .filter(|(_, meta)| !meta.archived && project_visible(state, meta.project))
             .collect();
-        sessions.sort_by(|(a_index, a), (b_index, b)| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a_index.cmp(b_index))
-        });
+        sort_sessions_by_activity(&mut sessions);
         let sessions = pinned_first(state, sessions.into_iter().map(|(_, session)| session));
         for account in model.session_accounts() {
             let matching: Vec<_> = sessions
@@ -1013,12 +1020,7 @@ fn move_session_order(
     }
     if state.session_order.is_empty() {
         let mut sessions: Vec<_> = model.sessions().enumerate().collect();
-        sessions.sort_by(|(a_index, a), (b_index, b)| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a_index.cmp(b_index))
-        });
+        sort_sessions_by_activity(&mut sessions);
         state.session_order = pinned_first(state, sessions.into_iter().map(|(_, session)| session))
             .into_iter()
             .map(|session| session.id)
@@ -3015,6 +3017,15 @@ mod tests {
         }
         state.sidebar.shape_revision += 1;
         let before = visible_row_sessions(&state);
+        let navigation = sessions_in_order(&state.sidebar, &state.model);
+        assert_eq!(
+            before.iter().position(|id| *id == pair[0]),
+            navigation.iter().position(|id| *id == pair[0])
+        );
+        assert_eq!(
+            before.iter().position(|id| *id == pair[1]),
+            navigation.iter().position(|id| *id == pair[1])
+        );
         let first_position = before.iter().position(|id| *id == pair[0]).unwrap();
         let second_position = before.iter().position(|id| *id == pair[1]).unwrap();
         let (moving, other) = if first_position < second_position {
