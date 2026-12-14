@@ -860,21 +860,26 @@ impl Live {
             .iter()
             .filter_map(|(session, entry)| entry.native.as_ref().map(|_| *session))
             .collect();
+        // The shared file is authoritative for native chats. Unbound chats have no
+        // persistent native key, so keep their runtime positions while replacing
+        // native slots in the persisted order.
         let mut merged = Vec::new();
-        let mut inserted = false;
+        let mut next_persisted = 0;
         for session in self.archive_order_runtime.drain(..) {
             if persisted_set.contains(&session) {
-                if !inserted {
-                    merged.extend(persisted.iter().copied());
-                    inserted = true;
+                while next_persisted < persisted.len() {
+                    let ordered = persisted[next_persisted];
+                    next_persisted += 1;
+                    merged.push(ordered);
+                    if ordered == session {
+                        break;
+                    }
                 }
             } else if !native_backed.contains(&session) {
                 merged.push(session);
             }
         }
-        if !inserted {
-            merged.extend(persisted);
-        }
+        merged.extend(persisted.into_iter().skip(next_persisted));
         let mut seen = HashSet::new();
         merged.retain(|session| seen.insert(*session));
         self.archive_order_runtime = merged;
@@ -6828,12 +6833,17 @@ mod tests {
             .clone();
         let day = home.join("sessions/2026/11/29");
         std::fs::create_dir_all(&day).unwrap();
-        std::fs::write(
-            day.join("rollout-2026-11-29T10-00-00-native.jsonl"),
-            r#"{"type":"session_meta","payload":{"id":"native","cwd":"/code/api"}}"#,
-        )
-        .unwrap();
-        let native = history::session_id(&slug, "native");
+        for native in ["native-one", "native-two"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let native_one = history::session_id(&slug, "native-one");
+        let native_two = history::session_id(&slug, "native-two");
         let (connector, mut spawned) = recording_connector();
         let mut engine = spawn_with(
             LiveOptions {
@@ -6864,14 +6874,17 @@ mod tests {
             }
         };
         let _ = spawned.try_recv();
-        for session in [unbound, native] {
+        for session in [native_one, unbound, native_two] {
             engine
                 .commands
                 .send(EngineCommand::ArchiveSession { session })
                 .unwrap();
             assert!(upserted(&mut engine, session).await.archived);
         }
-        assert_eq!(archive_order(&mut engine, 2).await, [unbound, native]);
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_one, unbound, native_two]
+        );
         engine.commands.send(EngineCommand::Shutdown).unwrap();
     }
 
