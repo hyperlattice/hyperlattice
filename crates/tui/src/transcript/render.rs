@@ -1429,37 +1429,36 @@ fn printable_ascii_prefix(text: &str, width: usize) -> bool {
             .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
 }
 
-fn clipped_cell_width(text: &str, width: usize, printable_ascii: bool) -> usize {
-    if printable_ascii {
-        return width;
-    }
+fn clip_unicode_cell(text: &str, width: usize) -> String {
+    let mut clipped = String::new();
     let mut used = 0;
     for c in text.chars() {
         let cell = c.width().unwrap_or(0);
         if used + cell + 1 > width {
             break;
         }
+        clipped.push(c);
         used += cell;
     }
-    used + 1
+    clipped.push('…');
+    clipped
 }
 
-fn push_clipped_cell(line: &mut String, text: &str, width: usize, printable_ascii: bool) {
+fn push_clipped_cell(
+    line: &mut String,
+    text: &str,
+    width: usize,
+    printable_ascii: bool,
+    unicode_clipped: Option<&str>,
+) {
     if printable_ascii {
         line.push_str(&text[..width - 1]);
         line.push('…');
-        return;
+    } else if let Some(clipped) = unicode_clipped {
+        line.push_str(clipped);
+    } else {
+        line.push_str(&clip_unicode_cell(text, width));
     }
-    let mut used = 0;
-    for c in text.chars() {
-        let cell = c.width().unwrap_or(0);
-        if used + cell + 1 > width {
-            break;
-        }
-        line.push(c);
-        used += cell;
-    }
-    line.push('…');
 }
 
 fn push_spaces(line: &mut String, count: usize) {
@@ -1470,15 +1469,24 @@ fn push_padded_cell(line: &mut String, text: &str, width: usize, alignment: Alig
     let text_width = display_width_capped(text, width + 1);
     let clipped = text_width > width;
     let printable_ascii = clipped && printable_ascii_prefix(text, width);
-    let cell_width = if clipped {
-        clipped_cell_width(text, width, printable_ascii)
+    let unicode_clipped = (clipped && !printable_ascii).then(|| clip_unicode_cell(text, width));
+    let cell_width = if let Some(clipped) = &unicode_clipped {
+        clipped.width()
+    } else if clipped {
+        width
     } else {
         text_width
     };
     let padding = width.saturating_sub(cell_width);
     let push_content = |line: &mut String| {
         if clipped {
-            push_clipped_cell(line, text, width, printable_ascii);
+            push_clipped_cell(
+                line,
+                text,
+                width,
+                printable_ascii,
+                unicode_clipped.as_deref(),
+            );
         } else {
             line.push_str(text);
         }
@@ -2342,6 +2350,23 @@ mod tests {
         assert!(
             copies.iter().any(|copy| copy.as_deref() == Some(reply)),
             "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn clipped_unicode_table_cells_keep_grid_padding() {
+        let reply = "| Detail |
+|---|
+| 👨‍👩‍👧‍👦xxxxxxxxxxxxxxxxxxxx |";
+        let lines = rendered(reply, 20);
+        let grid: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with('┌') || line.starts_with('│') || line.starts_with('└'))
+            .collect();
+        assert!(grid.len() >= 3, "{lines:?}");
+        assert!(
+            grid.iter().all(|line| line.width() == grid[0].width()),
+            "{lines:?}"
         );
     }
 
