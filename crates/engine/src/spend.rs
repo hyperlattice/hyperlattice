@@ -52,12 +52,7 @@ struct ClaudeUsage {
     output_tokens: Option<Value>,
     cache_creation_input_tokens: Option<Value>,
     cache_read_input_tokens: Option<Value>,
-    output_tokens_details: Option<ClaudeOutputTokensDetails>,
-}
-
-#[derive(serde::Deserialize)]
-struct ClaudeOutputTokensDetails {
-    thinking_tokens: Option<Value>,
+    output_tokens_details: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -144,20 +139,24 @@ impl Tally {
                 let Some(total) = usage.total_tokens else {
                     return;
                 };
-                let spent = if total >= self.running_total {
-                    total - self.running_total
-                } else {
+                let reset = total < self.running_total;
+                let spent = if reset {
                     total
+                } else {
+                    total - self.running_total
                 };
                 self.running_total = total;
-                let reasoning_total = usage
-                    .reasoning_output_tokens
-                    .unwrap_or(self.running_reasoning_total);
+                let reasoning_total = usage.reasoning_output_tokens.unwrap_or(if reset {
+                    0
+                } else {
+                    self.running_reasoning_total
+                });
                 let reasoning = if reasoning_total >= self.running_reasoning_total {
                     reasoning_total - self.running_reasoning_total
                 } else {
                     reasoning_total
-                };
+                }
+                .min(spent);
                 self.running_reasoning_total = reasoning_total;
                 (spent, reasoning)
             }
@@ -187,8 +186,9 @@ impl Tally {
                     .unwrap_or(0);
                 let reasoning = usage
                     .output_tokens_details
-                    .and_then(|details| details.thinking_tokens)
-                    .and_then(|value| value.as_u64())
+                    .as_ref()
+                    .and_then(|details| details.get("thinking_tokens"))
+                    .and_then(Value::as_u64)
                     .unwrap_or(0)
                     .min(output);
                 let id = message
@@ -544,11 +544,55 @@ mod tests {
         let now = Utc::now();
         let mut tally = Tally::default();
         let line = format!(
-            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":123,\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":\"bad\",\"output_tokens\":5}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":123,\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":\"bad\",\"output_tokens\":5,\"output_tokens_details\":\"bad\"}}}}}}\n",
             now.to_rfc3339()
         );
         tally.record(&line, Format::Claude);
         assert_eq!(tally.spent, vec![(now.timestamp(), 15)]);
+    }
+
+    #[test]
+    fn codex_reasoning_resets_and_is_clamped_to_spent_tokens() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":1000,\"reasoning_output_tokens\":120}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":10}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":200,\"reasoning_output_tokens\":130}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":300,\"reasoning_output_tokens\":400}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
+        assert_eq!(
+            tally.spent,
+            vec![
+                (now.timestamp(), 1_000),
+                (now.timestamp(), 10),
+                (now.timestamp(), 190),
+                (now.timestamp(), 100),
+            ]
+        );
+        assert_eq!(
+            tally.reasoning_spent,
+            vec![
+                (now.timestamp(), 120),
+                (now.timestamp(), 130),
+                (now.timestamp(), 100),
+            ]
+        );
     }
 
     #[test]
