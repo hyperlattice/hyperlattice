@@ -407,6 +407,9 @@ fn question_race_detail(answers: &hl_core::QuestionAnswers) -> String {
     compact_resolution_text(&detail, 96)
 }
 
+const MAX_CACHED_PROMPT_SUBMISSIONS: usize = 32;
+const MAX_CACHED_PROMPT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct PromptSubmission {
     text: String,
@@ -588,6 +591,7 @@ impl AppState {
             text: text.to_owned(),
             attachments: attachments.to_vec(),
         });
+        trim_prompt_submissions(prompts);
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -2709,6 +2713,29 @@ fn aligned_prompt_turns(
         }
     }
     turns
+}
+
+fn prompt_submission_bytes(prompt: &PromptSubmission) -> usize {
+    prompt.text.len()
+        + prompt
+            .attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Attachment::Image { data, .. } => data.len(),
+                Attachment::File(_) => 0,
+            })
+            .sum::<usize>()
+}
+
+fn trim_prompt_submissions(prompts: &mut Vec<PromptSubmission>) {
+    while prompts.len() > MAX_CACHED_PROMPT_SUBMISSIONS {
+        prompts.remove(0);
+    }
+    let mut bytes = prompts.iter().map(prompt_submission_bytes).sum::<usize>();
+    while !prompts.is_empty() && bytes > MAX_CACHED_PROMPT_BYTES {
+        bytes = bytes.saturating_sub(prompt_submission_bytes(&prompts[0]));
+        prompts.remove(0);
+    }
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -7338,6 +7365,33 @@ mod tests {
                 text: String::new(),
                 attachments: vec![attachment(1)],
             })]
+        );
+    }
+
+    #[test]
+    fn prompt_submission_cache_discards_old_large_images() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let large = || Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![0; MAX_CACHED_PROMPT_BYTES / 2 + 1].into(),
+        };
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::SubmitPrompt {
+                    session,
+                    text: String::new(),
+                    attachments: vec![large()],
+                },
+            );
+        }
+
+        let prompts = &state.prompt_submissions[&session];
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts.iter().map(prompt_submission_bytes).sum::<usize>() <= MAX_CACHED_PROMPT_BYTES
         );
     }
 
