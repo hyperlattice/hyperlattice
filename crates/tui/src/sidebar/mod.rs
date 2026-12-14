@@ -276,6 +276,10 @@ fn visit_visible_project_groups(
     );
 }
 
+fn filtering_active(state: &State) -> bool {
+    !state.filter.trim().is_empty() || state.tag_filter.is_some()
+}
+
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let query = filter_case(state.filter.trim());
     let text_filtering = !query.is_empty();
@@ -398,6 +402,33 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         }
     });
     rows
+}
+
+fn collapsed_project_mark(
+    state: &State,
+    model: &Model,
+    project: &hl_core::Project,
+) -> Option<(char, Role)> {
+    if filtering_active(state) || !project_pref_contains(&state.collapsed, project) {
+        return None;
+    }
+    let mut best: Option<(u8, char, Role)> = None;
+    for session in model.sessions_of(project.id) {
+        if state.snoozed.contains_key(&session.id) {
+            continue;
+        }
+        let candidate = match model.mark(session.id) {
+            StatusMark::Waiting => (0, '?', Role::StatusWaiting),
+            StatusMark::Failed => (1, '!', Role::StatusFailed),
+            StatusMark::Unread => (2, '●', Role::StatusUnread),
+            StatusMark::Running => (3, '●', Role::StatusRunning),
+            StatusMark::Idle => continue,
+        };
+        if best.as_ref().is_none_or(|current| candidate.0 < current.0) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, mark, role)| (mark, role))
 }
 
 fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
@@ -1627,7 +1658,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty()
+                    let caret = if !filtering_active(state)
                         && project_pref_contains(&state.collapsed, project)
                     {
                         '▸'
@@ -1641,13 +1672,28 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         width,
                         style.fg(theme.color(Role::TextFaint)),
                     );
+                    let status = collapsed_project_mark(state, cx.model, project);
+                    let name_x = if status.is_some() {
+                        area.x + 4
+                    } else {
+                        area.x + 3
+                    };
                     buf.set_stringn(
-                        area.x + 3,
+                        name_x,
                         y,
                         &project.name,
-                        width.saturating_sub(6),
+                        width.saturating_sub(if status.is_some() { 7 } else { 6 }),
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
+                    if let Some((mark, role)) = status {
+                        buf.set_stringn(
+                            area.x + 2,
+                            y,
+                            mark.to_string(),
+                            1,
+                            style.fg(theme.color(role)),
+                        );
+                    }
                     if state.pinned_projects.contains(&project.id) && tree.width > 12 {
                         buf.set_stringn(
                             plus_column(tree).saturating_sub(2),
@@ -1905,12 +1951,13 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order, snooze};
+    use super::{INITIAL_SESSIONS, Row, collapsed_project_mark, rows, sessions_in_order, snooze};
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
+    use crate::theme::Role;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
     #[cfg(target_os = "macos")]
@@ -2272,6 +2319,98 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn collapsed_projects_show_the_most_urgent_child_status() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let project = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .project;
+        let sessions: Vec<_> = state
+            .model
+            .sessions_of(project)
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert!(sessions.len() > 1);
+        let failed = sessions[0];
+        let waiting = sessions[1];
+        state.sidebar.collapsed.insert(project);
+        for session in sessions {
+            state
+                .model
+                .status
+                .insert(session, hl_core::SessionStatus::Idle);
+            state.model.unread.remove(&session);
+        }
+        let record = state.model.project(project).unwrap().clone();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+
+        state
+            .model
+            .status
+            .insert(waiting, hl_core::SessionStatus::Running);
+        state.model.unread.insert(failed);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('●', Role::StatusUnread))
+        );
+        state
+            .model
+            .status
+            .insert(failed, hl_core::SessionStatus::Failed);
+        state.model.unread.remove(&failed);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('!', Role::StatusFailed))
+        );
+        state
+            .model
+            .status
+            .insert(waiting, hl_core::SessionStatus::WaitingPermission);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('?', Role::StatusWaiting))
+        );
+        assert!(render(&state).contains("▸?"));
+
+        snooze(&mut state.sidebar, &state.model, waiting, None);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('!', Role::StatusFailed))
+        );
+        super::wake(&mut state.sidebar, waiting);
+        state.sidebar.filter = "   ".into();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('?', Role::StatusWaiting))
+        );
+        state.sidebar.filter = "pricing".into();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+        assert!(render(&state).contains("▾"));
+        state.sidebar.filter.clear();
+        state.sidebar.tag_filter = Some("tag".into());
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+        state.sidebar.tag_filter = None;
+        state.sidebar.collapsed.remove(&project);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
     }
 
     #[test]
