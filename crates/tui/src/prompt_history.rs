@@ -8,9 +8,30 @@ pub const MAX_ENTRIES: usize = 1000;
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub text: String,
+    pub literal: bool,
+}
+
+impl Entry {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            literal: false,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 struct Line {
     text: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    literal: bool,
 }
 
 pub fn should_save(input: &str) -> bool {
@@ -27,7 +48,7 @@ pub fn remember(entries: &mut VecDeque<String>, text: &str) {
     }
 }
 
-pub fn load(path: &Path) -> Vec<String> {
+pub fn load(path: &Path) -> Vec<Entry> {
     let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
@@ -48,20 +69,23 @@ pub fn load(path: &Path) -> Vec<String> {
         };
     }
     let mut seen = HashSet::new();
-    let mut newest_first: Vec<String> = String::from_utf8_lossy(body)
+    let mut newest_first: Vec<Entry> = String::from_utf8_lossy(body)
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Line>(line).ok())
-        .map(|line| line.text)
-        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENTRY_BYTES)
-        .filter(|text| seen.insert(text.clone()))
+        .filter(|line| !line.text.trim().is_empty() && line.text.len() <= MAX_ENTRY_BYTES)
+        .filter(|line| seen.insert(line.text.clone()))
+        .map(|line| Entry {
+            text: line.text,
+            literal: line.literal,
+        })
         .take(MAX_ENTRIES)
         .collect();
     newest_first.reverse();
     newest_first
 }
 
-pub fn append(path: &Path, text: &str) -> io::Result<()> {
+pub fn append(path: &Path, text: &str, literal: bool) -> io::Result<()> {
     if text.trim().is_empty() || text.len() > MAX_ENTRY_BYTES {
         return Ok(());
     }
@@ -81,6 +105,7 @@ pub fn append(path: &Path, text: &str) -> io::Result<()> {
     }
     line.push_str(&serde_json::to_string(&Line {
         text: text.to_owned(),
+        literal,
     })?);
     line.push('\n');
     file.write_all(line.as_bytes())?;
@@ -104,8 +129,11 @@ fn compact(path: &Path) -> io::Result<()> {
     let budget = MAX_FILE_BYTES * 3 / 4;
     let mut kept = Vec::new();
     let mut used = 0u64;
-    for text in entries.iter().rev() {
-        let mut line = serde_json::to_string(&Line { text: text.clone() })?;
+    for entry in entries.iter().rev() {
+        let mut line = serde_json::to_string(&Line {
+            text: entry.text.clone(),
+            literal: entry.literal,
+        })?;
         line.push('\n');
         used += line.len() as u64;
         if used > budget {
@@ -163,10 +191,16 @@ mod tests {
     #[test]
     fn prompts_survive_a_restart_newest_last_without_duplicates() {
         let (_dir, path) = temp_path();
-        append(&path, "first").unwrap();
-        append(&path, "second\nwith two lines").unwrap();
-        append(&path, "first").unwrap();
-        assert_eq!(load(&path), vec!["second\nwith two lines", "first"]);
+        append(&path, "first", false).unwrap();
+        append(&path, "second\nwith two lines", false).unwrap();
+        append(&path, "first", false).unwrap();
+        assert_eq!(
+            load(&path),
+            vec![
+                Entry::plain("second\nwith two lines"),
+                Entry::plain("first")
+            ]
+        );
     }
 
     #[test]
@@ -174,15 +208,18 @@ mod tests {
         let (_dir, path) = temp_path();
         assert!(load(&path).is_empty());
         std::fs::write(&path, "{\"text\":\"kept\"}\nnot json\n{\"text\":").unwrap();
-        assert_eq!(load(&path), vec!["kept"]);
+        assert_eq!(load(&path), vec![Entry::plain("kept")]);
     }
 
     #[test]
     fn a_torn_last_line_does_not_swallow_the_next_prompt() {
         let (_dir, path) = temp_path();
         std::fs::write(&path, "{\"text\":\"kept\"}\n{\"text\":\"tor").unwrap();
-        append(&path, "after the crash").unwrap();
-        assert_eq!(load(&path), vec!["kept", "after the crash"]);
+        append(&path, "after the crash", false).unwrap();
+        assert_eq!(
+            load(&path),
+            vec![Entry::plain("kept"), Entry::plain("after the crash")]
+        );
     }
 
     #[test]
@@ -190,12 +227,12 @@ mod tests {
         let (_dir, path) = temp_path();
         let filler = "x".repeat(MAX_ENTRY_BYTES - 16);
         for index in 0..80 {
-            append(&path, &format!("{index:04} {filler}")).unwrap();
+            append(&path, &format!("{index:04} {filler}"), false).unwrap();
         }
         assert!(std::fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES);
         let loaded = load(&path);
-        assert!(loaded.last().unwrap().starts_with("0079 "));
-        assert!(!loaded.iter().any(|text| text.starts_with("0000 ")));
+        assert!(loaded.last().unwrap().text.starts_with("0079 "));
+        assert!(!loaded.iter().any(|entry| entry.text.starts_with("0000 ")));
 
         let (_dir, path) = temp_path();
         let lines: String = (0..MAX_ENTRIES + 50)
@@ -204,8 +241,11 @@ mod tests {
         std::fs::write(&path, lines).unwrap();
         let loaded = load(&path);
         assert_eq!(loaded.len(), MAX_ENTRIES);
-        assert_eq!(loaded.first().unwrap(), "p50");
-        assert_eq!(loaded.last().unwrap(), &format!("p{}", MAX_ENTRIES + 49));
+        assert_eq!(loaded.first().unwrap().text, "p50");
+        assert_eq!(
+            loaded.last().unwrap().text,
+            format!("p{}", MAX_ENTRIES + 49)
+        );
     }
 
     #[test]
@@ -215,14 +255,33 @@ mod tests {
         assert!(!should_save("   "));
         assert!(!should_save(&"y".repeat(MAX_ENTRY_BYTES + 1)));
         let (_dir, path) = temp_path();
-        append(&path, &"y".repeat(MAX_ENTRY_BYTES + 1)).unwrap();
+        append(&path, &"y".repeat(MAX_ENTRY_BYTES + 1), false).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn literal_markers_survive_append_load_and_compaction() {
+        let (_dir, path) = temp_path();
+        append(&path, "/clear", true).unwrap();
+        append(&path, "ordinary", false).unwrap();
+        assert_eq!(
+            load(&path),
+            vec![
+                Entry {
+                    text: "/clear".into(),
+                    literal: true,
+                },
+                Entry::plain("ordinary"),
+            ]
+        );
+        compact(&path).unwrap();
+        assert!(load(&path)[0].literal);
     }
 
     #[test]
     fn clearing_removes_the_file() {
         let (_dir, path) = temp_path();
-        append(&path, "private").unwrap();
+        append(&path, "private", false).unwrap();
         clear(&path).unwrap();
         assert!(load(&path).is_empty());
         clear(&path).unwrap();
@@ -247,7 +306,7 @@ mod tests {
         let (_dir, path) = temp_path();
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        append(&path, "private").unwrap();
+        append(&path, "private", false).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }

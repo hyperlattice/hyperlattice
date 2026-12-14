@@ -114,7 +114,8 @@ pub struct State {
     slash: Option<usize>,
     modal: Option<Modal>,
     mention_request: Option<(SessionId, usize, usize)>,
-    history: Option<(usize, TextArea<'static>)>,
+    history: Option<(usize, TextArea<'static>, bool)>,
+    literal_prompt_entries: HashSet<String>,
     kill_ring: Vec<String>,
     last_yank: Option<(usize, usize)>,
     vim_enabled: bool,
@@ -166,7 +167,7 @@ struct RenderedInput {
 struct Draft {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
-    history: Option<(usize, TextArea<'static>)>,
+    history: Option<(usize, TextArea<'static>, bool)>,
     suppress_input_shortcuts: bool,
     editing_shared: Option<SharedEdit>,
 }
@@ -332,7 +333,7 @@ pub enum Msg {
         session: SessionId,
         entries: Vec<TurnQueueEntry>,
     },
-    PromptHistoryLoaded(Vec<String>),
+    PromptHistoryLoaded(Vec<crate::prompt_history::Entry>),
     Attach(Attachment),
     Picked {
         tag: String,
@@ -1463,7 +1464,7 @@ fn finish_restore_stash(
     if let Some(original) = entry.original.as_deref() {
         let mut draft = TextArea::default();
         draft.insert_str(original);
-        state.history = Some((0, draft));
+        state.history = Some((0, draft, false));
     }
     state.attachments = stash_file_attachments(&entry);
     state.attachments.extend(images);
@@ -1576,7 +1577,7 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
             let original = state
                 .history
                 .as_ref()
-                .map(|(_, draft)| draft.lines().join("\n"));
+                .map(|(_, draft, _)| draft.lines().join("\n"));
             let (entry, blobs, _) = stash_entry(text, attachments, original);
             for (file, data) in blobs {
                 state.prompt_stash_blobs.insert(file, data);
@@ -1739,14 +1740,24 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
     advance_after_submit(state, cx, queued_before, actions)
 }
 
+fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
+    state.literal_prompt_entries.contains(text)
+        || cx
+            .model
+            .transcripts
+            .values()
+            .any(|transcript| transcript.user_messages().any(|prompt| prompt == text))
+}
+
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     let next = match (&state.history, older) {
         (None, true) => 0,
-        (Some((index, _)), true) => index + 1,
-        (Some((index, _)), false) if *index > 0 => index - 1,
+        (Some((index, _, _)), true) => index + 1,
+        (Some((index, _, _)), false) if *index > 0 => index - 1,
         (_, false) => {
-            if let Some((_, draft)) = state.history.take() {
+            if let Some((_, draft, suppress)) = state.history.take() {
                 state.input = draft;
+                state.suppress_input_shortcuts = suppress;
             }
             return;
         }
@@ -1762,28 +1773,42 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         .map(str::to_owned);
     if let Some(text) = text {
         let mut recalled = TextArea::default();
-        recalled.insert_str(text);
+        recalled.insert_str(&text);
+        let previous_suppress = state.suppress_input_shortcuts;
+        state.suppress_input_shortcuts = prompt_is_literal(state, cx, &text);
         let previous = std::mem::replace(&mut state.input, recalled);
-        if let Some((index, _)) = &mut state.history {
+        if let Some((index, _, _)) = &mut state.history {
             *index = next;
         } else {
-            state.history = Some((next, previous));
+            state.history = Some((next, previous, previous_suppress));
         }
     }
 }
 
 fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action> {
+    let text = input.trim();
+    let literal = state.suppress_input_shortcuts;
+    if !text.is_empty() {
+        if literal {
+            state.literal_prompt_entries.insert(text.to_owned());
+        } else {
+            state.literal_prompt_entries.remove(text);
+        }
+    }
     if !state.save_prompts || !prompt_history::should_save(input) {
         return None;
     }
-    let text = input.trim();
-    if !text.contains(char::is_whitespace)
+    if !state.suppress_input_shortcuts
+        && !text.contains(char::is_whitespace)
         && resolve_slash_command(text, cx, cx.active, None).is_some()
     {
         return None;
     }
     prompt_history::remember(&mut state.saved_prompts, text);
-    Some(Action::Effect(Effect::AppendPromptHistory(text.to_owned())))
+    Some(Action::Effect(Effect::AppendPromptHistory(
+        text.to_owned(),
+        literal,
+    )))
 }
 
 fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
@@ -3007,8 +3032,22 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::PromptHistoryLoaded(entries) => {
             if state.save_prompts {
                 let current = std::mem::take(&mut state.saved_prompts);
-                for text in entries.iter().chain(&current) {
+                let current_literals = state.literal_prompt_entries.clone();
+                for entry in &entries {
+                    prompt_history::remember(&mut state.saved_prompts, &entry.text);
+                    if entry.literal {
+                        state.literal_prompt_entries.insert(entry.text.clone());
+                    } else {
+                        state.literal_prompt_entries.remove(&entry.text);
+                    }
+                }
+                for text in &current {
                     prompt_history::remember(&mut state.saved_prompts, text);
+                    if current_literals.contains(text) {
+                        state.literal_prompt_entries.insert(text.clone());
+                    } else {
+                        state.literal_prompt_entries.remove(text);
+                    }
                 }
             }
         }
@@ -3030,6 +3069,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
             state.input.insert_str(&value);
+            state.suppress_input_shortcuts = prompt_is_literal(state, cx, &value);
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::Picked { tag, value } if tag == "template_name" => {
@@ -3413,7 +3453,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(texts.join("\n\n"));
                     state.attachments.extend(attachments);
-                    state.suppress_input_shortcuts = suppress_shortcuts;
+                    state.suppress_input_shortcuts |= suppress_shortcuts;
                     return vec![
                         Action::Focus(Focus::Composer),
                         Action::Notify(Notice {
@@ -3439,13 +3479,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         format!("{queued}\n\n{existing}")
                     }
                 };
-                if let Some((_, original)) = &mut draft.history {
+                if let Some((_, original, original_suppress)) = &mut draft.history {
                     let current = merged(draft.input.lines().join("\n"));
                     let original_text = merged(original.lines().join("\n"));
                     draft.input = TextArea::default();
                     draft.input.insert_str(current);
                     *original = TextArea::default();
                     original.insert_str(original_text);
+                    *original_suppress |= suppress_shortcuts;
                 } else {
                     let current = merged(draft.input.lines().join("\n"));
                     draft.input = TextArea::default();
@@ -6482,6 +6523,239 @@ mod tests {
             press(&mut state, "enter").as_slice(),
             [Effect::RunShellCommand { command, .. }] if command == "echo local-shell"
         ));
+    }
+
+    #[test]
+    fn accepted_slash_suggestions_are_sent_as_prompt_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("/clear".into()),
+            }),
+        );
+        assert!(press(&mut state, "tab").is_empty());
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/clear".into(),
+                attachments: Vec::new(),
+            })]
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        press(&mut state, "up");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/clear".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn history_search_preserves_literal_suggestions() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("/clear".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        press(&mut state, "ctrl+r");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/clear".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn literal_suggestions_survive_prompt_history_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt-history.jsonl");
+        crate::prompt_history::append(&path, "/clear", true).unwrap();
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .items
+            .clear();
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(crate::prompt_history::load(&path))),
+        );
+
+        press(&mut state, "up");
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn cancelled_background_restores_literal_suggestion_through_history() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: source,
+                suggestion: Some("/clear".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        assert_queued_host_prompt(press(&mut state, "tab"));
+        press(&mut state, "up");
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: source,
+                status: SessionStatus::Idle,
+            }),
+        );
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: source,
+                text: "/clear".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn recalled_project_commands_still_expand() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        state
+            .composer
+            .saved_prompts
+            .push_back("/audit this change".into());
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .items
+            .clear();
+
+        press(&mut state, "up");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn returning_to_a_project_command_draft_restores_expansion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        type_text(&mut state, "done");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/audit the draft");
+        press(&mut state, "up");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit the draft carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
     }
 
     #[test]
@@ -9716,7 +9990,7 @@ mod tests {
         effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::AppendPromptHistory(text) => Some(text.clone()),
+                Effect::AppendPromptHistory(text, _) => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -9738,7 +10012,7 @@ mod tests {
         let saved = saved_prompts(&effects);
         assert_eq!(saved, vec!["rename the parser module".to_owned()]);
         for text in &saved {
-            crate::prompt_history::append(&path, text).unwrap();
+            crate::prompt_history::append(&path, text, false).unwrap();
         }
 
         let mut restarted = crate::testing::empty(120, 30);
@@ -9768,8 +10042,10 @@ mod tests {
         update(
             &mut state,
             Action::Composer(Msg::PromptHistoryLoaded(vec![
-                "an older saved prompt".into(),
-                "split the db module into a reader and a writer".into(),
+                crate::prompt_history::Entry::plain("an older saved prompt"),
+                crate::prompt_history::Entry::plain(
+                    "split the db module into a reader and a writer",
+                ),
             ])),
         );
         let mut recalled = Vec::new();
@@ -9985,7 +10261,9 @@ mod tests {
         save_prompts(&mut state);
         update(
             &mut state,
-            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("remembered prompt"),
+            ])),
         );
         let reload = |save_prompt_history| Action::ConfigReloaded {
             keymap: crate::keymap::Keymap::defaults(),
@@ -10034,7 +10312,9 @@ mod tests {
         save_prompts(&mut state);
         update(
             &mut state,
-            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("remembered prompt"),
+            ])),
         );
 
         let effects = update(
@@ -10049,7 +10329,9 @@ mod tests {
         assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
         update(
             &mut state,
-            Action::Composer(Msg::PromptHistoryLoaded(vec!["late load".into()])),
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("late load"),
+            ])),
         );
         press(&mut state, "ctrl+r");
         let screen = render(&state);
@@ -10067,7 +10349,9 @@ mod tests {
         assert!(state.prefs().save_prompt_history);
         update(
             &mut state,
-            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                crate::prompt_history::Entry::plain("remembered prompt"),
+            ])),
         );
         assert_eq!(
             update(

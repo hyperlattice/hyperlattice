@@ -200,7 +200,7 @@ pub enum Effect {
     ReadPromptStashImages(PromptStashEntry),
     PrunePromptStashImages,
     LoadPromptHistory,
-    AppendPromptHistory(String),
+    AppendPromptHistory(String, bool),
     ClearPromptHistory,
     OpenInEditor(PathBuf),
     LoadTheme(String),

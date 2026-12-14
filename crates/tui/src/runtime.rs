@@ -1100,8 +1100,8 @@ async fn event_loop(
                     load_prompt_history(paths.prompt_history(), actions.clone());
                     None
                 }
-                Effect::AppendPromptHistory(text) => {
-                    prompt_history::append(&paths.prompt_history(), &text)
+                Effect::AppendPromptHistory(text, literal) => {
+                    prompt_history::append(&paths.prompt_history(), &text, literal)
                         .err()
                         .map(|error| format!("Could not save prompt history: {error}"))
                 }
