@@ -465,6 +465,10 @@ pub enum EngineEvent {
         session: SessionId,
         suggestion: Option<String>,
     },
+    PromptSuggestionSupport {
+        account: AccountId,
+        supported: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,6 +658,13 @@ mod tests {
                 suggestion: None,
             }),
             35
+        );
+        assert_eq!(
+            variant_index(&EngineEvent::PromptSuggestionSupport {
+                account: AccountId::from_u128(1),
+                supported: true,
+            }),
+            36
         );
     }
 }

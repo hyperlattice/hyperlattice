@@ -2147,10 +2147,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 entries: entries.clone(),
             }));
         }
-        EngineEvent::Capabilities {
+        EngineEvent::PromptSuggestionSupport {
             account,
-            capabilities,
-        } if !capabilities.prompt_suggestions => {
+            supported: false,
+        } => {
             follow_ups.push(Action::Composer(
                 composer::Msg::InvalidateAccountSuggestions(*account),
             ));

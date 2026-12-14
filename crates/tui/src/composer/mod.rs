@@ -639,11 +639,7 @@ fn active_suggestion<'a>(
     if suggestion.account != meta.account {
         return None;
     }
-    if !model
-        .capabilities
-        .get(&meta.account)
-        .is_some_and(|caps| caps.prompt_suggestions)
-    {
+    if !model.prompt_suggestions.contains(&meta.account) {
         return None;
     }
     Some(suggestion.text.as_str())
@@ -3525,12 +3521,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let Some(account) = cx.model.session(session).map(|meta| meta.account) else {
                 return Vec::new();
             };
-            if !cx
-                .model
-                .capabilities
-                .get(&account)
-                .is_some_and(|caps| caps.prompt_suggestions)
-            {
+            if !cx.model.prompt_suggestions.contains(&account) {
                 return Vec::new();
             }
             state
@@ -10330,13 +10321,7 @@ mod tests {
             .model
             .accounts
             .iter()
-            .find(|account| {
-                !state
-                    .model
-                    .capabilities
-                    .get(&account.id)
-                    .is_some_and(|caps| caps.prompt_suggestions)
-            })
+            .find(|account| !state.model.prompt_suggestions.contains(&account.id))
             .unwrap()
             .id;
         updated.account = devin_account;

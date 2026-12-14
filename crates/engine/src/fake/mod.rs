@@ -93,6 +93,7 @@ struct World {
     tokens: HashMap<SessionId, TokenUsage>,
     mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     capabilities: Vec<(AccountId, Capabilities)>,
+    prompt_suggestion_accounts: Vec<AccountId>,
     usage: Vec<(AccountId, UsageState)>,
     turns: HashMap<SessionId, mpsc::UnboundedSender<Control>>,
     turn_queues: HashMap<SessionId, VecDeque<FakeQueuedWork>>,
@@ -129,6 +130,7 @@ async fn run(
         tokens: HashMap::new(),
         mcp: HashMap::new(),
         capabilities: fixture.snapshot.capabilities.clone(),
+        prompt_suggestion_accounts: fixture.prompt_suggestion_accounts.clone(),
         usage: fixture.snapshot.usage.clone(),
         turns: HashMap::new(),
         turn_queues: HashMap::new(),
@@ -338,10 +340,7 @@ impl World {
         else {
             return false;
         };
-        self.capabilities
-            .iter()
-            .find(|(id, _)| *id == account)
-            .is_some_and(|(_, capabilities)| capabilities.prompt_suggestions)
+        self.prompt_suggestion_accounts.contains(&account)
     }
 
     fn emit_default_config(&mut self, session: &SessionMeta) {

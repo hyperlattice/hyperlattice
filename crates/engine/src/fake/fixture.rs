@@ -15,6 +15,7 @@ pub struct Fixture {
     pub tokens: Vec<(SessionId, TokenUsage)>,
     pub spend: Vec<(AccountId, TokenSpend)>,
     pub mcp: Vec<(AccountId, Vec<McpServerStatus>)>,
+    pub prompt_suggestion_accounts: Vec<AccountId>,
     pub waiting: SessionId,
     pub streaming: SessionId,
 }
@@ -104,6 +105,12 @@ impl Fixture {
                 .into_iter()
                 .map(|(account, servers)| EngineEvent::McpStatus { account, servers }),
         );
+        events.extend(self.prompt_suggestion_accounts.into_iter().map(|account| {
+            EngineEvent::PromptSuggestionSupport {
+                account,
+                supported: true,
+            }
+        }));
         events
     }
 }
@@ -397,6 +404,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
         ],
         tokens,
         mcp,
+        prompt_suggestion_accounts: vec![CLAUDE_MAIN, CODEX_WORK, CODEX_PERSONAL],
         waiting: FIX_AUTH_BUG,
         streaming: PERF_PASS,
     }
@@ -500,7 +508,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             stop_subagents: true,
             mcp_status: true,
             session_list: true,
-            prompt_suggestions: true,
             models: models(&["claude-large", "claude-medium", "claude-small"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
@@ -528,7 +535,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
-            prompt_suggestions: true,
             models: vec![
                 ModelInfo {
                     id: "codex-large".into(),

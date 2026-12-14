@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 18;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 19;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -474,6 +474,7 @@ enum ReplayStateKey {
     Usage(AccountId),
     TokenSpend(AccountId),
     McpStatus(AccountId),
+    PromptSuggestionSupport(AccountId),
 }
 
 fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
@@ -488,6 +489,9 @@ fn replay_state_key(event: &EngineEvent) -> Option<ReplayStateKey> {
         }
         EngineEvent::PromptSuggestion { session, .. } => {
             Some(ReplayStateKey::PromptSuggestion(*session))
+        }
+        EngineEvent::PromptSuggestionSupport { account, .. } => {
+            Some(ReplayStateKey::PromptSuggestionSupport(*account))
         }
         EngineEvent::Capabilities { account, .. } => Some(ReplayStateKey::Capabilities(*account)),
         EngineEvent::Usage { account, .. } => Some(ReplayStateKey::Usage(*account)),

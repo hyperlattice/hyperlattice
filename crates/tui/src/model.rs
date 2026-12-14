@@ -209,6 +209,7 @@ pub struct Model {
     pub usage: HashMap<AccountId, UsageState>,
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
+    pub prompt_suggestions: HashSet<AccountId>,
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub tags: HashMap<SessionId, Vec<String>>,
@@ -507,6 +508,7 @@ impl Model {
             usage: HashMap::new(),
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
+            prompt_suggestions: HashSet::new(),
             configs: HashMap::new(),
             goals: HashMap::new(),
             tags: HashMap::new(),
@@ -589,6 +591,7 @@ impl Model {
                     })
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
+                self.prompt_suggestions.clear();
                 self.turn_queues = snapshot.turn_queues.into_iter().collect();
                 self.workspace = snapshot.workspace;
                 self.status.clear();
@@ -1188,6 +1191,13 @@ impl Model {
                 session, native_id, ..
             } => {
                 self.native_ids.insert(session, native_id);
+            }
+            EngineEvent::PromptSuggestionSupport { account, supported } => {
+                if supported {
+                    self.prompt_suggestions.insert(account);
+                } else {
+                    self.prompt_suggestions.remove(&account);
+                }
             }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
