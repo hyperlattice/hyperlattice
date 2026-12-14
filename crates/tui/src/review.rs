@@ -98,6 +98,7 @@ impl PatchSection {
 enum LineKind {
     Section(PatchSection),
     Meta,
+    NoNewline,
     HunkHeader,
     Context,
     Add,
@@ -174,7 +175,7 @@ impl PatchView {
                     if raw_line.starts_with('\\') {
                         lines.push(PatchLine {
                             text: raw_line.to_owned(),
-                            kind: LineKind::Meta,
+                            kind: LineKind::NoNewline,
                             section: current_section,
                             hunk: Some(hunk.id),
                             old_line: None,
@@ -236,7 +237,7 @@ impl PatchView {
                         Some(b'\\') => {
                             lines.push(PatchLine {
                                 text: raw_line.to_owned(),
-                                kind: LineKind::Meta,
+                                kind: LineKind::NoNewline,
                                 section: current_section,
                                 hunk: Some(hunk.id),
                                 old_line: None,
@@ -530,9 +531,15 @@ fn build_quote(display_file: &str, patch: &PatchView) -> Result<Quote, String> {
 
     let first_quotable = selected.iter().position(|line| line.kind.is_quotable());
     let last_quotable = selected.iter().rposition(|line| line.kind.is_quotable());
-    let (Some(first_q), Some(last_q)) = (first_quotable, last_quotable) else {
+    let (Some(first_q), Some(mut last_q)) = (first_quotable, last_quotable) else {
         return Err("Select one or more diff lines to quote.".into());
     };
+    if selected
+        .get(last_q + 1)
+        .is_some_and(|line| line.kind == LineKind::NoNewline)
+    {
+        last_q += 1;
+    }
     let trimmed = &selected[first_q..=last_q];
 
     let mut sections = Vec::new();
@@ -585,9 +592,12 @@ fn build_quote(display_file: &str, patch: &PatchView) -> Result<Quote, String> {
         .filter(|line| {
             if multiple_hunks || multiple_sections {
                 line.kind.is_quotable()
-                    || matches!(line.kind, LineKind::HunkHeader | LineKind::Section(_))
+                    || matches!(
+                        line.kind,
+                        LineKind::NoNewline | LineKind::HunkHeader | LineKind::Section(_)
+                    )
             } else {
-                line.kind.is_quotable()
+                line.kind.is_quotable() || line.kind == LineKind::NoNewline
             }
         })
         .map(|line| line.text.as_str())
@@ -1228,7 +1238,10 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
                 LineKind::Add => Role::DiffAdd,
                 LineKind::Remove => Role::DiffRemove,
                 LineKind::HunkHeader => Role::DiffHunk,
-                LineKind::Meta | LineKind::Section(_) | LineKind::BinaryNotice => Role::TextMuted,
+                LineKind::Meta
+                | LineKind::NoNewline
+                | LineKind::Section(_)
+                | LineKind::BinaryNotice => Role::TextMuted,
                 LineKind::Context => Role::Text,
             };
             cx.theme.fg(role)
@@ -1837,5 +1850,31 @@ Unstaged
         let patch = PatchView::parse("@@ -1,2 +1,2 @@\n build:\n-\tcc main.c\n+\tcc -O2 main.c\n");
         let quote = build_quote("Makefile", &patch).expect("tabbed line quotes cleanly");
         assert!(quote.block.contains("-\tcc main.c"));
+    }
+
+    #[test]
+    fn preserves_no_newline_marker_in_quotes() {
+        let mut added_newline =
+            PatchView::parse("@@ -1 +1 @@\n-hello\n\\ No newline at end of file\n+hello\n");
+        added_newline.anchor = Some(1);
+        added_newline.cursor = 3;
+        let quote = build_quote("src/main.rs", &added_newline).expect("final-newline quote");
+        assert!(
+            quote
+                .block
+                .contains("-hello\n\\ No newline at end of file\n+hello")
+        );
+
+        let mut removed_newline =
+            PatchView::parse("@@ -1 +1 @@\n-hello\n+hello\n\\ No newline at end of file\n");
+        removed_newline.anchor = Some(1);
+        removed_newline.cursor = 3;
+        let quote =
+            build_quote("src/main.rs", &removed_newline).expect("trailing no-newline quote");
+        assert!(
+            quote
+                .block
+                .contains("-hello\n+hello\n\\ No newline at end of file")
+        );
     }
 }
