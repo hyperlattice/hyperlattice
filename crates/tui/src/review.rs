@@ -169,7 +169,8 @@ impl PatchView {
         let mut binary = false;
         let mut max_line_num = 0usize;
 
-        for raw_line in text.lines() {
+        let mut raw_lines = text.lines().peekable();
+        while let Some(raw_line) = raw_lines.next() {
             if let Some(hunk) = &mut active_hunk {
                 if hunk.old_remaining == 0 && hunk.new_remaining == 0 {
                     if raw_line.starts_with('\\') {
@@ -187,6 +188,27 @@ impl PatchView {
                 } else {
                     match raw_line.as_bytes().first() {
                         Some(b' ') if hunk.old_remaining > 0 && hunk.new_remaining > 0 => {
+                            let old = hunk.old_line;
+                            let new = hunk.new_line;
+                            max_line_num = max_line_num.max(old).max(new);
+                            hunk.old_line += 1;
+                            hunk.new_line += 1;
+                            hunk.old_remaining -= 1;
+                            hunk.new_remaining -= 1;
+                            lines.push(PatchLine {
+                                text: raw_line.to_owned(),
+                                kind: LineKind::Context,
+                                section: current_section,
+                                hunk: Some(hunk.id),
+                                old_line: Some(old),
+                                new_line: Some(new),
+                            });
+                            continue;
+                        }
+                        None if hunk.old_remaining > 0
+                            && hunk.new_remaining > 0
+                            && raw_lines.peek() != Some(&"Patch truncated.") =>
+                        {
                             let old = hunk.old_line;
                             let new = hunk.new_line;
                             max_line_num = max_line_num.max(old).max(new);
@@ -1876,5 +1898,31 @@ Unstaged
                 .block
                 .contains("-hello\n+hello\n\\ No newline at end of file")
         );
+    }
+
+    #[test]
+    fn parses_blank_context_lines_with_suppress_blank_empty() {
+        let mut patch = PatchView::parse(
+            "@@ -10,4 +10,4 @@\n let a = 1;\n\n-let b = 2;\n+let b = 3;\n let c = 4;\n",
+        );
+        // Blank context line at index 2 has old=11, new=11.
+        assert_eq!(patch.lines[2].kind, LineKind::Context);
+        assert_eq!(patch.lines[2].old_line, Some(11));
+        assert_eq!(patch.lines[2].new_line, Some(11));
+        // Later changed and context lines keep accurate numbering.
+        assert_eq!(patch.lines[3].old_line, Some(12));
+        assert_eq!(patch.lines[4].new_line, Some(12));
+        assert_eq!(patch.lines[5].kind, LineKind::Context);
+        assert_eq!(patch.lines[5].old_line, Some(13));
+        assert_eq!(patch.lines[5].new_line, Some(13));
+
+        patch.cursor = 5;
+        let quote = build_quote("src/main.rs", &patch).expect("later context line quotes cleanly");
+        assert_eq!(quote.label, "src/main.rs:L13");
+
+        // Truncated patches still treat the blank line before "Patch truncated." as Meta.
+        let truncated = PatchView::parse("@@ -1,5 +1,5 @@\n a\n\nPatch truncated.\n");
+        assert_eq!(truncated.lines[2].kind, LineKind::Meta);
+        assert_eq!(truncated.lines[3].kind, LineKind::Meta);
     }
 }
