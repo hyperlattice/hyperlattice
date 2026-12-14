@@ -687,13 +687,17 @@ async fn watch(
 
 #[derive(Debug, Default)]
 pub(crate) struct Watches {
-    tasks: HashMap<SessionId, tokio::task::JoinHandle<()>>,
+    tasks: HashMap<SessionId, (PathBuf, tokio::task::JoinHandle<()>)>,
 }
 
 impl Watches {
     pub fn is_watching(&mut self, session: SessionId) -> bool {
-        self.tasks.retain(|_, task| !task.is_finished());
+        self.tasks.retain(|_, (_, task)| !task.is_finished());
         self.tasks.contains_key(&session)
+    }
+
+    pub fn is_watching_dir(&mut self, session: SessionId, cwd: &Path) -> bool {
+        self.is_watching(session) && self.tasks[&session].0 == cwd
     }
 
     pub fn start(
@@ -704,17 +708,18 @@ impl Watches {
         interval: Duration,
         notify: impl Fn(Notice) + Send + 'static,
     ) -> bool {
-        if self.is_watching(session) {
+        if self.is_watching_dir(session, &cwd) {
             return false;
         }
-        let task = tokio::spawn(watch(client, cwd, interval, notify));
-        self.tasks.insert(session, task);
+        self.stop(session);
+        let task = tokio::spawn(watch(client, cwd.clone(), interval, notify));
+        self.tasks.insert(session, (cwd, task));
         true
     }
 
     pub fn stop(&mut self, session: SessionId) -> bool {
         let watching = self.is_watching(session);
-        if let Some(task) = self.tasks.remove(&session) {
+        if let Some((_, task)) = self.tasks.remove(&session) {
             task.abort();
         }
         watching
@@ -723,7 +728,7 @@ impl Watches {
 
 impl Drop for Watches {
     fn drop(&mut self) {
-        for task in self.tasks.values() {
+        for (_, task) in self.tasks.values() {
             task.abort();
         }
     }
@@ -1255,6 +1260,38 @@ cat "$reply.out"
             );
             assert_eq!(fixture.calls().len(), 7);
             assert!(!watches.is_watching(session));
+        }
+
+        #[tokio::test]
+        async fn watching_another_directory_replaces_the_old_watch() {
+            let first = Fixture::new(true);
+            first.reply(None, Ok(&pr_json("OPEN", "", PENDING)));
+            let second = Fixture::new(true);
+            second.reply(None, Ok(&pr_json("OPEN", "", PASSED)));
+            let mut watches = Watches::default();
+            let session = SessionId::from_u128(0x9e);
+            let interval = Duration::from_millis(20);
+            assert!(watches.start(
+                session,
+                first.repo.clone(),
+                first.client(),
+                interval,
+                |_| {}
+            ));
+            assert!(watches.start(
+                session,
+                second.repo.clone(),
+                second.client(),
+                interval,
+                |_| {}
+            ));
+            assert!(watches.is_watching_dir(session, &second.repo));
+            assert!(!watches.is_watching_dir(session, &first.repo));
+            tokio::time::sleep(interval * 3).await;
+            let calls = first.calls().len();
+            tokio::time::sleep(interval * 5).await;
+            assert_eq!(first.calls().len(), calls);
+            assert!(!second.calls().is_empty());
         }
 
         #[tokio::test]

@@ -954,8 +954,9 @@ async fn event_loop(
                     enable,
                 } => {
                     let watching = pull_request_watches.is_watching(session);
+                    let current = pull_request_watches.is_watching_dir(session, &cwd);
                     let text = match enable.unwrap_or(!watching) {
-                        true if watching => "Already watching this chat's pull request.",
+                        true if current => "Already watching this chat's pull request.",
                         true => {
                             let notify_actions = actions.clone();
                             pull_request_watches.start(
