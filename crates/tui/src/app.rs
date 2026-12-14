@@ -262,6 +262,7 @@ pub enum Effect {
     MergePullRequest {
         session: SessionId,
         cwd: PathBuf,
+        number: u64,
         head: String,
         method: String,
     },
@@ -5478,10 +5479,16 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::ApprovePullRequest { session, cwd } if value == "approve" => {
             vec![Action::Effect(Effect::ApprovePullRequest { session, cwd })]
         }
-        Purpose::MergePullRequest { session, cwd, head } if value != "cancel" => {
+        Purpose::MergePullRequest {
+            session,
+            cwd,
+            number,
+            head,
+        } if value != "cancel" => {
             vec![Action::Effect(Effect::MergePullRequest {
                 session,
                 cwd,
+                number,
                 head,
                 method: value,
             })]
@@ -8873,6 +8880,7 @@ mod tests {
                 purpose: Purpose::MergePullRequest {
                     session,
                     cwd: cwd.clone(),
+                    number: 42,
                     head: "0123456789abcdef0123456789abcdef01234567".into(),
                 },
             }),
@@ -8884,6 +8892,7 @@ mod tests {
             vec![Effect::MergePullRequest {
                 session,
                 cwd,
+                number: 42,
                 head: "0123456789abcdef0123456789abcdef01234567".into(),
                 method: "squash".into(),
             }]

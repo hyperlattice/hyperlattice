@@ -1073,6 +1073,7 @@ async fn event_loop(
                 Effect::MergePullRequest {
                     session,
                     cwd,
+                    number,
                     head,
                     method,
                 } => {
@@ -1093,17 +1094,14 @@ async fn event_loop(
                                         level: NoticeLevel::Warning,
                                         text,
                                     }
-                                } else if !pull_request
-                                    .head_sha
-                                    .as_deref()
-                                    .is_some_and(|current| current.eq_ignore_ascii_case(&head))
-                                {
+                                } else if let Some(text) = pull_request::merge_identity_blocker(
+                                    &pull_request,
+                                    number,
+                                    &head,
+                                ) {
                                     Notice {
                                         level: NoticeLevel::Warning,
-                                        text: format!(
-                                            "PR #{} moved to a new head commit; run /pr-merge again after reviewing it.",
-                                            pull_request.number
-                                        ),
+                                        text,
                                     }
                                 } else {
                                     match client.merge(&cwd, &pull_request, method).await {

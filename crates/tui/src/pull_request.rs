@@ -757,6 +757,30 @@ pub(crate) fn merge_blocker(pull_request: &PullRequest) -> Option<String> {
     }
 }
 
+pub(crate) fn merge_identity_blocker(
+    pull_request: &PullRequest,
+    number: u64,
+    head: &str,
+) -> Option<String> {
+    if pull_request.number != number {
+        Some(format!(
+            "The branch now resolves to PR #{} instead of #{}; run /pr-merge again after reviewing it.",
+            pull_request.number, number
+        ))
+    } else if !pull_request
+        .head_sha
+        .as_deref()
+        .is_some_and(|current| current.eq_ignore_ascii_case(head))
+    {
+        Some(format!(
+            "PR #{} moved to a new head commit; run /pr-merge again after reviewing it.",
+            pull_request.number
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn merge_view(
     pull_request: &PullRequest,
     session: SessionId,
@@ -785,7 +809,12 @@ pub(crate) fn merge_view(
             item("squash", "Squash and merge"),
             item("rebase", "Rebase and merge"),
         ]),
-        purpose: Purpose::MergePullRequest { session, cwd, head },
+        purpose: Purpose::MergePullRequest {
+            session,
+            cwd,
+            number: pull_request.number,
+            head,
+        },
     })
 }
 
@@ -1331,6 +1360,7 @@ mod tests {
             Purpose::MergePullRequest {
                 session,
                 cwd,
+                number: 42,
                 head: "0123456789abcdef0123456789abcdef01234567".into(),
             }
         );
@@ -1375,6 +1405,30 @@ mod tests {
         assert_eq!(
             merge_blocker(&conflicting).as_deref(),
             Some("PR #42 has merge conflicts; resolve them before merging.")
+        );
+
+        let head = pull_request.head_sha.as_deref().unwrap();
+        assert_eq!(merge_identity_blocker(&pull_request, 42, head), None);
+        assert_eq!(
+            merge_identity_blocker(&pull_request, 42, &head.to_ascii_uppercase()),
+            None
+        );
+        let mut newer_same_head = pull_request.clone();
+        newer_same_head.number = 43;
+        assert_eq!(
+            merge_identity_blocker(&newer_same_head, 42, head).as_deref(),
+            Some(
+                "The branch now resolves to PR #43 instead of #42; run /pr-merge again after reviewing it."
+            )
+        );
+        assert_eq!(
+            merge_identity_blocker(
+                &pull_request,
+                42,
+                "ffffffffffffffffffffffffffffffffffffffff"
+            )
+            .as_deref(),
+            Some("PR #42 moved to a new head commit; run /pr-merge again after reviewing it.")
         );
     }
 

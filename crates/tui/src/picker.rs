@@ -152,6 +152,7 @@ pub enum Purpose {
     MergePullRequest {
         session: SessionId,
         cwd: std::path::PathBuf,
+        number: u64,
         head: String,
     },
     AddProject,
