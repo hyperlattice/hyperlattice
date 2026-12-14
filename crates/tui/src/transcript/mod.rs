@@ -1300,17 +1300,22 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             .collect()
     }
 
-    pub(crate) fn absorb_orphan_tool_update(&mut self, update: ToolUpdate) {
-        let applied = if let Some(call) = self.tool_mut(&update.id) {
-            Self::apply_tool_update(call, &update);
-            true
-        } else {
-            false
-        };
-        if !applied {
-            match self.orphan_tool_updates.entry(update.id.clone()) {
-                hashbrown::hash_map::Entry::Occupied(mut entry) => {
-                    let existing = entry.get_mut();
+    pub(crate) fn absorb_orphan_tool_update(
+        &mut self,
+        update: ToolUpdate,
+        incoming_is_older: bool,
+    ) {
+        if let Some(call) = self.tool_mut(&update.id) {
+            if !incoming_is_older {
+                Self::apply_tool_update(call, &update);
+                self.revision += 1;
+            }
+            return;
+        }
+        match self.orphan_tool_updates.entry(update.id.clone()) {
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                if incoming_is_older {
                     if existing.status.is_none() {
                         existing.status = update.status;
                     }
@@ -1320,10 +1325,20 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     if existing.content.is_none() {
                         existing.content = update.content;
                     }
+                } else {
+                    if update.status.is_some() {
+                        existing.status = update.status;
+                    }
+                    if update.title.is_some() {
+                        existing.title = update.title;
+                    }
+                    if update.content.is_some() {
+                        existing.content = update.content;
+                    }
                 }
-                hashbrown::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(update);
-                }
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert(update);
             }
         }
     }
@@ -3178,6 +3193,66 @@ mod tests {
             call.content,
             vec![ToolContent::Text("captured output".into())]
         );
+    }
+
+    #[test]
+    fn absorbing_a_newer_orphaned_update_invalidates_the_transcript() {
+        let id = ToolCallId::new("cached-tool");
+        let mut transcript = Transcript::default();
+        transcript.apply_owned(AgentEvent::ToolCall(ToolCall {
+            id: id.clone(),
+            kind: hl_core::ToolKind::Execute,
+            title: "run command".into(),
+            status: ToolStatus::InProgress,
+            content: Vec::new(),
+        }));
+        let revision = transcript.revision;
+        transcript.absorb_orphan_tool_update(
+            ToolUpdate {
+                id,
+                status: Some(ToolStatus::Completed),
+                title: None,
+                content: Some(vec![ToolContent::Text("new output".into())]),
+            },
+            false,
+        );
+        assert!(transcript.revision > revision);
+        let Some(Item::Tool(call)) = transcript.items.first() else {
+            panic!("missing tool call");
+        };
+        assert_eq!(call.status, ToolStatus::Completed);
+        assert_eq!(call.content, vec![ToolContent::Text("new output".into())]);
+    }
+
+    #[test]
+    fn newer_orphaned_updates_take_precedence_except_during_backfill() {
+        let id = ToolCallId::new("merged-tool");
+        let older = ToolUpdate {
+            id: id.clone(),
+            status: Some(ToolStatus::InProgress),
+            title: Some("older".into()),
+            content: Some(vec![ToolContent::Text("older output".into())]),
+        };
+        let newer = ToolUpdate {
+            id,
+            status: Some(ToolStatus::Completed),
+            title: Some("newer".into()),
+            content: Some(vec![ToolContent::Text("newer output".into())]),
+        };
+
+        let mut backfill = Transcript::default();
+        backfill.absorb_orphan_tool_update(newer.clone(), false);
+        backfill.absorb_orphan_tool_update(older.clone(), true);
+        let cached = backfill.orphan_tool_updates.values().next().unwrap();
+        assert_eq!(cached.status, Some(ToolStatus::Completed));
+        assert_eq!(cached.title.as_deref(), Some("newer"));
+
+        let mut snapshot = Transcript::default();
+        snapshot.absorb_orphan_tool_update(older, true);
+        snapshot.absorb_orphan_tool_update(newer, false);
+        let cached = snapshot.orphan_tool_updates.values().next().unwrap();
+        assert_eq!(cached.status, Some(ToolStatus::Completed));
+        assert_eq!(cached.title.as_deref(), Some("newer"));
     }
 
     #[test]

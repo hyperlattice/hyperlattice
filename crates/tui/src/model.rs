@@ -837,7 +837,7 @@ impl Model {
                     let count = transcript.items.len();
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         for update in transcript.take_orphan_tool_updates() {
-                            existing.absorb_orphan_tool_update(update);
+                            existing.absorb_orphan_tool_update(update, true);
                         }
                         self.history_prepend = Some((session, count));
                         existing.prepend_items(transcript.items);
@@ -1045,7 +1045,7 @@ impl Model {
                         self.transcripts.insert(session, transcript);
                     } else if let Some(existing) = self.transcripts.get_mut(&session) {
                         for update in transcript.take_orphan_tool_updates() {
-                            existing.absorb_orphan_tool_update(update);
+                            existing.absorb_orphan_tool_update(update, false);
                         }
                         let items: Vec<_> = transcript
                             .items
