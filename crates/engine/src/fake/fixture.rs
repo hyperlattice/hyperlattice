@@ -295,6 +295,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             TokenUsage {
                 input_tokens: 18_400,
                 output_tokens: 2_150,
+                reasoning_tokens: 0,
                 cache_read_tokens: 42_000,
                 cache_write_tokens: 3_600,
                 context_window: 200_000,
@@ -306,6 +307,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             TokenUsage {
                 input_tokens: 24_100,
                 output_tokens: 4_800,
+                reasoning_tokens: 0,
                 cache_read_tokens: 68_000,
                 cache_write_tokens: 5_200,
                 context_window: 200_000,
@@ -317,6 +319,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             TokenUsage {
                 input_tokens: 6_200,
                 output_tokens: 1_100,
+                reasoning_tokens: 0,
                 cache_read_tokens: 8_400,
                 cache_write_tokens: 0,
                 context_window: 200_000,

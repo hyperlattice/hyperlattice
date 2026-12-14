@@ -1927,6 +1927,10 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         .get("cacheWriteTokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let reasoning = update
+        .get("reasoningTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let cost_usd = update
         .pointer("/cost/amount")
         .and_then(Value::as_f64)
@@ -1948,6 +1952,7 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         input_tokens,
         output_tokens,
+        reasoning_tokens: reasoning.min(output_tokens),
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         context_window: size.unwrap_or(0),
@@ -1990,6 +1995,29 @@ mod tests {
             acp_auth_method: None,
             warm: false,
         }
+    }
+
+    #[test]
+    fn usage_update_separates_reasoning_from_total_output() {
+        let usage = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "reasoningTokens": 12,
+            "cacheReadTokens": 40,
+            "size": 1000
+        }))
+        .unwrap();
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 12);
+        assert_eq!(usage.other_output_tokens(), 18);
+
+        let clamped = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 10,
+            "reasoningTokens": 12
+        }))
+        .unwrap();
+        assert_eq!(clamped.reasoning_tokens, 10);
     }
 
     #[test]

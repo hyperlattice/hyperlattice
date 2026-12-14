@@ -203,7 +203,11 @@ pub struct SubagentInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
+    /// Total output tokens, including the optional reasoning subset.
     pub output_tokens: u64,
+    /// Output tokens spent on model reasoning. This is a subset of `output_tokens`.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub context_window: u64,
@@ -216,6 +220,10 @@ impl TokenUsage {
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
             .saturating_add(self.output_tokens)
+    }
+
+    pub fn other_output_tokens(&self) -> u64 {
+        self.output_tokens.saturating_sub(self.reasoning_tokens)
     }
 
     pub fn context_pct(&self) -> Option<f32> {

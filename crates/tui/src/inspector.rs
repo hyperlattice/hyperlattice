@@ -599,6 +599,26 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                     ),
                     Role::Text,
                 ),
+            ];
+            if usage.reasoning_tokens > 0 {
+                out.extend([
+                    (
+                        format!(
+                            "    Thinking        {:>10}",
+                            format_tokens(usage.reasoning_tokens)
+                        ),
+                        Role::TextMuted,
+                    ),
+                    (
+                        format!(
+                            "    Other output    {:>10}",
+                            format_tokens(usage.other_output_tokens())
+                        ),
+                        Role::TextMuted,
+                    ),
+                ]);
+            }
+            out.extend([
                 (
                     format!(
                         "  Cache read        {:>10}",
@@ -623,7 +643,7 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                     Role::Accent,
                 ),
                 (String::new(), Role::Text),
-            ];
+            ]);
             if let Some(config) = model.configs.get(&session.id) {
                 let model_name = config.model.as_deref().unwrap_or("default");
                 let effort = config.effort.as_deref().unwrap_or("default");
@@ -1038,6 +1058,8 @@ mod tests {
         assert!(screen.contains("$0.18"));
         assert!(screen.contains("Directory"));
         assert!(!screen.contains("Project root"));
+        assert!(!screen.contains("Thinking"));
+        assert!(!screen.contains("Other output"));
         let project = state.model.active_session().unwrap().project;
         let root = state.model.project(project).unwrap().root.clone();
         let worktree = root.join("linked-worktree");
@@ -1057,6 +1079,15 @@ mod tests {
         assert!(screen.contains("Project root"));
         assert!(screen.contains("Worktree"));
         assert!(screen.contains("linked-worktree"));
+        state
+            .model
+            .token_usage
+            .get_mut(&session)
+            .unwrap()
+            .reasoning_tokens = 700;
+        let screen = render(&state);
+        assert!(screen.contains("Thinking"));
+        assert!(screen.contains("Other output"));
         assert_eq!(
             press(&mut state, "c"),
             vec![Effect::Engine(EngineCommand::CompactSession {

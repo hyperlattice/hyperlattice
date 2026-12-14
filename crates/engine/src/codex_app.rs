@@ -1373,6 +1373,7 @@ fn token_usage(value: &Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         input_tokens: number("inputTokens").saturating_sub(cached),
         output_tokens: number("outputTokens"),
+        reasoning_tokens: number("reasoningOutputTokens").min(number("outputTokens")),
         cache_read_tokens: cached,
         cache_write_tokens: number("cacheWriteInputTokens"),
         context_window: value
@@ -1590,6 +1591,25 @@ fn rpc_error(prefix: &str, error: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_separates_reasoning_output() {
+        let usage = token_usage(&json!({
+            "last": {
+                "inputTokens": 100,
+                "cachedInputTokens": 40,
+                "outputTokens": 30,
+                "reasoningOutputTokens": 12,
+                "cacheWriteInputTokens": 7
+            },
+            "modelContextWindow": 1000
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 60);
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 12);
+        assert_eq!(usage.other_output_tokens(), 18);
+    }
     use crate::agent::AgentCommand;
     use crate::agent::testing::{Peer, mock_connector};
 
