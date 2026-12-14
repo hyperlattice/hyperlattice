@@ -91,6 +91,19 @@ roles! {
     ScrollbarThumb => "scrollbar.thumb",
 }
 
+pub fn project_color(color: crate::prefs::ProjectHue) -> Color {
+    match color {
+        crate::prefs::ProjectHue::Red => Color::Red,
+        crate::prefs::ProjectHue::Green => Color::Green,
+        crate::prefs::ProjectHue::Yellow => Color::Yellow,
+        crate::prefs::ProjectHue::Blue => Color::Blue,
+        crate::prefs::ProjectHue::Magenta => Color::Magenta,
+        crate::prefs::ProjectHue::Cyan => Color::Cyan,
+        crate::prefs::ProjectHue::Gray => Color::Gray,
+        crate::prefs::ProjectHue::White => Color::White,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorDepth {
     TrueColor,

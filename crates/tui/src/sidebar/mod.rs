@@ -3,7 +3,7 @@ use crate::commands::{Command, CommandSpec};
 use crate::i18n::{self, Key};
 use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
-use crate::prefs::{Prefs, SnoozeAttention};
+use crate::prefs::{Prefs, ProjectHue, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
     AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
@@ -16,7 +16,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 
@@ -37,6 +37,18 @@ fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project)
     set.remove(&history::legacy_project_id(&project.root));
 }
 
+fn color_for_project(state: &State, project: &hl_core::Project) -> Option<ProjectHue> {
+    state
+        .project_colors
+        .get(&project.id)
+        .or_else(|| {
+            state
+                .project_colors
+                .get(&history::legacy_project_id(&project.root))
+        })
+        .copied()
+}
+
 #[derive(Clone, Debug)]
 struct Snooze {
     until: Option<chrono::DateTime<chrono::Utc>>,
@@ -51,6 +63,7 @@ pub struct State {
     expanded: HashSet<ProjectId>,
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
+    project_colors: BTreeMap<ProjectId, ProjectHue>,
     pinned: HashSet<SessionId>,
     snoozed: HashMap<SessionId, Snooze>,
     tag_filter: Option<String>,
@@ -74,6 +87,7 @@ impl Default for State {
             expanded: HashSet::new(),
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
+            project_colors: BTreeMap::new(),
             pinned: HashSet::new(),
             snoozed: HashMap::new(),
             tag_filter: None,
@@ -641,6 +655,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "sidebar.archivedProjects",
             "Sidebar: restore an archived project",
         ),
+        (
+            "sidebar.projectColor",
+            "Sidebar: choose the selected project's color",
+        ),
         ("sidebar.rename", "Sidebar: rename the selected chat"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
@@ -674,6 +692,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
+    state.project_colors = prefs.project_colors.clone();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.snoozed = prefs
         .snoozed_sessions
@@ -701,6 +720,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.pinned_projects.sort_unstable();
     prefs.archived_projects = state.archived_projects.iter().copied().collect();
     prefs.archived_projects.sort_unstable();
+    prefs.project_colors = state.project_colors.clone();
     prefs.pinned_sessions = state.pinned.iter().copied().collect();
     prefs.pinned_sessions.sort_unstable();
     prefs.snoozed_sessions = state
@@ -729,6 +749,30 @@ fn notify(level: NoticeLevel, text: impl Into<String>) -> Action {
         level,
         text: text.into(),
     })
+}
+
+fn set_project_color(
+    state: &mut State,
+    project: &hl_core::Project,
+    color: Option<ProjectHue>,
+) -> Vec<Action> {
+    state.project_colors.remove(&project.id);
+    state
+        .project_colors
+        .remove(&history::legacy_project_id(&project.root));
+    if let Some(color) = color {
+        state.project_colors.insert(project.id, color);
+    }
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        notify(
+            NoticeLevel::Success,
+            color.map_or_else(
+                || format!("Reset project {} to the theme color.", project.name),
+                |color| format!("Colored project {} {}.", project.name, color.name()),
+            ),
+        ),
+    ]
 }
 
 fn chats(count: usize) -> String {
@@ -943,6 +987,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Project(_) => &[
             ("Pin or unpin project", "sidebar.pinProject"),
             ("Archive project", "sidebar.archiveProject"),
+            ("Project color", "sidebar.projectColor"),
             ("New session", "session.new"),
             ("New worktree", "session.newWorktree"),
             ("Open in editor", "project.openInEditor"),
@@ -1197,6 +1242,74 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     ];
                 }
             }
+            "sidebar.projectColor" => {
+                let active_project = || {
+                    cx.model
+                        .active
+                        .and_then(|session| cx.model.session(session))
+                        .map(|meta| meta.project)
+                };
+                let mut parts = command.arg.as_deref().unwrap_or("").split_whitespace();
+                let first = parts.next();
+                let second = parts.next();
+                let explicit_project = first.and_then(|value| value.parse::<ProjectId>().ok());
+                let project = explicit_project.or_else(active_project);
+                let color_input = if explicit_project.is_some() {
+                    second
+                } else {
+                    first
+                };
+                let direct_color = match color_input {
+                    Some(value) if value.eq_ignore_ascii_case("default") => Some(None),
+                    Some(value) => match ProjectHue::parse(value) {
+                        Some(color) => Some(Some(color)),
+                        None => {
+                            let colors = ProjectHue::ALL
+                                .iter()
+                                .map(|color| color.name())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return vec![notify(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "Unknown project color {value:?}; choose default or one of: {colors}."
+                                ),
+                            )];
+                        }
+                    },
+                    None => None,
+                };
+                if let (Some(project), Some(color)) = (project, direct_color)
+                    && let Some(record) = cx.model.project(project)
+                {
+                    return set_project_color(state, record, color);
+                }
+                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                    let record = cx.model.project(project).unwrap();
+                    let current = color_for_project(state, record);
+                    let mut items = vec![
+                        picker::Item::new("default", "Theme default")
+                            .detail("Use the sidebar heading color"),
+                    ];
+                    items.extend(ProjectHue::ALL.iter().map(|color| {
+                        picker::Item::new(color.name(), color.name()).detail(
+                            if current == Some(*color) {
+                                "Current color"
+                            } else {
+                                "Project heading color"
+                            },
+                        )
+                    }));
+                    return vec![Action::OpenPicker(picker::Spec {
+                        title: format!("Color for {}", record.name),
+                        kind: picker::Kind::List(items),
+                        purpose: Purpose::Module {
+                            owner: "sidebar",
+                            tag: format!("project-color:{project}"),
+                        },
+                    })];
+                }
+            }
             "sidebar.archivedProjects" => {
                 let items: Vec<_> = cx
                     .model
@@ -1365,6 +1478,18 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if tag == ARCHIVE_READ && value != "cancel" {
                 return archive_read(state, cx, &value);
+            }
+            if let Some(project) = tag
+                .strip_prefix("project-color:")
+                .and_then(|value| value.parse::<ProjectId>().ok())
+                && let Some(record) = cx.model.project(project)
+            {
+                let color = (value != "default")
+                    .then(|| ProjectHue::parse(&value))
+                    .flatten();
+                if value == "default" || color.is_some() {
+                    return set_project_color(state, record, color);
+                }
             }
             if tag == "unarchive-project"
                 && let Ok(project) = value.parse::<ProjectId>()
@@ -1678,12 +1803,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     } else {
                         area.x + 3
                     };
+                    let heading = color_for_project(state, project)
+                        .map(|color| style.fg(crate::theme::project_color(color)))
+                        .unwrap_or_else(|| style.fg(theme.color(Role::SidebarHeading)));
                     buf.set_stringn(
                         name_x,
                         y,
                         &project.name,
                         width.saturating_sub(if status.is_some() { 7 } else { 6 }),
-                        style.fg(theme.color(Role::SidebarHeading)),
+                        heading,
                     );
                     if let Some((mark, role)) = status {
                         buf.set_stringn(
@@ -1954,11 +2082,38 @@ mod tests {
     use super::{INITIAL_SESSIONS, Row, collapsed_project_mark, rows, sessions_in_order, snooze};
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
-    use crate::app::{Action, Effect, update};
+    use crate::app::{Action, Effect, update, view};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use crate::theme::Role;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    fn project_text_color(
+        state: &crate::app::AppState,
+        project_name: &str,
+    ) -> Option<ratatui::style::Color> {
+        let (width, height) = state.size;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test terminal");
+        terminal
+            .draw(|frame| view(state, frame))
+            .expect("the frame draws");
+        let buffer = terminal.backend().buffer();
+        for y in 0..height {
+            let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            let heading = row
+                .find(['▾', '▸'])
+                .filter(|caret| *caret < crate::layout::SIDEBAR_WIDTH as usize);
+            if let Some(caret) = heading
+                && let Some(offset) = row[caret..].find(project_name)
+            {
+                let x = caret + offset;
+                return Some(buffer[(x as u16, y)].fg);
+            }
+        }
+        None
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -2410,6 +2565,65 @@ mod tests {
         assert_eq!(
             collapsed_project_mark(&state.sidebar, &state.model, &record),
             None
+        );
+    }
+
+    #[test]
+    fn project_colors_are_chosen_rendered_reset_and_persisted() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.unwrap();
+        let project = state.model.session(active).unwrap().project;
+        let project_name = state.model.project(project).unwrap().name.clone();
+
+        type_text(&mut state, "/project-color green");
+        press(&mut state, "enter");
+
+        assert_eq!(
+            state.prefs().project_colors.get(&project),
+            Some(&crate::prefs::ProjectHue::Green)
+        );
+        assert_eq!(
+            project_text_color(&state, &project_name),
+            Some(crate::theme::project_color(crate::prefs::ProjectHue::Green))
+        );
+        assert!(
+            render(&state).contains(&format!("Colored project {project_name} green.")),
+            "{}",
+            render(&state)
+        );
+
+        let prefs = state.prefs();
+        let restarted = crate::testing::booted_with_prefs(100, 30, prefs);
+        assert_eq!(
+            restarted.sidebar.project_colors.get(&project),
+            Some(&crate::prefs::ProjectHue::Green)
+        );
+        assert_eq!(
+            project_text_color(&restarted, &project_name),
+            Some(crate::theme::project_color(crate::prefs::ProjectHue::Green))
+        );
+
+        type_text(&mut state, "/project-color");
+        press(&mut state, "enter");
+        assert!(crate::picker::captures_input(&state.picker));
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert_eq!(
+            state.prefs().project_colors.get(&project),
+            Some(&crate::prefs::ProjectHue::Red)
+        );
+        assert_eq!(
+            project_text_color(&state, &project_name),
+            Some(crate::theme::project_color(crate::prefs::ProjectHue::Red))
+        );
+
+        type_text(&mut state, "/project-color default");
+        press(&mut state, "enter");
+        assert!(state.prefs().project_colors.is_empty());
+        assert_eq!(
+            project_text_color(&state, &project_name),
+            Some(crate::theme::Theme::dark().color(Role::SidebarHeading))
         );
     }
 

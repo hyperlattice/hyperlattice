@@ -5448,6 +5448,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pin", "sidebar.pin"),
     ("pin-project", "sidebar.pinProject"),
     ("archive-project", "sidebar.archiveProject"),
+    ("project-color", "sidebar.projectColor"),
     ("archived-projects", "sidebar.archivedProjects"),
     ("filter", "sidebar.filter"),
     ("recent-filters", "sidebar.filterHistory"),

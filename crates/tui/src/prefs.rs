@@ -24,6 +24,52 @@ pub struct CommandUse {
     pub count: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectHue {
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    Gray,
+    White,
+}
+
+impl ProjectHue {
+    pub const ALL: &'static [ProjectHue] = &[
+        ProjectHue::Red,
+        ProjectHue::Green,
+        ProjectHue::Yellow,
+        ProjectHue::Blue,
+        ProjectHue::Magenta,
+        ProjectHue::Cyan,
+        ProjectHue::Gray,
+        ProjectHue::White,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ProjectHue::Red => "red",
+            ProjectHue::Green => "green",
+            ProjectHue::Yellow => "yellow",
+            ProjectHue::Blue => "blue",
+            ProjectHue::Magenta => "magenta",
+            ProjectHue::Cyan => "cyan",
+            ProjectHue::Gray => "gray",
+            ProjectHue::White => "white",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|color| color.name() == value.to_ascii_lowercase())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkVisibility {
@@ -99,6 +145,7 @@ pub struct Prefs {
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_projects: Vec<ProjectId>,
     pub archived_projects: Vec<ProjectId>,
+    pub project_colors: BTreeMap<ProjectId, ProjectHue>,
     pub pinned_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
@@ -136,6 +183,7 @@ impl Default for Prefs {
             collapsed_projects: Vec::new(),
             pinned_projects: Vec::new(),
             archived_projects: Vec::new(),
+            project_colors: BTreeMap::new(),
             pinned_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
@@ -218,6 +266,7 @@ mod tests {
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_projects: vec![ProjectId::from_u128(8)],
             archived_projects: vec![ProjectId::from_u128(12)],
+            project_colors: BTreeMap::from([(ProjectId::from_u128(8), ProjectHue::Cyan)]),
             pinned_sessions: vec![SessionId::from_u128(11)],
             snoozed_sessions: BTreeMap::from([
                 (
