@@ -810,11 +810,19 @@ fn command_value_project(
 ) -> Option<ProjectId> {
     let session_project =
         |session: hl_core::SessionId| cx.model.session(session).map(|meta| meta.project);
-    let selected_project = match state.cursor {
-        Some(Row::Project(project) | Row::More(project)) => Some(project),
-        Some(Row::Session(session)) => session_project(session),
-        Some(Row::Account(_)) | None => None,
-    };
+    let selected_project = state.cursor.and_then(|raw| {
+        let visible_rows = rows(state, cx.model);
+        let effective = if visible_rows.contains(&raw) {
+            Some(raw)
+        } else {
+            visible_rows.first().copied()
+        };
+        match effective {
+            Some(Row::Project(project) | Row::More(project)) => Some(project),
+            Some(Row::Session(session)) => session_project(session),
+            Some(Row::Account(_)) | None => None,
+        }
+    });
     explicit
         .or_else(|| target.and_then(session_project))
         .or(selected_project)
@@ -824,7 +832,8 @@ fn command_value_project(
 
 fn project_icon_valid(icon: &str) -> bool {
     let count = icon.graphemes(true).count();
-    (1..=2).contains(&count)
+    let width = UnicodeWidthStr::width(icon);
+    (1..=2).contains(&count) && (1..=2).contains(&width) && !icon.chars().any(char::is_control)
 }
 
 fn set_project_icon(
@@ -844,7 +853,7 @@ fn set_project_icon(
     if !clear && !project_icon_valid(value) {
         return vec![notify(
             NoticeLevel::Warning,
-            "Project icons must be one or two characters.",
+            "Project icons must fit in one or two display columns.",
         )];
     }
     {
@@ -902,7 +911,10 @@ fn set_project_color(
             if clear {
                 format!("Cleared the project color for {name}.")
             } else {
-                format!("Set the project color for {name} to {value}.")
+                format!(
+                    "Set the project color for {name} to {}.",
+                    color.expect("non-clear colors parse").name()
+                )
             },
         ),
     ]
@@ -2251,7 +2263,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, collapsed_project_mark, rows, sessions_in_order, snooze};
+    use super::{
+        INITIAL_SESSIONS, Row, collapsed_project_mark, project_icon_valid, rows, sessions_in_order,
+        snooze,
+    };
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
     use crate::app::{Action, Effect, update};
@@ -2718,6 +2733,107 @@ mod tests {
     }
 
     #[test]
+    fn slash_project_appearance_commands_use_the_composer_chat_over_the_highlight() {
+        let mut state = booted(100, 30);
+        let active_project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+        let highlighted = state
+            .model
+            .projects_newest_first()
+            .iter()
+            .map(|project| project.id)
+            .find(|project| *project != active_project)
+            .expect("another project");
+        state.sidebar.cursor = Some(Row::Project(highlighted));
+
+        type_text(&mut state, "/project-color cyan");
+        press(&mut state, "enter");
+
+        let prefs = state.prefs();
+        assert_eq!(
+            prefs
+                .project_appearances
+                .get(&active_project)
+                .and_then(|appearance| appearance.color),
+            Some(crate::prefs::ProjectTint::Cyan)
+        );
+        assert!(!prefs.project_appearances.contains_key(&highlighted));
+    }
+
+    #[test]
+    fn hidden_highlighted_projects_do_not_receive_palette_appearance_changes() {
+        let mut state = booted(100, 30);
+        let active_project = state
+            .model
+            .active_session()
+            .expect("an active session")
+            .project;
+        let highlighted = state
+            .model
+            .projects_newest_first()
+            .iter()
+            .map(|project| project.id)
+            .find(|project| *project != active_project)
+            .expect("another project");
+        state.sidebar.cursor = Some(Row::Project(highlighted));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.archiveProject",
+                highlighted.to_string(),
+            )),
+        );
+        let first_visible = rows(&state.sidebar, &state.model)
+            .first()
+            .copied()
+            .expect("a visible row");
+        let expected = match first_visible {
+            Row::Project(project) | Row::More(project) => project,
+            Row::Session(session) => state.model.session(session).unwrap().project,
+            Row::Account(_) => panic!("first row should identify a project"),
+        };
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.projectColor", "cyan")),
+        );
+
+        let prefs = state.prefs();
+        assert!(!prefs.project_appearances.contains_key(&highlighted));
+        assert_eq!(
+            prefs
+                .project_appearances
+                .get(&expected)
+                .and_then(|appearance| appearance.color),
+            Some(crate::prefs::ProjectTint::Cyan)
+        );
+    }
+
+    #[test]
+    fn project_color_notices_use_the_canonical_tint_name() {
+        let mut state = booted(100, 30);
+
+        type_text(&mut state, "/project-color purple");
+        press(&mut state, "enter");
+
+        assert!(render(&state).contains("to violet"));
+    }
+
+    #[test]
+    fn project_icons_must_fit_the_sidebar_columns() {
+        assert!(project_icon_valid("AB"));
+        assert!(project_icon_valid("🚀"));
+        assert!(!project_icon_valid("🚀🔥"));
+        assert!(!project_icon_valid("日本"));
+        assert!(!project_icon_valid("a🚀"));
+        assert!(!project_icon_valid("\u{200b}"));
+        assert!(!project_icon_valid("\u{7f}"));
+    }
+
+    #[test]
     fn project_icon_input_is_limited_to_one_or_two_graphemes() {
         let mut state = booted(100, 30);
         let project = state
@@ -2729,7 +2845,7 @@ mod tests {
         type_text(&mut state, "/project-icon abc");
         press(&mut state, "enter");
         assert!(!state.prefs().project_appearances.contains_key(&project));
-        assert!(render(&state).contains("one or two characters"));
+        assert!(render(&state).contains("one or two display columns"));
     }
 
     #[test]
