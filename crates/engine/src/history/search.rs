@@ -51,6 +51,9 @@ enum Revision {
 struct Text {
     original: String,
     folded: String,
+    // ASCII byte presence lets case-insensitive searches skip transcripts that
+    // cannot contain a query.
+    byte_presence: [u8; 256],
     ascii: bool,
 }
 
@@ -59,6 +62,7 @@ impl Default for Text {
         Self {
             original: String::new(),
             folded: String::new(),
+            byte_presence: [0; 256],
             ascii: true,
         }
     }
@@ -82,6 +86,10 @@ impl Text {
         }
         self.original.push_str(text);
         self.original.push('\n');
+        if self.ascii {
+            self.mark_bytes(text.as_bytes());
+            self.mark_byte(b'\n');
+        }
         if !self.ascii {
             self.folded.push_str(&fold_search_text(text));
             self.folded.push('\n');
@@ -95,7 +103,11 @@ impl Text {
             if !other.ascii {
                 self.materialize_folded();
             }
+            let merge_presence = self.ascii && other.ascii;
             self.original.push_str(&other.original);
+            if merge_presence {
+                self.merge_byte_presence(&other);
+            }
             if self.ascii {
                 debug_assert!(other.ascii);
             } else if other.ascii {
@@ -103,6 +115,22 @@ impl Text {
             } else {
                 self.folded.push_str(&other.folded);
             }
+        }
+    }
+
+    fn mark_byte(&mut self, byte: u8) {
+        self.byte_presence[byte as usize] = 1;
+    }
+
+    fn mark_bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.mark_byte(*byte);
+        }
+    }
+
+    fn merge_byte_presence(&mut self, other: &Text) {
+        for (presence, addition) in self.byte_presence.iter_mut().zip(&other.byte_presence) {
+            *presence |= addition;
         }
     }
 
@@ -602,7 +630,12 @@ impl Matcher {
         if let Some((needle, finder, len)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
                 let at = if text.ascii {
-                    find_ascii_case_insensitive(&text.original, needle, finder)
+                    find_ascii_case_insensitive(
+                        &text.original,
+                        needle,
+                        finder,
+                        Some(&text.byte_presence),
+                    )
                 } else {
                     finder.find(text.folded.as_bytes())
                 };
@@ -680,18 +713,31 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
     }
     match requirement {
         CompiledRequirement::Term { finder, term, len } => {
-            find_ascii_case_insensitive(&text.original, term, finder).map(|at| (at, at + *len))
+            find_ascii_case_insensitive(&text.original, term, finder, Some(&text.byte_presence))
+                .map(|at| (at, at + *len))
         }
         CompiledRequirement::Phrase {
             first_finder,
             first,
             first_len,
             rest,
-        } => find_ascii_phrase(&text.original, first, first_finder, *first_len, rest),
+        } => find_ascii_phrase(
+            &text.original,
+            first,
+            first_finder,
+            *first_len,
+            rest,
+            Some(&text.byte_presence),
+        ),
     }
 }
 
-fn find_ascii_case_insensitive(text: &str, needle: &str, finder: &Finder<'_>) -> Option<usize> {
+fn find_ascii_case_insensitive(
+    text: &str,
+    needle: &str,
+    finder: &Finder<'_>,
+    byte_presence: Option<&[u8; 256]>,
+) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -703,10 +749,28 @@ fn find_ascii_case_insensitive(text: &str, needle: &str, finder: &Finder<'_>) ->
     if needle_bytes.len() > bytes.len() {
         return None;
     }
+    if byte_presence.is_some_and(|presence| !ascii_needle_present(presence, needle_bytes)) {
+        return None;
+    }
     if !needle_bytes.iter().any(u8::is_ascii_alphabetic) {
         return finder.find(bytes);
     }
     find_ascii_case_insensitive_scalar(bytes, needle_bytes)
+}
+
+fn ascii_byte_present(presence: &[u8; 256], byte: u8) -> bool {
+    presence[byte as usize] != 0
+}
+
+fn ascii_needle_present(presence: &[u8; 256], needle: &[u8]) -> bool {
+    needle.iter().all(|byte| {
+        if byte.is_ascii_alphabetic() {
+            ascii_byte_present(presence, byte.to_ascii_lowercase())
+                || ascii_byte_present(presence, byte.to_ascii_uppercase())
+        } else {
+            ascii_byte_present(presence, *byte)
+        }
+    })
 }
 
 fn find_ascii_case_insensitive_scalar(bytes: &[u8], needle: &[u8]) -> Option<usize> {
@@ -774,10 +838,13 @@ fn find_ascii_phrase(
     first_finder: &Finder<'_>,
     first_len: usize,
     rest: &[String],
+    byte_presence: Option<&[u8; 256]>,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut offset = 0;
-    while let Some(relative) = find_ascii_case_insensitive(&text[offset..], first, first_finder) {
+    while let Some(relative) =
+        find_ascii_case_insensitive(&text[offset..], first, first_finder, byte_presence)
+    {
         let start = offset + relative;
         if !ascii_boundary_before(bytes, start) {
             offset = start + first_len.max(1);
@@ -1377,6 +1444,62 @@ mod tests {
         ascii_tail.push("MixedCase ASCII");
         text.extend(ascii_tail);
         assert_eq!(text.folded, fold_search_text(&text.original));
+    }
+
+    fn find_indexed_ascii(text: &str, needle: &str, from: usize) -> Option<usize> {
+        let finder = Finder::new(needle.as_bytes()).into_owned();
+        let mut indexed = Text {
+            original: text.to_string(),
+            ..Text::default()
+        };
+        indexed.mark_bytes(text.as_bytes());
+        find_ascii_case_insensitive(&text[from..], needle, &finder, Some(&indexed.byte_presence))
+            .map(|at| at + from)
+    }
+
+    #[test]
+    fn ascii_byte_presence_search_returns_an_earlier_mixed_case_match() {
+        let prefix = "x".repeat(70);
+        let text = format!("{prefix}aBc filler abc");
+        assert_eq!(find_indexed_ascii(&text, "abc", 0), Some(70));
+        assert_eq!(find_indexed_ascii(&text, "abc", 71), Some(81));
+        assert_eq!(find_indexed_ascii(&text, "missing-zq", 0), None);
+    }
+
+    #[test]
+    fn ascii_byte_presence_search_matches_a_naive_scan_on_mixed_case_inputs() {
+        let alphabet = b"aAbBxX z";
+        let mut state = 0x9e3779b97f4a7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..500 {
+            let text_len = (random() % 80) as usize + 1;
+            let text: String = (0..text_len)
+                .map(|_| alphabet[(random() % alphabet.len() as u64) as usize] as char)
+                .collect();
+            let needle_len = (random() % 5) as usize + 1;
+            let needle: String = (0..needle_len)
+                .map(|_| b"abxz"[(random() % 4) as usize] as char)
+                .collect();
+            let from = (random() % (text_len as u64 + 1)) as usize;
+            let expected = (needle.len() <= text.len().saturating_sub(from))
+                .then(|| {
+                    (from..=text.len() - needle.len()).find(|start| {
+                        text.as_bytes()[*start..*start + needle.len()]
+                            .eq_ignore_ascii_case(needle.as_bytes())
+                    })
+                })
+                .flatten();
+            assert_eq!(
+                find_indexed_ascii(&text, &needle, from),
+                expected,
+                "case={case} text={text:?} needle={needle:?} from={from}"
+            );
+        }
     }
 
     #[test]
