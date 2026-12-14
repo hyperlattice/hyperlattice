@@ -1,0 +1,69 @@
+use chrono::{Duration, Utc};
+use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+use hyperlattice::testing::{booted, press, render, type_text};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let mut state = booted(120, 40);
+    let account = state.model.accounts[0].id;
+    let now = Utc::now();
+    let projects = (0..100)
+        .map(|i| Project {
+            id: ProjectId::from_u128(i + 1),
+            root: PathBuf::from(format!("/project-{i}")),
+            name: format!("project-{i}"),
+        })
+        .collect();
+    let sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 10_000),
+            account,
+            project: ProjectId::from_u128(i % 100 + 1),
+            title: format!("session-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: now - Duration::minutes((i % 100000) as i64),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    state
+        .model
+        .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+            accounts: state.model.accounts.clone(),
+            projects,
+            sessions,
+            usage: state.model.usage.clone().into_iter().collect(),
+            capabilities: state.model.capabilities.clone().into_iter().collect(),
+            turn_queues: Vec::new(),
+            workspace: state.model.workspace,
+        }));
+
+    for query in ["zzz-no-match", "session", "session-9999"] {
+        state.palette = Default::default();
+        press(&mut state, "ctrl+p");
+        let _ = render(&state);
+        type_text(&mut state, query);
+        let start = Instant::now();
+        let _ = render(&state);
+        let first = start.elapsed();
+        let last = query.chars().last().unwrap().to_string();
+        let iterations = 20;
+        let mut total = 0.0;
+        for _ in 0..iterations {
+            press(&mut state, "backspace");
+            let _ = render(&state);
+            type_text(&mut state, &last);
+            let start = Instant::now();
+            let _ = render(&state);
+            total += start.elapsed().as_secs_f64();
+        }
+        println!(
+            "query={query:?} scoring_first_ms={:.3} rescoring_avg_ms={:.3}",
+            first.as_secs_f64() * 1000.0,
+            total * 1000.0 / iterations as f64
+        );
+    }
+}
