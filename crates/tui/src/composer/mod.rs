@@ -296,6 +296,10 @@ pub enum Msg {
         old: SessionId,
         new: SessionId,
     },
+    PromptSuggestion {
+        session: SessionId,
+        suggestion: Option<String>,
+    },
     Files {
         session: SessionId,
         paths: Vec<String>,
@@ -543,10 +547,6 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
         attachments,
         select: true,
     }]
-}
-
-fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
-    enqueue_with_shortcuts(state, cx, text, true)
 }
 
 fn host_queue_prompt(prompt: &mut Prompt, cx: &UpdateCx, session: SessionId) -> bool {
@@ -2831,6 +2831,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.mention_request = Some((new, row, column));
             }
         }
+        Msg::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            let clear = match (&suggestion, state.dismissed_suggestions.get(&session)) {
+                (None, Some(_)) => true,
+                (Some(suggestion), Some(dismissed)) => suggestion != dismissed,
+                _ => false,
+            };
+            if clear {
+                state.dismissed_suggestions.remove(&session);
+            }
+        }
         Msg::SessionRemoved(session) => {
             state.queues.remove(&session);
             state.dismissed_suggestions.remove(&session);
@@ -3537,7 +3550,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Tab if key.modifiers.is_empty() && running && !is_empty(state) => {
                     let input = state.input.lines().join("\n");
                     let remembered = record_prompt(state, cx, &input);
-                    let mut actions = enqueue(state, cx, input.trim().to_owned());
+                    let mut actions = enqueue_with_shortcuts(
+                        state,
+                        cx,
+                        input.trim().to_owned(),
+                        !state.suppress_input_shortcuts,
+                    );
                     actions.extend(remembered);
                     return actions;
                 }
@@ -5832,9 +5850,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         .is_some_and(|suggestion| state.input.lines().join("\n") != *suggestion)
     {
         state.accepted_suggestion = None;
-        if is_empty(state) {
-            state.suppress_input_shortcuts = false;
-        }
+    }
+    if is_empty(state) {
+        state.suppress_input_shortcuts = false;
     }
     state.input_revision = state.input_revision.wrapping_add(1);
     actions
@@ -6138,6 +6156,158 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("Open a follow-up chat"));
+    }
+
+    #[test]
+    fn repeated_prompt_suggestions_reappear_after_withdrawal_or_new_turn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Run tests · Tab"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(!render(&state).contains("Run tests · Tab"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: None,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Run tests · Tab"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+    }
+
+    #[test]
+    fn queued_accepted_shell_suggestions_do_not_expand_input_shortcuts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("!echo queued-remote".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        press(&mut state, "tab");
+
+        let ((owner, _), payload) = state
+            .composer
+            .pending_shared_payloads
+            .iter()
+            .find(|((owner, _), _)| *owner == session)
+            .expect("accepted suggestion is queued");
+        assert_eq!(*owner, session);
+        assert!(!payload.expand_shortcuts);
+        assert!(
+            state
+                .composer
+                .shared_queues
+                .get(&session)
+                .is_some_and(|queue| queue
+                    .iter()
+                    .any(|entry| entry.text.as_ref() == "!echo queued-remote"))
+        );
+    }
+
+    #[test]
+    fn clearing_an_edited_suggestion_restores_shell_shortcuts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("!echo remote-edit".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        press(&mut state, "backspace");
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "!echo local-after-edit");
+        assert!(render(&state).contains("SHELL!"));
+        assert!(matches!(
+            press(&mut state, "enter").as_slice(),
+            [Effect::RunShellCommand { command, .. }] if command == "echo local-after-edit"
+        ));
     }
 
     #[test]

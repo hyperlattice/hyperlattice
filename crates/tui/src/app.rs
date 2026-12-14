@@ -2005,6 +2005,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::SessionReverted { session, .. } => {
             state
@@ -2110,6 +2114,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     ));
                 }
             }
+        }
+        EngineEvent::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: suggestion.clone(),
+            }));
+        }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        } if state.model.status_of(*session) != SessionStatus::Running => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::TurnQueue { session, entries } => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
