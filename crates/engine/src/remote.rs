@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 19;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 20;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -461,9 +461,12 @@ fn decode_engine_server_frame_compat(wire: &[u8]) -> Result<EngineServerFrame> {
     }
 }
 
-// Bincode uses fixed u32 variant indices: EngineServerFrame::Event is 1 and
-// EngineEvent::TokenUsage is 23. This cheap shape check keeps ordinary journal
-// loading from decoding every frame just to find legacy token-usage payloads.
+// Bincode uses fixed u32 variant indices. These are the protocol-19 indices
+// whose journals may predate the trailing reasoning-token field; keeping the
+// cheap shape check avoids decoding every ordinary frame during journal load.
+const LEGACY_ENGINE_SERVER_EVENT_VARIANT: u32 = 1;
+const LEGACY_TOKEN_USAGE_EVENT_VARIANT: u32 = 23;
+
 fn token_usage_frame_candidate(wire: &[u8]) -> bool {
     if wire.len() < 4 + 16 {
         return false;
@@ -473,7 +476,8 @@ fn token_usage_frame_candidate(wire: &[u8]) -> bool {
         return false;
     }
     let payload = &wire[4..];
-    payload[..4] == 1_u32.to_le_bytes() && payload[12..16] == 23_u32.to_le_bytes()
+    payload[..4] == LEGACY_ENGINE_SERVER_EVENT_VARIANT.to_le_bytes()
+        && payload[12..16] == LEGACY_TOKEN_USAGE_EVENT_VARIANT.to_le_bytes()
 }
 
 fn repair_legacy_engine_server_frame(wire: &[u8]) -> Option<Vec<u8>> {
