@@ -149,6 +149,11 @@ pub enum Purpose {
         session: SessionId,
         cwd: std::path::PathBuf,
     },
+    MergePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        head: String,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {

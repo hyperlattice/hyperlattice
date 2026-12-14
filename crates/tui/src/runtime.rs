@@ -1034,6 +1034,124 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::PreparePullRequestMerge { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let action = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Action::Notify(Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    })
+                                } else {
+                                    match pull_request::merge_view(&pull_request, session, cwd) {
+                                        Ok(spec) => Action::OpenPicker(spec),
+                                        Err(notice) => Action::Notify(notice),
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            }),
+                            pull_request::Lookup::Unavailable(problem) => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            }),
+                        };
+                        let _ = actions.send(action);
+                    });
+                    None
+                }
+                Effect::MergePullRequest {
+                    session,
+                    cwd,
+                    head,
+                    method,
+                } => {
+                    let Some(method) = pull_request::MergeMethod::parse(&method) else {
+                        let _ = actions.send(Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Unknown pull request merge method.".into(),
+                        }));
+                        continue;
+                    };
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    }
+                                } else if !pull_request
+                                    .head_sha
+                                    .as_deref()
+                                    .is_some_and(|current| current.eq_ignore_ascii_case(&head))
+                                {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text: format!(
+                                            "PR #{} moved to a new head commit; run /pr-merge again after reviewing it.",
+                                            pull_request.number
+                                        ),
+                                    }
+                                } else {
+                                    match client.merge(&cwd, &pull_request, method).await {
+                                        Ok(()) => {
+                                            let _ = actions.send(Action::Effect(
+                                                Effect::StopPullRequestWatch {
+                                                    session,
+                                                    reason: None,
+                                                },
+                                            ));
+                                            Notice {
+                                                level: NoticeLevel::Success,
+                                                text: format!(
+                                                    "Merged PR #{} using {}.",
+                                                    pull_request.number,
+                                                    method.label()
+                                                ),
+                                            }
+                                        }
+                                        Err(problem) => Notice {
+                                            level: NoticeLevel::Warning,
+                                            text: format!(
+                                                "Could not merge PR #{}: {}",
+                                                pull_request.number,
+                                                problem.message()
+                                            ),
+                                        },
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
                 Effect::WatchPullRequest {
                     session,
                     cwd,

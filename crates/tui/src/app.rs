@@ -255,6 +255,16 @@ pub enum Effect {
         session: SessionId,
         cwd: PathBuf,
     },
+    PreparePullRequestMerge {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    MergePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        head: String,
+        method: String,
+    },
     WatchPullRequest {
         session: SessionId,
         cwd: PathBuf,
@@ -996,6 +1006,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pr", "Git: create a pull request"),
         ("git.prStatus", "Git: show the linked pull request status"),
         ("git.prApprove", "Git: approve the linked pull request"),
+        ("git.prMerge", "Git: merge the linked pull request"),
         (
             "git.prWatch",
             "Git: watch the linked pull request for changes (on/off)",
@@ -4528,6 +4539,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             )]
         }),
+        "git.prMerge" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PreparePullRequestMerge {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
         "git.prWatch" => command_session_meta(state, &command).map(|meta| {
             let enable = match command.arg.as_deref().map(str::trim) {
                 None | Some("") => None,
@@ -5461,6 +5478,14 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::ApprovePullRequest { session, cwd } if value == "approve" => {
             vec![Action::Effect(Effect::ApprovePullRequest { session, cwd })]
         }
+        Purpose::MergePullRequest { session, cwd, head } if value != "cancel" => {
+            vec![Action::Effect(Effect::MergePullRequest {
+                session,
+                cwd,
+                head,
+                method: value,
+            })]
+        }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
         }),
@@ -5593,6 +5618,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::GitCommit { .. }
         | Purpose::GitPrTitle { .. }
         | Purpose::ApprovePullRequest { .. }
+        | Purpose::MergePullRequest { .. }
         | Purpose::SignInValue { .. }
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
@@ -8830,6 +8856,41 @@ mod tests {
     }
 
     #[test]
+    fn merge_method_selection_carries_the_pinned_pull_request_head() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Merge PR #42 Add watcher using…".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("merge", "Create a merge commit"),
+                    picker::Item::new("squash", "Squash and merge"),
+                    picker::Item::new("rebase", "Rebase and merge"),
+                ]),
+                purpose: Purpose::MergePullRequest {
+                    session,
+                    cwd: cwd.clone(),
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                },
+            }),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::MergePullRequest {
+                session,
+                cwd,
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+                method: "squash".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn structured_reviews_render_and_can_be_fixed() {
         let mut state = booted(120, 30);
         let session = state.model.active.unwrap();
@@ -8973,6 +9034,14 @@ mod tests {
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::ApprovePullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        type_text(&mut state, "/pr-merge");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PreparePullRequestMerge {
                 session: session.id,
                 cwd: session.cwd.clone(),
             }]

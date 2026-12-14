@@ -330,6 +330,40 @@ fn api_failure(stderr: &[u8]) -> Problem {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "merge" => Some(Self::Merge),
+            "squash" => Some(Self::Squash),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "the merge-commit method",
+            Self::Squash => "the squash-merge method",
+            Self::Rebase => "the rebase-merge method",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Client {
     gh: PathBuf,
@@ -426,6 +460,52 @@ impl Client {
         command
             .current_dir(cwd)
             .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => return Err(Problem::TimedOut),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::GhMissing);
+            }
+            Ok(Err(error)) => {
+                return Err(Problem::Failed(format!("Could not run gh: {error}")));
+            }
+            Ok(Ok(output)) => output,
+        };
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(api_failure(&output.stderr))
+    }
+
+    pub async fn merge(
+        &self,
+        cwd: &Path,
+        pull_request: &PullRequest,
+        method: MergeMethod,
+    ) -> Result<(), Problem> {
+        if !cwd.is_dir() {
+            return Err(Problem::MissingDirectory(cwd.to_owned()));
+        }
+        let Some(head_sha) = pull_request.head_sha.as_deref() else {
+            return Err(Problem::Failed(
+                "the pull request head commit is unavailable; refresh its status first".into(),
+            ));
+        };
+        let mut command = hl_engine::process::command(&self.gh);
+        command
+            .current_dir(cwd)
+            .args([
+                "pr",
+                "merge",
+                &pull_request.number.to_string(),
+                method.flag(),
+                "--match-head-commit",
+                head_sha,
+            ])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
@@ -653,6 +733,60 @@ fn classify_failure(branch: String, stderr: &str) -> Lookup {
     } else {
         Lookup::Unavailable(Problem::Failed(first_line(stderr.as_bytes())))
     }
+}
+
+pub(crate) fn merge_blocker(pull_request: &PullRequest) -> Option<String> {
+    if pull_request.state != "OPEN" {
+        Some(format!(
+            "PR #{} is {}; only an open pull request can be merged.",
+            pull_request.number,
+            pull_request.state_label()
+        ))
+    } else if pull_request.draft {
+        Some(format!(
+            "PR #{} is still a draft; mark it ready before merging.",
+            pull_request.number
+        ))
+    } else if pull_request.mergeable.as_deref() == Some("CONFLICTING") {
+        Some(format!(
+            "PR #{} has merge conflicts; resolve them before merging.",
+            pull_request.number
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn merge_view(
+    pull_request: &PullRequest,
+    session: SessionId,
+    cwd: PathBuf,
+) -> Result<Spec, Notice> {
+    let Some(head) = pull_request.head_sha.clone() else {
+        return Err(Notice {
+            level: NoticeLevel::Warning,
+            text: "The pull request head commit is unavailable; refresh its status first.".into(),
+        });
+    };
+    let short_head: String = head.chars().take(12).collect();
+    let detail = format!("{} · head {short_head}", pull_request.status_line());
+    let item = |value: &str, label: &str| {
+        Item::new(value, label).detail(if value == "cancel" {
+            String::new()
+        } else {
+            detail.clone()
+        })
+    };
+    Ok(Spec {
+        title: format!("Merge {} using…", pull_request.heading()),
+        kind: Kind::List(vec![
+            item("cancel", "Cancel"),
+            item("merge", "Create a merge commit"),
+            item("squash", "Squash and merge"),
+            item("rebase", "Rebase and merge"),
+        ]),
+        purpose: Purpose::MergePullRequest { session, cwd, head },
+    })
 }
 
 pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice> {
@@ -1186,6 +1320,65 @@ mod tests {
     }
 
     #[test]
+    fn merge_view_identifies_the_pull_request_and_blocks_invalid_states() {
+        let session = SessionId::from_u128(0x42);
+        let cwd = PathBuf::from("/repo");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "APPROVED", PASSED)).unwrap();
+        let spec = merge_view(&pull_request, session, cwd.clone()).unwrap();
+        assert_eq!(spec.title, "Merge PR #42 Add watcher using…");
+        assert_eq!(
+            spec.purpose,
+            Purpose::MergePullRequest {
+                session,
+                cwd,
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+            }
+        );
+        let Kind::List(items) = spec.kind else {
+            panic!("expected a list");
+        };
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            ["cancel", "merge", "squash", "rebase"]
+        );
+        assert!(items[2].detail.contains("open · mergeable"));
+        assert_eq!(merge_blocker(&pull_request), None);
+        let mut without_head = pull_request.clone();
+        without_head.head_sha = None;
+        assert!(
+            merge_view(&without_head, session, PathBuf::from("/repo"))
+                .unwrap_err()
+                .text
+                .contains("head commit is unavailable")
+        );
+
+        let draft = PullRequest::parse(
+            &pr_json("OPEN", "", PASSED).replace("\"isDraft\":false", "\"isDraft\":true"),
+        )
+        .unwrap();
+        assert_eq!(
+            merge_blocker(&draft).as_deref(),
+            Some("PR #42 is still a draft; mark it ready before merging.")
+        );
+        let merged = PullRequest::parse(&pr_json("MERGED", "", PASSED)).unwrap();
+        assert_eq!(
+            merge_blocker(&merged).as_deref(),
+            Some("PR #42 is merged; only an open pull request can be merged.")
+        );
+        let conflicting = PullRequest::parse(
+            &pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\""),
+        )
+        .unwrap();
+        assert_eq!(
+            merge_blocker(&conflicting).as_deref(),
+            Some("PR #42 has merge conflicts; resolve them before merging.")
+        );
+    }
+
+    #[test]
     fn tracker_notifies_only_on_meaningful_transitions() {
         let interval = Duration::from_secs(120);
         let mut tracker = Tracker::default();
@@ -1544,6 +1737,58 @@ cat "$reply.out"
                 [
                     "api repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567"
                 ]
+            );
+        }
+
+        #[tokio::test]
+        async fn merge_uses_the_selected_method_and_seen_head() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok("{}"));
+            let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            fixture
+                .client()
+                .merge(&fixture.repo, &pull_request, MergeMethod::Squash)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.calls(),
+                [
+                    "pr merge 42 --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn merge_reports_missing_head_and_api_failures() {
+            let fixture = Fixture::new(true);
+            fixture.reply(
+                Some(1),
+                Err("You are not logged into any GitHub hosts. To log in, run: gh auth login"),
+            );
+            fixture.reply(Some(2), Err("HTTP 405: Pull Request is not mergeable"));
+            let mut pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            pull_request.head_sha = None;
+            let client = fixture.client();
+            assert!(matches!(
+                client
+                    .merge(&fixture.repo, &pull_request, MergeMethod::Merge)
+                    .await,
+                Err(Problem::Failed(message)) if message.contains("head commit is unavailable")
+            ));
+            pull_request.head_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+            assert_eq!(
+                client
+                    .merge(&fixture.repo, &pull_request, MergeMethod::Rebase)
+                    .await,
+                Err(Problem::Unauthenticated)
+            );
+            assert_eq!(
+                client
+                    .merge(&fixture.repo, &pull_request, MergeMethod::Merge)
+                    .await,
+                Err(Problem::Failed(
+                    "HTTP 405: Pull Request is not mergeable".into()
+                ))
             );
         }
 
