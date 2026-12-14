@@ -289,7 +289,10 @@ async fn connect_and_initialize(
                         "readTextFile": false,
                         "writeTextFile": false
                     },
-                    "terminal": false
+                    "terminal": false,
+                    "session": {
+                        "promptSuggestions": {}
+                    }
                 },
                 "clientInfo": {
                     "name": "hyperlattice",
@@ -1255,6 +1258,28 @@ impl AcpClient {
                     slash_commands: Some(commands),
                 });
             }
+            "prompt_suggestions_update" if !suppress_replay => {
+                let suggestion = update
+                    .get("suggestions")
+                    .and_then(Value::as_array)
+                    .and_then(|suggestions| {
+                        suggestions.iter().find_map(|suggestion| {
+                            let parts = suggestion.get("prompt")?.as_array()?;
+                            let text: String = parts
+                                .iter()
+                                .filter_map(extract_content_text)
+                                .collect::<Vec<_>>()
+                                .join("");
+                            let text = text.trim();
+                            (!text.is_empty()).then(|| text.to_owned())
+                        })
+                    });
+                let _ = self.events.send(EngineEvent::PromptSuggestion {
+                    session: self.session,
+                    suggestion,
+                });
+            }
+            "prompt_suggestions_update" => {}
             "usage_update" => {
                 if let Some(usage) = parse_usage_update(update) {
                     let _ = self.events.send(EngineEvent::TokenUsage {
@@ -2057,6 +2082,9 @@ mod tests {
             let init = peer.read().await;
             assert_eq!(init["method"], "initialize");
             assert_eq!(init["params"]["protocolVersion"], 1);
+            assert!(
+                init["params"]["clientCapabilities"]["session"]["promptSuggestions"].is_object()
+            );
             peer.send(json!({
                 "jsonrpc": "2.0",
                 "id": init["id"],
@@ -2224,6 +2252,38 @@ mod tests {
                 "params": {
                     "sessionId": "devin-sess-1",
                     "update": {
+                        "sessionUpdate": "prompt_suggestions_update",
+                        "suggestions": [
+                            {
+                                "prompt": [
+                                    { "type": "text", "text": "Run the focused tests" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }))
+            .await;
+
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "update": {
+                        "sessionUpdate": "prompt_suggestions_update",
+                        "suggestions": []
+                    }
+                }
+            }))
+            .await;
+
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "update": {
                         "sessionUpdate": "usage_update",
                         "used": 1200,
                         "size": 200000,
@@ -2263,6 +2323,8 @@ mod tests {
         let mut saw_diff_update = false;
         let mut saw_text = false;
         let mut saw_usage = false;
+        let mut saw_suggestion = false;
+        let mut saw_withdrawal = false;
         let mut saw_turn_end = false;
         let mut resolutions = 0;
 
@@ -2334,6 +2396,14 @@ mod tests {
                     assert_eq!(text, "Updated main.rs.");
                     saw_text = true;
                 }
+                EngineEvent::PromptSuggestion { suggestion, .. } => {
+                    if let Some(text) = suggestion {
+                        assert_eq!(text, "Run the focused tests");
+                        saw_suggestion = true;
+                    } else {
+                        saw_withdrawal = true;
+                    }
+                }
                 EngineEvent::TokenUsage { usage, .. } => {
                     assert_eq!(usage.input_tokens, 1200);
                     assert_eq!(usage.context_window, 200_000);
@@ -2360,6 +2430,8 @@ mod tests {
         assert!(saw_diff_update);
         assert!(saw_text);
         assert!(saw_usage);
+        assert!(saw_suggestion);
+        assert!(saw_withdrawal);
         assert!(saw_turn_end);
         assert_eq!(resolutions, 1);
 

@@ -247,6 +247,24 @@ pub enum Effect {
         when: Option<String>,
     },
     Git(GitAction),
+    PullRequestStatus {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    WatchPullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        enable: Option<bool>,
+    },
+    StopPullRequestWatch {
+        session: SessionId,
+        reason: Option<&'static str>,
+    },
+    MovePullRequestWatch {
+        old: SessionId,
+        new: SessionId,
+        cwd: PathBuf,
+    },
     ListProjectFiles {
         session: SessionId,
         cwd: PathBuf,
@@ -444,6 +462,7 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_at_last_layout_pending: bool,
 }
 
 macro_rules! cx {
@@ -546,6 +565,7 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_at_last_layout_pending: false,
         };
         state.relayout();
         state
@@ -970,6 +990,11 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
+        ("git.prStatus", "Git: show the linked pull request status"),
+        (
+            "git.prWatch",
+            "Git: watch the linked pull request for changes (on/off)",
+        ),
         ("project.add", "Project: add a directory"),
         ("project.select", "Project: switch"),
         ("project.remove", "Project: remove"),
@@ -1052,6 +1077,10 @@ fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
 }
 
 fn reconcile(state: &mut AppState) -> Vec<Action> {
+    if state.open_at_last_layout_pending {
+        state.open_at_last_layout_pending = false;
+        return vec![Action::Transcript(transcript::Msg::LayoutSettled)];
+    }
     let panes = terminal::panes(&state.terminal, &state.layout);
     if state.focus == Focus::Terminal
         && let Some((id, terminal::PaneKind::Chat)) = terminal::active_pane(&state.terminal)
@@ -1095,6 +1124,7 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         })),
     }
     state.target = target;
+    state.open_at_last_layout_pending = true;
     let session = match target {
         None => state.main_session.take(),
         Some(pane) => {
@@ -1303,9 +1333,21 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
+                session,
+                suggestion: None,
+            })];
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
+            state.model.prompt_suggestions.remove(&session);
+            for worker in &orchestrated {
+                state.model.prompt_suggestions.remove(worker);
+                actions.push(Action::Composer(composer::Msg::PromptSuggestion {
+                    session: *worker,
+                    suggestion: None,
+                }));
+            }
             state
                 .model
                 .transcripts
@@ -1346,10 +1388,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 }));
             }
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                actions.push(Action::Transcript(transcript::Msg::Follow));
             }
+            actions
         }
         Action::SteerTurn {
             session,
@@ -1990,6 +2031,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if *complete {
                 state.history_complete.insert(*session);
             }
+            if touches_active {
+                follow_ups.push(Action::Transcript(transcript::Msg::HistoryLoaded));
+            }
         }
         EngineEvent::HistoryError { session, .. } => {
             state.history_loading.remove(session);
@@ -2001,6 +2045,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::SessionReverted { session, .. } => {
             state
@@ -2019,6 +2067,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: *session,
+                reason: None,
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
         EngineEvent::SessionReplaced { old, new } => {
@@ -2077,6 +2129,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Effect(Effect::MovePullRequestWatch {
+                old: *old,
+                new: new.id,
+                cwd: new.cwd.clone(),
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionReplaced {
                 old: *old,
                 new: new.id,
@@ -2106,6 +2163,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     ));
                 }
             }
+        }
+        EngineEvent::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: suggestion.clone(),
+            }));
+        }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        } if state.model.status_of(*session) != SessionStatus::Running => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::TurnQueue { session, entries } => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
@@ -2312,6 +2387,23 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         _ => None,
     };
+    if let EngineEvent::SessionUpserted(meta) = &event
+        && let Some(previous) = state.model.session(meta.id)
+    {
+        let reason = if meta.archived && !previous.archived {
+            Some("the chat was archived")
+        } else if meta.cwd != previous.cwd {
+            Some("the chat moved to another directory")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: meta.id,
+                reason,
+            }));
+        }
+    }
     let check_due = is_snapshot
         || matches!(
             &event,
@@ -2551,6 +2643,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
+    state.open_at_last_layout_pending = true;
     let mut actions = vec![
         Action::Transcript(transcript::Msg::SessionChanged),
         Action::Composer(composer::Msg::SessionChanged),
@@ -4413,6 +4506,29 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
+        "git.prStatus" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PullRequestStatus {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
+        "git.prWatch" => command_session_meta(state, &command).map(|meta| {
+            let enable = match command.arg.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(arg) if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("start") => {
+                    Some(true)
+                }
+                Some(arg) if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("stop") => {
+                    Some(false)
+                }
+                Some(_) => return vec![notice(NoticeLevel::Warning, "Usage: /pr-watch [on|off]")],
+            };
+            vec![Action::Effect(Effect::WatchPullRequest {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+                enable,
+            })]
+        }),
         "session.next" => step_session(1).map(|action| vec![action]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
@@ -5897,6 +6013,27 @@ mod tests {
     use hl_core::{AgentQuestion, QuestionOption, RequestId};
 
     #[test]
+    fn retargeting_a_chat_pane_repositions_after_layout_settles() {
+        let mut state = booted(220, 50);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        assert!(state.target.is_some());
+        state.open_at_last_layout_pending = false;
+
+        let mut effects = Vec::new();
+        let actions = step(&mut state, Action::Retarget(None), &mut effects);
+        assert!(state.open_at_last_layout_pending);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Transcript(transcript::Msg::SessionChanged)
+            ))
+        );
+    }
+
+    #[test]
     fn initial_history_load_begins_event_deferral() {
         let mut state = booted(100, 30);
         let session = state.model.active.unwrap();
@@ -6027,6 +6164,88 @@ mod tests {
             Action::Engine(EngineEvent::SessionCleared { session }),
         );
         assert!(!state.context_alerts.contains_key(&session));
+    }
+
+    #[test]
+    fn removing_a_session_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(session)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: None
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn moving_or_archiving_a_chat_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "Renamed".into();
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::StopPullRequestWatch { .. })),
+            "{effects:?}"
+        );
+        meta.cwd = meta.cwd.join("elsewhere");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat moved to another directory")
+            }),
+            "{effects:?}"
+        );
+        meta.archived = true;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat was archived")
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_moves_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let old = state.model.active.expect("active session");
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(0x5e55);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::MovePullRequestWatch {
+                old,
+                new: replacement.id,
+                cwd: replacement.cwd,
+            }),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -8712,6 +8931,34 @@ mod tests {
         assert!(render(&state).contains("src/auth.rs"));
         press(&mut state, "esc");
         press(&mut state, "esc");
+
+        type_text(&mut state, "/pr-status");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PullRequestStatus {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        for (input, enable) in [
+            ("/pr-watch", None),
+            ("/pr-watch on", Some(true)),
+            ("/pr-watch OFF", Some(false)),
+        ] {
+            type_text(&mut state, input);
+            assert_eq!(
+                press(&mut state, "enter"),
+                vec![Effect::WatchPullRequest {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    enable,
+                }],
+                "{input}"
+            );
+        }
+        type_text(&mut state, "/pr-watch sometimes");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Usage: /pr-watch [on|off]"));
 
         type_text(&mut state, "/pull");
         assert_eq!(

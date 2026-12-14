@@ -28,6 +28,7 @@ pub mod paths;
 pub(crate) mod picker;
 pub(crate) mod prefs;
 pub(crate) mod prompt_history;
+pub(crate) mod pull_request;
 pub(crate) mod remote_shell;
 pub(crate) mod review;
 pub mod runtime;
