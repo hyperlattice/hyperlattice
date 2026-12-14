@@ -1742,9 +1742,10 @@ fn submit_arg_and_next(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Ac
 
 fn prompt_is_literal(state: &State, cx: &UpdateCx, text: &str) -> bool {
     state.literal_prompt_entries.contains(text)
-        || cx
-            .active_transcript()
-            .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text))
+        || (text.starts_with('/') || text.starts_with('!'))
+            && cx
+                .active_transcript()
+                .is_some_and(|transcript| transcript.user_messages().any(|prompt| prompt == text))
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -6740,6 +6741,45 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
+        );
+    }
+
+    #[test]
+    fn prepending_a_command_to_recalled_prose_still_expands() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .unwrap()
+            .push_user("plain prose");
+
+        press(&mut state, "up");
+        state
+            .composer
+            .input
+            .move_cursor(ratatui_textarea::CursorMove::Head);
+        type_text(&mut state, "/audit ");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit plain prose carefully".into(),
+                attachments: Vec::new(),
+            })]
         );
     }
 
