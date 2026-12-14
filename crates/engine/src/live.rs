@@ -173,7 +173,7 @@ enum Job {
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     SwitchAccountContext {
-        session: SessionId,
+        ticket: u64,
         context: Option<String>,
     },
     Rescan {
@@ -220,6 +220,20 @@ enum PendingSwitchControl {
     DispatchOrQueue(TurnQueueId, SessionControl),
     QueuePrompt(TurnQueueId, SessionControl),
     Dispatch(SessionControl),
+}
+
+struct PendingSwitchContext {
+    ticket: u64,
+    controls: VecDeque<PendingSwitchControl>,
+}
+
+impl PendingSwitchContext {
+    fn new(ticket: u64) -> Self {
+        Self {
+            ticket,
+            controls: VecDeque::new(),
+        }
+    }
 }
 
 struct PendingRevert {
@@ -291,7 +305,7 @@ struct Live {
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
     resume_contexts: HashMap<SessionId, ResumeContext>,
-    pending_switch_contexts: HashMap<SessionId, VecDeque<PendingSwitchControl>>,
+    pending_switch_contexts: HashMap<SessionId, PendingSwitchContext>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -2302,7 +2316,10 @@ impl Live {
                     {
                         let stores = (parent_source.is_none() && parent_native.is_some())
                             .then(|| self.stores(Some(parent_account)));
-                        self.pending_switch_contexts.insert(id, VecDeque::new());
+                        self.next_ticket += 1;
+                        let ticket = self.next_ticket;
+                        self.pending_switch_contexts
+                            .insert(id, PendingSwitchContext::new(ticket));
                         self.tasks.spawn(async move {
                             let context = tokio::task::spawn_blocking(move || {
                                 load_switch_account_context(
@@ -2317,10 +2334,7 @@ impl Live {
                             .await
                             .ok()
                             .flatten();
-                            Job::SwitchAccountContext {
-                                session: id,
-                                context,
-                            }
+                            Job::SwitchAccountContext { ticket, context }
                         });
                     } else if let Some(context) = fallback_context {
                         self.resume_contexts
@@ -2499,7 +2513,9 @@ impl Live {
             } => {
                 let control = SessionControl::Steer { text, attachments };
                 if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
-                    pending.push_back(PendingSwitchControl::Dispatch(control));
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::Dispatch(control));
                 } else {
                     self.dispatch(session, control);
                 }
@@ -2553,7 +2569,9 @@ impl Live {
                 let id = TurnQueueId::random();
                 let control = SessionControl::Prompt { text, attachments };
                 if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
-                    pending.push_back(PendingSwitchControl::DispatchOrQueue(id, control));
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::DispatchOrQueue(id, control));
                 } else {
                     self.dispatch_or_queue(session, id, control);
                 }
@@ -2566,7 +2584,9 @@ impl Live {
             } => {
                 let control = SessionControl::Prompt { text, attachments };
                 if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
-                    pending.push_back(PendingSwitchControl::QueuePrompt(id, control));
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::QueuePrompt(id, control));
                 } else if self.active_turns.contains(&session) {
                     self.enqueue_work(session, id, control);
                 } else {
@@ -4523,7 +4543,14 @@ impl Live {
                     self.emit(EngineEvent::PromptCommands { session, commands });
                 }
             }
-            Job::SwitchAccountContext { session, context } => {
+            Job::SwitchAccountContext { ticket, context } => {
+                let Some(session) = self
+                    .pending_switch_contexts
+                    .iter()
+                    .find_map(|(&session, pending)| (pending.ticket == ticket).then_some(session))
+                else {
+                    return;
+                };
                 let Some(pending) = self.pending_switch_contexts.remove(&session) else {
                     return;
                 };
@@ -4534,7 +4561,7 @@ impl Live {
                     self.resume_contexts
                         .insert(session, ResumeContext::account_switch(transcript));
                 }
-                for work in pending {
+                for work in pending.controls {
                     match work {
                         PendingSwitchControl::DispatchOrQueue(id, control) => {
                             self.dispatch_or_queue(session, id, control);
@@ -8645,6 +8672,111 @@ command = "isolated-command"
     }
 
     #[tokio::test]
+    async fn switching_session_replaced_before_context_load_drains_buffered_prompt() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-replaced-1" }
+                }))
+                .await;
+                let request = peer.read().await;
+                assert_eq!(request["method"], "session/prompt");
+                let prompt = request["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = prompt_tx.send(prompt);
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
+                .await;
+            }
+        });
+        let (_data, mut live, mut events, _notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = dir.path().join("parent-replace.jsonl");
+        std::fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"prior parent request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior parent answer\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let (parent, _) = insert_test_session(&mut live, 9107);
+        live.sessions.get_mut(&parent).unwrap().meta.cwd = dir.path().to_owned();
+        live.sessions.get_mut(&parent).unwrap().native = Some("codex-parent-replace".into());
+        live.sessions.get_mut(&parent).unwrap().source = Some(Source::Codex(rollout));
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.id != parent => Some(meta.id),
+                _ => None,
+            })
+            .expect("child session created");
+        assert!(live.pending_switch_contexts.contains_key(&child));
+
+        // Buffer a prompt while Job::SwitchAccountContext is still in flight.
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "follow up before context finishes".into(),
+            attachments: Vec::new(),
+        });
+
+        // Replace the child session before the background context load completes.
+        let replacement = Found {
+            account: AccountRef {
+                id: AccountSlot::ClaudeMain.id(),
+                provider: ProviderId::Claude,
+                slug: "claude-main".into(),
+            },
+            native_id: "claude-replaced-1".into(),
+            title: "follow up before context finishes".into(),
+            cwd: dir.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Claude(dir.path().join("claude-replaced.jsonl")),
+        };
+        let replacement_id = replacement.session_id();
+        live.resolve(&mut vec![replacement], child, Utc::now());
+        assert!(!live.pending_switch_contexts.contains_key(&child));
+        assert!(live.pending_switch_contexts.contains_key(&replacement_id));
+
+        // Now complete the in-flight SwitchAccountContext job.
+        while let Some(joined) = live.tasks.join_next().await {
+            if let Ok(job) = joined {
+                live.complete(job);
+            }
+        }
+        assert!(live.pending_switch_contexts.is_empty());
+
+        let delivered = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivered.contains("User: prior parent request"));
+        assert!(delivered.contains("Assistant: prior parent answer"));
+        assert!(delivered.ends_with("User's next prompt:\nfollow up before context finishes"));
+    }
+
+    #[tokio::test]
     async fn switching_empty_draft_and_same_account_keep_lightweight_behavior() {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
@@ -8884,7 +9016,7 @@ command = "isolated-command"
         live.resume_contexts
             .insert(cleared, ResumeContext::account_switch("User: stale".into()));
         live.pending_switch_contexts
-            .insert(cleared, VecDeque::new());
+            .insert(cleared, PendingSwitchContext::new(0));
         live.handle(EngineCommand::ClearSession { session: cleared });
         assert!(!live.handoffs.contains_key(&cleared));
         assert!(!live.resume_contexts.contains_key(&cleared));
