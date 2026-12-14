@@ -409,7 +409,6 @@ fn question_race_detail(answers: &hl_core::QuestionAnswers) -> String {
 
 #[derive(Clone, Debug)]
 struct PromptSubmission {
-    turn: usize,
     text: String,
     attachments: Vec<Attachment>,
 }
@@ -584,20 +583,11 @@ impl AppState {
         text: &str,
         attachments: &[Attachment],
     ) {
-        let turn = self
-            .model
-            .transcripts
-            .get(&session)
-            .map(|transcript| transcript.user_messages().count())
-            .unwrap_or_default();
-        self.prompt_submissions
-            .entry(session)
-            .or_default()
-            .push(PromptSubmission {
-                turn,
-                text: text.to_owned(),
-                attachments: attachments.to_vec(),
-            });
+        let prompts = self.prompt_submissions.entry(session).or_default();
+        prompts.push(PromptSubmission {
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+        });
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -2081,7 +2071,19 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionReverted { session, turn } => {
             if let Some(prompts) = state.prompt_submissions.get_mut(session) {
-                prompts.retain(|prompt| prompt.turn < *turn);
+                let turns = state
+                    .model
+                    .transcripts
+                    .get(session)
+                    .map(|transcript| aligned_prompt_turns(transcript, prompts));
+                if let Some(turns) = turns {
+                    let mut index = 0;
+                    prompts.retain(|_| {
+                        let keep = turns[index].is_none_or(|prompt_turn| prompt_turn < *turn);
+                        index += 1;
+                        keep
+                    });
+                }
                 if prompts.is_empty() {
                     state.prompt_submissions.remove(session);
                 }
@@ -2543,17 +2545,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             complete: state.history_complete.contains(&session),
         })));
     }
-    if let Some((session, _, prepended_user_messages)) = state.model.take_history_prepend() {
-        if prepended_user_messages > 0
-            && let Some(prompts) = state.prompt_submissions.get_mut(&session)
-        {
-            for prompt in prompts {
-                prompt.turn += prepended_user_messages;
-            }
-        }
-        if active == Some(session) {
-            follow_ups.push(Action::Transcript(transcript::Msg::HistoryPrepended));
-        }
+    if let Some((session, _)) = state.model.take_history_prepend()
+        && active == Some(session)
+    {
+        follow_ups.push(Action::Transcript(transcript::Msg::HistoryPrepended));
     }
     follow_ups.extend(apply_snooze_maintenance(state, check_due, attention_event));
     if let Some(session) = auto_verify_session
@@ -2687,6 +2682,33 @@ fn prompt_history_text<'a>(text: &'a str, attachments: &[Attachment]) -> &'a str
 
 fn prompt_echo_matches(expected: &str, echoed: &str) -> bool {
     expected == echoed || (expected == "[attachment]" && echoed.trim().is_empty())
+}
+
+fn prompt_submission_matches(prompt: &PromptSubmission, message: &str) -> bool {
+    prompt.text == message || prompt_history_text(&prompt.text, &prompt.attachments) == message
+}
+
+fn aligned_prompt_turns(
+    transcript: &crate::transcript::Transcript,
+    prompts: &[PromptSubmission],
+) -> Vec<Option<usize>> {
+    let mut messages = transcript.user_messages().collect::<Vec<_>>();
+    messages.reverse();
+    let mut end = messages.len();
+    let mut turns = vec![None; prompts.len()];
+    for (index, prompt) in prompts.iter().enumerate().rev() {
+        let found = messages[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, message)| prompt_submission_matches(prompt, message))
+            .map(|(message_index, _)| message_index);
+        if let Some(message_index) = found {
+            turns[index] = Some(message_index);
+            end = message_index;
+        }
+    }
+    turns
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -4471,15 +4493,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }) else {
                 return vec![notice(NoticeLevel::Info, "No earlier prompt to retry.")];
             };
-            let cached = if transcript_latest.is_some() {
-                let latest_index = transcript
-                    .map(|transcript| transcript.user_messages().count())
-                    .and_then(|count| count.checked_sub(1));
+            let cached = if let Some(transcript) = transcript {
+                let latest_index = transcript.user_messages().count().checked_sub(1);
                 submissions.and_then(|prompts| {
+                    let turns = aligned_prompt_turns(transcript, prompts);
                     prompts
                         .iter()
+                        .zip(turns)
                         .rev()
-                        .find(|prompt| Some(prompt.turn) == latest_index)
+                        .find(|(_, prompt_turn)| *prompt_turn == latest_index)
+                        .map(|(prompt, _)| prompt)
                 })
             } else {
                 submissions.and_then(|prompts| prompts.last())
@@ -7221,6 +7244,99 @@ mod tests {
                 session,
                 text: String::new(),
                 attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn retry_after_queued_attachment_followups_uses_the_final_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            update(
+                &mut state,
+                Action::QueuePrompt {
+                    session,
+                    id: TurnQueueId::random(),
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+        }
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage("[attachment]".into()),
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(2)],
+            })]
+        );
+    }
+
+    #[test]
+    fn rewinding_away_a_queued_attachment_followup_retries_the_prior_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            update(
+                &mut state,
+                Action::QueuePrompt {
+                    session,
+                    id: TurnQueueId::random(),
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+        }
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage("[attachment]".into()),
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 2 }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
             })]
         );
     }
@@ -10432,7 +10548,6 @@ mod tests {
         state.prompt_submissions.insert(
             old,
             vec![PromptSubmission {
-                turn: 0,
                 text: "last prompt".into(),
                 attachments: Vec::new(),
             }],

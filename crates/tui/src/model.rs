@@ -235,7 +235,7 @@ pub struct Model {
     pub(crate) snapshot_loaded: bool,
     session_order_revision: u64,
     account_revision: u64,
-    history_prepend: Option<(SessionId, usize, usize)>,
+    history_prepend: Option<(SessionId, usize)>,
     session_order_cache: SessionOrderCache,
     lookup_cache: LookupCache,
 }
@@ -571,7 +571,7 @@ impl Model {
         self.session_order_revision
     }
 
-    pub fn take_history_prepend(&mut self) -> Option<(SessionId, usize, usize)> {
+    pub fn take_history_prepend(&mut self) -> Option<(SessionId, usize)> {
         self.history_prepend.take()
     }
 
@@ -835,16 +835,11 @@ impl Model {
                         transcript.apply_owned(event);
                     }
                     let count = transcript.items.len();
-                    let user_count = transcript
-                        .items
-                        .iter()
-                        .filter(|item| matches!(item, crate::transcript::Item::User(_)))
-                        .count();
                     if let Some(existing) = self.transcripts.get_mut(&session) {
                         for update in transcript.take_orphan_tool_updates() {
                             existing.absorb_orphan_tool_update(update, true);
                         }
-                        self.history_prepend = Some((session, count, user_count));
+                        self.history_prepend = Some((session, count));
                         existing.prepend_items(transcript.items);
                     }
                     self.history_base_seqs.insert(session, base_seq);
@@ -1058,12 +1053,7 @@ impl Model {
                             .filter(|item| !local_overlay(item))
                             .collect();
                         if let Some(count) = prepend {
-                            let user_count = items
-                                .iter()
-                                .take(count)
-                                .filter(|item| matches!(item, crate::transcript::Item::User(_)))
-                                .count();
-                            self.history_prepend = Some((session, count, user_count));
+                            self.history_prepend = Some((session, count));
                             existing.prepend_items(items.iter().take(count).cloned());
                         }
                         if let Some(skip) = extension {
