@@ -763,7 +763,7 @@ mod tests {
         assert!(!screen.contains("composer.queueRemove"), "{screen}");
 
         press(&mut state, "esc");
-        type_text(&mut state, "archive");
+        type_text(&mut state, "session.archive");
         press(&mut state, "enter");
         assert!(render(&state).contains("Rebind session.archive"));
         press(&mut state, "ctrl+u");
