@@ -867,14 +867,8 @@ fn load_switch_account_context(
             .find(|found| found.native_id == native_id)
             .map(|found| found.source)
     });
-    let source_events = resolved_source.and_then(|source| {
-        history::load_complete(&source, false)
-            .ok()
-            .map(|events| match cutoff {
-                Some(turn) => history::truncate(&events, turn),
-                None => events,
-            })
-    });
+    let source_events =
+        resolved_source.and_then(|source| history::load_complete(&source, false).ok());
     let events = match (handoff_events, source_events) {
         (Some(mut handoff), Some(local)) => {
             handoff.extend(local.into_iter().map(|event| match event {
@@ -889,11 +883,16 @@ fn load_switch_account_context(
         (Some(handoff), None) => Some(handoff),
         (None, Some(local)) => Some(local),
         (None, None) => None,
-    };
-    events
-        .as_deref()
-        .and_then(compact_handoff_context)
-        .or(fallback_context)
+    }
+    .map(|events| match cutoff {
+        Some(turn) => history::truncate(&events, turn),
+        None => events,
+    });
+    match events {
+        Some(events) => compact_handoff_context(&events),
+        None if cutoff.is_none() => fallback_context,
+        None => None,
+    }
 }
 
 fn atomic_write_path(path: &Path) -> PathBuf {
@@ -8458,6 +8457,12 @@ command = "isolated-command"
             sanitize_context_text(&data_with_unicode_boundary),
             data_with_unicode_boundary
         );
+        let data_space_unicode_boundary = format!("data: {}é tail", "a".repeat(121));
+        assert!(
+            compact_handoff_context(&[AgentEvent::UserMessage(data_space_unicode_boundary)])
+                .unwrap()
+                .contains("é tail")
+        );
 
         let data_then_instruction =
             format!("data:image/png;base64,{base64_blob}\nNever touch production");
@@ -9109,6 +9114,43 @@ command = "isolated-command"
         assert!(combined.contains("User: original handoff request"));
         assert!(combined.contains("User: new local turn after handoff"));
         assert!(combined.contains("Assistant: local follow-up reply"));
+
+        // Rewound handoff sessions must honor history_cutoff on handoff_transcript events
+        // and must not fall back to an untruncated fallback context.
+        let rewound_handoff = dir.path().join("rewound-handoff.jsonl");
+        std::fs::write(
+            &rewound_handoff,
+            concat!(
+                "{\"role\":\"user\",\"text\":\"handoff turn zero\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"handoff reply zero\"}\n",
+                "{\"role\":\"user\",\"text\":\"handoff reverted turn one\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"handoff reverted reply one\"}\n"
+            ),
+        )
+        .unwrap();
+        let truncated_handoff = load_switch_account_context(
+            Some(rewound_handoff.clone()),
+            None,
+            None,
+            None,
+            Some(1),
+            Some("User: untruncated fallback".into()),
+        )
+        .unwrap();
+        assert!(truncated_handoff.contains("handoff turn zero"));
+        assert!(truncated_handoff.contains("handoff reply zero"));
+        assert!(!truncated_handoff.contains("handoff reverted turn one"));
+        assert!(
+            load_switch_account_context(
+                Some(rewound_handoff),
+                None,
+                None,
+                None,
+                Some(0),
+                Some("User: untruncated fallback".into()),
+            )
+            .is_none()
+        );
 
         // Chat with > 4000 events must still preserve its opening request in the head.
         let long_rollout = dir.path().join("very-long.jsonl");
