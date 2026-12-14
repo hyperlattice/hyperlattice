@@ -985,7 +985,7 @@ async fn event_loop(
                     if pull_request_watches.stop(session)
                         && let Some(reason) = reason
                     {
-                        notify_watch_stopped(&actions, reason);
+                        notify_watch_stopped(actions, reason);
                     }
                     None
                 }
@@ -995,7 +995,7 @@ async fn event_loop(
                         && !pull_request_watches.is_watching_dir(new, &cwd)
                         && pull_request_watches.stop(new)
                     {
-                        notify_watch_stopped(&actions, "the chat moved to another directory");
+                        notify_watch_stopped(actions, "the chat moved to another directory");
                     }
                     None
                 }
