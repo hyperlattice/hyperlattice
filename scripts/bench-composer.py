@@ -130,10 +130,14 @@ def main() -> None:
             base = entry["baseline"][metric]
             candidate = entry["candidate"][metric]
             entry[metric + "_ratio"] = (
-                candidate / base if base is not None and candidate is not None else None
+                candidate / base
+                if base is not None and base != 0 and candidate is not None
+                else None
             )
             entry[metric + "_improvement"] = (
-                base / candidate if base is not None and candidate is not None else None
+                base / candidate
+                if base is not None and candidate is not None and candidate != 0
+                else None
             )
         result["sizes"][str(size)] = entry
 
