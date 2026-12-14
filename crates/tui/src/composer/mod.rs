@@ -133,6 +133,7 @@ pub struct State {
     pending_stash_restore: bool,
     pending_template: Option<String>,
     suppress_input_shortcuts: bool,
+    accepted_suggestion: Option<String>,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
 }
@@ -1635,9 +1636,10 @@ fn accept_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
         return false;
     };
     reset_input(state);
-    state.input.insert_str(suggestion);
+    state.input.insert_str(&suggestion);
     state.input.move_cursor(CursorMove::End);
     state.suppress_input_shortcuts = true;
+    state.accepted_suggestion = Some(suggestion);
     true
 }
 
@@ -1661,6 +1663,7 @@ fn reset_input(state: &mut State) {
     state.vim_pending = None;
     state.last_yank = None;
     state.suppress_input_shortcuts = false;
+    state.accepted_suggestion = None;
 }
 
 fn advance_after_submit(
@@ -5821,6 +5824,14 @@ fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Bu
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     let actions = update_inner(state, msg, cx);
+    if state
+        .accepted_suggestion
+        .as_ref()
+        .is_some_and(|suggestion| state.input.lines().join("\n") != *suggestion)
+    {
+        state.accepted_suggestion = None;
+        state.suppress_input_shortcuts = false;
+    }
     state.input_revision = state.input_revision.wrapping_add(1);
     actions
 }
@@ -6178,6 +6189,28 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("!echo remote-shell".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "!echo local-shell");
+        assert!(matches!(
+            press(&mut state, "enter").as_slice(),
+            [Effect::RunShellCommand { command, .. }] if command == "echo local-shell"
+        ));
     }
 
     #[test]
