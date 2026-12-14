@@ -286,6 +286,7 @@ pub enum Msg {
         bytes: usize,
     },
     InsertText(String),
+    AppendQuote(String),
     SetText(String),
     ExternalEdited(String),
     SessionChanged,
@@ -3018,6 +3019,24 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::InsertText(text) => {
             state.input.insert_str(&text);
+            return vec![Action::Focus(Focus::Composer)];
+        }
+        Msg::AppendQuote(block) => {
+            let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
+            let existing = state.input.lines().join("\n");
+            state.input.move_cursor(CursorMove::Bottom);
+            state.input.move_cursor(CursorMove::End);
+            if !existing.is_empty() {
+                if existing.ends_with("\n\n") {
+                    // Already separated by a blank line.
+                } else if existing.ends_with('\n') {
+                    state.input.insert_str("\n");
+                } else {
+                    state.input.insert_str("\n\n");
+                }
+            }
+            state.input.insert_str(&normalized);
+            state.slash = None;
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::SetText(text) => {

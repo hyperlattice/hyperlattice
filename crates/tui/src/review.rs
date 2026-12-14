@@ -4,11 +4,13 @@ use crate::layout::review_body;
 use crate::theme::Role;
 use crate::ui;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
 use std::path::PathBuf;
+
+const MAX_QUOTE_LINES: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -72,7 +74,572 @@ struct Review {
 
 enum Page {
     Files,
-    Patch { text: String, row: u16, col: u16 },
+    Patch(PatchView),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchSection {
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+impl PatchSection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+            Self::Untracked => "untracked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineKind {
+    Section(PatchSection),
+    Meta,
+    HunkHeader,
+    Context,
+    Add,
+    Remove,
+    BinaryNotice,
+}
+
+impl LineKind {
+    fn is_quotable(self) -> bool {
+        matches!(self, Self::Context | Self::Add | Self::Remove)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PatchLine {
+    text: String,
+    kind: LineKind,
+    section: Option<PatchSection>,
+    hunk: Option<usize>,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct PatchView {
+    lines: Vec<PatchLine>,
+    binary: bool,
+    multi_section: bool,
+    max_line_num: usize,
+    cursor: usize,
+    anchor: Option<usize>,
+    scroll: usize,
+    col: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HunkHeader {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HunkTracker {
+    id: usize,
+    old_line: usize,
+    new_line: usize,
+    old_remaining: usize,
+    new_remaining: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Quote {
+    label: String,
+    block: String,
+}
+
+impl PatchView {
+    fn parse(text: &str) -> Self {
+        let mut lines = Vec::new();
+        let mut current_section = None;
+        let mut seen_sections = Vec::new();
+        let mut hunk_id = 0usize;
+        let mut active_hunk: Option<HunkTracker> = None;
+        let mut in_combined_hunk = false;
+        let mut in_binary_payload = false;
+        let mut binary = false;
+        let mut max_line_num = 0usize;
+
+        for raw_line in text.lines() {
+            if let Some(hunk) = &mut active_hunk {
+                if hunk.old_remaining == 0 && hunk.new_remaining == 0 {
+                    if raw_line.starts_with('\\') {
+                        lines.push(PatchLine {
+                            text: raw_line.to_owned(),
+                            kind: LineKind::Meta,
+                            section: current_section,
+                            hunk: Some(hunk.id),
+                            old_line: None,
+                            new_line: None,
+                        });
+                        continue;
+                    }
+                    active_hunk = None;
+                } else {
+                    match raw_line.as_bytes().first() {
+                        Some(b' ') if hunk.old_remaining > 0 && hunk.new_remaining > 0 => {
+                            let old = hunk.old_line;
+                            let new = hunk.new_line;
+                            max_line_num = max_line_num.max(old).max(new);
+                            hunk.old_line += 1;
+                            hunk.new_line += 1;
+                            hunk.old_remaining -= 1;
+                            hunk.new_remaining -= 1;
+                            lines.push(PatchLine {
+                                text: raw_line.to_owned(),
+                                kind: LineKind::Context,
+                                section: current_section,
+                                hunk: Some(hunk.id),
+                                old_line: Some(old),
+                                new_line: Some(new),
+                            });
+                            continue;
+                        }
+                        Some(b'+') if hunk.new_remaining > 0 => {
+                            let new = hunk.new_line;
+                            max_line_num = max_line_num.max(new);
+                            hunk.new_line += 1;
+                            hunk.new_remaining -= 1;
+                            lines.push(PatchLine {
+                                text: raw_line.to_owned(),
+                                kind: LineKind::Add,
+                                section: current_section,
+                                hunk: Some(hunk.id),
+                                old_line: None,
+                                new_line: Some(new),
+                            });
+                            continue;
+                        }
+                        Some(b'-') if hunk.old_remaining > 0 => {
+                            let old = hunk.old_line;
+                            max_line_num = max_line_num.max(old);
+                            hunk.old_line += 1;
+                            hunk.old_remaining -= 1;
+                            lines.push(PatchLine {
+                                text: raw_line.to_owned(),
+                                kind: LineKind::Remove,
+                                section: current_section,
+                                hunk: Some(hunk.id),
+                                old_line: Some(old),
+                                new_line: None,
+                            });
+                            continue;
+                        }
+                        Some(b'\\') => {
+                            lines.push(PatchLine {
+                                text: raw_line.to_owned(),
+                                kind: LineKind::Meta,
+                                section: current_section,
+                                hunk: Some(hunk.id),
+                                old_line: None,
+                                new_line: None,
+                            });
+                            continue;
+                        }
+                        _ => {
+                            active_hunk = None;
+                        }
+                    }
+                }
+            }
+
+            if let Some(section) = match raw_line {
+                "Staged" => Some(PatchSection::Staged),
+                "Unstaged" => Some(PatchSection::Unstaged),
+                "Untracked" => Some(PatchSection::Untracked),
+                _ => None,
+            } {
+                in_combined_hunk = false;
+                in_binary_payload = false;
+                current_section = Some(section);
+                if !seen_sections.contains(&section) {
+                    seen_sections.push(section);
+                }
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::Section(section),
+                    section: current_section,
+                    hunk: None,
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if raw_line.starts_with("diff --git ") {
+                in_combined_hunk = false;
+                in_binary_payload = false;
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::Meta,
+                    section: current_section,
+                    hunk: None,
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if (raw_line.starts_with("Binary files ") && raw_line.ends_with(" differ"))
+                || raw_line == "GIT binary patch"
+            {
+                binary = true;
+                in_combined_hunk = false;
+                if raw_line == "GIT binary patch" {
+                    in_binary_payload = true;
+                }
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::BinaryNotice,
+                    section: current_section,
+                    hunk: None,
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if in_binary_payload {
+                let kind = if raw_line.is_empty() {
+                    in_binary_payload = false;
+                    LineKind::Meta
+                } else {
+                    LineKind::BinaryNotice
+                };
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind,
+                    section: current_section,
+                    hunk: None,
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if let Some(header) = parse_hunk_header(raw_line) {
+                hunk_id += 1;
+                in_combined_hunk = false;
+                active_hunk = Some(HunkTracker {
+                    id: hunk_id,
+                    old_line: header.old_start,
+                    new_line: header.new_start,
+                    old_remaining: header.old_count,
+                    new_remaining: header.new_count,
+                });
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::HunkHeader,
+                    section: current_section,
+                    hunk: Some(hunk_id),
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if raw_line.starts_with("@@@") {
+                hunk_id += 1;
+                in_combined_hunk = true;
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::HunkHeader,
+                    section: current_section,
+                    hunk: Some(hunk_id),
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            if raw_line.starts_with("+++") || raw_line.starts_with("---") {
+                in_combined_hunk = false;
+                lines.push(PatchLine {
+                    text: raw_line.to_owned(),
+                    kind: LineKind::Meta,
+                    section: current_section,
+                    hunk: None,
+                    old_line: None,
+                    new_line: None,
+                });
+                continue;
+            }
+
+            let kind = match raw_line.as_bytes().first() {
+                Some(b'+') => LineKind::Add,
+                Some(b'-') => LineKind::Remove,
+                Some(b' ') if in_combined_hunk => LineKind::Context,
+                _ => {
+                    if raw_line.is_empty() || raw_line == "Patch truncated." {
+                        in_combined_hunk = false;
+                    }
+                    LineKind::Meta
+                }
+            };
+            lines.push(PatchLine {
+                text: raw_line.to_owned(),
+                kind,
+                section: current_section,
+                hunk: in_combined_hunk.then_some(hunk_id),
+                old_line: None,
+                new_line: None,
+            });
+        }
+
+        let cursor = lines
+            .iter()
+            .position(|line| matches!(line.kind, LineKind::Add | LineKind::Remove))
+            .or_else(|| lines.iter().position(|line| line.kind.is_quotable()))
+            .unwrap_or(0);
+
+        Self {
+            lines,
+            binary,
+            multi_section: seen_sections.len() > 1,
+            max_line_num,
+            cursor,
+            anchor: None,
+            scroll: 0,
+            col: 0,
+        }
+    }
+
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let cursor = self.cursor.min(self.lines.len() - 1);
+        match self.anchor {
+            Some(anchor) => {
+                let anchor = anchor.min(self.lines.len() - 1);
+                Some((anchor.min(cursor), anchor.max(cursor)))
+            }
+            None => Some((cursor, cursor)),
+        }
+    }
+
+    fn ensure_visible(&mut self, page_height: u16) {
+        let visible = usize::from(page_height.max(1));
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + visible {
+            self.scroll = self.cursor + 1 - visible;
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize, page_height: u16, extend_selection: bool) {
+        if self.lines.is_empty() {
+            return;
+        }
+        if extend_selection && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        let max_idx = self.lines.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(delta).min(max_idx);
+        self.ensure_visible(page_height);
+    }
+
+    fn toggle_selection(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        if self.anchor.is_some() {
+            self.anchor = None;
+        } else {
+            self.anchor = Some(self.cursor);
+        }
+    }
+
+    fn clear_selection(&mut self) -> bool {
+        self.anchor.take().is_some()
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<HunkHeader> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (old_start, old_count) = parse_hunk_range(old_part)?;
+    let (new_start, new_count) = parse_hunk_range(new_part)?;
+    Some(HunkHeader {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
+}
+
+fn format_line_range(min: usize, max: usize) -> String {
+    if min == max {
+        format!("L{min}")
+    } else {
+        format!("L{min}-L{max}")
+    }
+}
+
+fn code_fence_for(lines: &[&str]) -> String {
+    let mut max_run = 0usize;
+    for line in lines {
+        let mut run = 0usize;
+        for ch in line.chars() {
+            if ch == '`' {
+                run += 1;
+                max_run = max_run.max(run);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    "`".repeat((max_run + 1).max(3))
+}
+
+fn build_quote(display_file: &str, patch: &PatchView) -> Result<Quote, String> {
+    let Some((start, end)) = patch.selected_range() else {
+        return Err("No diff lines available to quote.".into());
+    };
+    let selected = &patch.lines[start..=end];
+    if selected
+        .iter()
+        .any(|line| line.kind == LineKind::BinaryNotice)
+        || (patch.binary && !selected.iter().any(|line| line.kind.is_quotable()))
+    {
+        return Err(
+            "Cannot quote lines from a binary file; press a to attach the file instead.".into(),
+        );
+    }
+
+    let first_quotable = selected.iter().position(|line| line.kind.is_quotable());
+    let last_quotable = selected.iter().rposition(|line| line.kind.is_quotable());
+    let (Some(first_q), Some(last_q)) = (first_quotable, last_quotable) else {
+        return Err("Select one or more diff lines to quote.".into());
+    };
+    let trimmed = &selected[first_q..=last_q];
+
+    let mut sections = Vec::new();
+    let mut hunks = Vec::new();
+    let mut any_unlabeled = false;
+    let mut has_remove = false;
+    let mut has_new = false;
+    let mut min_old: Option<usize> = None;
+    let mut max_old: Option<usize> = None;
+    let mut min_new: Option<usize> = None;
+    let mut max_new: Option<usize> = None;
+
+    for line in trimmed {
+        if !line.kind.is_quotable() {
+            continue;
+        }
+        if let Some(sec) = line.section
+            && !sections.contains(&sec)
+        {
+            sections.push(sec);
+        }
+        if !hunks.contains(&line.hunk) {
+            hunks.push(line.hunk);
+        }
+        if line.old_line.is_none() && line.new_line.is_none() {
+            any_unlabeled = true;
+        }
+        if line.kind == LineKind::Remove {
+            has_remove = true;
+        }
+        if matches!(line.kind, LineKind::Add | LineKind::Context) {
+            has_new = true;
+        }
+        if let Some(old) = line.old_line {
+            min_old = Some(min_old.map_or(old, |cur| cur.min(old)));
+            max_old = Some(max_old.map_or(old, |cur| cur.max(old)));
+        }
+        if let Some(new) = line.new_line {
+            min_new = Some(min_new.map_or(new, |cur| cur.min(new)));
+            max_new = Some(max_new.map_or(new, |cur| cur.max(new)));
+        }
+    }
+
+    let multiple_sections = sections.len() > 1;
+    let multiple_hunks =
+        hunks.len() > 1 || trimmed.iter().any(|line| line.kind == LineKind::HunkHeader);
+
+    let emitted: Vec<&str> = trimmed
+        .iter()
+        .filter(|line| {
+            if multiple_hunks || multiple_sections {
+                line.kind.is_quotable()
+                    || matches!(line.kind, LineKind::HunkHeader | LineKind::Section(_))
+            } else {
+                line.kind.is_quotable()
+            }
+        })
+        .map(|line| line.text.as_str())
+        .collect();
+
+    if emitted.len() > MAX_QUOTE_LINES {
+        return Err(format!(
+            "Selection exceeds {MAX_QUOTE_LINES} lines; select a smaller range or press a to attach the file."
+        ));
+    }
+
+    let section_tag = if patch.multi_section && sections.len() == 1 {
+        format!(" [{}]", sections[0].label())
+    } else {
+        String::new()
+    };
+
+    let label = if multiple_sections {
+        format!("{display_file} (multiple diff sections)")
+    } else if multiple_hunks {
+        format!("{display_file}{section_tag} (multiple hunks)")
+    } else if any_unlabeled {
+        format!("{display_file}{section_tag} (line numbers unavailable)")
+    } else {
+        match (has_remove, has_new, min_old, max_old, min_new, max_new) {
+            (false, true, _, _, Some(nmin), Some(nmax)) => {
+                format!(
+                    "{display_file}{section_tag}:{}",
+                    format_line_range(nmin, nmax)
+                )
+            }
+            (true, false, Some(omin), Some(omax), _, _) => {
+                format!(
+                    "{display_file}{section_tag} (old {})",
+                    format_line_range(omin, omax)
+                )
+            }
+            (true, true, Some(omin), Some(omax), Some(nmin), Some(nmax)) => {
+                format!(
+                    "{display_file}{section_tag}:{} (old {})",
+                    format_line_range(nmin, nmax),
+                    format_line_range(omin, omax)
+                )
+            }
+            _ => format!("{display_file}{section_tag} (line numbers unavailable)"),
+        }
+    };
+
+    let fence = code_fence_for(&emitted);
+    let body = emitted.join("\n");
+    let block = format!("`{label}`\n{fence}diff\n{body}\n{fence}");
+    Ok(Quote { label, block })
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -83,6 +650,16 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "review.attach",
             "Git changes: attach the selected file to the draft",
+        ),
+        (
+            "review.select",
+            "Git changes: toggle line range selection in the patch",
+        ),
+        ("review.selectUp", "Git changes: extend selection up"),
+        ("review.selectDown", "Git changes: extend selection down"),
+        (
+            "review.quote",
+            "Git changes: quote selected diff lines to the draft",
         ),
         (
             "review.toggleSource",
@@ -136,6 +713,19 @@ fn selected_path(open: &Review, cx: &UpdateCx) -> Option<PathBuf> {
     }
 }
 
+fn selected_display_path(open: &Review, cx: &UpdateCx) -> Option<String> {
+    match open.source {
+        Source::Git => open
+            .files
+            .get(open.selected)
+            .map(|file| display_path(&file.path)),
+        Source::Session => cx
+            .model
+            .active_transcript()
+            .and_then(|t| t.diffs().get(open.selected).map(|d| display_path(&d.path))),
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "review.open" => {
@@ -157,6 +747,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return dispatch("review.refresh");
         }
         Msg::Key(key) => {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let id = match key.code {
                 KeyCode::Esc => "review.back",
                 KeyCode::Enter => "review.patch",
@@ -167,9 +758,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Char('d') => "review.discard",
                 KeyCode::Char('e') => "review.edit",
                 KeyCode::Char('a') => "review.attach",
+                KeyCode::Char('v' | ' ') => "review.select",
+                KeyCode::Char('q') => "review.quote",
                 KeyCode::Char('c') => return dispatch("git.commit"),
                 KeyCode::Char('P') => return dispatch("git.push"),
                 KeyCode::Char('p') => return dispatch("git.pr"),
+                KeyCode::Up if shift => "review.selectUp",
+                KeyCode::Down if shift => "review.selectDown",
                 KeyCode::Up => "review.up",
                 KeyCode::Down => "review.down",
                 KeyCode::PageUp => "review.pageUp",
@@ -207,11 +802,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     open.files = files;
                 }
                 Ok(Reply::Patch(text)) => {
-                    open.page = Page::Patch {
-                        text,
-                        row: 0,
-                        col: 0,
-                    }
+                    let mut patch = PatchView::parse(&text);
+                    patch.ensure_visible(review_body(cx.layout.area).height);
+                    open.page = Page::Patch(patch);
                 }
                 Err(error) => open.error = Some(error),
             }
@@ -236,7 +829,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "review.refresh" => match open.source {
                 Source::Git => match &open.page {
                     Page::Files => Query::Status,
-                    Page::Patch { .. } => Query::Patch(open.files[open.selected].clone()),
+                    Page::Patch(_) => {
+                        let Some(file) = open.files.get(open.selected) else {
+                            return Vec::new();
+                        };
+                        Query::Patch(file.clone())
+                    }
                 },
                 Source::Session => return Vec::new(),
             },
@@ -267,11 +865,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             &format!("b/{}", diff.path.display()),
                         )
                         .to_string();
-                        open.page = Page::Patch {
-                            text,
-                            row: 0,
-                            col: 0,
-                        };
+                        let mut patch = PatchView::parse(&text);
+                        patch.ensure_visible(review_body(cx.layout.area).height);
+                        open.page = Page::Patch(patch);
                         return Vec::new();
                     }
                 }
@@ -315,7 +911,42 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .into_iter()
                     .collect();
             }
+            "review.select" => {
+                if let Page::Patch(patch) = &mut open.page {
+                    patch.toggle_selection();
+                }
+                return Vec::new();
+            }
+            "review.quote" => {
+                let Some(display_file) = selected_display_path(open, cx) else {
+                    return Vec::new();
+                };
+                let Page::Patch(patch) = &mut open.page else {
+                    return Vec::new();
+                };
+                return match build_quote(&display_file, patch) {
+                    Ok(quote) => {
+                        patch.clear_selection();
+                        vec![
+                            Action::Composer(crate::composer::Msg::AppendQuote(quote.block)),
+                            Action::Notify(hl_core::Notice {
+                                level: hl_core::NoticeLevel::Success,
+                                text: format!("Quoted {} to the draft.", quote.label),
+                            }),
+                        ]
+                    }
+                    Err(reason) => vec![Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Warning,
+                        text: reason,
+                    })],
+                };
+            }
             "review.back" => {
+                if let Page::Patch(patch) = &mut open.page
+                    && patch.clear_selection()
+                {
+                    return Vec::new();
+                }
                 state.generation += 1;
                 if matches!(open.page, Page::Files) {
                     state.open = None;
@@ -347,12 +978,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 fn scroll(open: &mut Review, id: &str, page_height: u16, session_count: usize) {
     let page_height = page_height.max(1);
     let delta = match id {
-        "review.up" => -1,
-        "review.down" => 1,
+        "review.up" | "review.selectUp" => -1,
+        "review.down" | "review.selectDown" => 1,
         "review.pageUp" => -(page_height as isize),
         "review.pageDown" => page_height as isize,
         _ => 0,
     };
+    let extend_selection = matches!(id, "review.selectUp" | "review.selectDown");
     match &mut open.page {
         Page::Files => {
             if !open.pending {
@@ -366,16 +998,14 @@ fn scroll(open: &mut Review, id: &str, page_height: u16, session_count: usize) {
                     .min(len.saturating_sub(1));
             }
         }
-        Page::Patch { text, row, col } => {
-            let limit = text
-                .lines()
-                .count()
-                .saturating_sub(usize::from(page_height));
-            *row = (usize::from(*row).saturating_add_signed(delta).min(limit)) as u16;
-            *col = match id {
-                "review.left" => col.saturating_sub(8),
-                "review.right" => col.saturating_add(8),
-                _ => *col,
+        Page::Patch(patch) => {
+            if delta != 0 {
+                patch.move_cursor(delta, page_height, extend_selection);
+            }
+            patch.col = match id {
+                "review.left" => patch.col.saturating_sub(8),
+                "review.right" => patch.col.saturating_add(8),
+                _ => patch.col,
             };
         }
     }
@@ -393,13 +1023,13 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let title = match (&open.source, &open.page) {
         (Source::Git, Page::Files) => "Git changes [Working tree]".to_owned(),
         (Source::Session, Page::Files) => format!("Session diffs ({} files)", session_diffs.len()),
-        (Source::Git, Page::Patch { .. }) => format!(
+        (Source::Git, Page::Patch(_)) => format!(
             "Git changes · {}",
             open.files
                 .get(open.selected)
                 .map_or_else(String::new, |f| display_path(&f.path))
         ),
-        (Source::Session, Page::Patch { .. }) => format!(
+        (Source::Session, Page::Patch(_)) => format!(
             "Session diff · {}",
             session_diffs
                 .get(open.selected)
@@ -494,41 +1124,116 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     }
                 }
             },
-            Page::Patch { text, row, col } => {
-                let lines: Vec<_> = text
-                    .lines()
-                    .skip(usize::from(*row))
-                    .take(usize::from(body.height))
-                    .map(|line| {
-                        let role = match line.as_bytes().first() {
-                            Some(b'+') => Role::DiffAdd,
-                            Some(b'-') => Role::DiffRemove,
-                            Some(b'@') => Role::DiffHunk,
-                            _ => Role::Text,
-                        };
-                        Line::styled(line, cx.theme.fg(role))
-                    })
-                    .collect();
-                Paragraph::new(lines).scroll((0, *col)).render(body, buf);
-            }
+            Page::Patch(patch) => render_patch(patch, body, cx, buf),
         }
     }
     let help = match (&open.source, &open.page) {
         (Source::Git, Page::Files) => {
-            "Enter diff · a attach · s stage · u unstage · d discard · c commit · P push · p PR · e edit · Tab session diffs · Esc close"
+            "Enter diff · a attach · s stage · u unstage · d discard · c commit · P push · p PR · e edit · Tab session diffs · Esc close".to_owned()
         }
         (Source::Session, Page::Files) => {
-            "Enter diff · a attach · e edit · Tab Git changes · Esc close"
+            "Enter diff · a attach · e edit · Tab Git changes · Esc close".to_owned()
         }
-        (_, Page::Patch { .. }) => "Arrows scroll · r refresh · Esc files",
+        (_, Page::Patch(patch)) => {
+            if patch.anchor.is_some()
+                && let Some((start, end)) = patch.selected_range()
+            {
+                let count = end - start + 1;
+                let unit = if count == 1 { "line" } else { "lines" };
+                format!(
+                    "Arrows extend · q quote ({count} {unit}) · v/Esc cancel selection"
+                )
+            } else {
+                "Arrows move · v/Space select range · q quote · a attach · r refresh · Esc files"
+                    .to_owned()
+            }
+        }
     };
     buf.set_stringn(
         inner.x,
         inner.bottom() - 1,
-        help,
+        &help,
         usize::from(inner.width),
         cx.theme.fg(Role::TextMuted),
     );
+}
+
+fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
+    if patch.lines.is_empty() || body.width == 0 || body.height == 0 {
+        return;
+    }
+    let selection = patch.selected_range();
+    let show_numbers = patch.max_line_num > 0;
+    let digits = if show_numbers {
+        patch.max_line_num.to_string().len().max(2)
+    } else {
+        0
+    };
+    let mut gutter_width = if show_numbers { digits * 2 + 4 } else { 2 };
+    if usize::from(body.width) <= gutter_width + 4 {
+        gutter_width = 0;
+    }
+    let selected_style = cx.theme.pair(Role::SelectionFg, Role::SelectionBg);
+    let muted_style = cx.theme.fg(Role::TextMuted);
+
+    for (row_offset, (idx, line)) in patch
+        .lines
+        .iter()
+        .enumerate()
+        .skip(patch.scroll)
+        .take(usize::from(body.height))
+        .enumerate()
+    {
+        let y = body.y + row_offset as u16;
+        let is_cursor = idx == patch.cursor;
+        let is_selected = selection.is_some_and(|(start, end)| (start..=end).contains(&idx));
+        let marker = if is_cursor {
+            '>'
+        } else if is_selected {
+            '│'
+        } else {
+            ' '
+        };
+        if is_selected {
+            buf.set_style(Rect::new(body.x, y, body.width, 1), selected_style);
+        }
+        if gutter_width > 0 {
+            let gutter = if show_numbers {
+                let old = line
+                    .old_line
+                    .map_or_else(|| " ".repeat(digits), |n| format!("{n:>digits$}"));
+                let new = line
+                    .new_line
+                    .map_or_else(|| " ".repeat(digits), |n| format!("{n:>digits$}"));
+                format!("{old} {new} {marker} ")
+            } else {
+                format!("{marker} ")
+            };
+            let gutter_style = if is_selected {
+                selected_style
+            } else {
+                muted_style
+            };
+            buf.set_stringn(body.x, y, gutter, gutter_width, gutter_style);
+        }
+        let text_x = body.x + gutter_width as u16;
+        let text_width = body.width.saturating_sub(gutter_width as u16);
+        let text_style = if is_selected {
+            selected_style
+        } else {
+            let role = match line.kind {
+                LineKind::Add => Role::DiffAdd,
+                LineKind::Remove => Role::DiffRemove,
+                LineKind::HunkHeader => Role::DiffHunk,
+                LineKind::Meta | LineKind::Section(_) | LineKind::BinaryNotice => Role::TextMuted,
+                LineKind::Context => Role::Text,
+            };
+            cx.theme.fg(role)
+        };
+        Paragraph::new(Line::styled(line.text.as_str(), text_style))
+            .scroll((0, patch.col))
+            .render(Rect::new(text_x, y, text_width, 1), buf);
+    }
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -677,5 +1382,372 @@ mod tests {
                 )),
             );
         }
+    }
+
+    fn open_patch(app: &mut crate::app::AppState, patch_text: &str) {
+        let effects = press(app, "enter");
+        let patch_request = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(request) => Some(request),
+                _ => None,
+            })
+            .expect("enter requests the selected patch");
+        update(
+            app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(patch_text.to_owned())),
+            )),
+        );
+    }
+
+    #[test]
+    fn parses_unified_diff_line_numbers_across_hunks_and_sections() {
+        let patch_text = "\
+Staged
+
+diff --git a/src/main.rs b/src/main.rs
+index 1111111..2222222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1 +1,2 @@
+--- sql comment
++fn main() {
++    println!(\"hi\");
+\\ No newline at end of file
+
+Unstaged
+
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -10,3 +10,3 @@ fn helper() {
+ let a = 1;
+-let b = 2;
++let b = 3;
+ let c = 4;
+";
+        let patch = PatchView::parse(patch_text);
+        assert!(patch.multi_section);
+        assert!(!patch.binary);
+
+        // First hunk: omitted old_count defaults to 1, "--- sql comment" inside hunk is Remove(old=1).
+        let sql_remove = patch
+            .lines
+            .iter()
+            .find(|l| l.text == "--- sql comment")
+            .expect("removed line starting with ---");
+        assert_eq!(sql_remove.kind, LineKind::Remove);
+        assert_eq!(sql_remove.old_line, Some(1));
+        assert_eq!(sql_remove.new_line, None);
+        assert_eq!(sql_remove.section, Some(PatchSection::Staged));
+
+        let added_hi = patch
+            .lines
+            .iter()
+            .find(|l| l.text == "+    println!(\"hi\");")
+            .expect("second added line");
+        assert_eq!(added_hi.kind, LineKind::Add);
+        assert_eq!(added_hi.old_line, None);
+        assert_eq!(added_hi.new_line, Some(2));
+        assert_eq!(added_hi.section, Some(PatchSection::Staged));
+
+        // Second section hunk: context/remove/add/context line numbers.
+        let ctx_a = patch
+            .lines
+            .iter()
+            .find(|l| l.text == " let a = 1;")
+            .expect("context line a");
+        assert_eq!(ctx_a.old_line, Some(10));
+        assert_eq!(ctx_a.new_line, Some(10));
+        assert_eq!(ctx_a.section, Some(PatchSection::Unstaged));
+
+        let rem_b = patch
+            .lines
+            .iter()
+            .find(|l| l.text == "-let b = 2;")
+            .expect("removed line b");
+        assert_eq!(rem_b.old_line, Some(11));
+        assert_eq!(rem_b.new_line, None);
+
+        let add_b = patch
+            .lines
+            .iter()
+            .find(|l| l.text == "+let b = 3;")
+            .expect("added line b");
+        assert_eq!(add_b.old_line, None);
+        assert_eq!(add_b.new_line, Some(11));
+
+        let ctx_c = patch
+            .lines
+            .iter()
+            .find(|l| l.text == " let c = 4;")
+            .expect("context line c");
+        assert_eq!(ctx_c.old_line, Some(12));
+        assert_eq!(ctx_c.new_line, Some(12));
+    }
+
+    #[test]
+    fn quote_single_line_and_range_preserves_existing_composer_draft() {
+        let mut app = booted(100, 30);
+        crate::testing::type_text(&mut app, "Please review these changes:");
+        // Move cursor into the middle of the existing draft to verify quoting appends cleanly.
+        press(&mut app, "left");
+        press(&mut app, "left");
+        press(&mut app, "left");
+
+        let effects = update(&mut app, Action::Command(Command::new("review.open")));
+        let status_req = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(req) => Some(req),
+                _ => None,
+            })
+            .expect("review.open requests status");
+        load_files(&mut app, status_req.id);
+
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -10,3 +10,3 @@ fn main() {
+ let x = 1;
+-let y = 2;
++let y = 3;
+ let z = 4;
+";
+        open_patch(&mut app, patch_text);
+
+        // Footer advertises selection and quoting.
+        let screen = render(&app);
+        assert!(screen.contains("v/Space select range"));
+        assert!(screen.contains("q quote"));
+
+        // Cursor starts on the first changed line (-let y = 2;). Move down to +let y = 3; and quote.
+        press(&mut app, "down");
+        press(&mut app, "q");
+
+        // Now select a 3-line mixed range: -let y = 2;, +let y = 3;, and context let z = 4;.
+        press(&mut app, "up");
+        press(&mut app, "v");
+        press(&mut app, "down");
+        press(&mut app, "down");
+        assert!(render(&app).contains("q quote (3 lines)"));
+
+        // Pressing Esc while selecting cancels selection without leaving the patch.
+        press(&mut app, "esc");
+        assert!(render(&app).contains("Git changes · src/main.rs"));
+        assert!(render(&app).contains("v/Space select range"));
+
+        // Re-select and quote the range.
+        press(&mut app, "up");
+        press(&mut app, "up");
+        press(&mut app, "v");
+        press(&mut app, "down");
+        press(&mut app, "down");
+        press(&mut app, "q");
+
+        // Close patch and review overlay, then send prompt.
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        let effects = press(&mut app, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(hl_core::EngineCommand::Prompt {
+                session: app.model.active.unwrap(),
+                text: concat!(
+                    "Please review these changes:\n\n",
+                    "`src/main.rs:L11`\n",
+                    "```diff\n",
+                    "+let y = 3;\n",
+                    "```\n\n",
+                    "`src/main.rs:L11-L12 (old L11-L12)`\n",
+                    "```diff\n",
+                    "-let y = 2;\n",
+                    "+let y = 3;\n",
+                    " let z = 4;\n",
+                    "```"
+                )
+                .into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn collects_quotes_from_multiple_files_into_one_prompt() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+
+        let patch_one = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,2 +1,3 @@
+ fn main() {
++    init();
+ }
+";
+        open_patch(&mut app, patch_one);
+        press(&mut app, "q");
+
+        // Back to files, open the second file, select two removed lines with Shift+Down, and quote.
+        press(&mut app, "esc");
+        press(&mut app, "down");
+        let patch_two = "\
+diff --git a/crates/tui/src/review.rs b/crates/tui/src/review.rs
+--- a/crates/tui/src/review.rs
++++ b/crates/tui/src/review.rs
+@@ -20,4 +20,2 @@
+ fn render() {
+-    old_one();
+-    old_two();
+ }
+";
+        open_patch(&mut app, patch_two);
+        press(&mut app, "shift+down");
+        press(&mut app, "q");
+
+        // Close review and submit both quotes in one prompt.
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        let effects = press(&mut app, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(hl_core::EngineCommand::Prompt {
+                session: app.model.active.unwrap(),
+                text: concat!(
+                    "`src/main.rs:L2`\n",
+                    "```diff\n",
+                    "+    init();\n",
+                    "```\n\n",
+                    "`crates/tui/src/review.rs (old L21-L22)`\n",
+                    "```diff\n",
+                    "-    old_one();\n",
+                    "-    old_two();\n",
+                    "```"
+                )
+                .into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn degrades_clearly_for_unlabeled_ambiguous_and_fenced_content() {
+        // Unlabeled diff line without a @@ hunk header.
+        let unlabeled = PatchView::parse("diff --git a/src/main.rs b/src/main.rs\n+fn main() {}\n");
+        let quote = build_quote("src/main.rs", &unlabeled).expect("unlabeled line quotes cleanly");
+        assert_eq!(quote.label, "src/main.rs (line numbers unavailable)");
+        assert!(quote.block.contains("+fn main() {}"));
+
+        // Combined diff hunk header (@@@ ... @@@) degrades to unlabeled.
+        let combined =
+            PatchView::parse("diff --cc src/main.rs\n@@@ -1,2 -1,2 +1,3 @@@\n  ctx\n++merged\n");
+        let quote = build_quote("src/main.rs", &combined).expect("combined hunk degrades cleanly");
+        assert_eq!(quote.label, "src/main.rs (line numbers unavailable)");
+
+        // Selection spanning two hunks degrades to (multiple hunks) and keeps the hunk header.
+        let mut multi_hunk = PatchView::parse(
+            "\
+@@ -1,2 +1,2 @@
+-old_a
++new_a
+@@ -20,2 +20,2 @@
+-old_b
++new_b
+",
+        );
+        multi_hunk.anchor = Some(1);
+        multi_hunk.cursor = 5;
+        let quote = build_quote("src/main.rs", &multi_hunk).expect("multi-hunk quote succeeds");
+        assert_eq!(quote.label, "src/main.rs (multiple hunks)");
+        assert!(quote.block.contains("@@ -20,2 +20,2 @@"));
+
+        // Multi-section patch tags single-section quotes and degrades cross-section ranges.
+        let mut multi_sec = PatchView::parse(
+            "\
+Staged
+
+@@ -1,1 +1,1 @@
++staged_line
+
+Unstaged
+
+@@ -1,1 +1,1 @@
++unstaged_line
+",
+        );
+        multi_sec.cursor = 3;
+        let staged_quote = build_quote("src/main.rs", &multi_sec).expect("staged quote");
+        assert_eq!(staged_quote.label, "src/main.rs [staged]:L1");
+
+        multi_sec.anchor = Some(3);
+        multi_sec.cursor = 8;
+        let cross_quote = build_quote("src/main.rs", &multi_sec).expect("cross-section quote");
+        assert_eq!(cross_quote.label, "src/main.rs (multiple diff sections)");
+
+        // Content containing triple backticks uses a 4-backtick fence.
+        let fenced = PatchView::parse("@@ -1,1 +1,2 @@\n+```rust\n+fn x() {}\n");
+        let quote = build_quote("README.md", &fenced).expect("fenced content quotes cleanly");
+        assert!(quote.block.contains("````diff\n+```rust\n````"));
+    }
+
+    #[test]
+    fn invalid_selections_warn_without_modifying_draft() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+
+        // 1. Binary file patch cannot be line-quoted.
+        open_patch(
+            &mut app,
+            "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n",
+        );
+        press(&mut app, "q");
+        assert_eq!(crate::composer::draft_text(&app.composer), None);
+        assert!(render(&app).contains("binary file"));
+
+        // 2. GIT binary patch payload cannot be line-quoted.
+        press(&mut app, "esc");
+        open_patch(
+            &mut app,
+            "diff --git a/logo.png b/logo.png\nGIT binary patch\nliteral 12\nTcmZQzU|<0R00000\n",
+        );
+        press(&mut app, "q");
+        assert_eq!(crate::composer::draft_text(&app.composer), None);
+
+        // 3. Selecting only a metadata/header line warns and leaves draft empty.
+        press(&mut app, "esc");
+        open_patch(
+            &mut app,
+            "diff --git a/src/main.rs b/src/main.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        );
+        // Cursor starts on -old (index 2); move up to index 0 (diff --git).
+        press(&mut app, "up");
+        press(&mut app, "up");
+        press(&mut app, "q");
+        assert_eq!(crate::composer::draft_text(&app.composer), None);
+        assert!(render(&app).contains("Select one or more diff lines"));
+
+        // 4. Empty / no textual changes notice cannot be quoted.
+        press(&mut app, "esc");
+        open_patch(
+            &mut app,
+            "Git has no textual changes for this file. Press Esc and refresh the list.",
+        );
+        press(&mut app, "q");
+        assert_eq!(crate::composer::draft_text(&app.composer), None);
+
+        // 5. Oversized selection (> MAX_QUOTE_LINES) is rejected cleanly.
+        let mut big = String::from("@@ -1,1 +1,205 @@\n");
+        for i in 1..=205 {
+            big.push_str(&format!("+line {i}\n"));
+        }
+        let mut big_patch = PatchView::parse(&big);
+        big_patch.anchor = Some(1);
+        big_patch.cursor = 205;
+        let err = build_quote("src/main.rs", &big_patch).expect_err("oversized selection fails");
+        assert!(err.contains("exceeds"));
     }
 }
