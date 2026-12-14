@@ -281,15 +281,22 @@ fn ascii_subsequence_in_parts(parts: &[&str], query: &[u8]) -> bool {
     true
 }
 
+fn ascii_fuzzy_atoms_possible(parts: &[&str], query: &[u8]) -> bool {
+    query
+        .split(|byte| *byte == b' ')
+        .filter(|atom| !atom.is_empty())
+        .all(|atom| ascii_subsequence_in_parts(parts, atom))
+}
+
 fn ascii_fuzzy_possible(text: &str, query: &[u8]) -> bool {
-    !text.is_ascii() || ascii_subsequence_in_parts(&[text], query)
+    !text.is_ascii() || ascii_fuzzy_atoms_possible(&[text], query)
 }
 
 fn ascii_fuzzy_possible_detail_and_label(detail: &str, label: &str, query: &[u8]) -> bool {
     if !detail.is_ascii() || !label.is_ascii() {
         return true;
     }
-    ascii_subsequence_in_parts(&[detail, " ", label], query)
+    ascii_fuzzy_atoms_possible(&[detail, " ", label], query)
 }
 
 fn direct_rank(entry: &Entry, query: &[u8], first_lower: u8, first_upper: u8) -> Option<u32> {
@@ -781,7 +788,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, EntrySearch, RECENT_LIMIT, State, matches};
+    use super::{
+        Entry, EntrySearch, RECENT_LIMIT, State, ascii_fuzzy_possible_detail_and_label, matches,
+    };
     use crate::app::{Action, AppState, Effect, update};
     use crate::commands::Registry;
     use crate::prefs::{CommandUse, Prefs};
@@ -1147,7 +1156,7 @@ mod tests {
                 .apply(hl_core::EngineEvent::SessionUpserted(renamed));
         }
         let registry = Registry::builtin();
-        let query = "qzx";
+        let query = "qzx xen";
         let palette = State {
             query: query.into(),
             ..State::default()
@@ -1159,6 +1168,20 @@ mod tests {
         let cache = palette.entries.borrow();
         let entries = &cache.as_ref().unwrap().entries;
         assert_eq!(actual, unfiltered_orders(entries, query));
+    }
+
+    #[test]
+    fn fuzzy_prefilter_allows_independent_multiword_atoms() {
+        assert!(ascii_fuzzy_possible_detail_and_label(
+            "Usage: open accounts and usage",
+            "Session: open accounts",
+            b"accounts usage"
+        ));
+        assert!(!ascii_fuzzy_possible_detail_and_label(
+            "Usage: open accounts and usage",
+            "Session: open accounts",
+            "accounts zebra".as_bytes()
+        ));
     }
 
     #[test]
