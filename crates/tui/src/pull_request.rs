@@ -94,7 +94,7 @@ fn check_identity(entry: &Value) -> Option<String> {
 
 /// A queued attempt without a start time is the newer rerun; a finished one without it is not.
 fn check_started(entry: &Value) -> &str {
-    let started = ["startedAt", "createdAt"]
+    let started = ["startedAt", "completedAt", "createdAt"]
         .into_iter()
         .find_map(|name| entry.get(name).and_then(Value::as_str))
         .filter(|at| !at.is_empty() && !at.starts_with("0001-"));
@@ -655,6 +655,7 @@ fn changes(before: &PullRequest, after: &PullRequest) -> Option<(NoticeLevel, St
     }
     if before.checks.failed != after.checks.failed
         || (before.checks.pending > 0) != (after.checks.pending > 0)
+        || (before.checks.total() > 0) != (after.checks.total() > 0)
     {
         parts.push(format!(
             "checks {} → {}",
@@ -855,6 +856,13 @@ mod tests {
         .join(",");
         let pull_request = PullRequest::parse(&pr_json("OPEN", "", &skipped_without_time)).unwrap();
         assert_eq!(pull_request.checks.summary(), "1 failed");
+        let skipped_rerun = [
+            attempt("FAILURE", "2026-12-14T16:10:00Z"),
+            r#"{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"SKIPPED","startedAt":null,"completedAt":"2026-12-14T16:40:00Z"}"#.to_owned(),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "", &skipped_rerun)).unwrap();
+        assert_eq!(pull_request.checks.summary(), "1 skipped");
     }
 
     #[test]
@@ -1026,6 +1034,22 @@ mod tests {
             .unwrap();
         assert_eq!(notice.level, NoticeLevel::Warning);
         assert!(notice.text.contains("→ has conflicts"), "{}", notice.text);
+    }
+
+    #[test]
+    fn tracker_reports_checks_that_appear_already_green() {
+        let interval = Duration::from_secs(120);
+        let mut tracker = Tracker::default();
+        tracker.observe(found("OPEN", "", ""), interval);
+        let notice = tracker
+            .observe(found("OPEN", "", PASSED), interval)
+            .notice
+            .unwrap();
+        assert_eq!(notice.level, NoticeLevel::Success);
+        assert_eq!(
+            notice.text,
+            "PR #42 Add watcher: checks no checks → 1 passed."
+        );
     }
 
     #[test]
