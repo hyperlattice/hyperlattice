@@ -7,6 +7,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
+use crate::pull_request;
 use crate::remote_shell::{RemoteShell, ShellHost, open_remote_shell};
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
@@ -530,6 +531,7 @@ async fn event_loop(
         }
     });
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut pull_request_watches = pull_request::Watches::default();
     if !direct_local_shell() {
         // Warm the local mux daemon in the background so the first shell
         // pane opens without waiting for server autostart.
@@ -930,6 +932,71 @@ async fn event_loop(
                     tokio::task::spawn_blocking(move || {
                         run_git_action(git_action, &actions);
                     });
+                    None
+                }
+                Effect::PullRequestStatus { session, cwd } => {
+                    let actions = actions.clone();
+                    let watching = pull_request_watches.is_watching_dir(session, &cwd);
+                    tokio::spawn(async move {
+                        let lookup = pull_request::Client::new(executable("gh"))
+                            .lookup(&cwd)
+                            .await;
+                        let _ = actions.send(match pull_request::status_view(lookup, watching) {
+                            Ok(spec) => Action::OpenPicker(spec),
+                            Err(notice) => Action::Notify(notice),
+                        });
+                    });
+                    None
+                }
+                Effect::WatchPullRequest {
+                    session,
+                    cwd,
+                    enable,
+                } => {
+                    let watching = pull_request_watches.is_watching(session);
+                    let current = pull_request_watches.is_watching_dir(session, &cwd);
+                    let text = match enable.unwrap_or(!watching) {
+                        true if current => "Already watching this chat's pull request.",
+                        true => {
+                            let notify_actions = actions.clone();
+                            pull_request_watches.start(
+                                session,
+                                cwd,
+                                pull_request::Client::new(executable("gh")),
+                                pull_request::WATCH_INTERVAL,
+                                move |notice| {
+                                    let _ = notify_actions.send(Action::Notify(notice));
+                                },
+                            );
+                            "Watching the pull request every 2 minutes; /pr-watch off stops."
+                        }
+                        false if pull_request_watches.stop(session) => {
+                            "Stopped watching the pull request."
+                        }
+                        false => "Not watching a pull request for this chat.",
+                    };
+                    let _ = actions.send(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: text.into(),
+                    }));
+                    None
+                }
+                Effect::StopPullRequestWatch { session, reason } => {
+                    if pull_request_watches.stop(session)
+                        && let Some(reason) = reason
+                    {
+                        notify_watch_stopped(actions, reason);
+                    }
+                    None
+                }
+                Effect::MovePullRequestWatch { old, new, cwd } => {
+                    pull_request_watches.rename(old, new);
+                    if pull_request_watches.is_watching(new)
+                        && !pull_request_watches.is_watching_dir(new, &cwd)
+                        && pull_request_watches.stop(new)
+                    {
+                        notify_watch_stopped(actions, "the chat moved to another directory");
+                    }
                     None
                 }
                 Effect::CopyText(text) => {
@@ -3247,6 +3314,13 @@ async fn edit_in_external_editor(
             editor.display()
         )),
     }
+}
+
+fn notify_watch_stopped(actions: &ActionSender, reason: &str) {
+    let _ = actions.send(Action::Notify(Notice {
+        level: NoticeLevel::Info,
+        text: format!("Stopped watching the pull request: {reason}."),
+    }));
 }
 
 fn run_git_action(git_action: GitAction, actions: &ActionSender) {

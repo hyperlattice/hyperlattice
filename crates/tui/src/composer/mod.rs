@@ -5310,6 +5310,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pull", "git.pull"),
     ("push", "git.push"),
     ("pr", "git.pr"),
+    ("pr-status", "git.prStatus"),
+    ("pr-watch", "git.prWatch"),
     ("worktree", "session.newWorktree"),
     ("finish-worktree", "session.finishWorktree"),
     ("model", "composer.model"),
