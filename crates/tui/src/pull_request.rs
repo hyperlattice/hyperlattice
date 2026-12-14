@@ -274,7 +274,7 @@ impl Client {
         let mut command = hl_engine::process::command(&self.gh);
         command
             .current_dir(cwd)
-            .args(["pr", "view", &branch, "--json", FIELDS])
+            .args(["pr", "view", "--json", FIELDS])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
@@ -1041,7 +1041,7 @@ cat "$reply.out"
             assert_eq!(pull_request.review_label(), "approved");
             assert_eq!(
                 fixture.calls(),
-                [format!("pr view feature --json {FIELDS}")]
+                [format!("pr view --json {FIELDS}")]
             );
         }
 
