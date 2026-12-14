@@ -303,10 +303,17 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+const HANDOFF_PROMPT_PREFIX: &str = "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n";
+const HANDOFF_PROMPT_MARKER: &str = "\n\n---\n\nUser's first prompt after handoff:\n";
+
 fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
-    format!(
-        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{prompt}"
-    )
+    format!("{HANDOFF_PROMPT_PREFIX}{context}{HANDOFF_PROMPT_MARKER}{prompt}")
+}
+
+fn unwrap_handoff_prompt(text: &str) -> Option<&str> {
+    text.strip_prefix(HANDOFF_PROMPT_PREFIX)?;
+    text.split_once(HANDOFF_PROMPT_MARKER)
+        .map(|(_, prompt)| prompt)
 }
 
 fn prompt_with_account_switch_context(context: &str, prompt: String) -> String {
@@ -828,7 +835,13 @@ fn load_switch_account_context(
     });
     let events = match (handoff_events, source_events) {
         (Some(mut handoff), Some(local)) => {
-            handoff.extend(local);
+            handoff.extend(local.into_iter().map(|event| match event {
+                AgentEvent::UserMessage(text) => match unwrap_handoff_prompt(&text) {
+                    Some(prompt) => AgentEvent::UserMessage(prompt.to_string()),
+                    None => AgentEvent::UserMessage(text),
+                },
+                other => other,
+            }));
             Some(handoff)
         }
         (Some(handoff), None) => Some(handoff),
@@ -8893,11 +8906,22 @@ command = "isolated-command"
         )
         .unwrap();
         let local_rollout = dir.path().join("continued.jsonl");
+        let wrapped_local_prompt = prompt_with_handoff_context(
+            "User: original handoff request\nAssistant: original handoff reply\n",
+            "new local turn after handoff".into(),
+        );
+        let wrapped_user_line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": wrapped_local_prompt}],
+            }
+        });
         std::fs::write(
             &local_rollout,
-            concat!(
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"new local turn after handoff\"}]}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"local follow-up reply\"}]}}\n"
+            format!(
+                "{wrapped_user_line}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"local follow-up reply\"}}]}}}}\n"
             ),
         )
         .unwrap();
@@ -8910,6 +8934,8 @@ command = "isolated-command"
             None,
         )
         .unwrap();
+        assert_eq!(combined.matches("original handoff request").count(), 1);
+        assert!(!combined.contains(HANDOFF_PROMPT_PREFIX));
         assert!(combined.contains("User: original handoff request"));
         assert!(combined.contains("User: new local turn after handoff"));
         assert!(combined.contains("Assistant: local follow-up reply"));
