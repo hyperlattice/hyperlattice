@@ -715,7 +715,13 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
-    state.project_order = prefs.project_order.clone();
+    let mut seen_order = HashSet::new();
+    state.project_order = prefs
+        .project_order
+        .iter()
+        .copied()
+        .filter(|project| seen_order.insert(*project))
+        .collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.snoozed = prefs
@@ -734,6 +740,16 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.by_account = prefs.sidebar_by_account;
     state.recent_chat_filters = normalize_filter_history(prefs.recent_chat_filters.iter().cloned());
     state.shape_revision += 1;
+}
+
+pub(crate) fn prune_project_order(state: &mut State, project: ProjectId) -> bool {
+    let before = state.project_order.len();
+    state.project_order.retain(|ordered| *ordered != project);
+    let changed = state.project_order.len() != before;
+    if changed {
+        state.shape_revision += 1;
+    }
+    changed
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -2494,6 +2510,26 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn manual_project_order_is_deduped_and_pruned_when_projects_are_removed() {
+        let mut state = booted(100, 30);
+        let projects: Vec<_> = state.model.projects().map(|project| project.id).collect();
+        assert!(projects.len() >= 2);
+        let prefs = crate::prefs::Prefs {
+            project_order: vec![projects[0], projects[1], projects[0]],
+            ..crate::prefs::Prefs::default()
+        };
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(state.prefs().project_order, vec![projects[0], projects[1]]);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::ProjectRemoved(projects[0])),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.prefs().project_order, vec![projects[1]]);
     }
 
     #[test]

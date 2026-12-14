@@ -1972,6 +1972,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 ),
             ));
         }
+        EngineEvent::ProjectRemoved(project) => {
+            if sidebar::prune_project_order(&mut state.sidebar, *project) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+        }
         EngineEvent::SessionUpserted(meta)
             if state.model.session(meta.id).is_none() && compare_waits_for(state, meta) =>
         {
