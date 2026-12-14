@@ -89,8 +89,8 @@ fn lines(keymap: &Keymap, lang: Language) -> Vec<Line> {
         bound("palette.open", "Ctrl+P", Key::HelpFindChatsFoldersCommands),
         bound("sidebar.toggle", "Ctrl+B", Key::HelpToggleChatsList),
         both(
-            ("session.next", "Ctrl+Tab"),
-            ("session.prev", "Alt+Left"),
+            ("session.recent", "Ctrl+Tab"),
+            ("session.next", "Alt+Right"),
             Key::HelpNextPrevChat,
         ),
         literal("Alt+1..9", Key::HelpJumpToChatByNumber),

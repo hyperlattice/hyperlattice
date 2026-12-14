@@ -957,6 +957,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: show session information and statistics",
         ),
         ("session.next", "Session: next"),
+        ("session.recent", "Session: return to previous"),
         (
             "session.nextAttention",
             "Session: next chat needing attention",
@@ -2636,7 +2637,11 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
     }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     state.model.active = Some(session);
+    state.model.note_session_visit(session);
     state.model.unread.remove(&session);
     state.chat_open = true;
     state.model.acknowledge_failure(session);
@@ -4530,6 +4535,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.next" => step_session(1).map(|action| vec![action]),
+        "session.recent" => state
+            .model
+            .previous_recent_session()
+            .map(|session| vec![Action::SelectSession(session)]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -6011,6 +6020,53 @@ mod tests {
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
     use hl_core::{AgentQuestion, QuestionOption, RequestId};
+
+    #[test]
+    fn ctrl_tab_returns_to_the_previous_chat() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        assert_eq!(state.model.active, Some(*third));
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*second));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*third));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_removed_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(*second)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
 
     #[test]
     fn retargeting_a_chat_pane_repositions_after_layout_settles() {

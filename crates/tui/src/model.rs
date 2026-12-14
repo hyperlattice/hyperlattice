@@ -228,6 +228,7 @@ pub struct Model {
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
+    recent_sessions: Vec<SessionId>,
     pub workspace: Option<ProjectId>,
     pub remote_node: Option<RemoteNode>,
     pub remote_peers: BTreeMap<NodeId, RemoteNode>,
@@ -527,6 +528,7 @@ impl Model {
             spend: HashMap::new(),
             mcp: HashMap::new(),
             active: None,
+            recent_sessions: Vec::new(),
             workspace: None,
             remote_node: None,
             remote_peers: BTreeMap::new(),
@@ -765,6 +767,13 @@ impl Model {
                 if self.active == Some(old) {
                     self.active = Some(id);
                 }
+                for recent in &mut self.recent_sessions {
+                    if *recent == old {
+                        *recent = id;
+                    }
+                }
+                let mut seen = HashSet::new();
+                self.recent_sessions.retain(|session| seen.insert(*session));
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionReverted { session, turn } => {
@@ -1248,9 +1257,24 @@ impl Model {
             .retain(|session, _| known.contains(session));
         self.prompt_suggestions
             .retain(|session, _| known.contains(session));
+        self.recent_sessions
+            .retain(|session| known.contains(session));
         if self.active.is_some_and(|active| !known.contains(&active)) {
             self.active = None;
         }
+    }
+
+    pub fn note_session_visit(&mut self, session: SessionId) {
+        self.recent_sessions.retain(|known| *known != session);
+        self.recent_sessions.insert(0, session);
+        self.recent_sessions.truncate(64);
+    }
+
+    pub fn previous_recent_session(&self) -> Option<SessionId> {
+        self.recent_sessions
+            .iter()
+            .copied()
+            .find(|session| Some(*session) != self.active && self.session(*session).is_some())
     }
 
     pub fn account(&self, id: AccountId) -> Option<&Account> {
