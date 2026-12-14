@@ -31,9 +31,18 @@ pub struct RefreshStats {
     pub bytes_read: u64,
 }
 
-#[derive(Default)]
 pub struct SearchIndex {
     docs: HashMap<SessionId, Doc>,
+    byte_presence: [u8; 256],
+}
+
+impl Default for SearchIndex {
+    fn default() -> Self {
+        Self {
+            docs: HashMap::new(),
+            byte_presence: [0; 256],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,7 +265,17 @@ impl SearchIndex {
                 }
             }
         }
+        self.rebuild_byte_presence();
         stats
+    }
+
+    fn rebuild_byte_presence(&mut self) {
+        self.byte_presence = [0; 256];
+        for doc in self.docs.values() {
+            merge_text_presence(&mut self.byte_presence, &doc.committed);
+            merge_text_presence(&mut self.byte_presence, &doc.pending);
+            mark_bytes(&mut self.byte_presence, doc.title_folded.as_bytes());
+        }
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
@@ -264,7 +283,11 @@ impl SearchIndex {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let matcher = Matcher::new(query);
+        let requirements = parse_requirements(query);
+        if requirements_impossible(&requirements, &self.byte_presence) {
+            return Vec::new();
+        }
+        let matcher = Matcher::compile(query, requirements);
         let total: usize = self
             .docs
             .values()
@@ -565,8 +588,7 @@ fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
 }
 
 impl Matcher {
-    fn new(query: &str) -> Self {
-        let parsed = parse_requirements(query);
+    fn compile(query: &str, parsed: Vec<Requirement>) -> Self {
         let exact_unquoted = (parsed.len() > 1
             && parsed
                 .iter()
@@ -654,6 +676,31 @@ impl Matcher {
             snippet,
         })
     }
+}
+
+fn mark_bytes(presence: &mut [u8; 256], bytes: &[u8]) {
+    for byte in bytes {
+        presence[*byte as usize] = 1;
+    }
+}
+
+fn merge_text_presence(presence: &mut [u8; 256], text: &Text) {
+    if text.ascii {
+        for (merged, present) in presence.iter_mut().zip(&text.byte_presence) {
+            *merged |= present;
+        }
+    } else {
+        mark_bytes(presence, text.folded.as_bytes());
+    }
+}
+
+fn requirements_impossible(requirements: &[Requirement], presence: &[u8; 256]) -> bool {
+    requirements.iter().any(|requirement| match requirement {
+        Requirement::Term(term) => !ascii_needle_present(presence, term.as_bytes()),
+        Requirement::Phrase(words) => words
+            .iter()
+            .any(|word| !ascii_needle_present(presence, word.as_bytes())),
+    })
 }
 
 fn parse_requirements(query: &str) -> Vec<Requirement> {
@@ -1455,6 +1502,29 @@ mod tests {
         indexed.mark_bytes(text.as_bytes());
         find_ascii_case_insensitive(&text[from..], needle, &finder, Some(&indexed.byte_presence))
             .map(|at| at + from)
+    }
+
+    #[test]
+    fn index_byte_presence_includes_titles_and_resets_after_removals() {
+        let fixture = fixture(1);
+        let mut found_list = fixture.found.clone();
+        found_list[0].title = "zztitle".into();
+        append_to(&fixture.paths[0], &codex_line("user", "transcript qzxbyte"));
+
+        let mut index = SearchIndex::new();
+        index.refresh(&found_list);
+        assert!(ascii_byte_present(&index.byte_presence, b'z'));
+        assert!(ascii_byte_present(&index.byte_presence, b'q'));
+        assert!(ascii_byte_present(&index.byte_presence, b'x'));
+        assert!(
+            index
+                .search("zztitle", 10)
+                .iter()
+                .any(|hit| hit.title_match)
+        );
+
+        index.refresh(&[]);
+        assert!(index.byte_presence.iter().all(|present| *present == 0));
     }
 
     #[test]
