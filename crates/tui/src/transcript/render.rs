@@ -17,6 +17,7 @@ pub(super) struct Row {
     pub line: Arc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
+    // An empty copy string marks a display-only row that transcript selection skips.
     pub copy: Option<Arc<str>>,
 }
 
@@ -1479,28 +1480,26 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
 }
 
 fn filename_token(token: &str) -> bool {
-    let mut chars = token.chars();
+    let basename = token.rsplit('/').next().unwrap_or(token);
+    let mut chars = basename.chars();
     let Some(first) = chars.next() else {
         return false;
     };
     if !(first == '@' || first == '_' || first.is_alphanumeric()) {
         return false;
     }
-    let mut saw_dot = false;
-    for char in chars {
-        if char == '.' {
-            saw_dot = true;
-        } else if !(char == '@'
+    if !token.chars().all(|char| {
+        char == '@'
             || char == '_'
             || char == '/'
+            || char == '.'
             || char == '-'
-            || char.is_alphanumeric())
-        {
-            return false;
-        }
+            || char.is_alphanumeric()
+    }) {
+        return false;
     }
-    saw_dot
-        && token.rsplit('.').next().is_some_and(|extension| {
+    basename.contains('.')
+        && basename.rsplit('.').next().is_some_and(|extension| {
             !extension.is_empty() && extension.chars().all(|char| char.is_ascii_alphanumeric())
         })
 }
@@ -1612,7 +1611,7 @@ fn markdown(
             match event {
                 Event::End(TagEnd::CodeBlock) => {
                     if let Some(title) = title.as_deref() {
-                        lines.push((code_title_line(title, theme), None));
+                        lines.push((code_title_line(title, theme), Some(Arc::from(""))));
                     }
                     if language.eq_ignore_ascii_case("mermaid")
                         && let Some(diagram) = cached_mermaid(state, content, width.into())
@@ -2648,6 +2647,17 @@ mod tests {
         assert_eq!(
             split_code_fence_info("src/main.rs"),
             ("src/main.rs".to_owned(), Some("src/main.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("rust ./src/main.rs"),
+            ("rust".to_owned(), Some("./src/main.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("yaml .github/workflows/ci.yml"),
+            (
+                "yaml".to_owned(),
+                Some(".github/workflows/ci.yml".to_owned())
+            )
         );
         assert_eq!(split_code_fence_info("rust"), ("rust".to_owned(), None));
     }
