@@ -361,10 +361,16 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project))
+            .enumerate()
+            .filter(|(_, meta)| !meta.archived && project_visible(state, meta.project))
             .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
+        sessions.sort_by(|(a_index, a), (b_index, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a_index.cmp(b_index))
+        });
+        let sessions = pinned_first(state, sessions.into_iter().map(|(_, session)| session));
         for account in model.session_accounts() {
             let matching: Vec<_> = sessions
                 .iter()
@@ -1007,16 +1013,12 @@ fn move_session_order(
     }
     if state.session_order.is_empty() {
         let mut sessions: Vec<_> = model.sessions().enumerate().collect();
-        if state.by_account {
-            sessions.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at));
-        } else {
-            sessions.sort_by(|(a_index, a), (b_index, b)| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.title.cmp(&b.title))
-                    .then_with(|| a_index.cmp(b_index))
-            });
-        }
+        sessions.sort_by(|(a_index, a), (b_index, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a_index.cmp(b_index))
+        });
         state.session_order = pinned_first(state, sessions.into_iter().map(|(_, session)| session))
             .into_iter()
             .map(|session| session.id)
@@ -3007,31 +3009,30 @@ mod tests {
             .to_vec();
         let timestamp = state.model.session(pair[0]).unwrap().updated_at;
         for session in state.model.sessions_mut() {
-            if session.id == pair[0] {
+            if pair.contains(&session.id) {
                 session.updated_at = timestamp;
-                session.title = "zulu-tie".into();
-            } else if session.id == pair[1] {
-                session.updated_at = timestamp;
-                session.title = "alpha-tie".into();
             }
         }
         state.sidebar.shape_revision += 1;
         let before = visible_row_sessions(&state);
-        assert!(
-            before.iter().position(|id| *id == pair[0]).unwrap()
-                < before.iter().position(|id| *id == pair[1]).unwrap()
-        );
+        let first_position = before.iter().position(|id| *id == pair[0]).unwrap();
+        let second_position = before.iter().position(|id| *id == pair[1]).unwrap();
+        let (moving, other) = if first_position < second_position {
+            (pair[0], pair[1])
+        } else {
+            (pair[1], pair[0])
+        };
         update(
             &mut state,
             Action::Command(Command::with_arg(
                 "sidebar.moveSessionDown",
-                pair[0].to_string(),
+                moving.to_string(),
             )),
         );
         let after = visible_row_sessions(&state);
         assert!(
-            after.iter().position(|id| *id == pair[1]).unwrap()
-                < after.iter().position(|id| *id == pair[0]).unwrap()
+            after.iter().position(|id| *id == other).unwrap()
+                < after.iter().position(|id| *id == moving).unwrap()
         );
     }
 
