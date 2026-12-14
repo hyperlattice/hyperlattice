@@ -1428,15 +1428,28 @@ impl World {
                         resets_at: Some(self.now + ChronoDuration::hours(5)),
                     }])
                 };
+                let supports_prompt_suggestions = matches!(
+                    provider,
+                    hl_core::ProviderId::Claude | hl_core::ProviderId::Codex
+                );
                 let display = account.display_name();
                 self.accounts.push(account.clone());
                 self.capabilities.push((id, caps.clone()));
                 self.usage.push((id, usage.clone()));
+                if supports_prompt_suggestions {
+                    self.prompt_suggestion_accounts.push(id);
+                }
                 self.emit(EngineEvent::AccountUpserted(account));
                 self.emit(EngineEvent::Capabilities {
                     account: id,
                     capabilities: caps,
                 });
+                if supports_prompt_suggestions {
+                    self.emit(EngineEvent::PromptSuggestionSupport {
+                        account: id,
+                        supported: true,
+                    });
+                }
                 self.emit(EngineEvent::Usage {
                     account: id,
                     state: usage,
@@ -1452,6 +1465,7 @@ impl World {
                 self.accounts.retain(|a| !(a.id == account && a.removable));
                 if self.accounts.len() < before {
                     self.capabilities.retain(|(id, _)| *id != account);
+                    self.prompt_suggestion_accounts.retain(|id| *id != account);
                     self.usage.retain(|(id, _)| *id != account);
                     self.emit(EngineEvent::AccountRemoved(account));
                     self.emit(EngineEvent::Notice(Notice {
