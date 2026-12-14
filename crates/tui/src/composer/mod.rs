@@ -1637,6 +1637,7 @@ fn accept_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
     reset_input(state);
     state.input.insert_str(suggestion);
     state.input.move_cursor(CursorMove::End);
+    state.suppress_input_shortcuts = true;
     true
 }
 
@@ -6118,6 +6119,36 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("Open a follow-up chat"));
+    }
+
+    #[test]
+    fn accepted_prompt_suggestions_do_not_expand_input_shortcuts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("!echo remote-shell".into()),
+            }),
+        );
+        press(&mut state, "tab");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "!echo remote-shell".into(),
+                attachments: Vec::new(),
+            })]
+        );
     }
 
     #[test]
