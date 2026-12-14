@@ -795,9 +795,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             match reply {
                 Ok(Reply::Status { root, files }) => {
                     let selected = open.files.get(open.selected).map(|file| &file.path);
-                    open.selected = selected
-                        .and_then(|path| files.iter().position(|file| &file.path == path))
-                        .unwrap_or(0);
+                    let found =
+                        selected.and_then(|path| files.iter().position(|file| &file.path == path));
+                    open.selected = found.unwrap_or(0);
+                    if found.is_none() && matches!(open.page, Page::Patch(_)) {
+                        open.page = Page::Files;
+                    }
                     open.cwd = root;
                     open.files = files;
                 }
@@ -1784,5 +1787,43 @@ Unstaged
             effects.as_slice(),
             [Effect::Engine(hl_core::EngineCommand::Prompt { .. })]
         ));
+    }
+
+    #[test]
+    fn discarding_open_patch_returns_to_files_instead_of_quoting_wrong_file() {
+        let (mut app, request) = open_review();
+        let files = load_files(&mut app, request.id);
+        open_patch(
+            &mut app,
+            "diff --git a/src/main.rs b/src/main.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        );
+
+        let effects = press(&mut app, "d");
+        let discard_req = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(req) => Some(req),
+                _ => None,
+            })
+            .expect("d requests discard");
+        assert_eq!(discard_req.query, Query::Discard(files[0].path.clone()));
+
+        // Simulate Git status returning only the second file after discarding the first.
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                discard_req.id,
+                Ok(Reply::Status {
+                    root: PathBuf::from("/repo"),
+                    files: vec![files[1].clone()],
+                }),
+            )),
+        );
+
+        // Review returned to the file list, so pressing q does not quote the discarded patch
+        // under the remaining file's path.
+        press(&mut app, "q");
+        assert_eq!(crate::composer::draft_text(&app.composer), None);
+        assert!(render(&app).contains("Git changes [Working tree]"));
     }
 }
