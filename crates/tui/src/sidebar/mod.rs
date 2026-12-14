@@ -276,6 +276,10 @@ fn visit_visible_project_groups(
     );
 }
 
+fn filtering_active(state: &State) -> bool {
+    !state.filter.trim().is_empty() || state.tag_filter.is_some()
+}
+
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let query = filter_case(state.filter.trim());
     let text_filtering = !query.is_empty();
@@ -405,7 +409,7 @@ fn collapsed_project_mark(
     model: &Model,
     project: &hl_core::Project,
 ) -> Option<(char, Role)> {
-    if !state.filter.is_empty() || !project_pref_contains(&state.collapsed, project) {
+    if filtering_active(state) || !project_pref_contains(&state.collapsed, project) {
         return None;
     }
     let mut best: Option<(u8, char, Role)> = None;
@@ -1654,7 +1658,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty()
+                    let caret = if !filtering_active(state)
                         && project_pref_contains(&state.collapsed, project)
                     {
                         '▸'
@@ -2327,16 +2331,43 @@ mod tests {
             .find(|session| session.title == "pricing-table")
             .unwrap()
             .project;
-        let sessions = state.model.sessions_of(project);
+        let sessions: Vec<_> = state
+            .model
+            .sessions_of(project)
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
         assert!(sessions.len() > 1);
-        let failed = sessions[0].id;
-        let waiting = sessions[1].id;
+        let failed = sessions[0];
+        let waiting = sessions[1];
         state.sidebar.collapsed.insert(project);
+        for session in sessions {
+            state
+                .model
+                .status
+                .insert(session, hl_core::SessionStatus::Idle);
+            state.model.unread.remove(&session);
+        }
+        let record = state.model.project(project).unwrap().clone();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+
+        state
+            .model
+            .status
+            .insert(waiting, hl_core::SessionStatus::Running);
+        state.model.unread.insert(failed);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('●', Role::StatusUnread))
+        );
         state
             .model
             .status
             .insert(failed, hl_core::SessionStatus::Failed);
-        let record = state.model.project(project).unwrap().clone();
+        state.model.unread.remove(&failed);
         assert_eq!(
             collapsed_project_mark(&state.sidebar, &state.model, &record),
             Some(('!', Role::StatusFailed))
@@ -2350,6 +2381,36 @@ mod tests {
             Some(('?', Role::StatusWaiting))
         );
         assert!(render(&state).contains("▸?"));
+
+        snooze(&mut state.sidebar, &state.model, waiting, None);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('!', Role::StatusFailed))
+        );
+        super::wake(&mut state.sidebar, waiting);
+        state.sidebar.filter = "   ".into();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            Some(('?', Role::StatusWaiting))
+        );
+        state.sidebar.filter = "pricing".into();
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+        assert!(render(&state).contains("▾"));
+        state.sidebar.filter.clear();
+        state.sidebar.tag_filter = Some("tag".into());
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+        state.sidebar.tag_filter = None;
+        state.sidebar.collapsed.remove(&project);
+        assert_eq!(
+            collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
     }
 
     #[test]
