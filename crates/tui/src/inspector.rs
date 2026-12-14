@@ -648,9 +648,29 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 format!("  Session           {} ({})", session.title, session.id),
                 Role::TextMuted,
             ));
+            let project_root = model
+                .project(session.project)
+                .map(|project| project.root.clone());
+            let split_environment = project_root
+                .as_ref()
+                .is_some_and(|root| session.worktree || root != &session.cwd);
+            if let Some(root) = project_root.filter(|_| split_environment) {
+                out.push((
+                    format!("  Project root      {}", crate::paths::display(&root)),
+                    Role::TextMuted,
+                ));
+            }
+            let directory_label = if session.worktree {
+                "Worktree"
+            } else if split_environment {
+                "Working directory"
+            } else {
+                "Directory"
+            };
             out.push((
                 format!(
-                    "  Directory         {}{}",
+                    "  {:<17} {}{}",
+                    directory_label,
                     crate::paths::display(&session.cwd),
                     session
                         .branch
@@ -1016,6 +1036,27 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Context & Cost") && screen.contains("33%"));
         assert!(screen.contains("$0.18"));
+        assert!(screen.contains("Directory"));
+        assert!(!screen.contains("Project root"));
+        let project = state.model.active_session().unwrap().project;
+        let root = state.model.project(project).unwrap().root.clone();
+        let worktree = root.join("linked-worktree");
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = worktree.clone();
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .worktree = true;
+        let screen = render(&state);
+        assert!(screen.contains("Project root"));
+        assert!(screen.contains("Worktree"));
+        assert!(screen.contains("linked-worktree"));
         assert_eq!(
             press(&mut state, "c"),
             vec![Effect::Engine(EngineCommand::CompactSession {
