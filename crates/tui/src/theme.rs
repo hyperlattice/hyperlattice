@@ -242,6 +242,30 @@ impl Theme {
         self
     }
 
+    pub fn project_heading_color(
+        &self,
+        color: crate::prefs::ProjectHue,
+        background: Color,
+    ) -> Color {
+        let chosen = project_color(color);
+        if contrast_ratio(chosen, background) >= 2.0 {
+            return chosen;
+        }
+        [
+            self.color(Role::SidebarHeading),
+            self.color(Role::Text),
+            Color::Black,
+            Color::White,
+        ]
+        .into_iter()
+        .max_by(|first, second| {
+            contrast_ratio(*first, background)
+                .partial_cmp(&contrast_ratio(*second, background))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(chosen)
+    }
+
     pub fn color(&self, role: Role) -> Color {
         self.colors[role as usize]
     }
@@ -273,6 +297,92 @@ fn parse_color(value: &toml::Value) -> Option<Color> {
     }
     let hex = u32::from_str_radix(text, 16).ok()?;
     Some(Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8))
+}
+
+fn color_rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Black => [0, 0, 0],
+        Color::Red => [128, 0, 0],
+        Color::Green => [0, 128, 0],
+        Color::Yellow => [128, 128, 0],
+        Color::Blue => [0, 0, 128],
+        Color::Magenta => [128, 0, 128],
+        Color::Cyan => [0, 128, 128],
+        Color::Gray => [192, 192, 192],
+        Color::DarkGray => [128, 128, 128],
+        Color::LightRed => [255, 0, 0],
+        Color::LightGreen => [0, 255, 0],
+        Color::LightYellow => [255, 255, 0],
+        Color::LightBlue => [0, 0, 255],
+        Color::LightMagenta => [255, 0, 255],
+        Color::LightCyan => [0, 255, 255],
+        Color::White => [255, 255, 255],
+        Color::Rgb(red, green, blue) => [red, green, blue],
+        Color::Indexed(index) => indexed_rgb(index),
+        Color::Reset => [0, 0, 0],
+    }
+}
+
+fn indexed_rgb(index: u8) -> [u8; 3] {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match index {
+        0..=15 => color_rgb(match index {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            4 => Color::Blue,
+            5 => Color::Magenta,
+            6 => Color::Cyan,
+            7 => Color::Gray,
+            8 => Color::DarkGray,
+            9 => Color::LightRed,
+            10 => Color::LightGreen,
+            11 => Color::LightYellow,
+            12 => Color::LightBlue,
+            13 => Color::LightMagenta,
+            14 => Color::LightCyan,
+            _ => Color::White,
+        }),
+        16..=231 => {
+            let index = index - 16;
+            let red = LEVELS[(index / 36) as usize];
+            let green = LEVELS[((index % 36) / 6) as usize];
+            let blue = LEVELS[(index % 6) as usize];
+            [red, green, blue]
+        }
+        232..=255 => {
+            let gray = 8 + 10 * (index - 232);
+            [gray, gray, gray]
+        }
+    }
+}
+
+fn luminance(color: Color) -> f64 {
+    color_rgb(color)
+        .into_iter()
+        .map(|channel| {
+            let channel = f64::from(channel) / 255.0;
+            if channel <= 0.03928 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        })
+        .zip([0.2126, 0.7152, 0.0722])
+        .map(|(channel, weight)| channel * weight)
+        .sum()
+}
+
+fn contrast_ratio(foreground: Color, background: Color) -> f64 {
+    let foreground = luminance(foreground);
+    let background = luminance(background);
+    let (lighter, darker) = if foreground >= background {
+        (foreground, background)
+    } else {
+        (background, foreground)
+    };
+    (lighter + 0.05) / (darker + 0.05)
 }
 
 fn closest_indexed(red: u8, green: u8, blue: u8) -> Color {
@@ -341,6 +451,17 @@ mod tests {
         for role in Role::ALL {
             assert_eq!(Role::from_name(role.name()), Some(*role));
         }
+    }
+
+    #[test]
+    fn project_heading_color_falls_back_when_the_choice_matches_the_background() {
+        let light = Theme::builtin("light", LIGHT).for_terminal(ColorDepth::Basic);
+        let background = light.color(Role::SidebarBg);
+        assert_eq!(background, Color::White);
+        assert_ne!(
+            light.project_heading_color(crate::prefs::ProjectHue::White, background),
+            Color::White
+        );
     }
 
     #[test]

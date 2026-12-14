@@ -1249,11 +1249,29 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         .and_then(|session| cx.model.session(session))
                         .map(|meta| meta.project)
                 };
+                let target_project = command
+                    .target
+                    .and_then(|session| cx.model.session(session))
+                    .map(|meta| meta.project);
+                let selected_project = if cx.focus == Focus::Sidebar {
+                    match rows.get(selected) {
+                        Some(Row::Project(project) | Row::More(project)) => Some(*project),
+                        Some(Row::Session(session)) => {
+                            cx.model.session(*session).map(|meta| meta.project)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let mut parts = command.arg.as_deref().unwrap_or("").split_whitespace();
                 let first = parts.next();
                 let second = parts.next();
                 let explicit_project = first.and_then(|value| value.parse::<ProjectId>().ok());
-                let project = explicit_project.or_else(active_project);
+                let project = explicit_project
+                    .or(target_project)
+                    .or(selected_project)
+                    .or_else(active_project);
                 let color_input = if explicit_project.is_some() {
                     second
                 } else {
@@ -1804,7 +1822,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         area.x + 3
                     };
                     let heading = color_for_project(state, project)
-                        .map(|color| style.fg(crate::theme::project_color(color)))
+                        .map(|color| {
+                            let background = if focused || active {
+                                theme.color(Role::SelectionBg)
+                            } else {
+                                theme.color(Role::SidebarBg)
+                            };
+                            style.fg(theme.project_heading_color(color, background))
+                        })
                         .unwrap_or_else(|| style.fg(theme.color(Role::SidebarHeading)));
                     buf.set_stringn(
                         name_x,
@@ -2585,7 +2610,10 @@ mod tests {
         );
         assert_eq!(
             project_text_color(&state, &project_name),
-            Some(crate::theme::project_color(crate::prefs::ProjectHue::Green))
+            Some(crate::theme::Theme::dark().project_heading_color(
+                crate::prefs::ProjectHue::Green,
+                crate::theme::Theme::dark().color(Role::SidebarBg),
+            ))
         );
         assert!(
             render(&state).contains(&format!("Colored project {project_name} green.")),
@@ -2601,7 +2629,10 @@ mod tests {
         );
         assert_eq!(
             project_text_color(&restarted, &project_name),
-            Some(crate::theme::project_color(crate::prefs::ProjectHue::Green))
+            Some(crate::theme::Theme::dark().project_heading_color(
+                crate::prefs::ProjectHue::Green,
+                crate::theme::Theme::dark().color(Role::SidebarBg),
+            ))
         );
 
         type_text(&mut state, "/project-color");
@@ -2615,7 +2646,10 @@ mod tests {
         );
         assert_eq!(
             project_text_color(&state, &project_name),
-            Some(crate::theme::project_color(crate::prefs::ProjectHue::Red))
+            Some(crate::theme::Theme::dark().project_heading_color(
+                crate::prefs::ProjectHue::Red,
+                crate::theme::Theme::dark().color(Role::SidebarBg),
+            ))
         );
 
         type_text(&mut state, "/project-color default");
@@ -2624,6 +2658,41 @@ mod tests {
         assert_eq!(
             project_text_color(&state, &project_name),
             Some(crate::theme::Theme::dark().color(Role::SidebarHeading))
+        );
+    }
+
+    #[test]
+    fn project_color_uses_the_highlighted_or_originating_chat_project() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.unwrap();
+        let active_project = state.model.session(active).unwrap().project;
+        let other_project = state
+            .model
+            .sessions()
+            .find(|meta| meta.project != active_project)
+            .map(|meta| meta.project)
+            .unwrap();
+
+        state.focus = crate::app::Focus::Sidebar;
+        state.sidebar.cursor = Some(Row::Project(other_project));
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.projectColor", "green")),
+        );
+        assert_eq!(
+            state.prefs().project_colors.get(&other_project),
+            Some(&crate::prefs::ProjectHue::Green)
+        );
+        assert!(!state.prefs().project_colors.contains_key(&active_project));
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.projectColor", "blue").for_session(active)),
+        );
+        assert_eq!(
+            state.prefs().project_colors.get(&active_project),
+            Some(&crate::prefs::ProjectHue::Blue)
         );
     }
 
