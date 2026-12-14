@@ -1818,9 +1818,39 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     }
 }
 
+fn executable_slash_command(state: &State, cx: &UpdateCx, text: &str) -> Option<Command> {
+    if state.suppress_input_shortcuts {
+        return None;
+    }
+    let slash_name = text
+        .strip_prefix('/')
+        .and_then(|rest| {
+            rest.split_once(char::is_whitespace)
+                .map_or(Some(rest), |(name, _)| Some(name))
+        })
+        .unwrap_or("");
+    let project_slash = cx
+        .active
+        .and_then(|session| cx.model.prompt_commands.get(&session))
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
+    if !(state.attachments.is_empty()
+        || slash_name == "attach"
+        || (project_slash && !builtin_slash_name(slash_name)))
+    {
+        return None;
+    }
+    resolve_slash_command(text, cx, cx.active, None)
+}
+
 fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action> {
     let text = input.trim();
-    let literal = state.suppress_input_shortcuts;
+    let shortcut = !state.suppress_input_shortcuts
+        && ((state.attachments.is_empty() && text.starts_with('!'))
+            || executable_slash_command(state, cx, text).is_some());
+    let literal = state.suppress_input_shortcuts
+        || ((text.starts_with('!') || text.starts_with('/')) && !shortcut);
     if !text.is_empty() {
         if literal {
             state.literal_prompt_entries.insert(text.to_owned());
@@ -4002,25 +4032,7 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
             local_only,
         })];
     }
-    let slash_name = text
-        .strip_prefix('/')
-        .and_then(|rest| {
-            rest.split_once(char::is_whitespace)
-                .map_or(Some(rest), |(name, _)| Some(name))
-        })
-        .unwrap_or("");
-    let project_slash = cx
-        .active
-        .and_then(|session| cx.model.prompt_commands.get(&session))
-        .into_iter()
-        .flatten()
-        .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
-    if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty()
-            || slash_name == "attach"
-            || (project_slash && !builtin_slash_name(slash_name)))
-        && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
-    {
+    if let Some(command) = executable_slash_command(state, cx, text) {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
             return vec![Action::Notify(Notice {
                 level: NoticeLevel::Info,
@@ -6951,6 +6963,60 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. })))
+        );
+    }
+
+    #[test]
+    fn attached_commands_are_saved_and_recalled_as_literal_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        save_prompts(&mut state);
+        type_text(&mut state, "/clear example");
+        state
+            .composer
+            .attachments
+            .push(Attachment::File("/tmp/error.log".into()));
+        let effects = press(&mut state, "enter");
+        assert!(effects.contains(&Effect::AppendPromptHistory("/clear example".into(), true)));
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "/clear example".into(),
+            attachments: vec![Attachment::File("/tmp/error.log".into())],
+        })));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        press(&mut state, "ctrl+r");
+        type_text(&mut state, "/clear example");
+        press(&mut state, "enter");
+        assert!(state.composer.suppress_input_shortcuts);
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/clear example".into(),
+                attachments: Vec::new(),
+            })),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::ClearSession { .. })))
         );
     }
 
