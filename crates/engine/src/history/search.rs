@@ -344,6 +344,17 @@ impl AsciiText {
         }
     }
 
+    fn needle_part_can_match(block: &CompressedBlock, needle: &[u8]) -> bool {
+        match needle.len() {
+            0 => true,
+            1 => bloom_maybe(&block.bloom, unigram_key(needle[0])),
+            2 => bloom_maybe(&block.bloom, bigram_key(needle)),
+            _ => needle
+                .windows(3)
+                .any(|window| bloom_maybe(&block.bloom, trigram_key(window))),
+        }
+    }
+
     fn document_can_match(&self, needle: &[u8]) -> bool {
         match needle.len() {
             0 => true,
@@ -399,6 +410,19 @@ impl AsciiText {
                     break;
                 }
                 needed[previous] = true;
+            }
+            let prefix_len = needle_bytes.len().min(3);
+            let mut continuation = needle_bytes.len() - prefix_len;
+            for next in index + 1..self.blocks.len() {
+                if continuation == 0 {
+                    break;
+                }
+                let next_block = &self.blocks[next];
+                if next_block.len >= 3 && !Self::needle_part_can_match(next_block, needle_bytes) {
+                    break;
+                }
+                needed[next] = true;
+                continuation = continuation.saturating_sub(next_block.len);
             }
         }
         if !self.original_tail.is_empty() {
@@ -2602,6 +2626,24 @@ mod tests {
                 "needle at {start}"
             );
         }
+    }
+
+    #[test]
+    fn compressed_search_matches_when_only_the_term_suffix_crosses_into_the_next_block() {
+        let needle = "bcclfxzvj";
+        let mut plain = "x".repeat(COMPRESSED_BLOCK_SIZE - 4);
+        plain.push_str(needle);
+        plain.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - 5));
+        let mut text = AsciiText::default();
+        text.append_raw(&plain);
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            text.find_needle(needle, &finder, needle.len()),
+            Some((
+                COMPRESSED_BLOCK_SIZE - 4,
+                COMPRESSED_BLOCK_SIZE - 4 + needle.len()
+            ))
+        );
     }
 
     fn reference_bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
