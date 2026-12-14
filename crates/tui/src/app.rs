@@ -251,6 +251,10 @@ pub enum Effect {
         session: SessionId,
         cwd: PathBuf,
     },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+    },
     WatchPullRequest {
         session: SessionId,
         cwd: PathBuf,
@@ -991,6 +995,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
         ("git.prStatus", "Git: show the linked pull request status"),
+        ("git.prApprove", "Git: approve the linked pull request"),
         (
             "git.prWatch",
             "Git: watch the linked pull request for changes (on/off)",
@@ -4512,6 +4517,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 cwd: meta.cwd.clone(),
             })]
         }),
+        "git.prApprove" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Approve the pull request for this branch?".into(),
+                "approve",
+                "Approve pull request",
+                Purpose::ApprovePullRequest {
+                    session: meta.id,
+                    cwd: meta.cwd.clone(),
+                },
+            )]
+        }),
         "git.prWatch" => command_session_meta(state, &command).map(|meta| {
             let enable = match command.arg.as_deref().map(str::trim) {
                 None | Some("") => None,
@@ -5442,6 +5458,9 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 branch,
             }))]
         }
+        Purpose::ApprovePullRequest { session, cwd } if value == "approve" => {
+            vec![Action::Effect(Effect::ApprovePullRequest { session, cwd })]
+        }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
         }),
@@ -5573,6 +5592,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::GitNewBranch { .. }
         | Purpose::GitCommit { .. }
         | Purpose::GitPrTitle { .. }
+        | Purpose::ApprovePullRequest { .. }
         | Purpose::SignInValue { .. }
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
@@ -8940,6 +8960,18 @@ mod tests {
                 cwd: session.cwd.clone(),
             }]
         );
+        type_text(&mut state, "/pr-approve");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Approve the pull request for this branch?"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ApprovePullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+
         for (input, enable) in [
             ("/pr-watch", None),
             ("/pr-watch on", Some(true)),

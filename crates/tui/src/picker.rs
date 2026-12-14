@@ -145,6 +145,10 @@ pub enum Purpose {
     GitPrTitle {
         cwd: std::path::PathBuf,
     },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {

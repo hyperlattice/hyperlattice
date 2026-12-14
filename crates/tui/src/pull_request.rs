@@ -11,7 +11,7 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,updatedAt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -125,6 +125,7 @@ pub(crate) struct PullRequest {
     pub merge_state: Option<String>,
     pub review: Option<String>,
     pub checks: Checks,
+    pub head_sha: Option<String>,
     pub updated: Option<DateTime<Utc>>,
 }
 
@@ -180,6 +181,7 @@ impl PullRequest {
             merge_state: text("mergeStateStatus").map(|text| text.to_ascii_uppercase()),
             review: text("reviewDecision").map(|text| text.to_ascii_uppercase()),
             checks,
+            head_sha: text("headRefOid"),
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
@@ -353,6 +355,68 @@ impl Client {
             };
         }
         classify_failure(branch, &String::from_utf8_lossy(&output.stderr))
+    }
+
+    pub async fn approve(&self, cwd: &Path, pull_request: &PullRequest) -> Result<(), Problem> {
+        if !cwd.is_dir() {
+            return Err(Problem::MissingDirectory(cwd.to_owned()));
+        }
+        let Some(head_sha) = pull_request.head_sha.as_deref() else {
+            return Err(Problem::Failed(
+                "the pull request head commit is unavailable; refresh its status first".into(),
+            ));
+        };
+        let endpoint = format!(
+            "repos/{{owner}}/{{repo}}/pulls/{}/reviews",
+            pull_request.number
+        );
+        let mut command = hl_engine::process::command(&self.gh);
+        command
+            .current_dir(cwd)
+            .args([
+                "api",
+                &endpoint,
+                "--method",
+                "POST",
+                "-f",
+                "event=APPROVE",
+                "-f",
+            ])
+            .arg(format!("commit_id={head_sha}"))
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => return Err(Problem::TimedOut),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::GhMissing);
+            }
+            Ok(Err(error)) => {
+                return Err(Problem::Failed(format!("Could not run gh: {error}")));
+            }
+            Ok(Ok(output)) => output,
+        };
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if [
+            "gh auth login",
+            "not logged in",
+            "authentication required",
+            "bad credentials",
+            "requires authentication",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            Err(Problem::Unauthenticated)
+        } else {
+            Err(Problem::Failed(first_line(&output.stderr)))
+        }
     }
 
     async fn current_branch(&self, cwd: &Path) -> Result<String, Problem> {
@@ -774,7 +838,7 @@ mod tests {
 
     fn pr_json(state: &str, review: &str, checks: &str) -> String {
         format!(
-            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"updatedAt":"2026-12-14T16:40:00Z"}}"#
+            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"headRefOid":"0123456789abcdef0123456789abcdef01234567","updatedAt":"2026-12-14T16:40:00Z"}}"#
         )
     }
 
@@ -806,6 +870,10 @@ mod tests {
             PullRequest::parse(&pr_json("OPEN", "REVIEW_REQUIRED", &checks)).unwrap();
         assert_eq!(pull_request.number, 42);
         assert_eq!(pull_request.url, "https://github.com/acme/widgets/pull/42");
+        assert_eq!(
+            pull_request.head_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert_eq!(
             pull_request.checks,
             Checks {
@@ -1299,6 +1367,44 @@ cat "$reply.out"
                 client.lookup(&fixture.repo).await,
                 Lookup::Unavailable(Problem::Failed(message)) if message.contains("unreadable")
             ));
+        }
+
+        #[tokio::test]
+        async fn approve_posts_a_review_for_the_seen_head() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok("{}"));
+            let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            fixture
+                .client()
+                .approve(&fixture.repo, &pull_request)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.calls(),
+                [
+                    "api repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn approve_reports_authentication_and_api_failures() {
+            let fixture = Fixture::new(true);
+            fixture.reply(
+                Some(1),
+                Err("You are not logged into any GitHub hosts. To log in, run: gh auth login"),
+            );
+            fixture.reply(Some(2), Err("HTTP 422: Validation Failed"));
+            let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            let client = fixture.client();
+            assert_eq!(
+                client.approve(&fixture.repo, &pull_request).await,
+                Err(Problem::Unauthenticated)
+            );
+            assert_eq!(
+                client.approve(&fixture.repo, &pull_request).await,
+                Err(Problem::Failed("HTTP 422: Validation Failed".into()))
+            );
         }
 
         #[tokio::test]

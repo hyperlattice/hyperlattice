@@ -5417,6 +5417,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("push", "git.push"),
     ("pr", "git.pr"),
     ("pr-status", "git.prStatus"),
+    ("pr-approve", "git.prApprove"),
     ("pr-watch", "git.prWatch"),
     ("worktree", "session.newWorktree"),
     ("finish-worktree", "session.finishWorktree"),

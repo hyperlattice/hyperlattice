@@ -948,6 +948,68 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::ApprovePullRequest { cwd, .. } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.state != "OPEN" =>
+                            {
+                                Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is {}; only an open pull request can be approved.",
+                                        pull_request.number,
+                                        pull_request.state_label()
+                                    ),
+                                }
+                            }
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.review.as_deref() == Some("APPROVED") =>
+                            {
+                                Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is already approved.",
+                                        pull_request.number
+                                    ),
+                                }
+                            }
+                            pull_request::Lookup::Found(pull_request) => {
+                                match client.approve(&cwd, &pull_request).await {
+                                    Ok(()) => Notice {
+                                        level: NoticeLevel::Success,
+                                        text: format!("Approved PR #{}.", pull_request.number),
+                                    },
+                                    Err(problem) => Notice {
+                                        level: NoticeLevel::Warning,
+                                        text: format!(
+                                            "Could not approve PR #{}: {}",
+                                            pull_request.number,
+                                            problem.message()
+                                        ),
+                                    },
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
                 Effect::WatchPullRequest {
                     session,
                     cwd,
