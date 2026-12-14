@@ -1690,6 +1690,12 @@ fn superseded_by_next(current: &EngineEvent, next: &EngineEvent) -> bool {
             EngineEvent::PromptCommands {
                 session: second, ..
             },
+        )
+        | (
+            EngineEvent::PromptSuggestion { session: first, .. },
+            EngineEvent::PromptSuggestion {
+                session: second, ..
+            },
         ) => first == second,
         (
             EngineEvent::Capabilities { account: first, .. },
@@ -5473,6 +5479,15 @@ mod tests {
             status: SessionStatus::Running,
         };
         assert!(!superseded_by_next(&first, &status));
+        let first_suggestion = EngineEvent::PromptSuggestion {
+            session,
+            suggestion: Some("first".into()),
+        };
+        let next_suggestion = EngineEvent::PromptSuggestion {
+            session,
+            suggestion: None,
+        };
+        assert!(superseded_by_next(&first_suggestion, &next_suggestion));
     }
 
     #[test]
