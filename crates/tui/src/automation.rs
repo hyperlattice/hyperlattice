@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
@@ -718,31 +719,64 @@ fn write_pool_pid(file: &std::fs::File, pid: u32) {
 }
 
 const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+const GATE_OUTPUT_DRAIN: Duration = Duration::from_millis(200);
 const GATE_OUTPUT_BYTES: usize = 4096;
 
-async fn read_capped<R>(mut reader: R) -> std::io::Result<Vec<u8>>
+type OutputCapture = Arc<Mutex<Vec<u8>>>;
+
+async fn read_capped<R>(mut reader: R, capture: OutputCapture)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut output = Vec::new();
     let mut buffer = [0_u8; 2048];
     loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok(output);
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        if let Ok(mut output) = capture.lock() {
+            let remaining = GATE_OUTPUT_BYTES.saturating_sub(output.len());
+            output.extend_from_slice(&buffer[..read.min(remaining)]);
         }
-        let remaining = GATE_OUTPUT_BYTES.saturating_sub(output.len());
-        output.extend_from_slice(&buffer[..read.min(remaining)]);
     }
 }
 
-async fn run_gate(gate: &str, cwd: &Path) -> (bool, String, String) {
+fn spawn_capped_reader<R>(reader: R) -> (OutputCapture, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let capture = OutputCapture::default();
+    let task = tokio::spawn(read_capped(reader, capture.clone()));
+    (capture, task)
+}
+
+fn captured_output(capture: Option<&OutputCapture>) -> Vec<u8> {
+    capture
+        .and_then(|capture| capture.lock().ok().map(|output| output.clone()))
+        .unwrap_or_default()
+}
+
+async fn finish_output_reader(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task.take() else {
+        return;
+    };
+    if tokio::time::timeout(GATE_OUTPUT_DRAIN, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
+async fn run_gate(gate: &str, cwd: &Path, active: Option<&ActiveRun>) -> (bool, String, String) {
     let mut command = gate_command(gate);
     command
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -753,31 +787,37 @@ async fn run_gate(gate: &str, cwd: &Path) -> (bool, String, String) {
             );
         }
     };
-    let stdout = child
+    if let (Some(active), Some(pid)) = (active, child.id()) {
+        active.update_pid(pid, AutomationRunKind::Scheduled);
+    }
+    let (stdout_capture, mut stdout_task) = child
         .stdout
         .take()
-        .map(|stdout| tokio::spawn(async move { read_capped(stdout).await.unwrap_or_default() }));
-    let stderr = child
+        .map(spawn_capped_reader)
+        .map(|(capture, task)| (Some(capture), Some(task)))
+        .unwrap_or((None, None));
+    let (stderr_capture, mut stderr_task) = child
         .stderr
         .take()
-        .map(|stderr| tokio::spawn(async move { read_capped(stderr).await.unwrap_or_default() }));
+        .map(spawn_capped_reader)
+        .map(|(capture, task)| (Some(capture), Some(task)))
+        .unwrap_or((None, None));
     let mut timed_out = false;
     let status = match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
         Ok(status) => status.ok(),
         Err(_) => {
             timed_out = true;
+            if let Some(pid) = child.id() {
+                let _ = stop_process_tree(pid);
+            }
             let _ = child.kill().await;
             child.wait().await.ok()
         }
     };
-    let stdout = match stdout {
-        Some(stdout) => stdout.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let stderr = match stderr {
-        Some(stderr) => stderr.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
+    finish_output_reader(&mut stdout_task).await;
+    finish_output_reader(&mut stderr_task).await;
+    let stdout = captured_output(stdout_capture.as_ref());
+    let stderr = captured_output(stderr_capture.as_ref());
     let mut output = String::new();
     if !stdout.is_empty() {
         output.push_str("[stdout]\n");
@@ -1087,9 +1127,8 @@ async fn daemon(
             })
             .collect();
         due_automations.sort_by(|(first_name, first), (second_name, second)| {
-            first
-                .last_started_at
-                .cmp(&second.last_started_at)
+            last_pool_attempt(first)
+                .cmp(&last_pool_attempt(second))
                 .then_with(|| first_name.cmp(second_name))
         });
         for (name, automation) in due_automations {
@@ -1118,6 +1157,15 @@ async fn daemon(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+fn last_pool_attempt(automation: &Automation) -> Option<DateTime<Utc>> {
+    automation
+        .last_started_at
+        .iter()
+        .chain(automation.last_gate_skipped_at.iter())
+        .max()
+        .cloned()
 }
 
 fn due(automation: &Automation, now: DateTime<Utc>) -> bool {
@@ -1213,7 +1261,7 @@ async fn execute_automation(
     if kind == AutomationRunKind::Scheduled
         && let Some(gate) = &automation.gate
     {
-        let (passed, reason, output) = run_gate(gate, &automation.cwd).await;
+        let (passed, reason, output) = run_gate(gate, &automation.cwd, active.as_ref()).await;
         if !passed {
             let log = log_dir.join(format!(
                 "{}-{}-gate-skipped.log",

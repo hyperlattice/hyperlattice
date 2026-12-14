@@ -432,3 +432,112 @@ fn full_pools_do_not_execute_gates() {
     assert!(automation_json(dir.path(), "gated")["last_gate_skipped_at"].is_null());
     drop(slot);
 }
+
+#[test]
+fn failing_gates_do_not_starve_unattempted_pool_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, gate) in [("alpha", "sleep 1; exit 1"), ("beta", "exit 0")] {
+        let output = run(
+            dir.path(),
+            &[
+                "add",
+                name,
+                "summarize the repository",
+                "--every",
+                "1s",
+                "--cwd",
+                dir.path().to_str().unwrap(),
+                "--gate",
+                gate,
+                "--pool",
+                "gated-fair",
+                "--pool-limit",
+                "1",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _scheduler = start_scheduler(dir.path());
+
+    wait_for(
+        || runs_count(dir.path(), "beta") >= 1,
+        Duration::from_secs(12),
+        "the unattempted pooled automation to run despite gate skips",
+    );
+    let alpha = automation_json(dir.path(), "alpha");
+    assert_eq!(alpha["runs"], 0);
+    assert!(!alpha["last_gate_skipped_at"].is_null());
+}
+
+#[test]
+fn subprocess_pipe_holders_do_not_delay_gate_skip_records() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(dir.path(), "gated", "sleep 5 & exit 1");
+    let _scheduler = start_scheduler(dir.path());
+
+    wait_for(
+        || !automation_json(dir.path(), "gated")["last_gate_skipped_at"].is_null(),
+        Duration::from_secs(4),
+        "the gate skip to be recorded without waiting for pipe EOF",
+    );
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_the_scheduler_stops_running_gate_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    add_gated_automation(
+        dir.path(),
+        "gated",
+        "printf '%s' $$ > gate-shell.pid; sleep 20 & printf '%s' $! > gate-sleep.pid; wait",
+    );
+    let _scheduler = start_scheduler(dir.path());
+    wait_for(
+        || {
+            std::fs::read_to_string(dir.path().join("gate-shell.pid"))
+                .is_ok_and(|text| !text.is_empty())
+                && std::fs::read_to_string(dir.path().join("gate-sleep.pid"))
+                    .is_ok_and(|text| !text.is_empty())
+        },
+        Duration::from_secs(5),
+        "the gate process tree to start",
+    );
+    let shell_pid: u32 = std::fs::read_to_string(dir.path().join("gate-shell.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let sleep_pid: u32 = std::fs::read_to_string(dir.path().join("gate-sleep.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let output = run(dir.path(), &["stop"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for(
+        || !process_alive(shell_pid) && !process_alive(sleep_pid),
+        Duration::from_secs(5),
+        "the gate process tree to stop",
+    );
+}
