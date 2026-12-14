@@ -1609,6 +1609,16 @@ mod tests {
         assert_eq!(usage.output_tokens, 30);
         assert_eq!(usage.reasoning_tokens, 12);
         assert_eq!(usage.other_output_tokens(), 18);
+
+        let clamped = token_usage(&json!({
+            "last": {
+                "inputTokens": 100,
+                "outputTokens": 10,
+                "reasoningOutputTokens": 12
+            }
+        }))
+        .unwrap();
+        assert_eq!(clamped.reasoning_tokens, 10);
     }
     use crate::agent::AgentCommand;
     use crate::agent::testing::{Peer, mock_connector};

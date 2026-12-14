@@ -1929,6 +1929,7 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         .unwrap_or(0);
     let reasoning = update
         .get("reasoningTokens")
+        .or_else(|| update.get("thoughtTokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cost_usd = update
@@ -2018,6 +2019,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(clamped.reasoning_tokens, 10);
+
+        let thought = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "thoughtTokens": 9
+        }))
+        .unwrap();
+        assert_eq!(thought.reasoning_tokens, 9);
     }
 
     #[test]

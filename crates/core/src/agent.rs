@@ -205,13 +205,14 @@ pub struct TokenUsage {
     pub input_tokens: u64,
     /// Total output tokens, including the optional reasoning subset.
     pub output_tokens: u64,
-    /// Output tokens spent on model reasoning. This is a subset of `output_tokens`.
-    #[serde(default)]
-    pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub context_window: u64,
     pub cost_usd: Option<f64>,
+    /// Output tokens spent on model reasoning. This is a subset of `output_tokens`.
+    /// Keep this addition last because remote frames encode fields positionally.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 impl TokenUsage {
@@ -586,6 +587,23 @@ mod tests {
             fold_search_text("Æsop œuvre Søren ß Łódź"),
             "aesop oeuvre soren ss lodz"
         );
+    }
+
+    #[test]
+    fn legacy_token_usage_json_defaults_reasoning_to_zero() {
+        let usage: TokenUsage = serde_json::from_str(
+            r#"{
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_read_tokens": 3,
+                "cache_write_tokens": 4,
+                "context_window": 5,
+                "cost_usd": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens, 0);
+        assert_eq!(usage.other_output_tokens(), 2);
     }
 
     #[test]

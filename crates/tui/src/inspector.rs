@@ -600,12 +600,13 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                     Role::Text,
                 ),
             ];
-            if usage.reasoning_tokens > 0 {
+            let reasoning_tokens = usage.reasoning_tokens.min(usage.output_tokens);
+            if reasoning_tokens > 0 {
                 out.extend([
                     (
                         format!(
                             "    Thinking        {:>10}",
-                            format_tokens(usage.reasoning_tokens)
+                            format_tokens(reasoning_tokens)
                         ),
                         Role::TextMuted,
                     ),

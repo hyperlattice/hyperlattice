@@ -432,6 +432,59 @@ where
     decode_frame(&payload)
 }
 
+fn decode_engine_server_frame_compat(wire: &[u8]) -> Result<EngineServerFrame> {
+    match decode_encoded_frame::<EngineServerFrame>(wire) {
+        Ok(frame) => Ok(frame),
+        Err(primary_error) => {
+            if wire.len() >= 4 {
+                let header = u32::from_le_bytes(wire[..4].try_into()?);
+                let compression = header & FRAME_FLAGS;
+                let length = (header & !FRAME_FLAGS) as usize;
+                if wire.len() == length + 4
+                    && let Ok(mut payload) =
+                        decompress_frame_payload(compression, wire[4..].to_vec())
+                {
+                    payload.extend_from_slice(&0_u64.to_le_bytes());
+                    if let Ok(
+                        frame @ EngineServerFrame::Event {
+                            event: EngineEvent::TokenUsage { .. },
+                            ..
+                        },
+                    ) = decode_frame::<EngineServerFrame>(&payload)
+                    {
+                        return Ok(frame);
+                    }
+                }
+            }
+            Err(primary_error)
+        }
+    }
+}
+
+// Bincode uses fixed u32 variant indices: EngineServerFrame::Event is 1 and
+// EngineEvent::TokenUsage is 23. This cheap shape check keeps ordinary journal
+// loading from decoding every frame just to find legacy token-usage payloads.
+fn token_usage_frame_candidate(wire: &[u8]) -> bool {
+    if wire.len() < 4 + 16 {
+        return false;
+    }
+    let header = u32::from_le_bytes(wire[..4].try_into().unwrap());
+    if header & FRAME_FLAGS != 0 {
+        return false;
+    }
+    let payload = &wire[4..];
+    payload[..4] == 1_u32.to_le_bytes() && payload[12..16] == 23_u32.to_le_bytes()
+}
+
+fn repair_legacy_engine_server_frame(wire: &[u8]) -> Option<Vec<u8>> {
+    if !token_usage_frame_candidate(wire) || decode_encoded_frame::<EngineServerFrame>(wire).is_ok()
+    {
+        return None;
+    }
+    let frame = decode_engine_server_frame_compat(wire).ok()?;
+    encode_frame(&frame).ok()
+}
+
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
@@ -519,7 +572,7 @@ enum ReplayClass {
 }
 
 fn encoded_frame_replay_class(frame: &[u8]) -> ReplayClass {
-    decode_encoded_frame::<EngineServerFrame>(frame)
+    decode_engine_server_frame_compat(frame)
         .ok()
         .map(|frame| match frame {
             EngineServerFrame::Event { event, .. } => replay_class(&event),
@@ -839,7 +892,7 @@ fn compact_incremental_queue_replay(
     current_queues: &HashMap<SessionId, Vec<TurnQueueEntry>>,
 ) -> Result<Vec<Arc<JournalEntry>>> {
     fn event(entry: &JournalEntry) -> Option<EngineEvent> {
-        decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        decode_engine_server_frame_compat(&entry.frame)
             .ok()
             .and_then(|frame| match frame {
                 EngineServerFrame::Event { event, .. } => Some(event),
@@ -1061,6 +1114,7 @@ impl Journal {
                 }
                 return Err(error.into());
             }
+            let frame = repair_legacy_engine_server_frame(&frame).unwrap_or(frame);
 
             if storage.format == JournalStorageFormat::V2 {
                 last_seq = seq;
@@ -1390,7 +1444,7 @@ fn replay_request_resolver(journal: &Journal) -> RequestResolver {
         match entry.replay_class() {
             ReplayClass::Critical(CriticalJournalAction::Track(_)) => {
                 if let Ok(EngineServerFrame::Event { event, .. }) =
-                    decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+                    decode_engine_server_frame_compat(&entry.frame)
                 {
                     resolver.track_event(&event);
                 }
@@ -1419,7 +1473,7 @@ fn replay_open_request_frames(journal: &Journal) -> Vec<Arc<JournalEntry>> {
             continue;
         }
         let Ok(EngineServerFrame::Event { event, .. }) =
-            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+            decode_engine_server_frame_compat(&entry.frame)
         else {
             continue;
         };
@@ -1843,7 +1897,7 @@ fn append_coalesced_event(hub: &Hub, event: &EngineEvent) {
         let recovered = std::mem::take(&mut *hub.restart_requests.lock().unwrap());
         for frame in recovered {
             let Ok(EngineServerFrame::Event { event, .. }) =
-                decode_encoded_frame::<EngineServerFrame>(&frame.frame)
+                decode_engine_server_frame_compat(&frame.frame)
             else {
                 continue;
             };
@@ -2918,7 +2972,7 @@ fn journal_agent_events(hub: &Hub, wanted: SessionId) -> Vec<AgentEvent> {
                     event: agent,
                 },
             ..
-        }) = decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+        }) = decode_engine_server_frame_compat(&entry.frame)
         else {
             continue;
         };
@@ -2940,7 +2994,7 @@ fn journal_history_result(
             break;
         }
         let Ok(EngineServerFrame::Event { event, .. }) =
-            decode_encoded_frame::<EngineServerFrame>(&entry.frame)
+            decode_engine_server_frame_compat(&entry.frame)
         else {
             continue;
         };
@@ -4250,7 +4304,7 @@ fn small_batch_event(frame: &[u8]) -> Option<(usize, (u64, EngineEvent))> {
     if decompressed_len > EVENT_BATCH_MAX_FRAME_BYTES {
         return None;
     }
-    match decode_encoded_frame::<EngineServerFrame>(frame).ok()? {
+    match decode_engine_server_frame_compat(frame).ok()? {
         EngineServerFrame::Event { seq, event } => Some((decompressed_len, (seq, event))),
         _ => None,
     }
@@ -5806,6 +5860,70 @@ mod tests {
         assert_eq!(journal.latest_seq(), 0);
         assert!(journal.entries.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), JOURNAL_MAGIC);
+    }
+
+    #[test]
+    fn legacy_token_usage_journal_frames_are_repaired_on_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(9101);
+        let usage_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 1,
+            event: EngineEvent::TokenUsage {
+                session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    cache_read_tokens: 30,
+                    cache_write_tokens: 40,
+                    context_window: 50,
+                    cost_usd: None,
+                    reasoning_tokens: 5,
+                },
+            },
+        })
+        .unwrap();
+        let mut legacy_usage_frame = usage_frame.clone();
+        let header = u32::from_le_bytes(legacy_usage_frame[..4].try_into().unwrap());
+        assert_eq!(header & FRAME_FLAGS, 0);
+        let legacy_len = (header - 8).to_le_bytes();
+        legacy_usage_frame[..4].copy_from_slice(&legacy_len);
+        legacy_usage_frame.truncate(legacy_usage_frame.len() - 8);
+        assert!(decode_encoded_frame::<EngineServerFrame>(&legacy_usage_frame).is_err());
+        let snapshot_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 2,
+            event: EngineEvent::Snapshot(Snapshot::default()),
+        })
+        .unwrap();
+
+        let mut bytes = JOURNAL_MAGIC.to_vec();
+        for (seq, frame) in [(1u64, legacy_usage_frame), (2u64, snapshot_frame)] {
+            bytes.extend_from_slice(&seq.to_le_bytes());
+            bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            bytes.push(JOURNAL_RECORD_ORDINARY);
+            bytes.push(0);
+            bytes.extend_from_slice(&[0; 2]);
+            bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 2);
+        let replay = journal.replay(None);
+        assert_eq!(replay.len(), 2);
+        let Ok(EngineServerFrame::Event {
+            event: EngineEvent::TokenUsage { usage, .. },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&replay[0].frame)
+        else {
+            panic!("expected a repaired token usage frame");
+        };
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 30);
+        assert_eq!(usage.cache_write_tokens, 40);
+        assert_eq!(usage.context_window, 50);
+        assert_eq!(usage.reasoning_tokens, 0);
     }
 
     #[test]
@@ -9846,7 +9964,6 @@ mod tests {
             serde_json::to_string_pretty(&reports).unwrap()
         );
     }
-
     #[test]
     #[ignore = "manual performance benchmark"]
     fn benchmark_compressed_delta_replay() {
