@@ -666,6 +666,13 @@ impl PoolSlot {
     }
 }
 
+#[cfg(unix)]
+fn inheritable_pool_slot(slot: &PoolSlot) -> Option<std::os::fd::OwnedFd> {
+    // `dup` clears close-on-exec on the copy, so a detached exec child keeps
+    // holding the pool lock if the scheduler exits first.
+    rustix::io::dup(&slot.file).ok()
+}
+
 fn write_pool_pid(file: &std::fs::File, pid: u32) {
     use std::io::{Seek as _, SeekFrom, Write as _};
     if file.set_len(0).is_err() {
@@ -1106,7 +1113,12 @@ async fn execute_automation(
     if kind == AutomationRunKind::Scheduled {
         command.process_group(0);
     }
-    let output = match command.spawn() {
+    let spawned = {
+        #[cfg(unix)]
+        let _inherited_pool_slot = pool_slot.as_ref().and_then(inheritable_pool_slot);
+        command.spawn()
+    };
+    let output = match spawned {
         Ok(mut child) => {
             if let Some(pid) = child.id() {
                 if let Some(active) = &active {
@@ -1368,5 +1380,27 @@ mod tests {
         assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_none());
         drop(high);
         assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_pool_slots_remain_locked_after_scheduler_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let slot = PoolSlot::try_acquire(&paths, "workers", 1).unwrap();
+        let inherited = inheritable_pool_slot(&slot).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        drop(inherited);
+        drop(slot);
+        let blocked = PoolSlot::try_acquire(&paths, "workers", 1).is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(blocked);
     }
 }
