@@ -223,6 +223,7 @@ pub struct Model {
     deferred_history_events: HashMap<SessionId, VecDeque<AgentEvent>>,
     journaled_text_tails: HashMap<(SessionId, bool), JournaledTextTail>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
+    pub prompt_suggestions: HashMap<SessionId, String>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
@@ -521,6 +522,7 @@ impl Model {
             deferred_history_events: HashMap::new(),
             journaled_text_tails: HashMap::new(),
             prompt_commands: HashMap::new(),
+            prompt_suggestions: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
             mcp: HashMap::new(),
@@ -621,6 +623,17 @@ impl Model {
             EngineEvent::PromptCommands { session, commands } => {
                 self.prompt_commands.insert(session, commands);
             }
+            EngineEvent::PromptSuggestion {
+                session,
+                suggestion,
+            } => match suggestion {
+                Some(suggestion) => {
+                    self.prompt_suggestions.insert(session, suggestion);
+                }
+                None => {
+                    self.prompt_suggestions.remove(&session);
+                }
+            },
             EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
@@ -652,6 +665,9 @@ impl Model {
                 self.turn_queues.remove(&session);
             }
             EngineEvent::SessionStatus { session, status } => {
+                if matches!(status, SessionStatus::Running) {
+                    self.prompt_suggestions.remove(&session);
+                }
                 let was = self.status_of(session);
                 if status != was {
                     self.acknowledged_failures.remove(&session);
@@ -733,6 +749,9 @@ impl Model {
                 }
                 if let Some(commands) = self.prompt_commands.remove(&old) {
                     self.prompt_commands.insert(id, commands);
+                }
+                if let Some(suggestion) = self.prompt_suggestions.remove(&old) {
+                    self.prompt_suggestions.insert(id, suggestion);
                 }
                 if let Some(usage) = self.token_usage.remove(&old) {
                     self.token_usage.insert(id, usage);
@@ -1103,6 +1122,9 @@ impl Model {
             | EngineEvent::LoginLink { .. }
             | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
+                if matches!(event, AgentEvent::UserMessage(_)) {
+                    self.prompt_suggestions.remove(&session);
+                }
                 let Some(event) =
                     filter_journaled_text_tail(&mut self.journaled_text_tails, session, event)
                 else {
@@ -1222,6 +1244,8 @@ impl Model {
         self.deferred_history_events
             .retain(|session, _| known.contains(session));
         self.token_usage
+            .retain(|session, _| known.contains(session));
+        self.prompt_suggestions
             .retain(|session, _| known.contains(session));
         if self.active.is_some_and(|active| !known.contains(&active)) {
             self.active = None;

@@ -109,6 +109,7 @@ pub struct State {
     host_drain_pending: HashSet<SessionId>,
     cancelled_shared: HashMap<SessionId, Vec<Prompt>>,
     drafts: HashMap<SessionId, Draft>,
+    dismissed_suggestions: HashMap<SessionId, String>,
     session: Option<SessionId>,
     slash: Option<usize>,
     modal: Option<Modal>,
@@ -1287,6 +1288,7 @@ fn send_with_shortcuts(
     if text.is_empty() && state.attachments.is_empty() {
         return Vec::new();
     }
+    dismiss_prompt_suggestion(state, cx);
     if cx.model.turn_running(session) {
         let can_steer = cx
             .model
@@ -1622,6 +1624,32 @@ fn stash_or_restore(state: &mut State) -> Vec<Action> {
             })]
         }
     }
+}
+
+fn accept_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
+    if !is_empty(state) || !state.attachments.is_empty() {
+        return false;
+    }
+    let Some(suggestion) = visible_prompt_suggestion(state, cx.model, cx.active).map(str::to_owned)
+    else {
+        return false;
+    };
+    reset_input(state);
+    state.input.insert_str(suggestion);
+    state.input.move_cursor(CursorMove::End);
+    true
+}
+
+fn dismiss_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
+    let Some(session) = cx.active else {
+        return false;
+    };
+    let Some(suggestion) = visible_prompt_suggestion(state, cx.model, cx.active).map(str::to_owned)
+    else {
+        return false;
+    };
+    state.dismissed_suggestions.insert(session, suggestion);
+    true
 }
 
 fn reset_input(state: &mut State) {
@@ -2785,6 +2813,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(draft) = state.drafts.remove(&old) {
                 state.drafts.insert(new, draft);
             }
+            if let Some(dismissed) = state.dismissed_suggestions.remove(&old) {
+                state.dismissed_suggestions.insert(new, dismissed);
+            }
             if state.session == Some(old) {
                 state.session = Some(new);
             }
@@ -2796,6 +2827,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::SessionRemoved(session) => {
             state.queues.remove(&session);
+            state.dismissed_suggestions.remove(&session);
             state.shared_queues.remove(&session);
             state
                 .shared_payloads
@@ -3456,6 +3488,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     _ => {}
                 }
             }
+            if matches!(key.code, KeyCode::Tab | KeyCode::Right)
+                && key.modifiers.is_empty()
+                && accept_prompt_suggestion(state, cx)
+            {
+                return Vec::new();
+            }
             if state.vim_enabled && state.vim_mode == VimMode::Normal && state.slash.is_none() {
                 return handle_vim_normal(state, key, cx);
             }
@@ -3468,6 +3506,9 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.last_yank = None;
             }
             match key.code {
+                KeyCode::Esc if is_empty(state) && dismiss_prompt_suggestion(state, cx) => {
+                    return Vec::new();
+                }
                 KeyCode::Esc if state.vim_enabled && state.vim_mode == VimMode::Insert => {
                     state.vim_mode = VimMode::Normal;
                     state.vim_pending = None;
@@ -4687,7 +4728,45 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
     Vec::new()
 }
 
-fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
+fn visible_prompt_suggestion<'a>(
+    state: &State,
+    model: &'a Model,
+    active: Option<SessionId>,
+) -> Option<&'a str> {
+    let session = active?;
+    let suggestion = model.prompt_suggestions.get(&session)?;
+    if state
+        .dismissed_suggestions
+        .get(&session)
+        .is_some_and(|dismissed| dismissed == suggestion)
+    {
+        return None;
+    }
+    Some(suggestion)
+}
+
+fn suggestion_placeholder(suggestion: &str, width: u16) -> String {
+    let text = suggestion.split_whitespace().collect::<Vec<_>>().join(" ");
+    let suffix = " · Tab";
+    let width = usize::from(width);
+    if width <= suffix.width() + 1 {
+        return suffix.trim_start().to_owned();
+    }
+    let mut text: String = text.chars().take(width - suffix.width()).collect();
+    if text.width() + suffix.width() > width {
+        while text.width() + suffix.width() > width && text.pop().is_some() {}
+    }
+    text.push_str(suffix);
+    text
+}
+
+fn placeholder(state: &State, model: &Model, active: Option<SessionId>, width: u16) -> String {
+    if is_empty(state)
+        && state.attachments.is_empty()
+        && let Some(suggestion) = visible_prompt_suggestion(state, model, active)
+    {
+        return suggestion_placeholder(suggestion, width);
+    }
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return "Type to start a new chat".into();
     };
@@ -4806,7 +4885,7 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
+        input.set_placeholder_text(placeholder(state, cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     } else {
         input.set_placeholder_text("");
@@ -5963,6 +6042,82 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn prompt_suggestions_are_shown_accepted_dismissed_and_withdrawn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run the focused tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run the focused tests · Tab"));
+
+        press(&mut state, "tab");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Run the focused tests".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert!(!render(&state).contains("Run the focused tests · Tab"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("Run the focused tests".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        assert!(!state.model.prompt_suggestions.contains_key(&session));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Commit the verified fix".into()),
+            }),
+        );
+        assert!(render(&state).contains("Commit the verified fix · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Commit the verified fix"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Open a follow-up chat".into()),
+            }),
+        );
+        assert!(render(&state).contains("Open a follow-up chat · Tab"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: None,
+            }),
+        );
+        assert!(!render(&state).contains("Open a follow-up chat"));
     }
 
     #[test]

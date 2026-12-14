@@ -1306,6 +1306,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
+            state.model.prompt_suggestions.remove(&session);
+            for worker in &orchestrated {
+                state.model.prompt_suggestions.remove(worker);
+            }
             state
                 .model
                 .transcripts
