@@ -11,7 +11,7 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,latestReviews,updatedAt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -126,6 +126,7 @@ pub(crate) struct PullRequest {
     pub review: Option<String>,
     pub checks: Checks,
     pub head_sha: Option<String>,
+    pub approved_by: Vec<String>,
     pub updated: Option<DateTime<Utc>>,
 }
 
@@ -182,6 +183,25 @@ impl PullRequest {
             review: text("reviewDecision").map(|text| text.to_ascii_uppercase()),
             checks,
             head_sha: text("headRefOid"),
+            approved_by: value
+                .get("latestReviews")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|review| {
+                    review
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|state| state.eq_ignore_ascii_case("APPROVED"))
+                })
+                .filter_map(|review| {
+                    review
+                        .get("author")
+                        .and_then(|author| author.get("login"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect(),
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
@@ -287,7 +307,7 @@ impl Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    Found(PullRequest),
+    Found(Box<PullRequest>),
     Missing { branch: String },
     Unavailable(Problem),
 }
@@ -298,6 +318,25 @@ fn api_hostname(url: &str) -> Option<&str> {
         .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
         .filter(|host| !host.is_empty())?;
     (!host.eq_ignore_ascii_case("github.com")).then_some(host)
+}
+
+fn api_failure(stderr: &[u8]) -> Problem {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if [
+        "gh auth login",
+        "not logged in",
+        "authentication required",
+        "bad credentials",
+        "requires authentication",
+        "http 401",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        Problem::Unauthenticated
+    } else {
+        Problem::Failed(first_line(stderr))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -358,7 +397,7 @@ impl Client {
         };
         if output.status.success() {
             return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
-                Ok(pull_request) => Lookup::Found(pull_request),
+                Ok(pull_request) => Lookup::Found(Box::new(pull_request)),
                 Err(message) => Lookup::Unavailable(Problem::Failed(message)),
             };
         }
@@ -414,21 +453,47 @@ impl Client {
         if output.status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let lower = stderr.to_ascii_lowercase();
-        if [
-            "gh auth login",
-            "not logged in",
-            "authentication required",
-            "bad credentials",
-            "requires authentication",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        {
-            Err(Problem::Unauthenticated)
+        Err(api_failure(&output.stderr))
+    }
+
+    pub async fn viewer_login(&self, cwd: &Path, url: &str) -> Result<String, Problem> {
+        if !cwd.is_dir() {
+            return Err(Problem::MissingDirectory(cwd.to_owned()));
+        }
+        let mut args = vec!["api"];
+        let hostname = api_hostname(url);
+        if let Some(hostname) = hostname {
+            args.push("--hostname");
+            args.push(hostname);
+        }
+        args.extend(["user", "--jq", ".login"]);
+        let mut command = hl_engine::process::command(&self.gh);
+        command
+            .current_dir(cwd)
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => return Err(Problem::TimedOut),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::GhMissing);
+            }
+            Ok(Err(error)) => {
+                return Err(Problem::Failed(format!("Could not run gh: {error}")));
+            }
+            Ok(Ok(output)) => output,
+        };
+        if !output.status.success() {
+            return Err(api_failure(&output.stderr));
+        }
+        let login = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if login.is_empty() {
+            Err(Problem::Failed("gh returned an empty user login".into()))
         } else {
-            Err(Problem::Failed(first_line(&output.stderr)))
+            Ok(login)
         }
     }
 
@@ -511,7 +576,7 @@ fn classify_failure(branch: String, stderr: &str) -> Lookup {
 
 pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice> {
     let pull_request = match lookup {
-        Lookup::Found(pull_request) => pull_request,
+        Lookup::Found(pull_request) => *pull_request,
         Lookup::Missing { branch } => {
             return Err(Notice {
                 level: NoticeLevel::Info,
@@ -574,7 +639,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub fn observe(&mut self, lookup: Lookup, interval: Duration) -> Step {
         match lookup {
-            Lookup::Found(pull_request) => self.found(pull_request, interval),
+            Lookup::Found(pull_request) => self.found(*pull_request, interval),
             Lookup::Missing { branch } => {
                 let text = match &self.last {
                     Some(last) => format!(
@@ -851,8 +916,18 @@ mod tests {
 
     fn pr_json(state: &str, review: &str, checks: &str) -> String {
         format!(
-            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"headRefOid":"0123456789abcdef0123456789abcdef01234567","updatedAt":"2026-12-14T16:40:00Z"}}"#
+            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"headRefOid":"0123456789abcdef0123456789abcdef01234567","latestReviews":[],"updatedAt":"2026-12-14T16:40:00Z"}}"#
         )
+    }
+
+    #[test]
+    fn parses_latest_review_approval_logins() {
+        let json = pr_json("OPEN", "APPROVED", PASSED).replace(
+            "\"latestReviews\":[]",
+            "\"latestReviews\":[{\"author\":{\"login\":\"octocat\"},\"state\":\"APPROVED\"},{\"author\":{\"login\":\"hubot\"},\"state\":\"CHANGES_REQUESTED\"}]",
+        );
+        let pull_request = PullRequest::parse(&json).unwrap();
+        assert_eq!(pull_request.approved_by, ["octocat"]);
     }
 
     const PENDING: &str =
@@ -863,8 +938,12 @@ mod tests {
         r#"{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE"}"#;
     const CONTEXT_OK: &str = r#"{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}"#;
 
+    fn lookup_json(json: &str) -> Lookup {
+        Lookup::Found(Box::new(PullRequest::parse(json).unwrap()))
+    }
+
     fn found(state: &str, review: &str, checks: &str) -> Lookup {
-        Lookup::Found(PullRequest::parse(&pr_json(state, review, checks)).unwrap())
+        lookup_json(&pr_json(state, review, checks))
     }
 
     #[test]
@@ -1072,16 +1151,10 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.observe(found("OPEN", "", PASSED), interval);
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
-        let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
-            interval,
-        );
+        let step = tracker.observe(lookup_json(&unknown), interval);
         assert_eq!(step.notice, None);
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
-        let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
-            interval,
-        );
+        let step = tracker.observe(lookup_json(&conflicting), interval);
         let notice = step.notice.unwrap();
         assert_eq!(notice.level, NoticeLevel::Warning);
         assert!(
@@ -1096,27 +1169,15 @@ mod tests {
         let interval = Duration::from_secs(120);
         let mut tracker = Tracker::default();
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
-        tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
-            interval,
-        );
+        tracker.observe(lookup_json(&unknown), interval);
         let mergeable = pr_json("OPEN", "", PASSED);
-        let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&mergeable).unwrap()),
-            interval,
-        );
+        let step = tracker.observe(lookup_json(&mergeable), interval);
         assert_eq!(step.notice, None);
         let mut tracker = Tracker::default();
-        tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
-            interval,
-        );
+        tracker.observe(lookup_json(&unknown), interval);
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
         let notice = tracker
-            .observe(
-                Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
-                interval,
-            )
+            .observe(lookup_json(&conflicting), interval)
             .notice
             .unwrap();
         assert_eq!(notice.level, NoticeLevel::Warning);
@@ -1176,13 +1237,13 @@ mod tests {
         let other = pr_json("OPEN", "", PASSED)
             .replace("\"number\":42", "\"number\":43")
             .replace("pull/42", "pull/43");
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(lookup_json(&other), interval);
         assert_eq!(step.next, Some(interval));
         assert_eq!(
             step.notice.unwrap().text,
             "Branch now links PR #43 Add watcher instead of PR #42: open · mergeable (blocked) · no review decision · checks: 1 passed."
         );
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(lookup_json(&other), interval);
         assert_eq!(step.notice, None);
     }
 
@@ -1401,23 +1462,26 @@ cat "$reply.out"
         }
 
         #[tokio::test]
-        async fn approve_uses_the_enterprise_host() {
+        async fn approve_and_viewer_lookup_use_the_enterprise_host() {
             let fixture = Fixture::new(true);
-            fixture.reply(None, Ok("{}"));
+            fixture.reply(Some(1), Ok("{}"));
+            fixture.reply(Some(2), Ok("octocat"));
             let enterprise_json = pr_json("OPEN", "", PASSED).replace(
                 "https://github.com/acme/widgets/pull/42",
                 "https://ghe.acme.test/acme/widgets/pull/42",
             );
             let pull_request = PullRequest::parse(&enterprise_json).unwrap();
-            fixture
-                .client()
-                .approve(&fixture.repo, &pull_request)
-                .await
-                .unwrap();
+            let client = fixture.client();
+            client.approve(&fixture.repo, &pull_request).await.unwrap();
+            assert_eq!(
+                client.viewer_login(&fixture.repo, &pull_request.url).await,
+                Ok("octocat".into())
+            );
             assert_eq!(
                 fixture.calls(),
                 [
-                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567"
+                    "api --hostname ghe.acme.test repos/{owner}/{repo}/pulls/42/reviews --method POST -f event=APPROVE -f commit_id=0123456789abcdef0123456789abcdef01234567",
+                    "api --hostname ghe.acme.test user --jq .login"
                 ]
             );
         }
@@ -1430,6 +1494,7 @@ cat "$reply.out"
                 Err("You are not logged into any GitHub hosts. To log in, run: gh auth login"),
             );
             fixture.reply(Some(2), Err("HTTP 422: Validation Failed"));
+            fixture.reply(Some(3), Err("HTTP 401: Unauthorized"));
             let pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
             let client = fixture.client();
             assert_eq!(
@@ -1439,6 +1504,45 @@ cat "$reply.out"
             assert_eq!(
                 client.approve(&fixture.repo, &pull_request).await,
                 Err(Problem::Failed("HTTP 422: Validation Failed".into()))
+            );
+            assert_eq!(
+                client.approve(&fixture.repo, &pull_request).await,
+                Err(Problem::Unauthenticated)
+            );
+        }
+
+        #[tokio::test]
+        async fn approve_rejects_missing_head_directory_gh_and_times_out() {
+            let fixture = Fixture::new(true);
+            fixture.reply(None, Ok("{}"));
+            let mut pull_request = PullRequest::parse(&pr_json("OPEN", "", PASSED)).unwrap();
+            pull_request.head_sha = None;
+            assert!(matches!(
+                fixture
+                    .client()
+                    .approve(&fixture.repo, &pull_request)
+                    .await,
+                Err(Problem::Failed(message)) if message.contains("head commit is unavailable")
+            ));
+
+            pull_request.head_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+            let gone = fixture.dir.path().join("gone");
+            assert_eq!(
+                fixture.client().approve(&gone, &pull_request).await,
+                Err(Problem::MissingDirectory(gone))
+            );
+
+            let missing = Client::new(fixture.dir.path().join("no-such-gh"));
+            assert_eq!(
+                missing.approve(&fixture.repo, &pull_request).await,
+                Err(Problem::GhMissing)
+            );
+
+            std::fs::write(fixture.dir.path().join("sleep"), "").unwrap();
+            let slow = fixture.client().with_timeout(Duration::from_millis(300));
+            assert_eq!(
+                slow.approve(&fixture.repo, &pull_request).await,
+                Err(Problem::TimedOut)
             );
         }
 

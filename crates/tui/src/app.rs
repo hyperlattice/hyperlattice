@@ -8963,6 +8963,12 @@ mod tests {
         type_text(&mut state, "/pr-approve");
         press(&mut state, "enter");
         assert!(render(&state).contains("Approve the pull request for this branch?"));
+        assert!(press(&mut state, "enter").is_empty());
+        type_text(&mut state, "/pr-approve");
+        press(&mut state, "enter");
+        assert!(press(&mut state, "esc").is_empty());
+        type_text(&mut state, "/pr-approve");
+        press(&mut state, "enter");
         press(&mut state, "down");
         assert_eq!(
             press(&mut state, "enter"),

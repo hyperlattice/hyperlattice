@@ -965,28 +965,40 @@ async fn event_loop(
                                     ),
                                 }
                             }
-                            pull_request::Lookup::Found(pull_request)
-                                if pull_request.review.as_deref() == Some("APPROVED") =>
-                            {
-                                Notice {
-                                    level: NoticeLevel::Info,
-                                    text: format!(
-                                        "PR #{} is already approved.",
-                                        pull_request.number
-                                    ),
-                                }
-                            }
                             pull_request::Lookup::Found(pull_request) => {
-                                match client.approve(&cwd, &pull_request).await {
-                                    Ok(()) => Notice {
-                                        level: NoticeLevel::Success,
-                                        text: format!("Approved PR #{}.", pull_request.number),
+                                match client.viewer_login(&cwd, &pull_request.url).await {
+                                    Ok(login)
+                                        if pull_request
+                                            .approved_by
+                                            .iter()
+                                            .any(|author| author.eq_ignore_ascii_case(&login)) =>
+                                    {
+                                        Notice {
+                                            level: NoticeLevel::Info,
+                                            text: format!(
+                                                "You already approved PR #{}.",
+                                                pull_request.number
+                                            ),
+                                        }
+                                    }
+                                    Ok(_) => match client.approve(&cwd, &pull_request).await {
+                                        Ok(()) => Notice {
+                                            level: NoticeLevel::Success,
+                                            text: format!("Approved PR #{}.", pull_request.number),
+                                        },
+                                        Err(problem) => Notice {
+                                            level: NoticeLevel::Warning,
+                                            text: format!(
+                                                "Could not approve PR #{}: {}",
+                                                pull_request.number,
+                                                problem.message()
+                                            ),
+                                        },
                                     },
                                     Err(problem) => Notice {
                                         level: NoticeLevel::Warning,
                                         text: format!(
-                                            "Could not approve PR #{}: {}",
-                                            pull_request.number,
+                                            "Could not determine the signed-in reviewer: {}",
                                             problem.message()
                                         ),
                                     },
