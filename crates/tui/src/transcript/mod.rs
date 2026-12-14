@@ -2584,6 +2584,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.selected = None;
                 }
                 "transcript.prevPrompt" => {
+                    state.open_at_last_pending = false;
                     let prompts: Vec<usize> = rows
                         .iter()
                         .enumerate()
@@ -2599,6 +2600,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 "transcript.nextPrompt" => {
+                    state.open_at_last_pending = false;
                     let prompts: Vec<usize> = rows
                         .iter()
                         .enumerate()
@@ -4027,6 +4029,13 @@ mod tests {
             Action::Engine(EngineEvent::History {
                 session,
                 events: vec![
+                    AgentEvent::UserMessage("first cached prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("first cached reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
                     AgentEvent::UserMessage("cached older prompt".into()),
                     AgentEvent::TextDelta(
                         (0..24)
@@ -4051,6 +4060,8 @@ mod tests {
         press(&mut state, "alt+2");
         press(&mut state, "alt+1");
         assert!(render(&state).contains("cached older prompt"));
+        press(&mut state, "ctrl+up");
+        assert!(render(&state).contains("first cached prompt"));
 
         dispatch(
             &mut state,
@@ -4075,7 +4086,8 @@ mod tests {
             }),
         );
         let screen = render(&state);
-        assert!(screen.contains("forward synced prompt"), "{screen}");
+        assert!(screen.contains("first cached prompt"), "{screen}");
+        assert!(!screen.contains("forward synced prompt"), "{screen}");
     }
 
     #[test]
