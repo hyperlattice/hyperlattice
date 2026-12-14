@@ -22,6 +22,8 @@ static CLAUDE_ASSISTANT_MARKER: LazyLock<Finder<'static>> =
 thread_local! {
     static COMPRESSED_BLOCK_DECODER: RefCell<zstd::stream::raw::Decoder<'static>> =
         RefCell::new(zstd::stream::raw::Decoder::new().expect("compressed history decoder"));
+    static COMPRESSED_BLOCK_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> =
+        RefCell::new(zstd::bulk::Compressor::new(1).expect("compressed history compressor"));
 }
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
@@ -115,39 +117,45 @@ fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
         return;
     }
 
-    let mut unigrams = [0_u64; 4];
-    let mut bigrams = [0_u64; 1024];
-    let mut seen = [u32::MAX; 256];
-    let mut previous = 0_u8;
-    let mut before_previous = 0_u8;
-    for (index, raw) in bytes.iter().copied().enumerate() {
-        let byte = raw.to_ascii_lowercase();
+    let mut unigrams = [0_u64; 2];
+    let mut bigrams = [0_u64; 256];
+    let mut seen = [[u32::MAX; 2]; 1024];
+    let mut insert_unigram = |bloom: &mut [u64; BLOOM_WORDS], byte: u8| {
         let unigram = usize::from(byte);
-        let unigram_bit = 1_u64 << (unigram % 64);
-        if unigrams[unigram / 64] & unigram_bit == 0 {
-            unigrams[unigram / 64] |= unigram_bit;
+        let bit = 1_u64 << (unigram % 64);
+        if unigrams[unigram / 64] & bit == 0 {
+            unigrams[unigram / 64] |= bit;
             bloom_insert(bloom, unigram_key(byte));
         }
-        if index > 0 {
-            let bigram = usize::from(previous) << 8 | usize::from(byte);
-            let bigram_bit = 1_u64 << (bigram % 64);
-            if bigrams[bigram / 64] & bigram_bit == 0 {
-                bigrams[bigram / 64] |= bigram_bit;
-                bloom_insert(
-                    bloom,
-                    0x0100_0000 | u32::from(previous) << 8 | u32::from(byte),
-                );
-            }
+    };
+    let first = bytes[0].to_ascii_lowercase();
+    insert_unigram(bloom, first);
+    let second = bytes[1].to_ascii_lowercase();
+    insert_unigram(bloom, second);
+    let bigram = usize::from(first) << 7 | usize::from(second);
+    bigrams[bigram / 64] |= 1_u64 << (bigram % 64);
+    bloom_insert(bloom, bigram_key(&[first, second]));
+
+    let mut trigram = u32::from(first) << 8 | u32::from(second);
+    let mut previous = second;
+    for raw in &bytes[2..] {
+        let byte = raw.to_ascii_lowercase();
+        insert_unigram(bloom, byte);
+        let bigram = usize::from(previous) << 7 | usize::from(byte);
+        let bit = 1_u64 << (bigram % 64);
+        if bigrams[bigram / 64] & bit == 0 {
+            bigrams[bigram / 64] |= bit;
+            bloom_insert(bloom, bigram_key(&[previous, byte]));
         }
-        if index > 1 {
-            let key = u32::from(before_previous) << 16 | u32::from(previous) << 8 | u32::from(byte);
-            let slot = key as usize % seen.len();
-            if seen[slot] != key {
-                seen[slot] = key;
-                bloom_insert(bloom, key);
-            }
+        trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
+        let key = trigram;
+        let slot = (key ^ key >> 8 ^ key >> 16) as usize % seen.len();
+        let entry = &mut seen[slot];
+        if entry[0] != key && entry[1] != key {
+            entry[1] = entry[0];
+            entry[0] = key;
+            bloom_insert(bloom, key);
         }
-        before_previous = previous;
         previous = byte;
     }
 }
@@ -160,9 +168,15 @@ struct CompressedBlock {
 }
 
 fn compressed_block_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut compressed = zstd::bulk::compress(bytes, 1).expect("compress history block");
-    compressed.shrink_to_fit();
-    compressed
+    COMPRESSED_BLOCK_COMPRESSOR.with(|cell| {
+        let mut compressor = cell.borrow_mut();
+        let mut compressed = Vec::with_capacity(zstd::compress_bound(bytes.len()));
+        compressor
+            .compress_to_buffer(bytes, &mut compressed)
+            .expect("compress history block");
+        compressed.shrink_to_fit();
+        compressed
+    })
 }
 
 fn compressed_block(original: &str, previous_end: &[u8]) -> CompressedBlock {
@@ -875,6 +889,7 @@ fn scan_compressed_block(
         let mut buffer = [0_u8; 8 * 1024];
         let mut remaining_skip = effective_skip.saturating_sub(plaintext_position);
         let mut found = None;
+        let mut newline_after_hit = false;
         while plaintext_position < block.len {
             let input = if compressed_position < block.compressed.len() {
                 &block.compressed[compressed_position..]
@@ -904,17 +919,27 @@ fn scan_compressed_block(
             }
             let start = remaining_skip;
             remaining_skip = 0;
-            if let Some(hit) = find_ascii_streaming(
-                &buffer[start..read],
-                position + chunk_position + start,
-                needle,
-                finder,
-                ascii,
-                len,
-                carry,
-            ) {
+            if found.is_none()
+                && let Some(hit) = find_ascii_streaming(
+                    &buffer[start..read],
+                    position + chunk_position + start,
+                    needle,
+                    finder,
+                    ascii,
+                    len,
+                    carry,
+                )
+            {
                 found = Some(hit);
-                break;
+            }
+            if let Some((_, hit_end)) = found {
+                let local_hit_end = hit_end.saturating_sub(position);
+                let after_hit = local_hit_end.saturating_sub(chunk_position).min(read);
+                newline_after_hit |=
+                    after_hit < read && memchr::memchr(b'\n', &buffer[after_hit..read]).is_some();
+                if newline_after_hit {
+                    break;
+                }
             }
         }
         if tracking {
@@ -2730,6 +2755,8 @@ mod tests {
     fn compressed_cached_chunks_preserve_boundary_matches() {
         let mut text = AsciiText::default();
         let mut original = String::from("alpha");
+        original.push_str(&"x".repeat(8000 - original.len()));
+        original.push('\n');
         original.push_str(&"x".repeat(8191 - original.len()));
         original.push('z');
         original.push('z');
@@ -2762,6 +2789,8 @@ mod tests {
     fn compressed_cached_chunks_respect_later_search_offsets() {
         let mut text = AsciiText::default();
         let mut original = String::from("alpha");
+        original.push_str(&"x".repeat(8000 - original.len()));
+        original.push('\n');
         original.push_str(&"x".repeat(8192 - original.len()));
         original.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - original.len()));
         text.append_raw(&original);
