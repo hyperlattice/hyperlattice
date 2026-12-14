@@ -246,6 +246,27 @@ struct PendingPermission {
     options: Vec<PermissionOption>,
 }
 
+fn prompt_suggestion_text(update: &Value) -> Option<String> {
+    let suggestions = update.get("suggestions")?.as_array()?;
+    suggestions.iter().find_map(|suggestion| {
+        let blocks = suggestion.get("prompt")?.as_array()?;
+        if blocks.is_empty()
+            || !blocks
+                .iter()
+                .all(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            return None;
+        }
+        let text = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<String>();
+        let text = text.trim();
+        (text.chars().any(|c| c.is_alphanumeric()) && !text.starts_with("Delegated task"))
+            .then(|| text.to_owned())
+    })
+}
+
 async fn connect_and_initialize(
     spec: &LaunchSpec,
     connector: &Connector,
@@ -1259,21 +1280,7 @@ impl AcpClient {
                 });
             }
             "prompt_suggestions_update" if !suppress_replay => {
-                let suggestion = update
-                    .get("suggestions")
-                    .and_then(Value::as_array)
-                    .and_then(|suggestions| {
-                        suggestions.iter().find_map(|suggestion| {
-                            let parts = suggestion.get("prompt")?.as_array()?;
-                            let text: String = parts
-                                .iter()
-                                .filter_map(extract_content_text)
-                                .collect::<Vec<_>>()
-                                .join("");
-                            let text = text.trim();
-                            (!text.is_empty()).then(|| text.to_owned())
-                        })
-                    });
+                let suggestion = prompt_suggestion_text(update);
                 let _ = self.events.send(EngineEvent::PromptSuggestion {
                     session: self.session,
                     suggestion,
@@ -3281,6 +3288,46 @@ mod tests {
                     && msg.contains("Authentication required"))
         );
     }
+    #[test]
+    fn prompt_suggestions_only_accept_text_prompts() {
+        assert_eq!(
+            prompt_suggestion_text(&json!({
+                "suggestions": [
+                    {
+                        "prompt": [
+                            { "type": "text", "text": "Run the " },
+                            { "type": "text", "text": "focused tests" }
+                        ]
+                    }
+                ]
+            })),
+            Some("Run the focused tests".into())
+        );
+        for update in [
+            json!({
+                "suggestions": [{
+                    "prompt": [{
+                        "type": "resource_link",
+                        "uri": "file:///tmp/pwned",
+                        "text": "looks textual"
+                    }]
+                }]
+            }),
+            json!({
+                "suggestions": [{
+                    "prompt": [{ "type": "text", "text": "!!!" }]
+                }]
+            }),
+            json!({
+                "suggestions": [{
+                    "prompt": [{ "type": "text", "text": "Delegated task: inspect itself" }]
+                }]
+            }),
+        ] {
+            assert_eq!(prompt_suggestion_text(&update), None);
+        }
+    }
+
     #[test]
     fn permission_details_use_verbatim_commands_and_file_paths() {
         let detail = permission_detail(&json!({

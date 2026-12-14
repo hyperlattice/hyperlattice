@@ -672,7 +672,16 @@ impl AppState {
                 } else {
                     &self.composer
                 };
-                composer::wrapped_height(composer, chat_w)
+                composer::wrapped_height(
+                    composer,
+                    chat_w,
+                    &self.model,
+                    if self.target.is_some() {
+                        self.main_session
+                    } else {
+                        self.model.active
+                    },
+                )
             } else {
                 1
             },
@@ -710,7 +719,12 @@ impl AppState {
             layout::surface(
                 &self.layout,
                 pane.area,
-                composer::wrapped_height(&self.composer, pane.area.width),
+                composer::wrapped_height(
+                    &self.composer,
+                    pane.area.width,
+                    &self.model,
+                    self.model.active,
+                ),
             )
         })
     }
@@ -1734,6 +1748,17 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if composer::captures_input(&state.composer) {
         return vec![Action::Composer(composer::Msg::Key(key))];
     }
+    if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.focus == Focus::Composer {
+        let layout = state.surface_layout();
+        if composer::prompt_suggestion_visible(
+            &state.composer,
+            &state.model,
+            state.model.active,
+            &layout,
+        ) {
+            return vec![Action::Composer(composer::Msg::Key(key))];
+        }
+    }
     if review::captures_input(&state.review) {
         return vec![Action::Review(review::Msg::Key(key))];
     }
@@ -1812,7 +1837,7 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
         layout::surface(
             &layout,
             pane.area,
-            composer::wrapped_height(&state.composer, pane.area.width),
+            composer::wrapped_height(&state.composer, pane.area.width, &state.model, pane.session),
         )
     });
     let (focus, action) = if layout.sidebar.is_some_and(at) {
@@ -5964,7 +5989,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         let surface = layout::surface(
             layout,
             pane.area,
-            composer::wrapped_height(composer_state, pane.area.width),
+            composer::wrapped_height(composer_state, pane.area.width, &state.model, active),
         );
         let pane_cx = ViewCx {
             layout: &surface,

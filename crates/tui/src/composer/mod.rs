@@ -1,7 +1,7 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::Keymap;
-use crate::layout::Layout;
+use crate::layout::{Layout, MAX_COMPOSER_LINES};
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset, PromptStashEntry, StashedImage, Template};
@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use sha2::{Digest, Sha256};
@@ -27,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -503,8 +505,18 @@ pub fn height(state: &State) -> u16 {
     u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
-pub(crate) fn wrapped_height(state: &State, width: u16) -> u16 {
-    let width = usize::from(width.saturating_sub(4).max(1));
+pub(crate) fn wrapped_height(
+    state: &State,
+    width: u16,
+    model: &Model,
+    active: Option<SessionId>,
+) -> u16 {
+    let width = prompt_suggestion_width(width);
+    if let Some(suggestion) =
+        visible_prompt_suggestion(state, model, active, width, usize::from(MAX_COMPOSER_LINES))
+    {
+        return u16::try_from(wrap_prompt_suggestion(suggestion, width).len()).unwrap_or(u16::MAX);
+    }
     let extra = state
         .input
         .lines()
@@ -1634,8 +1646,14 @@ fn accept_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
     if !is_empty(state) || !state.attachments.is_empty() {
         return false;
     }
-    let Some(suggestion) = visible_prompt_suggestion(state, cx.model, cx.active).map(str::to_owned)
-    else {
+    let Some(suggestion) = visible_prompt_suggestion(
+        state,
+        cx.model,
+        cx.active,
+        prompt_suggestion_width(cx.layout.composer.width),
+        usize::from(cx.layout.input.height),
+    )
+    .map(str::to_owned) else {
         return false;
     };
     reset_input(state);
@@ -1650,8 +1668,14 @@ fn dismiss_prompt_suggestion(state: &mut State, cx: &UpdateCx) -> bool {
     let Some(session) = cx.active else {
         return false;
     };
-    let Some(suggestion) = visible_prompt_suggestion(state, cx.model, cx.active).map(str::to_owned)
-    else {
+    let Some(suggestion) = visible_prompt_suggestion(
+        state,
+        cx.model,
+        cx.active,
+        prompt_suggestion_width(cx.layout.composer.width),
+        usize::from(cx.layout.input.height),
+    )
+    .map(str::to_owned) else {
         return false;
     };
     state.dismissed_suggestions.insert(session, suggestion);
@@ -4784,11 +4808,20 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
     Vec::new()
 }
 
+fn prompt_suggestion_width(composer_width: u16) -> usize {
+    usize::from(composer_width.saturating_sub(4).max(1))
+}
+
 fn visible_prompt_suggestion<'a>(
     state: &State,
     model: &'a Model,
     active: Option<SessionId>,
+    width: usize,
+    height: usize,
 ) -> Option<&'a str> {
+    if !is_empty(state) {
+        return None;
+    }
     let session = active?;
     let suggestion = model.prompt_suggestions.get(&session)?;
     if state
@@ -4798,31 +4831,81 @@ fn visible_prompt_suggestion<'a>(
     {
         return None;
     }
-    Some(suggestion)
+    (wrap_prompt_suggestion(suggestion, width).len() <= height.min(usize::from(MAX_COMPOSER_LINES)))
+        .then_some(suggestion)
 }
 
-fn suggestion_placeholder(suggestion: &str, width: u16) -> String {
-    let text = suggestion.split_whitespace().collect::<Vec<_>>().join(" ");
-    let suffix = " · Tab";
-    let width = usize::from(width);
-    if width <= suffix.width() + 1 {
-        return suffix.trim_start().to_owned();
+fn wrap_prompt_suggestion(suggestion: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut cursor_row = true;
+    for logical in suggestion.lines() {
+        let mut row = String::new();
+        let mut row_width = 0usize;
+        let mut available = if cursor_row {
+            width.saturating_sub(1).max(1)
+        } else {
+            width
+        };
+        for grapheme in logical.graphemes(true) {
+            let grapheme_width = if grapheme == "\t" {
+                8 - row_width % 8
+            } else if grapheme.contains(char::is_control) {
+                0
+            } else {
+                UnicodeWidthStr::width(grapheme)
+            };
+            if !row.is_empty() && row_width + grapheme_width > available {
+                rows.push(std::mem::take(&mut row));
+                row_width = 0;
+                available = width;
+            }
+            row.push_str(grapheme);
+            row_width += grapheme_width;
+        }
+        rows.push(row);
+        cursor_row = false;
     }
-    let mut text: String = text.chars().take(width - suffix.width()).collect();
-    if text.width() + suffix.width() > width {
-        while text.width() + suffix.width() > width && text.pop().is_some() {}
+    if rows.is_empty() {
+        rows.push(String::new());
     }
-    text.push_str(suffix);
-    text
+    rows
 }
 
-fn placeholder(state: &State, model: &Model, active: Option<SessionId>, width: u16) -> String {
-    if is_empty(state)
-        && state.attachments.is_empty()
-        && let Some(suggestion) = visible_prompt_suggestion(state, model, active)
-    {
-        return suggestion_placeholder(suggestion, width);
-    }
+pub(crate) fn prompt_suggestion_visible(
+    state: &State,
+    model: &Model,
+    active: Option<SessionId>,
+    layout: &Layout,
+) -> bool {
+    visible_prompt_suggestion(
+        state,
+        model,
+        active,
+        prompt_suggestion_width(layout.composer.width),
+        usize::from(layout.input.height),
+    )
+    .is_some()
+}
+
+fn styled_prompt_suggestion(suggestion: &str, width: usize, hint_style: Style) -> Text<'static> {
+    const HINT: &str = " · Tab";
+    Text::from(
+        wrap_prompt_suggestion(suggestion, width)
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                if index == 0 && row.width() + HINT.width() <= width.saturating_sub(1) {
+                    Line::from(vec![Span::raw(row), Span::styled(HINT, hint_style)])
+                } else {
+                    Line::raw(row)
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return "Type to start a new chat".into();
     };
@@ -4941,7 +5024,21 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(state, cx.model, cx.active, editor.width));
+        if let Some(suggestion) = visible_prompt_suggestion(
+            state,
+            cx.model,
+            cx.active,
+            prompt_suggestion_width(cx.layout.composer.width),
+            usize::from(editor.height),
+        ) {
+            input.set_styled_placeholder(styled_prompt_suggestion(
+                suggestion,
+                prompt_suggestion_width(cx.layout.composer.width),
+                cx.theme.fg(Role::TextFaint),
+            ));
+        } else {
+            input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
+        }
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     } else {
         input.set_placeholder_text("");
@@ -5892,7 +5989,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, VimMode, apply_prefs, write_prefs};
+    use super::{
+        Msg, VimMode, apply_prefs, prompt_suggestion_width, wrap_prompt_suggestion, write_prefs,
+    };
     use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
     use crate::commands::Command;
@@ -6188,6 +6287,109 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("Open a follow-up chat"));
+    }
+
+    #[test]
+    fn prompt_suggestion_wrapping_counts_the_cursor_only_on_the_first_row() {
+        assert_eq!(
+            wrap_prompt_suggestion("\n1234567890", 10),
+            vec![String::new(), "1234567890".to_owned()]
+        );
+        assert_eq!(
+            wrap_prompt_suggestion("123456789\n1234567890", 10),
+            vec!["123456789".to_owned(), "1234567890".to_owned()]
+        );
+    }
+
+    #[test]
+    fn narrow_prompt_suggestions_wrap_into_the_expanded_composer() {
+        let mut state = booted(50, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let suggestion =
+            "Inspect the changes and run the tests, then commit the fix and open the pull request";
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some(suggestion.into()),
+            }),
+        );
+        let width = prompt_suggestion_width(state.layout.composer.width);
+        let rows = wrap_prompt_suggestion(suggestion, width);
+        assert!(rows.len() > 1, "rows={rows:?} width={width}");
+        assert!(state.layout.input.height as usize >= rows.len());
+        let screen = render(&state);
+        for row in rows.iter().filter(|row| !row.trim().is_empty()) {
+            assert!(screen.contains(row.trim()), "missing {row:?} in {screen}");
+        }
+    }
+
+    #[test]
+    fn oversized_prompt_suggestions_are_not_offered_partially() {
+        let mut state = booted(50, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let suggestion = "hidden instructions ".repeat(40);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some(suggestion.clone()),
+            }),
+        );
+        assert!(!render(&state).contains("hidden instructions"));
+        assert!(press(&mut state, "tab").is_empty());
+        assert_ne!(state.composer.input.lines().join("\n"), suggestion);
+    }
+
+    #[test]
+    fn short_composers_do_not_offer_partially_visible_suggestions() {
+        let mut state = booted(50, 8);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let suggestion = "Inspect the changes and run the tests, then commit the fix and open the pull request. Verify every edge case before merging the final implementation details, including narrow panes, multiline ghost text, keyboard dismissal, and shell-form prompt handling";
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some(suggestion.into()),
+            }),
+        );
+        let rows = wrap_prompt_suggestion(
+            suggestion,
+            prompt_suggestion_width(state.layout.composer.width),
+        );
+        assert!(rows.len() > usize::from(state.layout.input.height));
+        assert!(!render(&state).contains("Inspect the changes"));
+        assert!(press(&mut state, "tab").is_empty());
+        assert_ne!(state.composer.input.lines().join("\n"), suggestion);
+    }
+
+    #[test]
+    fn escape_dismisses_a_prompt_suggestion_while_the_turn_is_running() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state.model.status.insert(session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+        assert!(press(&mut state, "esc").is_empty());
+        assert!(!render(&state).contains("Run tests · Tab"));
+        assert_eq!(
+            state
+                .composer
+                .dismissed_suggestions
+                .get(&session)
+                .map(String::as_str),
+            Some("Run tests")
+        );
     }
 
     #[test]
