@@ -846,9 +846,9 @@ fn move_project_order(
             .map(|(project, _)| project.id)
             .collect();
     }
-    for id in &display {
-        if !state.project_order.contains(id) {
-            state.project_order.push(*id);
+    for (project, _) in visible_project_groups(state, model) {
+        if !state.project_order.contains(&project.id) {
+            state.project_order.push(project.id);
         }
     }
     let project_position = state
