@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinSet;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum AutomationCommand {
     #[command(about = "Create a recurring prompt automation")]
@@ -39,6 +40,14 @@ pub enum AutomationCommand {
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
         branch: Option<String>,
+        #[arg(long, help = "Share a named concurrency pool with other automations")]
+        pool: Option<String>,
+        #[arg(
+            long,
+            requires = "pool",
+            help = "Maximum concurrent runs in --pool (default 1); the lowest limit in a pool wins"
+        )]
+        pool_limit: Option<u64>,
         #[arg(long, help = "Create the automation without enabling it")]
         disabled: bool,
     },
@@ -93,6 +102,10 @@ pub struct Automation {
     pub worktree: bool,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub pool_limit: Option<u64>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -180,6 +193,7 @@ struct RunOutcome {
     session: Option<String>,
     log: PathBuf,
     overlapped: bool,
+    deferred: bool,
 }
 
 #[derive(Serialize)]
@@ -215,6 +229,8 @@ pub async fn run(
             timeout,
             worktree,
             branch,
+            pool,
+            pool_limit,
             disabled,
         } => {
             validate_name(&name)?;
@@ -230,6 +246,15 @@ pub async fn run(
             }
             if branch.is_some() && !worktree {
                 bail!("--branch requires --worktree");
+            }
+            if let Some(pool) = &pool {
+                validate_pool_name(pool)?;
+            }
+            if pool_limit == Some(0) {
+                bail!("--pool-limit must be at least 1");
+            }
+            if pool_limit.is_some_and(|limit| limit > 1024) {
+                bail!("--pool-limit must be at most 1024");
             }
             let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
             if !cwd.is_dir() {
@@ -258,6 +283,8 @@ pub async fn run(
                     timeout_seconds: timeout,
                     worktree,
                     branch,
+                    pool,
+                    pool_limit,
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -276,10 +303,10 @@ pub async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&store.automations)?);
             } else {
-                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD");
+                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tPOOL\tCWD");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
                         automation.every_seconds,
@@ -294,6 +321,9 @@ pub async fn run(
                             (Some(false), None) => "error".into(),
                             (None, _) => "never run".into(),
                         },
+                        automation.pool.as_deref().map_or("-".into(), |pool| {
+                            format!("{pool}/{}", automation.pool_limit.unwrap_or(1))
+                        }),
                         automation.cwd.display()
                     );
                 }
@@ -324,10 +354,15 @@ pub async fn run(
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| eyre!("automation not found: {name}"))?;
+            let pool_limit = automation
+                .pool
+                .as_deref()
+                .map(|pool| effective_pool_limit(&store, pool));
             let outcome = execute_automation(
                 &paths,
                 name,
                 automation,
+                pool_limit,
                 engine,
                 explicit_config,
                 explicit_data,
@@ -503,6 +538,83 @@ fn validate_name(name: &str) -> Result<()> {
         return Ok(());
     }
     bail!("automation names may contain only ASCII letters, digits, '.', '_' and '-'")
+}
+
+fn validate_pool_name(name: &str) -> Result<()> {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Ok(());
+    }
+    bail!("automation pool names may contain only ASCII letters, digits, '.', '_' and '-'")
+}
+
+fn effective_pool_limit(store: &AutomationStore, pool: &str) -> u64 {
+    store
+        .automations
+        .values()
+        .filter(|automation| automation.pool.as_deref() == Some(pool))
+        .map(|automation| automation.pool_limit.unwrap_or(1))
+        .min()
+        .unwrap_or(1)
+}
+
+struct PoolSlot(PathBuf);
+
+impl PoolSlot {
+    fn try_acquire(paths: &Paths, pool: &str, limit: u64) -> Option<Self> {
+        let dir = paths.data.join("automation-pools").join(pool);
+        std::fs::create_dir_all(&dir).ok()?;
+        for _ in 0..2 {
+            for index in 0..limit.max(1) {
+                let path = dir.join(format!("{index}.pid"));
+                let mut options = std::fs::OpenOptions::new();
+                match options.create_new(true).write(true).open(&path) {
+                    Ok(mut file) => {
+                        use std::io::Write as _;
+                        writeln!(file, "{}", std::process::id()).ok()?;
+                        return Some(Self(path));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let live = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|text| text.lines().next()?.trim().parse::<u32>().ok())
+                            .is_some_and(pid_alive);
+                        if !live {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None
+    }
+
+    async fn wait(paths: &Paths, pool: &str, limit: u64) -> Self {
+        if let Some(slot) = Self::try_acquire(paths, pool, limit) {
+            return slot;
+        }
+        eprintln!("waiting for a place in automation pool `{pool}`");
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(slot) = Self::try_acquire(paths, pool, limit) {
+                return slot;
+            }
+        }
+    }
+
+    fn update_pid(&self, pid: u32) {
+        let _ = write_private(&self.0, format!("{pid}\n").as_bytes());
+    }
+}
+
+impl Drop for PoolSlot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn permission_name(permission: Permission) -> &'static str {
@@ -746,6 +858,7 @@ async fn daemon(
                 Ok(outcome) => {
                     active.remove(&outcome.name);
                     if !outcome.overlapped
+                        && !outcome.deferred
                         && let Err(error) = record_outcome(&automation_store_path(paths), &outcome)
                     {
                         eprintln!("could not record automation {}: {error}", outcome.name);
@@ -764,11 +877,17 @@ async fn daemon(
                 continue;
             }
         };
-        for (name, automation) in store.automations {
-            if !automation.enabled || active.contains(&name) || !due(&automation, now) {
+        for (name, automation) in &store.automations {
+            if !automation.enabled || active.contains(name) || !due(automation, now) {
                 continue;
             }
+            let pool_limit = automation
+                .pool
+                .as_deref()
+                .map(|pool| effective_pool_limit(&store, pool));
             active.insert(name.clone());
+            let name = name.clone();
+            let automation = automation.clone();
             let paths = paths.clone();
             let engine = engine.to_owned();
             tasks.spawn(async move {
@@ -776,6 +895,7 @@ async fn daemon(
                     &paths,
                     name,
                     automation,
+                    pool_limit,
                     &engine,
                     explicit_config,
                     explicit_data,
@@ -805,10 +925,12 @@ fn automation_branch_name(branch: Option<&str>, started_at: DateTime<Utc>) -> St
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_automation(
     paths: &Paths,
     name: String,
     automation: Automation,
+    pool_limit: Option<u64>,
     engine: &str,
     explicit_config: bool,
     explicit_data: bool,
@@ -839,7 +961,35 @@ async fn execute_automation(
             session: None,
             log,
             overlapped: true,
+            deferred: false,
         };
+    }
+    let mut pool_slot = None;
+    if let Some(pool) = &automation.pool {
+        let limit = pool_limit.unwrap_or(1);
+        pool_slot = if kind == AutomationRunKind::Scheduled {
+            PoolSlot::try_acquire(paths, pool, limit)
+        } else {
+            Some(PoolSlot::wait(paths, pool, limit).await)
+        };
+        if pool_slot.is_none() {
+            let log = log_dir.join(format!(
+                "{}-{}-deferred.jsonl",
+                name,
+                started_at.format("%Y%m%dT%H%M%SZ")
+            ));
+            return RunOutcome {
+                name,
+                started_at,
+                finished_at,
+                success: false,
+                error: None,
+                session: None,
+                log,
+                overlapped: false,
+                deferred: true,
+            };
+        }
     }
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
@@ -887,10 +1037,13 @@ async fn execute_automation(
     }
     let output = match command.spawn() {
         Ok(mut child) => {
-            if let Some(pid) = child.id()
-                && let Some(active) = &active
-            {
-                active.update_pid(pid, kind);
+            if let Some(pid) = child.id() {
+                if let Some(active) = &active {
+                    active.update_pid(pid, kind);
+                }
+                if let Some(slot) = &pool_slot {
+                    slot.update_pid(pid);
+                }
             }
             let prompt = automation.prompt.clone();
             if let Some(mut stdin) = child.stdin.take() {
@@ -961,6 +1114,7 @@ async fn execute_automation(
         session,
         log,
         overlapped: false,
+        deferred: false,
     }
 }
 
@@ -1032,6 +1186,8 @@ mod tests {
                 timeout_seconds: Some(60),
                 worktree: true,
                 branch: Some("automation".into()),
+                pool: Some("builders".into()),
+                pool_limit: Some(2),
                 enabled: true,
                 runs: 0,
                 last_started_at: None,
@@ -1046,6 +1202,11 @@ mod tests {
         let loaded = AutomationStore::load(&path).unwrap();
         assert_eq!(loaded.automations["nightly"].prompt, "check the repository");
         assert!(loaded.automations["nightly"].worktree);
+        assert_eq!(
+            loaded.automations["nightly"].pool.as_deref(),
+            Some("builders")
+        );
+        assert_eq!(loaded.automations["nightly"].pool_limit, Some(2));
     }
     #[test]
     fn unreadable_automation_store_is_an_error() {
