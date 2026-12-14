@@ -484,7 +484,11 @@ fn upgrade_legacy_snapshot_frame(wire: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut upgraded = payload;
-    upgraded.extend_from_slice(&0_u64.to_le_bytes());
+    // Trailing compatibility-sensitive Snapshot fields are empty in their
+    // default encoding: a one-byte absent workspace plus two empty vectors.
+    // bincode's legacy decoder permits additional trailing bytes, so this also
+    // upgrades snapshots that already have some of those fields.
+    upgraded.extend_from_slice(&[0_u8; 17]);
     decode_frame::<EngineServerFrame>(&upgraded).ok()?;
     encode_payload_frame(upgraded).ok()
 }
@@ -1090,6 +1094,16 @@ impl Journal {
                 return Err(error.into());
             }
 
+            let legacy_snapshot = storage.format == JournalStorageFormat::V2
+                || (storage.format == JournalStorageFormat::V3
+                    && stored_flags & JOURNAL_RECORD_BASE != 0)
+                || (storage.format == JournalStorageFormat::V4 && stored_tag == 1);
+            let frame = if legacy_snapshot {
+                upgrade_legacy_snapshot_frame(&frame).unwrap_or(frame)
+            } else {
+                frame
+            };
+
             if storage.format == JournalStorageFormat::V2 {
                 last_seq = seq;
                 valid_len += header_bytes as u64 + len as u64;
@@ -1106,11 +1120,6 @@ impl Journal {
                 continue;
             }
 
-            let frame = if storage.format == JournalStorageFormat::V4 && stored_tag == 1 {
-                upgrade_legacy_snapshot_frame(&frame).unwrap_or(frame)
-            } else {
-                frame
-            };
             let frame = Arc::new(frame);
             let entry = if storage.format == JournalStorageFormat::V4 && stored_tag == 0 {
                 Arc::new(JournalEntry::with_critical_action(
@@ -6415,6 +6424,79 @@ mod tests {
         };
         assert_eq!(recovered.projects, snapshot.projects);
         assert!(recovered.archive_order.is_empty());
+    }
+
+    #[test]
+    fn legacy_snapshot_journal_entries_upgrade_in_version_two_and_three_journals() {
+        for format in [JournalStorageFormat::V2, JournalStorageFormat::V3] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("events.journal");
+            let snapshot = hl_core::Snapshot {
+                projects: vec![Project {
+                    id: ProjectId::from_u128(962),
+                    root: "/tmp/project".into(),
+                    name: "project".into(),
+                }],
+                ..hl_core::Snapshot::default()
+            };
+            let current = encode_frame(&EngineServerFrame::Event {
+                seq: 1,
+                event: EngineEvent::Snapshot(snapshot),
+            })
+            .unwrap();
+            let payload = decode_encoded_payload(&current).unwrap();
+            let missing = if format == JournalStorageFormat::V2 {
+                17
+            } else {
+                8
+            };
+            let legacy_payload = payload[..payload.len() - missing].to_vec();
+            let legacy = encode_payload_frame(legacy_payload).unwrap();
+            let session = SessionId::from_u128(963);
+            let question =
+                journal_test_frame(2, journal_test_question(session, "after-legacy-snapshot"));
+            {
+                let mut file = std::fs::File::create(&path).unwrap();
+                file.write_all(match format {
+                    JournalStorageFormat::V2 => JOURNAL_MAGIC_V2,
+                    JournalStorageFormat::V3 => JOURNAL_MAGIC_V3,
+                    JournalStorageFormat::V4 => JOURNAL_MAGIC,
+                })
+                .unwrap();
+                file.write_all(&1_u64.to_le_bytes()).unwrap();
+                file.write_all(&(legacy.len() as u32).to_le_bytes())
+                    .unwrap();
+                if format == JournalStorageFormat::V3 {
+                    file.write_all(&[JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE, 0, 0, 0])
+                        .unwrap();
+                }
+                file.write_all(&legacy).unwrap();
+                file.write_all(&2_u64.to_le_bytes()).unwrap();
+                file.write_all(&(question.frame.len() as u32).to_le_bytes())
+                    .unwrap();
+                if format == JournalStorageFormat::V3 {
+                    file.write_all(&[JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL, 0, 0, 0])
+                        .unwrap();
+                }
+                file.write_all(&question.frame).unwrap();
+            }
+
+            let journal = Journal::load(&path).unwrap();
+
+            assert!(journal.starts_with_snapshot(), "{format:?} lost its base");
+            assert!(journal.get(1).is_some(), "{format:?} lost the snapshot");
+            assert!(
+                journal.get(2).is_some(),
+                "{format:?} truncated later records"
+            );
+            assert!(
+                journal
+                    .critical_entries
+                    .iter()
+                    .any(|critical| critical.entry.seq == 2),
+                "{format:?} lost the later critical record"
+            );
+        }
     }
 
     #[test]
