@@ -1870,7 +1870,11 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
         Vec::new()
     };
     let mut buffer = vec![0; CHUNK.min(remaining)];
-    let mut boundary = Vec::with_capacity(overlap.saturating_mul(2));
+    let mut boundary = if can_match {
+        Vec::with_capacity(overlap.saturating_mul(2))
+    } else {
+        Vec::new()
+    };
     let mut found = needle.is_empty();
     while remaining > 0 {
         let amount = buffer.len().min(remaining);
