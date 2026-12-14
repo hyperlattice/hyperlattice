@@ -1447,6 +1447,8 @@ pub struct State {
     work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
+    open_at_last_prompt: bool,
+    pending_open_prompt: bool,
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
@@ -1533,6 +1535,8 @@ impl Default for State {
             work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
+            open_at_last_prompt: false,
+            pending_open_prompt: false,
             cleared_from: 0,
             search: None,
             selection: None,
@@ -1545,6 +1549,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
+    state.open_at_last_prompt = prefs.open_at_last_prompt;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -1552,6 +1557,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
+    prefs.open_at_last_prompt = state.open_at_last_prompt;
 }
 
 pub fn captures_input(state: &State) -> bool {
@@ -1564,6 +1570,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     SessionChanged,
+    HistoryLoaded,
     Follow,
     HistoryPrepended,
 }
@@ -1617,6 +1624,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleThinking",
             "Transcript: show or hide thinking blocks",
+        ),
+        (
+            "transcript.openAtLastPrompt",
+            "Transcript: open chats at your last message",
         ),
         ("transcript.search", "Transcript: search messages"),
         (
@@ -2034,6 +2045,36 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn scroll_to_last_prompt(state: &mut State, cx: &UpdateCx) -> bool {
+    let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+    let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+    let Some(target) = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.user_marker)
+        .map(|(index, _)| index)
+        .last()
+    else {
+        return false;
+    };
+    state.top = Some(target);
+    state.selected = None;
+    true
+}
+
+fn finish_pending_open_prompt(state: &mut State, cx: &UpdateCx) {
+    if !state.pending_open_prompt {
+        return;
+    }
+    if scroll_to_last_prompt(state, cx)
+        || cx
+            .active
+            .is_some_and(|session| cx.history_complete.contains(&session))
+    {
+        state.pending_open_prompt = false;
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -2044,7 +2085,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.search = None;
             state.search_matches_cache.borrow_mut().take();
             state.selection = None;
+            state.pending_open_prompt = state.open_at_last_prompt;
+            finish_pending_open_prompt(state, cx);
         }
+        Msg::HistoryLoaded => finish_pending_open_prompt(state, cx),
         Msg::Follow => {
             state.top = None;
             state.selected = None;
@@ -2384,6 +2428,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             "Showing thinking blocks.".into()
                         } else {
                             "Hiding thinking blocks.".into()
+                        },
+                    }),
+                ];
+            }
+            if command.id == "transcript.openAtLastPrompt" {
+                state.open_at_last_prompt = !state.open_at_last_prompt;
+                if state.open_at_last_prompt {
+                    state.pending_open_prompt = true;
+                    finish_pending_open_prompt(state, cx);
+                }
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: if state.open_at_last_prompt {
+                            "Chats will open at your last message.".into()
+                        } else {
+                            "Chats will open at the latest activity.".into()
                         },
                     }),
                 ];
@@ -4090,6 +4152,46 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Copy from transcript"));
         assert!(screen.contains("Code block 1 (rust)"));
+    }
+
+    #[test]
+    fn open_at_last_prompt_is_opt_in_and_waits_for_history() {
+        let mut state = booted(120, 30);
+        let active = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .expect("fixture session")
+            .id;
+        dispatch(&mut state, Action::SelectSession(active));
+        assert!(state.transcript.top.is_none());
+
+        let effects = dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastPrompt")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SavePrefs))
+        );
+        assert!(state.transcript.top.is_some());
+
+        let transcript = state.model.transcripts.remove(&active).unwrap();
+        state.history_complete.remove(&active);
+        dispatch(
+            &mut state,
+            Action::Transcript(crate::transcript::Msg::SessionChanged),
+        );
+        assert!(state.transcript.pending_open_prompt);
+        assert!(state.transcript.top.is_none());
+        state.model.transcripts.insert(active, transcript);
+        state.history_complete.insert(active);
+        dispatch(
+            &mut state,
+            Action::Transcript(crate::transcript::Msg::HistoryLoaded),
+        );
+        assert!(state.transcript.top.is_some());
     }
 
     #[test]

@@ -442,7 +442,7 @@ pub struct AppState {
     recall_hits: HashMap<SessionId, HistorySearchHit>,
     recall_query: Option<String>,
     last_global_search: Option<String>,
-    history_complete: HashSet<SessionId>,
+    pub(crate) history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
 }
 
@@ -1989,6 +1989,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.history_loading.remove(session);
             if *complete {
                 state.history_complete.insert(*session);
+                if active == Some(*session) {
+                    follow_ups.push(Action::Transcript(transcript::Msg::HistoryLoaded));
+                }
             }
         }
         EngineEvent::HistoryError { session, .. } => {
