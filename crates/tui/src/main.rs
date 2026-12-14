@@ -480,6 +480,18 @@ enum CliCommand {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "model",
+            help = "Use the provider default model"
+        )]
+        clear_model: bool,
+        #[arg(
+            long,
+            conflicts_with = "effort",
+            help = "Use the provider default effort"
+        )]
+        clear_effort: bool,
         #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
         permission: ExecPermission,
         #[arg(long)]
@@ -532,6 +544,18 @@ enum CliCommand {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "model",
+            help = "Use the provider default model"
+        )]
+        clear_model: bool,
+        #[arg(
+            long,
+            conflicts_with = "effort",
+            help = "Use the provider default effort"
+        )]
+        clear_effort: bool,
         #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
         permission: ExecPermission,
         #[arg(long)]
@@ -2735,6 +2759,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
             account,
             model,
             effort,
+            clear_model,
+            clear_effort,
             permission,
             timeout,
             json,
@@ -2784,6 +2810,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         account: account.clone(),
                         model: model.clone(),
                         effort: effort.clone(),
+                        clear_model,
+                        clear_effort,
                         permission,
                         timeout_seconds: timeout,
                         output_last_message: None,
@@ -2818,6 +2846,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
             cwd,
             model,
             effort,
+            clear_model,
+            clear_effort,
             permission,
             timeout,
             output_last_message,
@@ -2962,6 +2992,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 account: account.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
+                clear_model,
+                clear_effort,
                 permission,
                 timeout_seconds: timeout,
                 output_last_message: output_last_message.clone(),

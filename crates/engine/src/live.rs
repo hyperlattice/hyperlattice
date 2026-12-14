@@ -2143,6 +2143,8 @@ impl Live {
                 match &setting {
                     SessionSetting::Model(value) => config.model = Some(value.clone()),
                     SessionSetting::Effort(value) => config.effort = Some(value.clone()),
+                    SessionSetting::ClearModel => config.model = None,
+                    SessionSetting::ClearEffort => config.effort = None,
                     SessionSetting::Mode(value) => config.mode = Some(value.clone()),
                     SessionSetting::Permission(value) => config.permission = Some(value.clone()),
                     SessionSetting::Fast(value) => config.fast = *value,

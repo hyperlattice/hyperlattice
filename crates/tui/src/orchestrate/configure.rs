@@ -58,6 +58,8 @@ pub(super) fn configure_worker(
             provider_wide_account: current_provider_wide,
             model: current_model,
             effort: current_effort,
+            clear_model: current_clear_model,
+            clear_effort: current_clear_effort,
             ..
         } = &mut worker.driver
         else {
@@ -100,18 +102,28 @@ pub(super) fn configure_worker(
         }
         if clear_model {
             *current_model = None;
+            *current_clear_model = true;
         }
         if let Some(model) = model.clone() {
             *current_model = Some(SharedText::from(model));
+            *current_clear_model = false;
         }
         if clear_effort {
             *current_effort = None;
+            *current_clear_effort = true;
         }
         if let Some(effort) = effort.clone() {
             *current_effort = Some(SharedText::from(effort));
+            *current_clear_effort = false;
         }
         if rebinds_provider_session {
             worker.output.native_session_id = None;
+            if !clear_model {
+                *current_clear_model = false;
+            }
+            if !clear_effort {
+                *current_clear_effort = false;
+            }
         }
         Ok(())
     })?;

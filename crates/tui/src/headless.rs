@@ -31,6 +31,8 @@ pub struct ExecOptions {
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub clear_model: bool,
+    pub clear_effort: bool,
     pub permission: Permission,
     pub timeout_seconds: Option<u64>,
     pub output_last_message: Option<PathBuf>,
@@ -416,10 +418,22 @@ async fn execute(
         session,
         setting: SessionSetting::Permission(permission),
     })?;
+    if options.clear_model {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::ClearModel,
+        })?;
+    }
     if let Some(model) = options.model {
         engine.commands.send(EngineCommand::SetSessionConfig {
             session,
             setting: SessionSetting::Model(model),
+        })?;
+    }
+    if options.clear_effort {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::ClearEffort,
         })?;
     }
     if let Some(effort) = options.effort {
@@ -887,6 +901,8 @@ mod tests {
                 account: None,
                 model: None,
                 effort: None,
+                clear_model: false,
+                clear_effort: false,
                 permission: super::Permission::Auto,
                 timeout_seconds: Some(1),
                 output_last_message: None,

@@ -139,6 +139,8 @@ fn configure_updates_a_structured_worker_for_future_prompts() {
     let worker: serde_json::Value = serde_json::from_slice(&clear.stdout).unwrap();
     assert!(worker["driver"]["model"].is_null());
     assert!(worker["driver"]["effort"].is_null());
+    assert_eq!(worker["driver"]["clear_model"], true);
+    assert_eq!(worker["driver"]["clear_effort"], true);
 
     assert_success(&hyperlattice(
         home,

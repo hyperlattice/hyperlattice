@@ -515,6 +515,8 @@ impl Client {
                 self.config.model = Some(value);
             }
             SessionSetting::Effort(value) => self.config.effort = Some(value),
+            SessionSetting::ClearModel => self.config.model = None,
+            SessionSetting::ClearEffort => self.config.effort = None,
             SessionSetting::Mode(value) => self.config.mode = Some(value),
             SessionSetting::Permission(value) => self.config.permission = Some(value),
             SessionSetting::Fast(value) => self.config.fast = value,

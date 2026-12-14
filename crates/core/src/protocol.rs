@@ -294,6 +294,8 @@ pub enum SessionSetting {
     Mode(String),
     Permission(String),
     Fast(bool),
+    ClearModel,
+    ClearEffort,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -84,6 +84,8 @@ pub fn structured_driver(
         provider_wide_account: false,
         model: model.map(SharedText::from),
         effort: effort.map(SharedText::from),
+        clear_model: false,
+        clear_effort: false,
         session_id: None,
     }
 }

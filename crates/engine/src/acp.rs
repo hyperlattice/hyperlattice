@@ -883,6 +883,7 @@ impl AcpClient {
                     .await
                 }
             }
+            SessionSetting::ClearModel | SessionSetting::ClearEffort => Ok(()),
             SessionSetting::Effort(effort) => match self.effort_config_id.clone() {
                 Some(config_id) => self.set_config_option(&config_id, effort).await,
                 None => Ok(()),
