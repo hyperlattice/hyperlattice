@@ -1311,19 +1311,21 @@ fn send_with_shortcuts(
 }
 
 fn is_shell_input(state: &State) -> bool {
-    state
-        .input
-        .lines()
-        .first()
-        .is_some_and(|line| line.starts_with('!'))
+    !state.suppress_input_shortcuts
+        && state
+            .input
+            .lines()
+            .first()
+            .is_some_and(|line| line.starts_with('!'))
 }
 
 fn is_local_shell_input(state: &State) -> bool {
-    state
-        .input
-        .lines()
-        .first()
-        .is_some_and(|line| line.starts_with("!!"))
+    !state.suppress_input_shortcuts
+        && state
+            .input
+            .lines()
+            .first()
+            .is_some_and(|line| line.starts_with("!!"))
 }
 
 fn push_kill(state: &mut State, text: String) {
@@ -6081,6 +6083,7 @@ mod tests {
         assert!(render(&state).contains("Run the focused tests · Tab"));
 
         press(&mut state, "tab");
+        assert!(!render(&state).contains("SHELL!"));
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::Prompt {
@@ -6207,6 +6210,7 @@ mod tests {
         press(&mut state, "tab");
         press(&mut state, "ctrl+u");
         type_text(&mut state, "!echo local-shell");
+        assert!(render(&state).contains("SHELL!"));
         assert!(matches!(
             press(&mut state, "enter").as_slice(),
             [Effect::RunShellCommand { command, .. }] if command == "echo local-shell"
