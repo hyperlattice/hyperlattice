@@ -2341,7 +2341,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
             for line in lines.by_ref().take(10_000) {
                 for c in line.chars() {
                     match c {
-                        '\t' => text.push_str("    "),
+                        '\t' => text.push('\t'),
                         c if c.is_control() => text.extend(c.escape_default()),
                         c => text.push(c),
                     }

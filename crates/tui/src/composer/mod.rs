@@ -286,6 +286,7 @@ pub enum Msg {
         bytes: usize,
     },
     InsertText(String),
+    AppendQuote(String),
     SetText(String),
     ExternalEdited(String),
     SessionChanged,
@@ -3018,6 +3019,34 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::InsertText(text) => {
             state.input.insert_str(&text);
+            return vec![Action::Focus(Focus::Composer)];
+        }
+        Msg::AppendQuote(block) => {
+            let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
+            let existing = state.input.lines().join("\n");
+            state.input.move_cursor(CursorMove::Bottom);
+            state.input.move_cursor(CursorMove::End);
+            if !existing.is_empty() {
+                if existing.ends_with("\n\n") {
+                    // Already separated by a blank line.
+                } else if existing.ends_with('\n') {
+                    state.input.insert_str("\n");
+                } else {
+                    state.input.insert_str("\n\n");
+                }
+            }
+            state.input.insert_str(&normalized);
+            state.slash = None;
+            let trimmed = existing.trim_start();
+            let is_plan = trimmed
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/plan"))
+                && trimmed
+                    .get(5..)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+            if trimmed.starts_with('!') || (trimmed.starts_with('/') && !is_plan) {
+                state.suppress_input_shortcuts = true;
+            }
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::SetText(text) => {
