@@ -673,6 +673,15 @@ fn inheritable_pool_slot(slot: &PoolSlot) -> Option<std::os::fd::OwnedFd> {
     rustix::io::dup(&slot.file).ok()
 }
 
+/// Restores close-on-exec on a pool slot inherited by the immediate exec child.
+/// The descriptor stays open until that child exits, but provider processes and
+/// their background children cannot inherit it and keep the pool occupied.
+#[cfg(unix)]
+pub fn adopt_pool_slot_fd(descriptor: std::os::fd::RawFd) {
+    use nix028::fcntl::{FcntlArg, FdFlag};
+    let _ = nix028::fcntl::fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+}
+
 fn write_pool_pid(file: &std::fs::File, pid: u32) {
     use std::io::{Seek as _, SeekFrom, Write as _};
     if file.set_len(0).is_err() {
@@ -1116,6 +1125,13 @@ async fn execute_automation(
     let spawned = {
         #[cfg(unix)]
         let _inherited_pool_slot = pool_slot.as_ref().and_then(inheritable_pool_slot);
+        #[cfg(unix)]
+        if let Some(slot) = &_inherited_pool_slot {
+            use std::os::fd::AsRawFd as _;
+            command
+                .arg("--inherited-pool-slot-fd")
+                .arg(slot.as_raw_fd().to_string());
+        }
         command.spawn()
     };
     let output = match spawned {
@@ -1380,6 +1396,23 @@ mod tests {
         assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_none());
         drop(high);
         assert!(PoolSlot::try_acquire(&paths, "workers", 1).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopted_pool_slots_close_before_provider_exec() {
+        use nix028::fcntl::{FcntlArg, FdFlag};
+        use std::os::fd::AsRawFd as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(temp.path().join("slot")).unwrap();
+        let inherited = rustix::io::dup(&file).unwrap();
+        let raw = inherited.as_raw_fd();
+        let before = nix028::fcntl::fcntl(raw, FcntlArg::F_GETFD).unwrap();
+        assert!(!FdFlag::from_bits_retain(before).contains(FdFlag::FD_CLOEXEC));
+        adopt_pool_slot_fd(raw);
+        let after = nix028::fcntl::fcntl(raw, FcntlArg::F_GETFD).unwrap();
+        assert!(FdFlag::from_bits_retain(after).contains(FdFlag::FD_CLOEXEC));
     }
 
     #[cfg(unix)]

@@ -548,6 +548,8 @@ enum CliCommand {
         image: Vec<PathBuf>,
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
+        #[arg(long, hide = true)]
+        inherited_pool_slot_fd: Option<i32>,
     },
     #[command(about = "Manage recurring prompt automations")]
     Automation {
@@ -2826,7 +2828,12 @@ async fn run_cli(mut args: Args) -> Result<()> {
             mut placement,
             image,
             file,
+            inherited_pool_slot_fd,
         }) => {
+            #[cfg(unix)]
+            if let Some(descriptor) = inherited_pool_slot_fd {
+                automation::adopt_pool_slot_fd(descriptor);
+            }
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
                 let prompt = if prompt == "-" {
