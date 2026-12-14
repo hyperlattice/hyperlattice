@@ -126,6 +126,18 @@ fn cached_entry(cost: usize) -> bool {
 }
 
 fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    if let Some(lines) = simple_table_lines(text, width) {
+        let copy: Arc<str> = Arc::from(text);
+        return lines
+            .into_iter()
+            .map(|line| Row {
+                line: Arc::new(Line::styled(line, theme.fg(Role::MessageAssistant))),
+                fold: None,
+                user_marker: false,
+                copy: Some(Arc::clone(&copy)),
+            })
+            .collect();
+    }
     let mut rows = Vec::new();
     for (line, copy) in markdown(state, text, theme, width) {
         let start = rows.len();
@@ -417,12 +429,17 @@ fn markdown_rows(
     let (rows, stable_len, stable_rows) =
         markdown_append_rows(state, text, theme, width, previous, streaming);
     let rows = Arc::new(rows);
+    let source = rows
+        .iter()
+        .find_map(|row| row.copy.clone())
+        .filter(|copy| copy.as_ref() == text)
+        .unwrap_or_else(|| Arc::from(text));
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
             theme: theme.clone(),
             width,
-            source: Arc::from(text),
+            source,
             rows: Arc::clone(&rows),
             stable_len,
             stable_rows,
@@ -1573,6 +1590,193 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
     Some(lines)
 }
 
+fn simple_table_cell(cell: &str) -> bool {
+    let bytes = cell.as_bytes();
+    let visible_prefix = bytes.len().min(MAX_TABLE_CELL_WIDTH + 1);
+    bytes[..visible_prefix]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'/' | b'.' | b'-'))
+}
+
+fn simple_table_row_cells(line: &str) -> Option<usize> {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return None;
+    }
+    let mut count = 0;
+    for cell in line[1..line.len() - 1].split('|').map(str::trim) {
+        if !simple_table_cell(cell) {
+            return None;
+        }
+        count += 1;
+    }
+    (count != 0).then_some(count)
+}
+
+fn simple_table_alignments(line: &str, columns: usize) -> Option<Vec<Alignment>> {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return None;
+    }
+    let cells: Vec<_> = line[1..line.len() - 1].split('|').map(str::trim).collect();
+    if cells.len() != columns {
+        return None;
+    }
+    cells
+        .into_iter()
+        .map(|cell| {
+            let mut core = cell;
+            let left = core.starts_with(':');
+            if left {
+                core = &core[1..];
+            }
+            let right = core.ends_with(':');
+            if right {
+                core = &core[..core.len() - 1];
+            }
+            if core.len() < 3 || !core.bytes().all(|byte| byte == b'-') {
+                return None;
+            }
+            Some(match (left, right) {
+                (true, true) => Alignment::Center,
+                (true, false) => Alignment::Left,
+                (false, true) => Alignment::Right,
+                (false, false) => Alignment::None,
+            })
+        })
+        .collect()
+}
+
+fn measure_simple_table_row(line: &str, columns: usize, widths: &mut [usize]) -> bool {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return false;
+    }
+    let mut count = 0;
+    for (column, cell) in line[1..line.len() - 1]
+        .split('|')
+        .map(str::trim)
+        .enumerate()
+    {
+        if column >= columns || !simple_table_cell(cell) {
+            return false;
+        }
+        widths[column] = widths[column]
+            .max(cell.len().min(MAX_TABLE_CELL_WIDTH))
+            .max(1);
+        count += 1;
+    }
+    count == columns
+}
+
+fn push_simple_padded_cell(line: &mut String, text: &str, width: usize, alignment: Alignment) {
+    let clipped = text.len() > width;
+    let padding = if clipped { 0 } else { width - text.len() };
+    let push_content = |line: &mut String| {
+        if clipped {
+            line.push_str(&text[..width - 1]);
+            line.push('…');
+        } else {
+            line.push_str(text);
+        }
+    };
+    match alignment {
+        Alignment::Right => {
+            push_spaces(line, padding);
+            push_content(line);
+        }
+        Alignment::Center => {
+            let left = padding / 2;
+            push_spaces(line, left);
+            push_content(line);
+            push_spaces(line, padding - left);
+        }
+        Alignment::None | Alignment::Left => {
+            push_content(line);
+            push_spaces(line, padding);
+        }
+    }
+}
+
+fn write_simple_table_row(
+    line: &mut String,
+    row: &str,
+    widths: &[usize],
+    alignments: &[Alignment],
+) {
+    line.push('│');
+    let cells = row[1..row.len() - 1].split('|').map(str::trim);
+    for ((column, cell), width) in cells.enumerate().zip(widths.iter()) {
+        let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
+        line.push(' ');
+        push_simple_padded_cell(line, cell, *width, alignment);
+        line.push_str(" │");
+    }
+}
+
+// Large machine-generated tables are usually plain pipe tables. Rendering those
+// directly avoids constructing a markdown event stream and an intermediate
+// String for every cell; anything outside that literal subset uses the full
+// markdown parser below. Once a long literal prefix proves the cell is clipped,
+// its tail cannot affect the rendered prefix and does not need width validation.
+fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
+    if memchr::memchr2(b'\\', b'`', text.as_bytes()).is_some() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let columns = simple_table_row_cells(lines[0])?;
+    let alignments = simple_table_alignments(lines[1], columns)?;
+    let mut widths = vec![1usize; columns];
+    if !measure_simple_table_row(lines[0], columns, &mut widths)
+        || !lines[2..]
+            .iter()
+            .all(|row| measure_simple_table_row(row, columns, &mut widths))
+    {
+        return None;
+    }
+    let overhead = columns * 3 + 1;
+    let available = usize::from(width).saturating_sub(overhead);
+    if available < columns {
+        return None;
+    }
+    while widths.iter().sum::<usize>() > available {
+        let (_, widest) = widths
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, width)| **width > 1)
+            .max_by_key(|(_, width)| **width)?;
+        *widest -= 1;
+    }
+    if widths.iter().sum::<usize>() > available {
+        return None;
+    }
+
+    let line_capacity = widths.iter().sum::<usize>() + overhead;
+    let border = |left: char, middle: char, right: char| {
+        let mut line = String::with_capacity(line_capacity);
+        line.push(left);
+        for (index, width) in widths.iter().enumerate() {
+            line.extend(std::iter::repeat_n('─', width + 2));
+            line.push(if index + 1 == columns { right } else { middle });
+        }
+        line
+    };
+
+    let mut output = Vec::with_capacity(lines.len() + 2);
+    output.push(border('┌', '┬', '┐'));
+    let mut header = String::with_capacity(line_capacity);
+    write_simple_table_row(&mut header, lines[0], &widths, &alignments);
+    output.push(header);
+    output.push(border('├', '┼', '┤'));
+    for row in &lines[2..] {
+        let mut line = String::with_capacity(line_capacity);
+        write_simple_table_row(&mut line, row, &widths, &alignments);
+        output.push(line);
+    }
+    output.push(border('└', '┴', '┘'));
+    Some(output)
+}
+
 fn markdown(
     state: &State,
     text: &str,
@@ -1580,9 +1784,16 @@ fn markdown(
     width: u16,
 ) -> Vec<(Line<'static>, Option<Arc<str>>)> {
     let original = text;
+    let base = theme.fg(Role::MessageAssistant);
+    if let Some(rows) = simple_table_lines(original, width) {
+        let source: Arc<str> = Arc::from(original);
+        return rows
+            .into_iter()
+            .map(move |row| (Line::styled(row, base), Some(Arc::clone(&source))))
+            .collect();
+    }
     let (text, explicit, delimit_edits) = math::delimit(original);
     let text = text.as_ref();
-    let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
     let mut lines = Vec::new();
     let mut line: Vec<Span<'static>> = Vec::new();
@@ -2367,6 +2578,28 @@ mod tests {
         assert!(
             grid.iter().all(|line| line.width() == grid[0].width()),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn long_literal_table_cell_tails_do_not_change_clipping() {
+        let cell = format!("{}*é", "x".repeat(33));
+        let reply = format!("| Detail |\n|---|\n| {cell} |");
+        let lines = rendered(&reply, 40);
+        let clipped = format!("{}…", "x".repeat(31));
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
+        );
+        let copies: Vec<_> = markdown(&State::default(), &reply, &Theme::dark(), 80)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies
+                .iter()
+                .any(|copy| copy.as_deref() == Some(reply.as_str())),
+            "{copies:?}"
         );
     }
 
