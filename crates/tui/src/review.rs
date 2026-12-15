@@ -1718,6 +1718,20 @@ diff --git a/src/main.rs b/src/main.rs
     }
 
     #[test]
+    fn diff_search_does_not_fold_subscript_identifiers() {
+        let patch_text = "\
+diff --git a/math.rs b/math.rs
+@@ -1 +1 @@
++let x\u{1d62} = 1;
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "xi");
+        press(&mut app, "enter");
+        assert!(patch_view(&app).search_matches.is_empty());
+    }
+
+    #[test]
     fn diff_search_matches_sigma_inside_greek_words() {
         let patch_text = "\
 diff --git a/src/main.rs b/src/main.rs

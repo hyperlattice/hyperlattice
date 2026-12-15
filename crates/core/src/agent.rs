@@ -373,7 +373,7 @@ fn push_folded_search_char(
         out.push_str(folded);
         return;
     }
-    for part in c.nfkd() {
+    for part in c.nfd() {
         if !is_latin_combining_mark(part) {
             out.push(part);
         }
@@ -622,5 +622,6 @@ mod tests {
         );
         assert_eq!(fold_search_text("ΟΣ"), "ος");
         assert_eq!(fold_search_text("ΟΣΑ"), "οσα");
+        assert_eq!(fold_search_text("x\u{1d62}"), "x\u{1d62}");
     }
 }
