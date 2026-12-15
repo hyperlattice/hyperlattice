@@ -191,6 +191,7 @@ struct RunOutcome {
     session: Option<String>,
     log: PathBuf,
     overlapped: bool,
+    abandoned: bool,
 }
 
 #[derive(Serialize)]
@@ -251,6 +252,11 @@ pub async fn run(
             if every_seconds == 0 {
                 bail!("--every must be at least one second");
             }
+            let gate = match gate {
+                Some(gate) if gate.trim().is_empty() => bail!("--gate cannot be empty"),
+                Some(gate) => Some(gate.trim().to_owned()),
+                None => None,
+            };
             let path = automation_store_path(&paths);
             let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
@@ -270,10 +276,7 @@ pub async fn run(
                     timeout_seconds: timeout,
                     worktree,
                     branch,
-                    gate: gate.and_then(|gate| {
-                        let gate = gate.trim().to_owned();
-                        (!gate.is_empty()).then_some(gate)
-                    }),
+                    gate,
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -767,6 +770,7 @@ async fn daemon(
                 Ok(outcome) => {
                     active.remove(&outcome.name);
                     if !outcome.overlapped
+                        && !outcome.abandoned
                         && let Err(error) = record_outcome(&automation_store_path(paths), &outcome)
                     {
                         eprintln!("could not record automation {}: {error}", outcome.name);
@@ -834,7 +838,11 @@ enum GateResult {
     Fail(String),
 }
 
-async fn check_gate(script: &str, cwd: &Path) -> GateResult {
+async fn check_gate(
+    script: &str,
+    cwd: &Path,
+    active: Option<(&ActiveRun, AutomationRunKind)>,
+) -> GateResult {
     let mut command = if cfg!(windows) {
         let mut command = tokio::process::Command::new("cmd.exe");
         command.args(["/d", "/s", "/c", script]);
@@ -849,10 +857,15 @@ async fn check_gate(script: &str, cwd: &Path) -> GateResult {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return GateResult::Fail(format!("could not start gate script: {error}")),
     };
+    if let (Some((active, kind)), Some(pid)) = (active, child.id()) {
+        active.update_pid(pid, kind);
+    }
     match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) if status.success() => GateResult::Pass,
         Ok(Ok(status)) => {
@@ -860,6 +873,9 @@ async fn check_gate(script: &str, cwd: &Path) -> GateResult {
         }
         Ok(Err(error)) => GateResult::Fail(format!("could not wait for gate script: {error}")),
         Err(_) => {
+            if let Some(pid) = child.id() {
+                let _ = stop_process_tree(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             GateResult::Fail(format!(
@@ -905,16 +921,26 @@ async fn execute_automation(
             session: None,
             log,
             overlapped: true,
+            abandoned: false,
         };
     }
     if kind == AutomationRunKind::Scheduled
         && let Some(script) = automation.gate.as_deref()
     {
-        let gated = match check_gate(script, &automation.cwd).await {
+        let gated = match check_gate(
+            script,
+            &automation.cwd,
+            active.as_ref().map(|active| (active, kind)),
+        )
+        .await
+        {
             GateResult::Pass => None,
             GateResult::Skip(message) => Some((message, true)),
             GateResult::Fail(message) => Some((message, false)),
         };
+        if let Some(active) = &active {
+            active.update_pid(std::process::id(), kind);
+        }
         if let Some((message, skipped)) = gated {
             let finished_at = Utc::now();
             let log = log_dir.join(format!(
@@ -933,6 +959,7 @@ async fn execute_automation(
                 session: None,
                 log,
                 overlapped: false,
+                abandoned: false,
             };
         }
         let current = AutomationStore::load(&automation_store_path(paths))
@@ -957,6 +984,7 @@ async fn execute_automation(
                 session: None,
                 log,
                 overlapped: false,
+                abandoned: true,
             };
         }
     }
@@ -1082,6 +1110,7 @@ async fn execute_automation(
         session,
         log,
         overlapped: false,
+        abandoned: false,
     }
 }
 
@@ -1206,15 +1235,15 @@ mod tests {
     async fn gate_scripts_pass_skip_or_fail() {
         let temp = tempfile::tempdir().unwrap();
         assert!(matches!(
-            check_gate("exit 0", temp.path()).await,
+            check_gate("exit 0", temp.path(), None).await,
             GateResult::Pass
         ));
         assert!(matches!(
-            check_gate("exit 3", temp.path()).await,
+            check_gate("exit 3", temp.path(), None).await,
             GateResult::Skip(_)
         ));
         assert!(matches!(
-            check_gate("exit 0", &temp.path().join("missing")).await,
+            check_gate("exit 0", &temp.path().join("missing"), None).await,
             GateResult::Fail(_)
         ));
     }
@@ -1291,11 +1320,104 @@ mod tests {
 
         assert!(outcome.success);
         assert!(outcome.skipped);
+        assert!(outcome.abandoned);
         assert_eq!(outcome.error, None);
         assert!(
             std::fs::read_to_string(outcome.log)
                 .unwrap()
                 .contains("prompt not run")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_gate_owns_the_active_pid() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let cwd = temp.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut automation = automation_for_test(cwd);
+        automation.gate = Some("sleep 1; exit 3".into());
+        let task_paths = paths.clone();
+        let task = tokio::spawn(async move {
+            execute_automation(
+                &task_paths,
+                "gated".into(),
+                automation,
+                "fake",
+                false,
+                false,
+                AutomationRunKind::Scheduled,
+            )
+            .await
+        });
+
+        let active_path = paths.data.join("automation-active/gated.pid");
+        let mut gate_pid = None;
+        let mut gate_pid_live = false;
+        for _ in 0..100 {
+            if let Some((pid, true)) = std::fs::read_to_string(&active_path)
+                .ok()
+                .and_then(|text| active_marker(&text))
+                && pid != std::process::id()
+            {
+                gate_pid_live = pid_alive(pid);
+                gate_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let outcome = task.await.unwrap();
+        assert!(outcome.skipped);
+        assert!(gate_pid.is_some());
+        assert!(gate_pid_live);
+    }
+
+    #[tokio::test]
+    async fn empty_gate_scripts_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let cwd = temp.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+
+        let result = run(
+            paths,
+            AutomationCommand::Add {
+                name: "empty-gate".into(),
+                prompt: "check the repository".into(),
+                every: "60s".into(),
+                cwd: Some(cwd),
+                account: None,
+                model: None,
+                effort: None,
+                permission: Permission::Auto,
+                timeout: None,
+                worktree: false,
+                branch: None,
+                gate: Some(Box::new("   ".into())),
+                disabled: false,
+            },
+            "fake",
+            false,
+            false,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("--gate cannot be empty")
         );
     }
 
@@ -1321,6 +1443,7 @@ mod tests {
                 session: None,
                 log: temp.path().join("gate.jsonl"),
                 overlapped: false,
+                abandoned: false,
             },
         )
         .unwrap();
