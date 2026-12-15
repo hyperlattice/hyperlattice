@@ -3579,14 +3579,27 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 actions,
             );
         }
-        GitAction::MergePr { cwd, method } => {
+        GitAction::MergePr { cwd, method, auto } => {
             let gh = executable("gh");
             let method = format!("--{method}");
+            let mut args = vec!["merge", method.as_str()];
+            if auto {
+                args.push("--auto");
+            }
+            let success = if auto {
+                "Pull request will merge when its requirements pass."
+            } else {
+                "Pull request merged."
+            };
+            run_pull_request_action(&gh, &cwd, &args, success, actions);
+        }
+        GitAction::DisableAutoMergePr { cwd } => {
+            let gh = executable("gh");
             run_pull_request_action(
                 &gh,
                 &cwd,
-                &["merge", &method],
-                "Pull request merged.",
+                &["merge", "--disable-auto"],
+                "Pull request auto-merge disabled.",
                 actions,
             );
         }
@@ -5077,6 +5090,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
             "pr\nmerge\n--squash\n"
+        );
+
+        std::fs::remove_file(&args_file).unwrap();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", &method, "--auto"],
+            "Pull request will merge when its requirements pass.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\n--squash\n--auto\n"
+        );
+
+        std::fs::remove_file(&args_file).unwrap();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", "--disable-auto"],
+            "Pull request auto-merge disabled.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\n--disable-auto\n"
         );
     }
 

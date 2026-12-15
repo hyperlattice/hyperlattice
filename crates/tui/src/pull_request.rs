@@ -11,9 +11,11 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,updatedAt";
 pub(crate) const ACTION_APPROVE: &str = "pull-request-action:approve";
 pub(crate) const ACTION_MERGE: &str = "pull-request-action:merge";
+pub(crate) const ACTION_AUTO_MERGE: &str = "pull-request-action:auto-merge";
+pub(crate) const ACTION_DISABLE_AUTO_MERGE: &str = "pull-request-action:disable-auto-merge";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -126,6 +128,7 @@ pub(crate) struct PullRequest {
     pub mergeable: Option<String>,
     pub merge_state: Option<String>,
     pub review: Option<String>,
+    pub auto_merge_method: Option<String>,
     pub checks: Checks,
     pub updated: Option<DateTime<Utc>>,
 }
@@ -181,6 +184,13 @@ impl PullRequest {
             mergeable: text("mergeable").map(|text| text.to_ascii_uppercase()),
             merge_state: text("mergeStateStatus").map(|text| text.to_ascii_uppercase()),
             review: text("reviewDecision").map(|text| text.to_ascii_uppercase()),
+            auto_merge_method: value
+                .get("autoMergeRequest")
+                .and_then(|request| request.get("mergeMethod"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|method| !method.is_empty())
+                .map(|method| method.to_ascii_uppercase()),
             checks,
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
@@ -466,6 +476,15 @@ pub(crate) fn status_view(
         row("Review", pull_request.review_label()),
         row("Checks", pull_request.checks.summary()),
     ];
+    if let Some(method) = &pull_request.auto_merge_method {
+        items.push(row(
+            "Auto-merge",
+            format!(
+                "enabled ({})",
+                method.to_ascii_lowercase().replace('_', " ")
+            ),
+        ));
+    }
     if let Some(updated) = pull_request.updated {
         items.push(row(
             "Updated",
@@ -487,9 +506,18 @@ pub(crate) fn status_view(
                     .detail("Enter asks for confirmation"),
             );
         }
-        if !pull_request.draft {
+        if pull_request.auto_merge_method.is_some() {
+            items.push(
+                Item::new(ACTION_DISABLE_AUTO_MERGE, "Disable auto-merge")
+                    .detail("Enter asks for confirmation"),
+            );
+        } else if !pull_request.draft {
             items.push(
                 Item::new(ACTION_MERGE, "Merge this pull request")
+                    .detail("Enter chooses a merge method"),
+            );
+            items.push(
+                Item::new(ACTION_AUTO_MERGE, "Merge when checks pass")
                     .detail("Enter chooses a merge method"),
             );
         }
@@ -794,7 +822,7 @@ mod tests {
 
     fn pr_json(state: &str, review: &str, checks: &str) -> String {
         format!(
-            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"updatedAt":"2026-12-14T16:40:00Z"}}"#
+            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"autoMergeRequest":null,"updatedAt":"2026-12-14T16:40:00Z"}}"#
         )
     }
 
@@ -953,6 +981,7 @@ mod tests {
                 "Watch: on (/pr-watch off stops)",
                 "Approve this pull request",
                 "Merge this pull request",
+                "Merge when checks pass",
             ]
         );
         assert_eq!(items[1].value, "https://github.com/acme/widgets/pull/42");
@@ -972,6 +1001,34 @@ mod tests {
                 .any(|item| item.value == ACTION_APPROVE)
         );
         assert!(approved_items.iter().any(|item| item.value == ACTION_MERGE));
+
+        let auto_json = pr_json("OPEN", "APPROVED", PASSED).replace(
+            "\"autoMergeRequest\":null",
+            "\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}",
+        );
+        let auto = PullRequest::parse(&auto_json).unwrap();
+        assert_eq!(auto.auto_merge_method.as_deref(), Some("SQUASH"));
+        let auto = status_view(
+            Lookup::Found(auto),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(auto_items) = auto.kind else {
+            panic!("expected a list");
+        };
+        let auto_labels: Vec<_> = auto_items.iter().map(|item| item.label.as_str()).collect();
+        assert!(auto_labels.contains(&"Auto-merge: enabled (squash)"));
+        assert!(
+            auto_items
+                .iter()
+                .any(|item| item.value == ACTION_DISABLE_AUTO_MERGE)
+        );
+        assert!(
+            !auto_items
+                .iter()
+                .any(|item| item.value == ACTION_MERGE || item.value == ACTION_AUTO_MERGE)
+        );
 
         let closed = status_view(
             found("CLOSED", "APPROVED", PASSED),

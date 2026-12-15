@@ -150,6 +150,10 @@ pub enum Purpose {
     },
     GitPrMergeMethod {
         cwd: std::path::PathBuf,
+        auto: bool,
+    },
+    GitPrAutoMergeDisable {
+        cwd: std::path::PathBuf,
     },
     PullRequestStatus {
         cwd: std::path::PathBuf,
