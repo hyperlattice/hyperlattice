@@ -1112,10 +1112,36 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
 
 pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) -> bool {
     if session == resume {
-        state.resume_sessions.remove(&session).is_some()
-    } else {
-        state.resume_sessions.insert(session, resume) != Some(resume)
+        return state.resume_sessions.remove(&session).is_some();
     }
+    let previous = state.resume_sessions.insert(session, resume);
+    if previous == Some(resume) {
+        return false;
+    }
+    if let Some(old) = previous {
+        let mut remapped = false;
+        for members in state.session_groups.values_mut() {
+            if !members.contains(&old) {
+                continue;
+            }
+            if members.contains(&resume) {
+                members.retain(|member| *member != old);
+            } else {
+                for member in &mut *members {
+                    if *member == old {
+                        *member = resume;
+                    }
+                }
+            }
+            let mut seen = HashSet::new();
+            members.retain(|member| seen.insert(*member));
+            remapped = true;
+        }
+        if remapped {
+            state.shape_revision += 1;
+        }
+    }
+    true
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -4299,6 +4325,38 @@ mod tests {
                 .filter(|row| **row == Row::Session(live))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn rebinding_a_grouped_chat_moves_its_saved_membership_to_the_new_resume_id() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let old_resume = hl_core::SessionId::from_u128(0x5555);
+        let new_resume = hl_core::SessionId::from_u128(0x6666);
+        crate::sidebar::note_session_resume(&mut state.sidebar, session, old_resume);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        let prefs = state.prefs();
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(
+            state.sidebar.session_groups.get("release"),
+            Some(&vec![old_resume])
+        );
+
+        assert!(crate::sidebar::note_session_resume(
+            &mut state.sidebar,
+            session,
+            new_resume
+        ));
+
+        assert!(crate::sidebar::session_in_group(&state.sidebar, session));
+        assert_eq!(
+            state.sidebar.session_groups.get("release"),
+            Some(&vec![new_resume])
+        );
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![new_resume])
         );
     }
 
