@@ -2598,6 +2598,9 @@ fn lines_transformed<'a, T: DeserializeOwned>(
                     Err(_) => return None,
                 };
                 let parse = |line: &[u8]| {
+                    if line.len() > MAX_HISTORY_LINE_BYTES {
+                        return None;
+                    }
                     let transformed = transform(line);
                     parse_history_line(transformed.as_deref().unwrap_or(line), markers)
                 };
@@ -2633,6 +2636,34 @@ fn lines_transformed<'a, T: DeserializeOwned>(
     }))
 }
 
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, start)?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::os::windows::fs::FileExt;
+
+    let mut bytes = vec![0; len];
+    let mut read = 0;
+    while read < bytes.len() {
+        let count = file.seek_read(&mut bytes[read..], start + read as u64)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "history line changed while it was being read",
+            ));
+        }
+        read += count;
+    }
+    Ok(bytes)
+}
+
 fn records_since<T: DeserializeOwned>(
     path: &Path,
     start: u64,
@@ -2651,14 +2682,16 @@ fn records_since<T: DeserializeOwned>(
     let mut reader = BufReader::with_capacity(capacity, file);
     let mut committed = start;
     let mut completed = true;
-    let mut fragment = Vec::new();
     let parse = |line: &[u8]| {
+        if line.len() > MAX_HISTORY_LINE_BYTES {
+            return None;
+        }
         let transformed = transform(line);
         parse_history_line(transformed.as_deref().unwrap_or(line), markers)
     };
     'records: loop {
-        fragment.clear();
-        let mut uncommitted = 0usize;
+        let line_start = committed;
+        let mut scanned = 0usize;
         loop {
             let mut consume = 0;
             let mut newline = false;
@@ -2669,32 +2702,38 @@ fn records_since<T: DeserializeOwned>(
                     .fill_buf()
                     .map_err(|error| format!("{}: {error}", path.display()))?;
                 if buffer.is_empty() {
-                    if !fragment.is_empty() && include_unterminated_eof {
-                        parsed = parse(&fragment);
-                        committed += uncommitted as u64;
+                    if scanned != 0 && include_unterminated_eof {
+                        if scanned <= MAX_HISTORY_LINE_BYTES {
+                            let line = read_exact_at(reader.get_ref(), line_start, scanned)
+                                .map_err(|error| format!("{}: {error}", path.display()))?;
+                            parsed = parse(&line);
+                        }
+                        committed += scanned as u64;
                     }
                     end = true;
                 } else if let Some(index) = memchr::memchr(b'\n', buffer) {
                     consume = index + 1;
                     newline = true;
-                    let chunk = &buffer[..consume];
-                    if fragment.is_empty() {
-                        parsed = parse(chunk);
+                    if scanned == 0 {
+                        parsed = parse(&buffer[..consume]);
                     } else {
-                        append_capped(&mut fragment, chunk);
-                        parsed = parse(&fragment);
+                        let total = scanned + consume;
+                        if total <= MAX_HISTORY_LINE_BYTES {
+                            let line = read_exact_at(reader.get_ref(), line_start, total)
+                                .map_err(|error| format!("{}: {error}", path.display()))?;
+                            parsed = parse(&line);
+                        }
                     }
                 } else {
                     consume = buffer.len();
-                    append_capped(&mut fragment, buffer);
                 }
             }
             if consume != 0 {
                 reader.consume(consume);
-                uncommitted += consume;
+                scanned += consume;
             }
             if newline {
-                committed += uncommitted as u64;
+                committed += scanned as u64;
                 if let Some(record) = parsed
                     && !emit(record)
                 {
@@ -2911,6 +2950,9 @@ fn tail_record<T: DeserializeOwned>(
     markers: &'static [&'static str],
     transform: Option<LineTransform>,
 ) -> Option<T> {
+    if bytes.len() > MAX_HISTORY_LINE_BYTES {
+        return None;
+    }
     let transformed = transform.and_then(|transform| transform(bytes));
     let bytes = transformed.as_deref().unwrap_or(bytes);
     if let Some(record) = parse_history_line(bytes, markers) {

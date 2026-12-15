@@ -396,22 +396,28 @@ fn read_history(
     let mut doc = empty_doc(found, Revision::Missing);
     let mut offset = position;
     let mut committed_digest = digest.clone();
-    let mut line = Vec::new();
+    let mut line_start = position;
     while position < fingerprint.len {
         let count = (fingerprint.len - position).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..count];
         file.read_exact(chunk).ok()?;
         stats.bytes_read += count as u64;
+        let chunk_start = position;
         let mut start = 0;
         for end in memchr::memchr_iter(b'\n', chunk) {
             let part = &chunk[start..end];
-            if line.is_empty() {
+            let line_end = chunk_start + end as u64;
+            if line_start >= chunk_start {
                 index_line(&found.source, part, &mut doc.committed);
             } else {
-                super::append_capped(&mut line, part);
-                index_line(&found.source, &line, &mut doc.committed);
-                line.clear();
+                let len = usize::try_from(line_end - line_start).ok()?;
+                if len <= MAX_HISTORY_LINE_BYTES {
+                    let line = super::read_exact_at(&file, line_start, len).ok()?;
+                    stats.bytes_read += len as u64;
+                    index_line(&found.source, &line, &mut doc.committed);
+                }
             }
+            line_start = line_end + 1;
             start = end + 1;
         }
         // Only newline-terminated records survive the next refresh.
@@ -421,10 +427,15 @@ fn read_history(
             offset = position + start as u64;
         }
         digest.update(&chunk[start..]);
-        super::append_capped(&mut line, &chunk[start..]);
         position += count as u64;
     }
-    index_line(&found.source, &line, &mut doc.pending);
+    let pending_len = fingerprint.len.saturating_sub(line_start);
+    if pending_len > 0 && pending_len <= MAX_HISTORY_LINE_BYTES as u64 {
+        let len = usize::try_from(pending_len).ok()?;
+        let line = super::read_exact_at(&file, line_start, len).ok()?;
+        stats.bytes_read += len as u64;
+        index_line(&found.source, &line, &mut doc.pending);
+    }
     doc.revision = Revision::File {
         fingerprint,
         offset,
