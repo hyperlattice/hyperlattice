@@ -6,6 +6,7 @@ use crate::ui;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Loaded(u64, Result<Reply, String>),
+    Picked { tag: String, value: String },
 }
 
 #[derive(Default)]
@@ -70,6 +72,7 @@ struct Review {
     page: Page,
     pending: bool,
     error: Option<String>,
+    search: Option<String>,
 }
 
 enum Page {
@@ -132,6 +135,7 @@ struct PatchView {
     anchor: Option<usize>,
     scroll: usize,
     col: u16,
+    search_matches: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +436,7 @@ impl PatchView {
             anchor: None,
             scroll: 0,
             col: 0,
+            search_matches: Vec::new(),
         }
     }
 
@@ -468,6 +473,67 @@ impl PatchView {
         let max_idx = self.lines.len().saturating_sub(1);
         self.cursor = self.cursor.saturating_add_signed(delta).min(max_idx);
         self.ensure_visible(page_height);
+    }
+
+    fn set_search(&mut self, query: &str, page_height: u16) -> usize {
+        self.search_matches.clear();
+        if query.is_empty() {
+            return 0;
+        }
+        let needle = query.to_lowercase();
+        self.search_matches = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.text.to_lowercase().contains(&needle).then_some(index))
+            .collect();
+        if let Some(index) = self
+            .search_matches
+            .iter()
+            .copied()
+            .find(|index| *index >= self.cursor)
+            .or_else(|| self.search_matches.first().copied())
+        {
+            self.anchor = None;
+            self.cursor = index;
+            self.ensure_visible(page_height);
+        }
+        self.search_matches.len()
+    }
+
+    fn move_search_match(&mut self, backwards: bool, page_height: u16) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let next = if backwards {
+            self.search_matches
+                .iter()
+                .copied()
+                .rev()
+                .find(|index| *index < self.cursor)
+                .unwrap_or_else(|| *self.search_matches.last().unwrap())
+        } else {
+            self.search_matches
+                .iter()
+                .copied()
+                .find(|index| *index > self.cursor)
+                .unwrap_or(self.search_matches[0])
+        };
+        self.anchor = None;
+        self.cursor = next;
+        self.ensure_visible(page_height);
+        true
+    }
+
+    fn is_search_match(&self, index: usize) -> bool {
+        self.search_matches.binary_search(&index).is_ok()
+    }
+
+    fn search_position(&self) -> Option<(usize, usize)> {
+        self.search_matches
+            .binary_search(&self.cursor)
+            .ok()
+            .map(|index| (index + 1, self.search_matches.len()))
     }
 
     fn toggle_selection(&mut self) {
@@ -693,6 +759,12 @@ pub fn commands() -> Vec<CommandSpec> {
             "review.quote",
             "Git changes: quote selected diff lines to the draft",
         ),
+        ("review.search", "Git changes: find text in the patch"),
+        ("review.searchNext", "Git changes: next patch search match"),
+        (
+            "review.searchPrevious",
+            "Git changes: previous patch search match",
+        ),
         (
             "review.toggleSource",
             "Git changes: switch between Git and session diffs",
@@ -775,6 +847,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 page: Page::Files,
                 pending: false,
                 error: None,
+                search: None,
             });
             return dispatch("review.refresh");
         }
@@ -792,6 +865,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Char('a') => "review.attach",
                 KeyCode::Char('v' | ' ') => "review.select",
                 KeyCode::Char('q') => "review.quote",
+                KeyCode::Char('/') => "review.search",
+                KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    "review.search"
+                }
+                KeyCode::Char('n') if shift => "review.searchPrevious",
+                KeyCode::Char('N') => "review.searchPrevious",
+                KeyCode::Char('n') => "review.searchNext",
                 KeyCode::Char('c') => return dispatch("git.commit"),
                 KeyCode::Char('P') => return dispatch("git.push"),
                 KeyCode::Char('p') => return dispatch("git.pr"),
@@ -818,6 +898,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         _ => {}
     }
 
+    if let Msg::Picked { tag, value } = &msg {
+        if tag != "search" {
+            return Vec::new();
+        }
+        let Some(open) = &mut state.open else {
+            return Vec::new();
+        };
+        open.search = (!value.is_empty()).then_some(value.clone());
+        let Page::Patch(patch) = &mut open.page else {
+            return Vec::new();
+        };
+        let count = patch.set_search(value, review_body(cx.layout.area).height);
+        if value.is_empty() || count > 0 {
+            return Vec::new();
+        }
+        return vec![Action::Notify(hl_core::Notice {
+            level: hl_core::NoticeLevel::Warning,
+            text: format!("No diff lines match “{value}”."),
+        })];
+    }
+
     let Some(open) = &mut state.open else {
         return Vec::new();
     };
@@ -838,7 +939,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 Ok(Reply::Patch(text)) => {
                     let mut patch = PatchView::parse(&text);
-                    patch.ensure_visible(review_body(cx.layout.area).height);
+                    let height = review_body(cx.layout.area).height;
+                    if let Some(query) = &open.search {
+                        patch.set_search(query, height);
+                    }
+                    patch.ensure_visible(height);
                     open.page = Page::Patch(patch);
                 }
                 Err(error) => open.error = Some(error),
@@ -846,6 +951,41 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return Vec::new();
         }
         Msg::Command(command) => match command.id.as_str() {
+            "review.search" => {
+                if !matches!(open.page, Page::Patch(_)) {
+                    return vec![Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Info,
+                        text: "Open a diff before searching it.".into(),
+                    })];
+                }
+                return vec![Action::OpenPicker(crate::picker::Spec {
+                    title: "Find in diff".into(),
+                    kind: crate::picker::Kind::Input {
+                        initial: open.search.clone().unwrap_or_default(),
+                    },
+                    purpose: crate::picker::Purpose::Module {
+                        owner: "review",
+                        tag: "search".into(),
+                    },
+                })];
+            }
+            "review.searchNext" | "review.searchPrevious" => {
+                let backwards = command.id == "review.searchPrevious";
+                let found = match &mut open.page {
+                    Page::Patch(patch) => {
+                        patch.move_search_match(backwards, review_body(cx.layout.area).height)
+                    }
+                    Page::Files => false,
+                };
+                return if found {
+                    Vec::new()
+                } else {
+                    vec![Action::Notify(hl_core::Notice {
+                        level: hl_core::NoticeLevel::Info,
+                        text: "No active diff search matches.".into(),
+                    })]
+                };
+            }
             "review.toggleSource" => {
                 open.source = match open.source {
                     Source::Git => Source::Session,
@@ -901,7 +1041,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         )
                         .to_string();
                         let mut patch = PatchView::parse(&text);
-                        patch.ensure_visible(review_body(cx.layout.area).height);
+                        let height = review_body(cx.layout.area).height;
+                        if let Some(query) = &open.search {
+                            patch.set_search(query, height);
+                        }
+                        patch.ensure_visible(height);
                         open.page = Page::Patch(patch);
                         return Vec::new();
                     }
@@ -1178,8 +1322,17 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 format!(
                     "Arrows extend · q quote ({count} {unit}) · v/Esc cancel selection"
                 )
+            } else if let Some(query) = open.search.as_deref() {
+                let status = match patch.search_position() {
+                    Some((current, total)) => format!("{current}/{total}"),
+                    None if patch.search_matches.is_empty() => "no matches".to_owned(),
+                    None => format!("{} matches", patch.search_matches.len()),
+                };
+                format!(
+                    "/ “{query}” {status} · n/N match · v select · q quote · r refresh · Esc files"
+                )
             } else {
-                "Arrows move · v/Space select range · q quote · a attach · r refresh · Esc files"
+                "Arrows move · / find · n/N match · v/Space select · q quote · a attach · r refresh · Esc files"
                     .to_owned()
             }
         }
@@ -1222,6 +1375,7 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
         let y = body.y + row_offset as u16;
         let is_cursor = idx == patch.cursor;
         let is_selected = selection.is_some_and(|(start, end)| (start..=end).contains(&idx));
+        let is_match = patch.is_search_match(idx);
         let marker = if is_cursor {
             '>'
         } else if is_selected {
@@ -1253,7 +1407,7 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
         }
         let text_x = body.x + gutter_width as u16;
         let text_width = body.width.saturating_sub(gutter_width as u16);
-        let text_style = if is_selected {
+        let mut text_style = if is_selected {
             selected_style
         } else {
             let role = match line.kind {
@@ -1268,6 +1422,9 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
             };
             cx.theme.fg(role)
         };
+        if is_match {
+            text_style = text_style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        }
         let display: std::borrow::Cow<'_, str> = if line.text.contains('\t') {
             std::borrow::Cow::Owned(line.text.replace('\t', "    "))
         } else {
@@ -1296,7 +1453,7 @@ fn display_path(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::app::update;
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
     use std::path::PathBuf;
 
     fn open_review() -> (crate::app::AppState, Request) {
@@ -1445,6 +1602,91 @@ mod tests {
         );
     }
 
+    fn open_patch_fixture(patch_text: &str) -> crate::app::AppState {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        open_patch(&mut app, patch_text);
+        app
+    }
+
+    fn patch_view(app: &crate::app::AppState) -> &PatchView {
+        let review = app.review.open.as_ref().expect("review stays open");
+        match &review.page {
+            Page::Patch(patch) => patch,
+            Page::Files => panic!("expected patch page"),
+        }
+    }
+
+    #[test]
+    fn slash_searches_patch_case_insensitively_and_n_navigates_with_wraparound() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1,4 +1,6 @@
++alpha one
+ context
++Alpha two
+ context
++alpha three
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        assert!(render(&app).contains("Find in diff"));
+        type_text(&mut app, "alpha");
+        press(&mut app, "enter");
+
+        let first = patch_view(&app).cursor;
+        assert_eq!(patch_view(&app).search_matches.len(), 3);
+        assert!(patch_view(&app).lines[first].text.contains("alpha one"));
+        assert!(render(&app).contains("1/3"));
+
+        press(&mut app, "n");
+        let second = patch_view(&app).cursor;
+        assert!(patch_view(&app).lines[second].text.contains("Alpha two"));
+        press(&mut app, "n");
+        let third = patch_view(&app).cursor;
+        assert!(patch_view(&app).lines[third].text.contains("alpha three"));
+        press(&mut app, "n");
+        assert_eq!(patch_view(&app).cursor, first);
+        press(&mut app, "shift+n");
+        assert_eq!(patch_view(&app).cursor, third);
+    }
+
+    #[test]
+    fn empty_diff_search_clears_matches_and_missing_text_reports_none() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1 +1,2 @@
+ context
++needle
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "needle");
+        press(&mut app, "enter");
+        assert_eq!(patch_view(&app).search_matches.len(), 1);
+
+        press(&mut app, "/");
+        press(&mut app, "ctrl+u");
+        type_text(&mut app, "missing");
+        press(&mut app, "enter");
+        assert!(patch_view(&app).search_matches.is_empty());
+        let review = app.review.open.as_ref().expect("review stays open");
+        assert_eq!(review.search.as_deref(), Some("missing"));
+
+        press(&mut app, "/");
+        press(&mut app, "ctrl+u");
+        press(&mut app, "enter");
+        assert!(patch_view(&app).search_matches.is_empty());
+        assert_eq!(review_search(&app), None);
+    }
+
+    fn review_search(app: &crate::app::AppState) -> Option<String> {
+        app.review
+            .open
+            .as_ref()
+            .and_then(|review| review.search.clone())
+    }
+
     #[test]
     fn parses_unified_diff_line_numbers_across_hunks_and_sections() {
         let patch_text = "\
@@ -1564,7 +1806,7 @@ diff --git a/src/main.rs b/src/main.rs
 
         // Footer advertises selection and quoting.
         let screen = render(&app);
-        assert!(screen.contains("v/Space select range"));
+        assert!(screen.contains("/ find"));
         assert!(screen.contains("q quote"));
 
         // Cursor starts on the first changed line (-let y = 2;). Move down to +let y = 3; and quote.
@@ -1581,7 +1823,7 @@ diff --git a/src/main.rs b/src/main.rs
         // Pressing Esc while selecting cancels selection without leaving the patch.
         press(&mut app, "esc");
         assert!(render(&app).contains("Git changes · src/main.rs"));
-        assert!(render(&app).contains("v/Space select range"));
+        assert!(render(&app).contains("/ find"));
 
         // Re-select and quote the range.
         press(&mut app, "up");
