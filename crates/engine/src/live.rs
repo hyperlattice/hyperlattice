@@ -3168,13 +3168,16 @@ impl Live {
     }
 
     fn fire_usage_resumes(&mut self) {
+        let Some(persisted_archived) = lock_archived(&self.profiles.data)
+            .ok()
+            .and_then(|_lock| read_archived(&self.profiles.data).ok())
+        else {
+            return;
+        };
         let (claimed, stale) = self.claim_due_usage_resumes(Utc::now());
         for session in stale {
             self.clear_usage_resume_in_memory(session);
         }
-        let persisted_archived = lock_archived(&self.profiles.data)
-            .ok()
-            .and_then(|_lock| read_archived(&self.profiles.data).ok());
         for (key, session) in claimed {
             self.clear_usage_resume_in_memory(key);
             if key != session {
@@ -3183,11 +3186,7 @@ impl Live {
             let archived = self.sessions.get(&session).is_some_and(|entry| {
                 entry.native.as_ref().map_or_else(
                     || entry.meta.archived,
-                    |native| {
-                        persisted_archived
-                            .as_ref()
-                            .is_none_or(|archived| archived.contains(native))
-                    },
+                    |native| persisted_archived.contains(native),
                 )
             });
             if !archived
@@ -5076,6 +5075,44 @@ mod tests {
             setting: SessionSetting::UsageResume(None),
         });
         assert!(load_usage_resumes(data.path()).is_empty());
+    }
+
+    #[test]
+    fn unreadable_archive_state_leaves_usage_resumes_scheduled() {
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 96);
+        live.notice_bound(session, "native-unreadable-archive".into());
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+        let archive = data.path().join(ARCHIVED_FILE);
+        std::fs::write(&archive, "[\"other\"").unwrap();
+
+        live.fire_usage_resumes();
+
+        let stable = live.usage_resume_storage_id(session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+        let mut queue_state = Vec::new();
+        assert!(
+            !queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+
+        std::fs::remove_file(&archive).unwrap();
+        live.fire_usage_resumes();
+        assert!(load_usage_resumes(data.path()).is_empty());
+        assert!(
+            queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
     }
 
     #[test]
