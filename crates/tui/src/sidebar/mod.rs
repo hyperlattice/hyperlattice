@@ -311,36 +311,44 @@ fn prune_session_group_order(state: &mut State) {
         .retain(|name| state.session_groups.contains_key(name));
 }
 
-fn model_session_for_group<'a>(
+fn model_sessions_for_group<'a>(
     state: &State,
     model: &'a Model,
     session: SessionId,
-) -> Option<&'a hl_core::SessionMeta> {
+) -> Vec<&'a hl_core::SessionMeta> {
     let mut fallback = None;
-    let mut active = None;
+    let mut active = Vec::new();
+    let mut seen = HashSet::new();
     let mut consider = |meta: Option<&'a hl_core::SessionMeta>| {
         let Some(meta) = meta else { return };
+        if !seen.insert(meta.id) {
+            return;
+        }
         if fallback.is_none() {
             fallback = Some(meta);
         }
         if !meta.archived {
-            match active {
-                None => active = Some(meta),
-                Some(current) if meta.updated_at > current.updated_at => active = Some(meta),
-                _ => {}
-            }
+            active.push(meta);
         }
     };
     consider(model.session(session));
     if let Some(resume) = state.resume_sessions.get(&session) {
         consider(model.session(*resume));
     }
-    for (live, resume) in &state.resume_sessions {
-        if *resume == session {
-            consider(model.session(*live));
-        }
+    let mut reverse: Vec<_> = state
+        .resume_sessions
+        .iter()
+        .filter_map(|(live, resume)| (*resume == session).then_some(*live))
+        .collect();
+    reverse.sort_unstable();
+    for live in reverse {
+        consider(model.session(live));
     }
-    active.or(fallback)
+    if active.is_empty() {
+        fallback.into_iter().collect()
+    } else {
+        active
+    }
 }
 
 fn group_member_metas<'a>(
@@ -353,7 +361,7 @@ fn group_member_metas<'a>(
         .get(name)
         .into_iter()
         .flatten()
-        .filter_map(|session| model_session_for_group(state, model, *session))
+        .flat_map(|session| model_sessions_for_group(state, model, *session))
         .enumerate()
         .collect();
     sort_sessions_by_activity(&mut sessions);
@@ -4371,6 +4379,53 @@ mod tests {
             vec![imported]
         );
         assert!(rows(&state.sidebar, &state.model).contains(&Row::Session(imported)));
+    }
+
+    #[test]
+    fn unarchiving_a_grouped_handoff_source_shows_it_with_the_active_handoff() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original.clone()));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+        original.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+
+        let mut members =
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>();
+        members.sort_unstable();
+        assert_eq!(members, vec![resume, imported]);
+        let visible = rows(&state.sidebar, &state.model);
+        for session in [resume, imported] {
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|row| **row == Row::Session(session))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
