@@ -68,6 +68,7 @@ fn default_include_sessions() -> bool {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HelloOptions {
+    protocol: Option<u16>,
     after_seq: Option<u64>,
     skip_replay: bool,
     control_snapshot: bool,
@@ -415,10 +416,7 @@ fn decompress_frame_payload(compression: u32, payload: Vec<u8>) -> Result<Vec<u8
     decompress_frame_payload_with_limit(compression, payload, MAX_REMOTE_FRAME)
 }
 
-fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
-where
-    T: for<'de> Deserialize<'de>,
-{
+fn decode_encoded_payload(wire: &[u8]) -> Result<Vec<u8>> {
     if wire.len() < 4 {
         bail!("encoded remote engine frame is truncated");
     }
@@ -428,8 +426,54 @@ where
     if wire.len() != length + 4 {
         bail!("encoded remote engine frame length does not match its payload");
     }
-    let payload = decompress_frame_payload(compression, wire[4..].to_vec())?;
-    decode_frame(&payload)
+    decompress_frame_payload(compression, wire[4..].to_vec())
+}
+
+fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    decode_frame(&decode_encoded_payload(wire)?)
+}
+
+fn migrate_legacy_encoded_frame(frame: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    if decode_encoded_frame::<EngineServerFrame>(frame).is_ok() {
+        return Arc::clone(frame);
+    }
+    let Ok(payload) = decode_encoded_payload(frame) else {
+        return Arc::clone(frame);
+    };
+    let upgrade = |suffix: &[u8], legacy_config: bool| {
+        let mut upgraded = payload.clone();
+        upgraded.extend_from_slice(suffix);
+        let decoded = decode_frame::<EngineServerFrame>(&upgraded).ok()?;
+        let matches = match (&decoded, legacy_config) {
+            (
+                EngineServerFrame::Event {
+                    event: EngineEvent::SessionConfig { config, .. },
+                    ..
+                },
+                true,
+            ) => config.usage_resume_reset.is_none(),
+            (
+                EngineServerFrame::Event {
+                    event: EngineEvent::Snapshot(snapshot),
+                    ..
+                },
+                false,
+            ) => snapshot.configs.is_empty(),
+            _ => false,
+        };
+        matches.then_some(decoded)
+    };
+    for (suffix, legacy_config) in [(vec![0], true), (vec![0; 8], false)] {
+        if let Some(decoded) = upgrade(&suffix, legacy_config)
+            && let Ok(encoded) = encode_frame(&decoded)
+        {
+            return Arc::new(encoded);
+        }
+    }
+    Arc::clone(frame)
 }
 
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
@@ -1067,7 +1111,8 @@ impl Journal {
                 valid_len += header_bytes as u64 + len as u64;
                 loaded_bytes += len;
                 loaded_decompressed_bytes += frame_decompressed_len(&frame).unwrap_or(len);
-                loaded.push((seq, Arc::new(frame)));
+                let frame = migrate_legacy_encoded_frame(&Arc::new(frame));
+                loaded.push((seq, frame));
                 if loaded_bytes >= JOURNAL_LOAD_BATCH_BYTES
                     || loaded_decompressed_bytes >= JOURNAL_LOAD_BATCH_DECOMPRESSED_BYTES
                 {
@@ -1078,7 +1123,7 @@ impl Journal {
                 continue;
             }
 
-            let frame = Arc::new(frame);
+            let frame = migrate_legacy_encoded_frame(&Arc::new(frame));
             let entry = if storage.format == JournalStorageFormat::V4 && stored_tag == 0 {
                 Arc::new(JournalEntry::with_critical_action(
                     seq,
@@ -4421,6 +4466,33 @@ async fn write_client(
     }
 }
 
+fn lock_daemon_root(root: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(root)?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                bail!(
+                    "another Hyperlattice daemon is already using {}",
+                    root.display()
+                )
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(root.join(".daemon.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+}
+
 pub async fn run_daemon(
     root: PathBuf,
     listen: ListenOptions,
@@ -4432,6 +4504,7 @@ pub async fn run_daemon(
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
+    let _daemon_lock = lock_daemon_root(&root)?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let identity = load_or_create_identity(&root)?;
@@ -4577,7 +4650,7 @@ async fn connect_and_hello_inner(
         &mut stream,
         &EngineClientFrame::Hello {
             token: token.to_owned(),
-            protocol: REMOTE_ENGINE_PROTOCOL,
+            protocol: hello_options.protocol.unwrap_or(REMOTE_ENGINE_PROTOCOL),
             client: client.to_owned(),
             client_id: client_id.to_owned(),
             after_seq: hello_options.after_seq,
@@ -4752,12 +4825,19 @@ pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<Engine
 }
 
 pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
-    let (mut stream, _) = connect_and_hello(
+    stop_remote_with_protocol(endpoint, token, REMOTE_ENGINE_PROTOCOL).await
+}
+
+pub async fn stop_remote_with_protocol(endpoint: &str, token: &str, protocol: u16) -> Result<()> {
+    let (mut stream, _) = connect_and_hello_inner(
         endpoint,
         token,
         "hyperlattice-cli",
         "hyperlattice-cli",
-        None,
+        HelloOptions {
+            protocol: Some(protocol),
+            ..HelloOptions::default()
+        },
     )
     .await?;
     write_frame(&mut stream, &EngineClientFrame::Stop).await
@@ -5936,6 +6016,70 @@ mod tests {
         assert_eq!(journal.latest_seq(), 2);
         assert_eq!(journal.replay(None).len(), 1);
         assert_eq!(journal.replay(Some(1)).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_root_lock_rejects_a_second_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let _first = lock_daemon_root(temp.path()).unwrap();
+        assert!(lock_daemon_root(temp.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_protocol_journal_frames_migrate_instead_of_truncating_replay() {
+        fn legacy_frame(seq: u64, event: EngineEvent, strip: usize) -> Vec<u8> {
+            let mut encoded = encode_frame(&EngineServerFrame::Event { seq, event }).unwrap();
+            let header = u32::from_le_bytes(encoded[..4].try_into().unwrap());
+            assert_eq!(
+                header & FRAME_FLAGS,
+                0,
+                "test frames should be uncompressed"
+            );
+            let length = (header & !FRAME_FLAGS) as usize - strip;
+            encoded.truncate(4 + length);
+            encoded[..4].copy_from_slice(&(length as u32).to_le_bytes());
+            assert!(decode_encoded_frame::<EngineServerFrame>(&encoded).is_err());
+            encoded
+        }
+
+        let session = SessionId::from_u128(9201);
+        let snapshot = legacy_frame(1, EngineEvent::Snapshot(Snapshot::default()), 8);
+        let config = legacy_frame(
+            2,
+            EngineEvent::SessionConfig {
+                session,
+                config: SessionConfig::default(),
+            },
+            1,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let mut bytes = JOURNAL_MAGIC.to_vec();
+        for (seq, frame, flags, tag) in [
+            (
+                1_u64,
+                &snapshot,
+                JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE,
+                1,
+            ),
+            (2_u64, &config, JOURNAL_RECORD_ORDINARY, 0),
+        ] {
+            bytes.extend_from_slice(&seq.to_le_bytes());
+            bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[flags, tag, 0, 0]);
+            bytes.extend_from_slice(frame);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let journal = Journal::load(&path).unwrap();
+
+        assert!(journal.starts_with_snapshot());
+        assert_eq!(journal.latest_seq(), 2);
+        assert_eq!(journal.replay(None).len(), 2);
+        for entry in journal.replay(None) {
+            assert!(decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok());
+        }
     }
 
     #[test]

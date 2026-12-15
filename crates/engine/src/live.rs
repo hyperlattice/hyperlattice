@@ -101,21 +101,73 @@ fn load_archived(data: &Path) -> BTreeSet<String> {
     read_archived(data).unwrap_or_default()
 }
 
-fn load_usage_resumes(data: &Path) -> Vec<(SessionId, DateTime<Utc>)> {
-    std::fs::read_to_string(data.join(USAGE_RESUME_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn lock_usage_resumes(data: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(data)?;
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(data)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(data.join(".usage-resume.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
 }
 
-fn save_usage_resumes(data: &Path, configs: &HashMap<SessionId, SessionConfig>) {
-    let resumes: Vec<_> = configs
-        .iter()
-        .filter_map(|(session, config)| config.usage_resume_reset.map(|reset| (*session, reset)))
-        .collect();
-    if let Ok(text) = serde_json::to_string_pretty(&resumes) {
-        let _ = write_atomic(&data.join(USAGE_RESUME_FILE), &text);
+fn read_usage_resumes(data: &Path) -> std::io::Result<Vec<(SessionId, DateTime<Utc>)>> {
+    match std::fs::read_to_string(data.join(USAGE_RESUME_FILE)) {
+        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
+}
+
+fn write_usage_resumes(
+    data: &Path,
+    mut resumes: Vec<(SessionId, DateTime<Utc>)>,
+) -> std::io::Result<()> {
+    resumes.sort();
+    let text = serde_json::to_string_pretty(&resumes).map_err(std::io::Error::other)?;
+    write_atomic(&data.join(USAGE_RESUME_FILE), &text)
+}
+
+fn load_usage_resumes(data: &Path) -> Vec<(SessionId, DateTime<Utc>)> {
+    read_usage_resumes(data).unwrap_or_default()
+}
+
+fn update_usage_resumes(
+    data: &Path,
+    remove: &HashSet<SessionId>,
+    upsert: Option<(SessionId, DateTime<Utc>)>,
+) {
+    let result: std::io::Result<()> = (|| {
+        let _lock = lock_usage_resumes(data)?;
+        let mut resumes = read_usage_resumes(data)?;
+        let before = resumes.len();
+        resumes.retain(|(session, _)| {
+            !remove.contains(session)
+                && upsert
+                    .as_ref()
+                    .is_none_or(|(upserted, _)| *session != *upserted)
+        });
+        let has_upsert = upsert.is_some();
+        if let Some(upserted) = upsert {
+            resumes.push(upserted);
+        }
+        if resumes.len() == before && !has_upsert {
+            return Ok(());
+        }
+        write_usage_resumes(data, resumes)
+    })();
+    let _ = result;
 }
 
 pub struct LiveOptions {
@@ -720,6 +772,7 @@ async fn run(
         }
     }
     live.import_handoff_inbox();
+    live.resolve_usage_resume_configs();
     let mut sessions: Vec<SessionMeta> = live
         .sessions
         .values()
@@ -751,18 +804,6 @@ async fn run(
             .map(|(session, config)| (*session, config.clone()))
             .collect(),
     }));
-    let resumed_configs: Vec<_> = live
-        .configs
-        .iter()
-        .filter_map(|(session, config)| {
-            config
-                .usage_resume_reset
-                .map(|_| (*session, config.clone()))
-        })
-        .collect();
-    for (session, config) in resumed_configs {
-        live.emit(EngineEvent::SessionConfig { session, config });
-    }
     if options.startup_usage {
         for id in account_ids {
             live.refresh(id);
@@ -1573,20 +1614,14 @@ impl Live {
                     .filter(|entry| entry.meta.project == project)
                     .map(|entry| entry.meta.id)
                     .collect();
-                let mut removed_usage_resume = false;
                 for session in removed {
+                    self.remove_persisted_usage_resume(session);
                     self.close_agent(session);
                     self.sessions.remove(&session);
-                    removed_usage_resume |= self
-                        .configs
-                        .remove(&session)
-                        .is_some_and(|config| config.usage_resume_reset.is_some());
+                    self.configs.remove(&session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
-                }
-                if removed_usage_resume {
-                    save_usage_resumes(&self.data, &self.configs);
                 }
                 self.projects.remove(&project);
                 self.emit(EngineEvent::ProjectRemoved(project));
@@ -1976,6 +2011,7 @@ impl Live {
                 self.active_turns.remove(&session);
                 self.pending_replacements.remove(&session);
                 self.turn_queues.remove(&session);
+                self.remove_persisted_usage_resume(session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     if let Some(handoff) = self.handoffs.remove(&session) {
                         let _ = crate::handoff::update_inbox_record(
@@ -1985,14 +2021,7 @@ impl Live {
                             Some(true),
                         );
                     }
-                    let had_usage_resume = self
-                        .configs
-                        .get(&session)
-                        .is_some_and(|config| config.usage_resume_reset.is_some());
                     self.configs.remove(&session);
-                    if had_usage_resume {
-                        save_usage_resumes(&self.data, &self.configs);
-                    }
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.resume_contexts.remove(&session);
@@ -2222,10 +2251,17 @@ impl Live {
                     SessionSetting::UsageResume(reset) => config.usage_resume_reset = *reset,
                 }
                 let config = config.clone();
-                let persist_usage_resume = matches!(&setting, SessionSetting::UsageResume(_));
+                let usage_resume = match &setting {
+                    SessionSetting::UsageResume(reset) => Some(*reset),
+                    _ => None,
+                };
                 self.emit(EngineEvent::SessionConfig { session, config });
-                if persist_usage_resume {
-                    save_usage_resumes(&self.data, &self.configs);
+                if let Some(reset) = usage_resume {
+                    if let Some(reset) = reset {
+                        self.persist_usage_resume(session, reset);
+                    } else {
+                        self.remove_persisted_usage_resume(session);
+                    }
                 } else {
                     self.forward(session, SessionControl::SetSetting(setting));
                 }
@@ -2482,16 +2518,13 @@ impl Live {
             },
         );
         let mut config = self.configs.get(&session).cloned().unwrap_or_default();
-        let copied_usage_resume = config.usage_resume_reset.take().is_some();
+        config.usage_resume_reset = None;
         self.configs.insert(id, config.clone());
         self.emit(EngineEvent::SessionUpserted(forked));
         self.emit(EngineEvent::SessionConfig {
             session: id,
             config,
         });
-        if copied_usage_resume {
-            save_usage_resumes(&self.data, &self.configs);
-        }
         if let Some(goal) = self.goals.get(&session).cloned() {
             self.goals.insert(id, goal.clone());
             self.emit(EngineEvent::SessionGoal {
@@ -3011,31 +3044,133 @@ impl Live {
         }
     }
 
-    fn clear_usage_resume(&mut self, session: SessionId) {
+    fn usage_resume_storage_id(&self, session: SessionId) -> SessionId {
+        self.sessions
+            .get(&session)
+            .and_then(|entry| {
+                let native = entry.native.as_ref()?;
+                let account = self.profiles.get(entry.account)?;
+                Some(history::session_id(&account.slug, native))
+            })
+            .unwrap_or(session)
+    }
+
+    fn usage_resume_keys(&self, session: SessionId) -> HashSet<SessionId> {
+        let mut keys = HashSet::from([session]);
+        keys.insert(self.usage_resume_storage_id(session));
+        keys
+    }
+
+    fn usage_resume_session(&self, key: SessionId) -> Option<SessionId> {
+        if self.sessions.contains_key(&key) {
+            return Some(key);
+        }
+        self.sessions.iter().find_map(|(session, entry)| {
+            let native = entry.native.as_ref()?;
+            let account = self.profiles.get(entry.account)?;
+            (history::session_id(&account.slug, native) == key).then_some(*session)
+        })
+    }
+
+    fn resolve_usage_resume_configs(&mut self) {
+        let keys: Vec<_> = self
+            .configs
+            .iter()
+            .filter_map(|(session, config)| config.usage_resume_reset.map(|_| *session))
+            .collect();
+        for key in keys {
+            if self.sessions.contains_key(&key) {
+                continue;
+            }
+            let Some(session) = self.usage_resume_session(key) else {
+                continue;
+            };
+            if let Some(mut stored) = self.configs.remove(&key)
+                && let Some(reset) = stored.usage_resume_reset.take()
+            {
+                self.configs
+                    .entry(session)
+                    .or_default()
+                    .usage_resume_reset
+                    .get_or_insert(reset);
+            }
+        }
+    }
+
+    fn persist_usage_resume(&self, session: SessionId, reset: DateTime<Utc>) {
+        let storage = self.usage_resume_storage_id(session);
+        let keys = self.usage_resume_keys(session);
+        update_usage_resumes(&self.data, &keys, Some((storage, reset)));
+    }
+
+    fn remove_persisted_usage_resume(&self, session: SessionId) {
+        let keys = self.usage_resume_keys(session);
+        update_usage_resumes(&self.data, &keys, None);
+    }
+
+    fn clear_usage_resume_in_memory(&mut self, session: SessionId) {
         let Some(config) = self.configs.get_mut(&session) else {
             return;
         };
         if config.usage_resume_reset.take().is_some() {
             let config = config.clone();
             self.emit(EngineEvent::SessionConfig { session, config });
-            save_usage_resumes(&self.data, &self.configs);
         }
     }
 
-    fn fire_usage_resumes(&mut self) {
-        let now = Utc::now();
-        let due: Vec<_> = self
+    fn clear_usage_resume(&mut self, session: SessionId) {
+        self.clear_usage_resume_in_memory(session);
+        self.remove_persisted_usage_resume(session);
+    }
+
+    fn claim_due_usage_resumes(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> (Vec<(SessionId, SessionId)>, Vec<SessionId>) {
+        let Ok(_lock) = lock_usage_resumes(&self.data) else {
+            return (Vec::new(), Vec::new());
+        };
+        let Ok(records) = read_usage_resumes(&self.data) else {
+            return (Vec::new(), Vec::new());
+        };
+        let record_keys: HashSet<_> = records.iter().map(|(key, _)| *key).collect();
+        let stale: Vec<_> = self
             .configs
             .iter()
             .filter_map(|(session, config)| {
-                config
-                    .usage_resume_reset
-                    .filter(|reset| *reset <= now)
-                    .map(|_| *session)
+                config.usage_resume_reset?;
+                let storage = self.usage_resume_storage_id(*session);
+                (!record_keys.contains(&storage) && !record_keys.contains(session))
+                    .then_some(*session)
             })
             .collect();
-        for session in due {
-            self.clear_usage_resume(session);
+        let mut remaining = Vec::new();
+        let mut claimed = Vec::new();
+        for (key, reset) in records {
+            if reset <= now
+                && let Some(session) = self.usage_resume_session(key)
+            {
+                claimed.push((key, session));
+            } else {
+                remaining.push((key, reset));
+            }
+        }
+        if remaining.len() != record_keys.len() {
+            let _ = write_usage_resumes(&self.data, remaining);
+        }
+        (claimed, stale)
+    }
+
+    fn fire_usage_resumes(&mut self) {
+        let (claimed, stale) = self.claim_due_usage_resumes(Utc::now());
+        for session in stale {
+            self.clear_usage_resume_in_memory(session);
+        }
+        for (key, session) in claimed {
+            self.clear_usage_resume_in_memory(key);
+            if key != session {
+                self.clear_usage_resume_in_memory(session);
+            }
             if self
                 .sessions
                 .get(&session)
@@ -3178,6 +3313,13 @@ impl Live {
                     let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                 }
             }
+        }
+        if let Some(reset) = self
+            .configs
+            .get(&session)
+            .and_then(|config| config.usage_resume_reset)
+        {
+            self.persist_usage_resume(session, reset);
         }
         if let Some(resume_session) = bound {
             self.emit(EngineEvent::SessionBound {
@@ -3552,6 +3694,7 @@ impl Live {
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
+        self.remove_persisted_usage_resume(session);
         self.sessions.remove(&session);
         self.cursor_warm_pending.remove(&session);
         self.cursor_warming.remove(&session);
@@ -3576,9 +3719,6 @@ impl Live {
                 replacement_config = Some(config.clone());
             }
             self.configs.insert(id, config);
-            if replacement_config.is_some() {
-                save_usage_resumes(&self.data, &self.configs);
-            }
         }
         if let Some(goal) = self.goals.remove(&session) {
             self.goals.insert(id, goal);
@@ -4750,6 +4890,116 @@ mod tests {
         live.fire_usage_resumes();
         let queues = queue_events(&mut events, &mut queue_state);
         assert!(queues.is_empty(), "{queues:?}");
+    }
+
+    #[test]
+    fn usage_resumes_are_persisted_under_the_bound_resume_identity() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account) = insert_test_session(&mut live, 90);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        assert_eq!(load_usage_resumes(data.path()), vec![(session, reset)]);
+
+        live.notice_bound(session, "native-usage-resume".into());
+
+        let account = live.profiles.get(account).unwrap();
+        let stable = history::session_id(&account.slug, "native-usage-resume");
+        assert_ne!(stable, session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+
+        live.sessions.clear();
+        live.configs.clear();
+        let (restored, _) = insert_test_session(&mut live, 91);
+        live.sessions.get_mut(&restored).unwrap().native = Some("native-usage-resume".into());
+        live.configs = load_usage_resumes(data.path())
+            .into_iter()
+            .map(|(session, reset)| {
+                (
+                    session,
+                    SessionConfig {
+                        usage_resume_reset: Some(reset),
+                        ..SessionConfig::default()
+                    },
+                )
+            })
+            .collect();
+        live.resolve_usage_resume_configs();
+        assert_eq!(
+            live.configs
+                .get(&restored)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset)
+        );
+        assert!(!live.configs.contains_key(&stable));
+    }
+
+    #[test]
+    fn claimed_usage_resumes_do_not_fire_in_a_second_engine() {
+        let (data, mut first, mut first_events, _first_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (_second_data, mut second, mut second_events, _second_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        second.data = data.path().to_owned();
+        let (session, _) = insert_test_session(&mut first, 92);
+        insert_test_session(&mut second, 92);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        first.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        second.configs.insert(
+            session,
+            SessionConfig {
+                usage_resume_reset: Some(reset),
+                ..SessionConfig::default()
+            },
+        );
+        first.active_turns.insert(session);
+        second.active_turns.insert(session);
+
+        first.fire_usage_resumes();
+        second.fire_usage_resumes();
+
+        assert!(load_usage_resumes(data.path()).is_empty());
+        let mut first_queue = Vec::new();
+        assert!(
+            queue_events(&mut first_events, &mut first_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+        let mut second_queue = Vec::new();
+        assert!(
+            !queue_events(&mut second_events, &mut second_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+        assert_eq!(
+            second
+                .configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None,
+            "the second engine reconciles its stale in-memory copy"
+        );
+    }
+
+    #[test]
+    fn unresolvable_usage_resumes_are_not_consumed() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let unknown = SessionId::from_u128(93);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        write_usage_resumes(data.path(), vec![(unknown, reset)]).unwrap();
+
+        live.fire_usage_resumes();
+
+        assert_eq!(load_usage_resumes(data.path()), vec![(unknown, reset)]);
     }
 
     #[tokio::test]

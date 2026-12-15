@@ -915,12 +915,20 @@ async fn choose_node_endpoint_inner(
 }
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
-    if let Ok(file) = read_file(paths)
-        && remote::probe_remote_capacity(&file.endpoint, &file.token)
-            .await
-            .is_ok()
-    {
-        return Ok(file.endpoint);
+    if let Ok(file) = read_file(paths) {
+        match remote::probe_remote_capacity(&file.endpoint, &file.token).await {
+            Ok(_) => return Ok(file.endpoint),
+            Err(error) if error.to_string().contains("remote engine protocol") => {
+                if file.protocol != remote::REMOTE_ENGINE_PROTOCOL {
+                    bail!(
+                        "the running Hyperlattice daemon uses remote engine protocol {}; stop it with `hyperlattice daemon stop` before connecting with this client",
+                        file.protocol
+                    );
+                }
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
     let pid = start_detached(
         paths,
@@ -1682,7 +1690,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
         DaemonCommand::Mux(command) => run_mux(paths, command).await,
         DaemonCommand::Stop => {
             let file = read_file(paths)?;
-            remote::stop_remote(&file.endpoint, &file.token).await?;
+            remote::stop_remote_with_protocol(&file.endpoint, &file.token, file.protocol).await?;
             println!("stopped Hyperlattice daemon pid {}", file.pid);
             Ok(())
         }
