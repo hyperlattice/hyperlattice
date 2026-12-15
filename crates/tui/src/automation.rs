@@ -1242,9 +1242,6 @@ fn capture_legacy_active_runs(paths: &Paths, scheduler: u32) -> Vec<LegacyActive
 
 fn cleanup_legacy_active_runs(runs: Vec<LegacyActiveRun>) {
     for run in runs {
-        if std::fs::read_to_string(&run.path).ok().as_deref() != Some(run.content.as_str()) {
-            continue;
-        }
         let lock_guard = match open_active_lock(&run.path) {
             Some(lock) if lock.try_lock().is_ok() => Some(lock),
             _ => None,
