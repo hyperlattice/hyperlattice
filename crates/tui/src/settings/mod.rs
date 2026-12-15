@@ -414,18 +414,14 @@ fn keybinding_query_tokens(query: &str) -> Vec<String> {
 }
 
 fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
-    if tokens.is_empty() {
-        return false;
-    }
-    let includes_key_token = tokens
-        .iter()
-        .any(|token| !matches!(token.as_str(), "ctrl" | "alt" | "shift" | "super"));
-    if includes_key_token && keybinding_key_part_count(key) != tokens.len() {
-        return false;
-    }
-    tokens
-        .iter()
-        .all(|token| keybinding_key_has_token(key, token))
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| keybinding_key_has_token(key, token))
+}
+
+fn keybinding_shortcut_exactly_matches(key: KeyCombo, tokens: &[String]) -> bool {
+    keybinding_key_part_count(key) == tokens.len() && keybinding_shortcut_matches(key, tokens)
 }
 
 fn keybinding_rows(
@@ -497,6 +493,10 @@ fn keybinding_rows(
                 || row
                     .key
                     .is_some_and(|key| keybinding_shortcut_matches(key, &shortcut_tokens))
+        });
+        rows.sort_by_key(|row| {
+            !row.key
+                .is_some_and(|key| keybinding_shortcut_exactly_matches(key, &shortcut_tokens))
         });
     }
     rows
@@ -874,8 +874,14 @@ mod tests {
             },
         ];
         let rows = keybinding_rows(&shifted, &[], "ctrl g");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].command.id, "editor.external");
+        assert_eq!(rows[1].command.id, "terminal.grid");
+        for query in ["shift g", "g shift", "shift+g", "g+shift"] {
+            let rows = keybinding_rows(&shifted, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "terminal.grid");
+        }
         assert_eq!(keybinding_rows(&shifted, &[], "ctrl").len(), 2);
 
         let plus = vec![Binding {
