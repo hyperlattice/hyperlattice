@@ -694,6 +694,32 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     rows
 }
 
+fn status_mark_summary(mark: StatusMark) -> Option<(u8, char, Role)> {
+    match mark {
+        StatusMark::Waiting => Some((0, '?', Role::StatusWaiting)),
+        StatusMark::Failed => Some((1, '!', Role::StatusFailed)),
+        StatusMark::Unread => Some((2, '●', Role::StatusUnread)),
+        StatusMark::Running => Some((3, '●', Role::StatusRunning)),
+        StatusMark::Idle => None,
+    }
+}
+
+fn most_urgent_mark<'a>(
+    sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
+    model: &Model,
+) -> Option<(char, Role)> {
+    let mut best: Option<(u8, char, Role)> = None;
+    for session in sessions {
+        let Some(candidate) = status_mark_summary(model.mark(session.id)) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|current| candidate.0 < current.0) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, mark, role)| (mark, role))
+}
+
 fn collapsed_project_mark(
     state: &State,
     model: &Model,
@@ -702,24 +728,20 @@ fn collapsed_project_mark(
     if filtering_active(state) || !project_pref_contains(&state.collapsed, project) {
         return None;
     }
-    let mut best: Option<(u8, char, Role)> = None;
     let grouped = grouped_session_ids(state);
-    for session in model.sessions_of(project.id) {
-        if grouped.contains(&session.id) || state.snoozed.contains_key(&session.id) {
-            continue;
-        }
-        let candidate = match model.mark(session.id) {
-            StatusMark::Waiting => (0, '?', Role::StatusWaiting),
-            StatusMark::Failed => (1, '!', Role::StatusFailed),
-            StatusMark::Unread => (2, '●', Role::StatusUnread),
-            StatusMark::Running => (3, '●', Role::StatusRunning),
-            StatusMark::Idle => continue,
-        };
-        if best.as_ref().is_none_or(|current| candidate.0 < current.0) {
-            best = Some(candidate);
-        }
+    most_urgent_mark(
+        model.sessions_of(project.id).into_iter().filter(|session| {
+            !grouped.contains(&session.id) && !state.snoozed.contains_key(&session.id)
+        }),
+        model,
+    )
+}
+
+fn collapsed_group_mark(state: &State, model: &Model, name: &str) -> Option<(char, Role)> {
+    if filtering_active(state) || !state.collapsed_groups.contains(name) {
+        return None;
     }
-    best.map(|(_, mark, role)| (mark, role))
+    most_urgent_mark(visible_group_member_metas(state, model, name), model)
 }
 
 fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
@@ -2933,14 +2955,25 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
                     let count = visible_group_member_metas(state, cx.model, name).len();
+                    let status = collapsed_group_mark(state, cx.model, name);
                     if tree.width > 12 {
-                        buf.set_stringn(
-                            plus_column(tree),
-                            y,
-                            count.to_string(),
-                            2,
-                            style.fg(theme.color(Role::TextFaint)),
-                        );
+                        if let Some((mark, role)) = status {
+                            buf.set_stringn(
+                                plus_column(tree),
+                                y,
+                                mark.to_string(),
+                                1,
+                                style.fg(theme.color(role)),
+                            );
+                        } else {
+                            buf.set_stringn(
+                                plus_column(tree),
+                                y,
+                                count.to_string(),
+                                2,
+                                style.fg(theme.color(Role::TextFaint)),
+                            );
+                        }
                     }
                 }
             }
@@ -3240,8 +3273,8 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        INITIAL_SESSIONS, Row, collapsed_project_mark, move_session_order, rows, sessions_in_order,
-        snooze, sort_sessions_by_activity,
+        INITIAL_SESSIONS, Row, collapsed_group_mark, collapsed_project_mark, move_session_order,
+        rows, sessions_in_order, snooze, sort_sessions_by_activity,
     };
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
@@ -4967,6 +5000,71 @@ mod tests {
         state.sidebar.collapsed.remove(&project);
         assert_eq!(
             collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+    }
+
+    #[test]
+    fn collapsed_groups_show_the_most_urgent_member_status() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(3)
+            .collect();
+        for session in &sessions {
+            super::add_session_to_group(&mut state.sidebar, *session, "release".to_string());
+            state
+                .model
+                .status
+                .insert(*session, hl_core::SessionStatus::Idle);
+            state.model.unread.remove(session);
+        }
+        state.sidebar.collapsed_groups.insert("release".to_string());
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            None
+        );
+
+        state.model.unread.insert(sessions[0]);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('●', Role::StatusUnread))
+        );
+        state
+            .model
+            .status
+            .insert(sessions[1], hl_core::SessionStatus::Failed);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('!', Role::StatusFailed))
+        );
+        state
+            .model
+            .status
+            .insert(sessions[2], hl_core::SessionStatus::WaitingPermission);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('?', Role::StatusWaiting))
+        );
+
+        snooze(&mut state.sidebar, &state.model, sessions[2], None);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('!', Role::StatusFailed))
+        );
+        super::wake(&mut state.sidebar, sessions[2]);
+        state.sidebar.filter = "release".into();
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            None
+        );
+        state.sidebar.filter.clear();
+        state.sidebar.collapsed_groups.remove("release");
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
             None
         );
     }
