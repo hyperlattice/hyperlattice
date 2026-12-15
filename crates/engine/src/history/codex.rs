@@ -141,10 +141,7 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
                         && payload.role.as_deref() == Some("user")
                         && let Some(content) = payload.content
                     {
-                        let text = text_of(&content);
-                        if !text.trim_start().starts_with("<user_shell_command>") {
-                            title = title_from(&text);
-                        }
+                        title = title_from_shell_aware_text(&text_of(&content));
                     }
                 }
                 _ => {}
@@ -153,6 +150,20 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
         read < 400 && !(id.is_some() && cwd.is_some() && title.is_some())
     });
     Some((id?, cwd?, title))
+}
+
+fn title_from_shell_aware_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let Some(shell) = trimmed.strip_prefix("<user_shell_command>") else {
+        return title_from(text);
+    };
+    let close = "</user_shell_command>";
+    let end = shell.rfind(close)?;
+    let request = shell[end + close.len()..].trim();
+    if request.is_empty() {
+        return None;
+    }
+    title_from(request)
 }
 
 fn has_attachment(content: &Value) -> bool {
@@ -902,6 +913,18 @@ mod tests {
         )
         .unwrap();
 
+        let mixed_path = day.join("rollout-2026-11-29T10-02-00-mixed.jsonl");
+        std::fs::write(
+            &mixed_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"mixed","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_shell_command>\n<command>\ncat notes.md\n</command>\n<result>\nExit code: 1\nOutput:\nmissing\n</result>\n</user_shell_command>\nWhy did this fail?"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
         let found = scan(
             &AccountRef::from_slot(hl_core::AccountSlot::CodexMain),
             home.path(),
@@ -914,6 +937,7 @@ mod tests {
             .collect();
         assert_eq!(titles.get("shell"), Some(&"Fix the failing login test"));
         assert_eq!(titles.get("image"), Some(&"Why is this button red?"));
+        assert_eq!(titles.get("mixed"), Some(&"Why did this fail?"));
     }
 
     #[test]
