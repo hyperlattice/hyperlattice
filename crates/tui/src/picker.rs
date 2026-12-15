@@ -21,6 +21,7 @@ pub enum Kind {
     List(Vec<Item>),
     Search { items: Arc<[Item]>, initial: String },
     Input { initial: String },
+    LiteralInput { initial: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,7 +259,9 @@ struct Open {
 impl Open {
     fn new(spec: Spec) -> Self {
         let input = match &spec.kind {
-            Kind::Input { initial } | Kind::Search { initial, .. } => initial.clone(),
+            Kind::Input { initial }
+            | Kind::LiteralInput { initial }
+            | Kind::Search { initial, .. } => initial.clone(),
             Kind::List(_) => String::new(),
         };
         let mut open = Self {
@@ -275,7 +278,7 @@ impl Open {
         match &self.spec.kind {
             Kind::List(items) => items.as_slice(),
             Kind::Search { items, .. } => items.as_ref(),
-            Kind::Input { .. } => &[],
+            Kind::Input { .. } | Kind::LiteralInput { .. } => &[],
         }
     }
 
@@ -285,7 +288,7 @@ impl Open {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
                 Kind::Search { items, .. } => items.as_ref(),
-                Kind::Input { .. } => &[],
+                Kind::Input { .. } | Kind::LiteralInput { .. } => &[],
             };
             self.filtered
                 .retain(|index| items.get(*index).is_some_and(|item| item.matches(&query)));
@@ -317,7 +320,10 @@ impl Open {
     }
 
     fn input_row(&self) -> bool {
-        matches!(self.spec.kind, Kind::Input { .. } | Kind::Search { .. })
+        matches!(
+            self.spec.kind,
+            Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. }
+        )
     }
 
     fn list_area(&self, inner: Rect) -> Rect {
@@ -344,7 +350,7 @@ fn bounds(open: &Open, area: Rect) -> Rect {
     let rows = match &open.spec.kind {
         Kind::List(items) => items.len().max(1),
         Kind::Search { items, .. } => items.len().max(1).saturating_add(1),
-        Kind::Input { .. } => 1,
+        Kind::Input { .. } | Kind::LiteralInput { .. } => 1,
     };
     ui::centered(area, 64, rows.min(16) as u16 + 2)
 }
@@ -362,6 +368,7 @@ fn pick(state: &mut State) -> Vec<Action> {
             open.item(open.selected).map(|item| item.value.clone())
         }
         Kind::Input { .. } => Some(open.input.trim().to_owned()),
+        Kind::LiteralInput { .. } => Some(open.input.clone()),
     };
     let purpose = open.spec.purpose.clone();
     if let Some(value) = value {
@@ -470,21 +477,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         open.selected = (open.selected + count - 1) % count;
                     }
                 }
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char('u'))
-                    if key.modifiers == KeyModifiers::CONTROL =>
-                {
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Char('u'),
+                ) if key.modifiers == KeyModifiers::CONTROL => {
                     open.edit_input(false, String::clear);
                 }
                 (_, KeyCode::Enter) => return pick(state),
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Backspace,
+                ) => {
                     open.edit_input(false, |input| {
                         input.pop();
                     });
                 }
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char(c))
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Char(c),
+                ) if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     open.edit_input(true, |input| input.push(c));
                 }
