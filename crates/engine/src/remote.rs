@@ -4488,8 +4488,16 @@ fn lock_daemon_root(root: &Path) -> Result<std::fs::File> {
             .write(true)
             .truncate(false)
             .open(root.join(".daemon.lock"))?;
-        file.lock()?;
-        Ok(file)
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!(
+                    "another Hyperlattice daemon is already using {}",
+                    root.display()
+                )
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 }
 

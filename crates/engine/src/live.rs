@@ -103,23 +103,21 @@ fn load_archived(data: &Path) -> BTreeSet<String> {
 
 fn lock_usage_resumes(data: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(data)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data.join(".usage-resume.lock"))?;
     #[cfg(unix)]
     {
-        let file = std::fs::File::open(data)?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
             .map_err(std::io::Error::from)?;
-        Ok(file)
     }
     #[cfg(not(unix))]
     {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(data.join(".usage-resume.lock"))?;
         file.lock()?;
-        Ok(file)
     }
+    Ok(file)
 }
 
 fn read_usage_resumes(data: &Path) -> std::io::Result<Vec<(SessionId, DateTime<Utc>)>> {
@@ -2258,7 +2256,7 @@ impl Live {
                 self.emit(EngineEvent::SessionConfig { session, config });
                 if let Some(reset) = usage_resume {
                     if let Some(reset) = reset {
-                        self.persist_usage_resume(session, reset);
+                        self.persist_usage_resume(session, reset, None);
                     } else {
                         self.remove_persisted_usage_resume(session);
                     }
@@ -3097,9 +3095,17 @@ impl Live {
         }
     }
 
-    fn persist_usage_resume(&self, session: SessionId, reset: DateTime<Utc>) {
+    fn persist_usage_resume(
+        &self,
+        session: SessionId,
+        reset: DateTime<Utc>,
+        replaced: Option<SessionId>,
+    ) {
         let storage = self.usage_resume_storage_id(session);
-        let keys = self.usage_resume_keys(session);
+        let mut keys = self.usage_resume_keys(session);
+        if let Some(replaced) = replaced {
+            keys.insert(replaced);
+        }
         update_usage_resumes(&self.data, &keys, Some((storage, reset)));
     }
 
@@ -3166,15 +3172,25 @@ impl Live {
         for session in stale {
             self.clear_usage_resume_in_memory(session);
         }
+        let persisted_archived = lock_archived(&self.profiles.data)
+            .ok()
+            .and_then(|_lock| read_archived(&self.profiles.data).ok());
         for (key, session) in claimed {
             self.clear_usage_resume_in_memory(key);
             if key != session {
                 self.clear_usage_resume_in_memory(session);
             }
-            if self
-                .sessions
-                .get(&session)
-                .is_some_and(|entry| !entry.meta.archived)
+            let archived = self.sessions.get(&session).is_some_and(|entry| {
+                entry.native.as_ref().map_or_else(
+                    || entry.meta.archived,
+                    |native| {
+                        persisted_archived
+                            .as_ref()
+                            .is_none_or(|archived| archived.contains(native))
+                    },
+                )
+            });
+            if !archived
                 && self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -3294,6 +3310,11 @@ impl Live {
     }
 
     fn notice_bound(&mut self, session: SessionId, native_id: String) {
+        let replaced_resume = self.reverting.get(&session).and_then(|pending| {
+            let entry = self.sessions.get(&session)?;
+            let account = self.profiles.get(entry.account)?;
+            Some(history::session_id(&account.slug, &pending.thread_id))
+        });
         let mut archived = None;
         let mut bound = None;
         if let Some(entry) = self.sessions.get_mut(&session) {
@@ -3319,7 +3340,7 @@ impl Live {
             .get(&session)
             .and_then(|config| config.usage_resume_reset)
         {
-            self.persist_usage_resume(session, reset);
+            self.persist_usage_resume(session, reset, replaced_resume);
         }
         if let Some(resume_session) = bound {
             self.emit(EngineEvent::SessionBound {
@@ -4987,6 +5008,74 @@ mod tests {
             None,
             "the second engine reconciles its stale in-memory copy"
         );
+    }
+
+    #[test]
+    fn usage_resumes_use_the_persisted_archive_state_across_engines() {
+        let (data, mut first, _first_events, _first_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (_second_data, mut second, mut second_events, _second_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        second.data = data.path().to_owned();
+        second.profiles.data = data.path().to_owned();
+        let (session, _) = insert_test_session(&mut first, 94);
+        insert_test_session(&mut second, 94);
+        first.notice_bound(session, "native-usage-archive".into());
+        second.notice_bound(session, "native-usage-archive".into());
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        first.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        first.set_archived(session, true);
+        assert!(!second.sessions[&session].meta.archived);
+        second.active_turns.insert(session);
+
+        second.fire_usage_resumes();
+
+        assert!(load_usage_resumes(data.path()).is_empty());
+        let mut second_queue = Vec::new();
+        assert!(
+            !queue_events(&mut second_events, &mut second_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off."),
+            "the stale in-memory archive flag must not fire the prompt"
+        );
+    }
+
+    #[test]
+    fn rebinding_after_a_rewind_replaces_the_previous_thread_schedule() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account) = insert_test_session(&mut live, 95);
+        live.notice_bound(session, "native-before-rewind".into());
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        let account = live.profiles.get(account).unwrap();
+        let old = history::session_id(&account.slug, "native-before-rewind");
+        let new = history::session_id(&account.slug, "native-after-rewind");
+        assert_eq!(load_usage_resumes(data.path()), vec![(old, reset)]);
+
+        live.reverting.insert(
+            session,
+            PendingRevert {
+                thread_id: "native-before-rewind".into(),
+                turn: 0,
+            },
+        );
+        live.sessions.get_mut(&session).unwrap().native = None;
+        live.notice_bound(session, "native-after-rewind".into());
+
+        assert_eq!(load_usage_resumes(data.path()), vec![(new, reset)]);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(None),
+        });
+        assert!(load_usage_resumes(data.path()).is_empty());
     }
 
     #[test]
