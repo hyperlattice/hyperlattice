@@ -645,6 +645,7 @@ impl Model {
                 self.native_ids.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
+                self.manual_unread.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -1242,7 +1243,6 @@ impl Model {
         let known: HashSet<SessionId> = self.sessions.iter().map(|session| session.id).collect();
         self.status.retain(|session, _| known.contains(session));
         self.unread.retain(|session| known.contains(session));
-        self.manual_unread.retain(|session| known.contains(session));
         self.attention_pending
             .retain(|session| known.contains(session));
         self.acknowledged_failures
