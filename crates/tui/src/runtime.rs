@@ -941,10 +941,11 @@ async fn event_loop(
                         let lookup = pull_request::Client::new(executable("gh"))
                             .lookup(&cwd)
                             .await;
-                        let _ = actions.send(match pull_request::status_view(lookup, watching) {
-                            Ok(spec) => Action::OpenPicker(spec),
-                            Err(notice) => Action::Notify(notice),
-                        });
+                        let _ =
+                            actions.send(match pull_request::status_view(lookup, watching, cwd) {
+                                Ok(spec) => Action::OpenPicker(spec),
+                                Err(notice) => Action::Notify(notice),
+                            });
                     });
                     None
                 }
@@ -3323,6 +3324,50 @@ fn notify_watch_stopped(actions: &ActionSender, reason: &str) {
     }));
 }
 
+fn run_pull_request_action(
+    gh: &Path,
+    cwd: &Path,
+    args: &[&str],
+    success: &str,
+    actions: &ActionSender,
+) {
+    let mut command = std::process::Command::new(gh);
+    command
+        .current_dir(cwd)
+        .arg("pr")
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null());
+    match command.output() {
+        Ok(output) if output.status.success() => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text: success.into(),
+            }));
+        }
+        Ok(output) => {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("GitHub rejected the pull request action");
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: message.to_owned(),
+            }));
+        }
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Error,
+                text: format!("Could not run gh: {error}"),
+            }));
+        }
+    }
+}
+
 fn run_git_action(git_action: GitAction, actions: &ActionSender) {
     let notify = |level, text: String| {
         let _ = actions.send(Action::Notify(Notice { level, text }));
@@ -3523,6 +3568,27 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 ),
             }
             let _ = actions.send(Action::WorktreeFinished { session });
+        }
+        GitAction::ApprovePr { cwd } => {
+            let gh = executable("gh");
+            run_pull_request_action(
+                &gh,
+                &cwd,
+                &["review", "--approve"],
+                "Pull request approved.",
+                actions,
+            );
+        }
+        GitAction::MergePr { cwd, method } => {
+            let gh = executable("gh");
+            let method = format!("--{method}");
+            run_pull_request_action(
+                &gh,
+                &cwd,
+                &["merge", &method],
+                "Pull request merged.",
+                actions,
+            );
         }
         GitAction::CreatePr { cwd, title } => {
             let gh = executable("gh");
@@ -4960,6 +5026,58 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_request_actions_call_gh_noninteractively() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let args_file = dir.path().join("args");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n[ \"$GH_PROMPT_DISABLED\" = 1 ] || exit 9\nprintf '%s\\n' \"$@\" > {}\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["review", "--approve"],
+            "Pull request approved.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nreview\n--approve\n"
+        );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                ..
+            })
+        ));
+
+        std::fs::remove_file(&args_file).unwrap();
+        let method = "--squash".to_owned();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", &method],
+            "Pull request merged.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\n--squash\n"
+        );
     }
 
     #[cfg(unix)]

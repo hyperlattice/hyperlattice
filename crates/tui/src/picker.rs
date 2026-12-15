@@ -145,6 +145,15 @@ pub enum Purpose {
     GitPrTitle {
         cwd: std::path::PathBuf,
     },
+    GitPrApprove {
+        cwd: std::path::PathBuf,
+    },
+    GitPrMergeMethod {
+        cwd: std::path::PathBuf,
+    },
+    PullRequestStatus {
+        cwd: std::path::PathBuf,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {

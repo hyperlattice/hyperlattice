@@ -12,6 +12,8 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
 const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+pub(crate) const ACTION_APPROVE: &str = "pull-request-action:approve";
+pub(crate) const ACTION_MERGE: &str = "pull-request-action:merge";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -432,7 +434,11 @@ fn classify_failure(branch: String, stderr: &str) -> Lookup {
     }
 }
 
-pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice> {
+pub(crate) fn status_view(
+    lookup: Lookup,
+    watching: bool,
+    cwd: std::path::PathBuf,
+) -> Result<Spec, Notice> {
     let pull_request = match lookup {
         Lookup::Found(pull_request) => pull_request,
         Lookup::Missing { branch } => {
@@ -474,10 +480,24 @@ pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice
             "off (/pr-watch starts)".into()
         },
     ));
+    if pull_request.state == "OPEN" {
+        if pull_request.review.as_deref() != Some("APPROVED") {
+            items.push(
+                Item::new(ACTION_APPROVE, "Approve this pull request")
+                    .detail("Enter asks for confirmation"),
+            );
+        }
+        if !pull_request.draft {
+            items.push(
+                Item::new(ACTION_MERGE, "Merge this pull request")
+                    .detail("Enter chooses a merge method"),
+            );
+        }
+    }
     Ok(Spec {
-        title: format!("Pull request #{} (Enter copies)", pull_request.number),
+        title: format!("Pull request #{}", pull_request.number),
         kind: Kind::List(items),
-        purpose: Purpose::CopyChoice,
+        purpose: Purpose::PullRequestStatus { cwd },
     })
 }
 
@@ -904,8 +924,18 @@ mod tests {
 
     #[test]
     fn status_view_lists_details_and_degrades_to_notices() {
-        let spec = status_view(found("OPEN", "APPROVED", PASSED), true).unwrap();
-        assert_eq!(spec.purpose, Purpose::CopyChoice);
+        let spec = status_view(
+            found("OPEN", "REVIEW_REQUIRED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        assert_eq!(
+            spec.purpose,
+            Purpose::PullRequestStatus {
+                cwd: std::path::PathBuf::from("/tmp/repo")
+            }
+        );
         let Kind::List(items) = spec.kind else {
             panic!("expected a list");
         };
@@ -917,24 +947,63 @@ mod tests {
                 "https://github.com/acme/widgets/pull/42",
                 "State: open",
                 "Mergeability: mergeable (blocked)",
-                "Review: approved",
+                "Review: review required",
                 "Checks: 1 passed",
                 "Updated: 2026-12-14 16:40 UTC",
                 "Watch: on (/pr-watch off stops)",
+                "Approve this pull request",
+                "Merge this pull request",
             ]
         );
         assert_eq!(items[1].value, "https://github.com/acme/widgets/pull/42");
+
+        let approved = status_view(
+            found("OPEN", "APPROVED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(approved_items) = approved.kind else {
+            panic!("expected a list");
+        };
+        assert!(
+            !approved_items
+                .iter()
+                .any(|item| item.value == ACTION_APPROVE)
+        );
+        assert!(approved_items.iter().any(|item| item.value == ACTION_MERGE));
+
+        let closed = status_view(
+            found("CLOSED", "APPROVED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(closed_items) = closed.kind else {
+            panic!("expected a list");
+        };
+        assert!(
+            !closed_items
+                .iter()
+                .any(|item| item.value == ACTION_APPROVE || item.value == ACTION_MERGE)
+        );
 
         let missing = status_view(
             Lookup::Missing {
                 branch: "feature".into(),
             },
             false,
+            std::path::PathBuf::from("/tmp/repo"),
         )
         .unwrap_err();
         assert_eq!(missing.level, NoticeLevel::Info);
         assert!(missing.text.contains("No pull request for branch feature"));
-        let missing_gh = status_view(Lookup::Unavailable(Problem::GhMissing), false).unwrap_err();
+        let missing_gh = status_view(
+            Lookup::Unavailable(Problem::GhMissing),
+            false,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap_err();
         assert_eq!(missing_gh.level, NoticeLevel::Warning);
         assert!(missing_gh.text.contains("gh) is not installed"));
     }

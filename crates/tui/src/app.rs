@@ -8,8 +8,8 @@ use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
 use crate::{
-    composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
-    terminal, transcript, tree, ui,
+    composer, dialog, header, help, inspector, notices, palette, paths, pull_request, review,
+    settings, sidebar, terminal, transcript, tree, ui,
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
 use hl_core::{
@@ -174,6 +174,13 @@ pub enum GitAction {
     CreatePr {
         cwd: PathBuf,
         title: String,
+    },
+    ApprovePr {
+        cwd: PathBuf,
+    },
+    MergePr {
+        cwd: PathBuf,
+        method: String,
     },
     FinishWorktree {
         session: SessionId,
@@ -1005,6 +1012,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
+        ("git.prApprove", "Git: approve the linked pull request"),
+        ("git.prMerge", "Git: merge the linked pull request"),
         ("git.prStatus", "Git: show the linked pull request status"),
         (
             "git.prWatch",
@@ -3235,6 +3244,35 @@ fn compare_created(state: &mut AppState, session: SessionId, account: AccountId)
     actions
 }
 
+fn pr_merge_method_picker(cwd: PathBuf) -> picker::Spec {
+    picker::Spec {
+        title: "Merge the linked pull request".into(),
+        kind: picker::Kind::List(vec![
+            picker::Item::new("cancel", "Cancel"),
+            picker::Item::new("merge", "Create a merge commit"),
+            picker::Item::new("squash", "Squash and merge"),
+            picker::Item::new("rebase", "Rebase and merge"),
+        ]),
+        purpose: Purpose::GitPrMergeMethod { cwd },
+    }
+}
+
+fn pull_request_status_choice(cwd: PathBuf, value: String) -> Vec<Action> {
+    match value.as_str() {
+        pull_request::ACTION_APPROVE => vec![confirm(
+            "Approve the linked pull request?".into(),
+            "approve",
+            "Approve the pull request",
+            Purpose::GitPrApprove { cwd },
+        )],
+        pull_request::ACTION_MERGE => vec![Action::OpenPicker(pr_merge_method_picker(cwd))],
+        _ => vec![
+            Action::Effect(Effect::CopyText(value)),
+            notice(NoticeLevel::Success, "Copied to clipboard."),
+        ],
+    }
+}
+
 fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action {
     Action::OpenPicker(picker::Spec {
         title,
@@ -4556,6 +4594,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
+        "git.prApprove" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Approve the linked pull request?".into(),
+                "approve",
+                "Approve the pull request",
+                Purpose::GitPrApprove {
+                    cwd: meta.cwd.clone(),
+                },
+            )]
+        }),
+        "git.prMerge" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::OpenPicker(pr_merge_method_picker(meta.cwd.clone()))]
+        }),
         "git.prStatus" => command_session_meta(state, &command).map(|meta| {
             vec![Action::Effect(Effect::PullRequestStatus {
                 session: meta.id,
@@ -5351,6 +5402,18 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
+        Purpose::GitPrApprove { cwd } if value == "approve" => {
+            vec![Action::Effect(Effect::Git(GitAction::ApprovePr { cwd }))]
+        }
+        Purpose::GitPrMergeMethod { cwd }
+            if matches!(value.as_str(), "merge" | "squash" | "rebase") =>
+        {
+            vec![Action::Effect(Effect::Git(GitAction::MergePr {
+                cwd,
+                method: value,
+            }))]
+        }
+        Purpose::PullRequestStatus { cwd } => pull_request_status_choice(cwd, value),
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
@@ -5633,6 +5696,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::GitNewBranch { .. }
         | Purpose::GitCommit { .. }
         | Purpose::GitPrTitle { .. }
+        | Purpose::GitPrApprove { .. }
+        | Purpose::GitPrMergeMethod { .. }
         | Purpose::SignInValue { .. }
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
@@ -9107,6 +9172,30 @@ mod tests {
                 cwd: session.cwd.clone(),
             }]
         );
+
+        type_text(&mut state, "/pr-approve");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Approve the linked pull request?"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::ApprovePr {
+                cwd: session.cwd.clone(),
+            })]
+        );
+
+        type_text(&mut state, "/pr-merge");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Merge the linked pull request"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::MergePr {
+                cwd: session.cwd.clone(),
+                method: "merge".into(),
+            })]
+        );
+
         for (input, enable) in [
             ("/pr-watch", None),
             ("/pr-watch on", Some(true)),
