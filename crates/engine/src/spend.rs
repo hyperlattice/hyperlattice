@@ -23,19 +23,19 @@ fn allocate_weighted(amount: u64, weights: &[(i64, u64)]) -> Vec<(i64, u64)> {
     }
     let mut shares = Vec::with_capacity(weights.len());
     let mut allocated = 0_u64;
+    let mut fractions = Vec::with_capacity(weights.len());
     for &(at, weight) in weights {
-        let share = (u128::from(amount) * u128::from(weight) / total) as u64;
+        let exact = u128::from(amount) * u128::from(weight);
+        let share = (exact / total) as u64;
         allocated += share;
+        fractions.push(exact % total);
         shares.push((at, weight, share));
     }
-    let mut remainder = amount - allocated;
-    for (_, weight, share) in &mut shares {
-        let extra = (*weight - *share).min(remainder);
-        *share += extra;
-        remainder -= extra;
-        if remainder == 0 {
-            break;
-        }
+    let remainder = amount - allocated;
+    let mut order: Vec<usize> = (0..shares.len()).collect();
+    order.sort_by(|left, right| fractions[*right].cmp(&fractions[*left]));
+    for index in order.into_iter().take(remainder as usize) {
+        shares[index].2 += 1;
     }
     shares
         .into_iter()
@@ -128,6 +128,19 @@ impl Tally {
         }
     }
 
+    fn push_reasoning_gap(&mut self, at: i64, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        if let Some((last_at, last_tokens)) = self.reasoning_gap.last_mut()
+            && *last_at == at
+        {
+            *last_tokens = last_tokens.saturating_add(tokens);
+        } else {
+            self.reasoning_gap.push((at, tokens));
+        }
+    }
+
     fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) -> bool {
         if listed == Some(self.offset) {
             return false;
@@ -211,7 +224,7 @@ impl Tally {
                         self.push_reasoning(at, tokens);
                     }
                 } else if spent > 0 {
-                    self.reasoning_gap.push((at, spent));
+                    self.push_reasoning_gap(at, spent);
                 }
                 spent
             }
@@ -396,6 +409,7 @@ impl Ledger {
                 let mut tally = tally;
                 tally.spent.retain(|(at, _)| *at >= since);
                 tally.reasoning_spent.retain(|(at, _)| *at >= since);
+                tally.reasoning_gap.retain(|(at, _)| *at >= since);
                 for &(at, tokens) in &tally.spent {
                     spend.week += tokens;
                     if now - at <= RECENT_SECONDS {
@@ -506,6 +520,51 @@ mod tests {
             "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":\"{id}\",\"usage\":{{\"input_tokens\":{input},\"cache_read_input_tokens\":1000,\"output_tokens\":{output}}}}}}}\n",
             at.to_rfc3339()
         )
+    }
+
+    #[test]
+    fn weighted_allocation_uses_largest_remainders() {
+        assert_eq!(
+            allocate_weighted(2, &[(1, 1), (2, 2), (3, 2)]),
+            vec![(2, 1), (3, 1)]
+        );
+        assert_eq!(
+            allocate_weighted(5, &[(1, 1), (2, 2), (3, 2)]),
+            vec![(1, 1), (2, 2), (3, 2)]
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_gaps_coalesce_and_prune_with_the_week() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        for total in [100, 200] {
+            let line = format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":{total}}}}}}}}}\n",
+                now.to_rfc3339()
+            );
+            tally.record(&line, Format::Codex);
+        }
+        assert_eq!(tally.reasoning_gap, vec![(now.timestamp(), 200)]);
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-a.jsonl");
+        std::fs::write(&rollout, codex_line(now - Duration::days(8), 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+            cursor: None,
+        };
+        let mut ledger = Ledger::default();
+        ledger.tally(&stores, now);
+        assert!(
+            ledger.files[&rollout].reasoning_gap.is_empty(),
+            "expired reasoning gaps should not be serialized"
+        );
     }
 
     #[test]
