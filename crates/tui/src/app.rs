@@ -2096,6 +2096,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            if state.model.manual_unread.contains(session) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
             follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
                 session: *session,
                 suggestion: None,
@@ -2115,6 +2118,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .retain(|(submitted_session, _), _| submitted_session != session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
+                || state.model.manual_unread.contains(session)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
@@ -2177,6 +2181,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             terminal::replace_session(&mut state.terminal, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
+                || state.model.manual_unread.contains(old)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
