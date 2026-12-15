@@ -69,6 +69,8 @@ hyperlattice automation start
 hyperlattice automation ls
 ```
 
+Pass `--session-mode continue` when each run should resume the automation's previous session instead of starting a fresh one. The first run starts a session; later scheduled and manual runs continue it, so the agent retains prior context.
+
 Pass `--gate` to skip a scheduled run without starting the agent unless a shell command succeeds in the automation directory. Manual `automation run` invocations ignore the gate.
 
 ```sh

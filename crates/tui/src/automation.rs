@@ -1,7 +1,7 @@
 use crate::headless::Permission;
 use crate::paths::Paths;
 use chrono::{DateTime, Utc};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -10,6 +10,23 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AutomationSessionMode {
+    #[default]
+    Fresh,
+    Continue,
+}
+
+impl AutomationSessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Continue => "continue",
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub enum AutomationCommand {
@@ -45,6 +62,13 @@ pub enum AutomationCommand {
             help = "Run each scheduled prompt only when this shell script exits 0"
         )]
         gate: Option<Box<String>>,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "fresh",
+            help = "Start a fresh session each run or continue the previous automation session"
+        )]
+        session_mode: AutomationSessionMode,
         #[arg(long, help = "Create the automation without enabling it")]
         disabled: bool,
     },
@@ -101,6 +125,8 @@ pub struct Automation {
     pub branch: Option<String>,
     #[serde(default)]
     pub gate: Option<String>,
+    #[serde(default)]
+    pub session_mode: AutomationSessionMode,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -207,6 +233,8 @@ struct StatusJson<'a> {
 struct DaemonCapabilities {
     pid: u32,
     gates: bool,
+    #[serde(default)]
+    session_modes: bool,
 }
 
 pub async fn run(
@@ -234,6 +262,7 @@ pub async fn run(
             worktree,
             branch,
             gate,
+            session_mode,
             disabled,
         } => {
             validate_name(&name)?;
@@ -273,6 +302,11 @@ pub async fn run(
             if gate.is_some() && !running_scheduler_supports_gates(&paths) {
                 bail!("restart the automation scheduler before adding a gated automation");
             }
+            if session_mode == AutomationSessionMode::Continue
+                && !running_scheduler_supports_session_modes(&paths)
+            {
+                bail!("restart the automation scheduler before adding a continuing automation");
+            }
             let path = automation_store_path(&paths);
             let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
@@ -293,6 +327,7 @@ pub async fn run(
                     worktree,
                     branch,
                     gate,
+                    session_mode,
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -312,13 +347,14 @@ pub async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&store.automations)?);
             } else {
-                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD");
+                println!("NAME\tENABLED\tEVERY\tSESSION\tRUNS\tLAST\tSTATUS\tCWD");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
                         automation.every_seconds,
+                        automation.session_mode.as_str(),
                         automation.runs,
                         automation
                             .last_finished_at
@@ -432,14 +468,28 @@ fn daemon_capabilities_path(paths: &Paths) -> PathBuf {
     paths.data.join("automation-daemon.json")
 }
 
+fn running_scheduler_capabilities(paths: &Paths) -> Option<Option<DaemonCapabilities>> {
+    let pid = read_pid(paths).filter(|pid| pid_alive(*pid))?;
+    Some(
+        std::fs::read_to_string(daemon_capabilities_path(paths))
+            .ok()
+            .and_then(|text| serde_json::from_str::<DaemonCapabilities>(&text).ok())
+            .filter(|capabilities| capabilities.pid == pid),
+    )
+}
+
 fn running_scheduler_supports_gates(paths: &Paths) -> bool {
-    let Some(pid) = read_pid(paths).filter(|pid| pid_alive(*pid)) else {
-        return true;
-    };
-    std::fs::read_to_string(daemon_capabilities_path(paths))
-        .ok()
-        .and_then(|text| serde_json::from_str::<DaemonCapabilities>(&text).ok())
-        .is_some_and(|capabilities| capabilities.pid == pid && capabilities.gates)
+    match running_scheduler_capabilities(paths) {
+        None => true,
+        Some(capabilities) => capabilities.is_some_and(|capabilities| capabilities.gates),
+    }
+}
+
+fn running_scheduler_supports_session_modes(paths: &Paths) -> bool {
+    match running_scheduler_capabilities(paths) {
+        None => true,
+        Some(capabilities) => capabilities.is_some_and(|capabilities| capabilities.session_modes),
+    }
 }
 
 fn daemon_log_path(paths: &Paths) -> PathBuf {
@@ -831,6 +881,7 @@ async fn daemon(
     let capabilities = serde_json::to_string(&DaemonCapabilities {
         pid: std::process::id(),
         gates: true,
+        session_modes: true,
     })?;
     write_private_atomic(&daemon_capabilities_path(paths), capabilities.as_bytes())?;
     write_private_atomic(
@@ -969,6 +1020,66 @@ async fn check_gate(
     }
 }
 
+fn automation_exec_args(
+    paths: &Paths,
+    automation: &Automation,
+    engine: &str,
+    explicit_config: bool,
+    explicit_data: bool,
+    started_at: DateTime<Utc>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("--engine"),
+        std::ffi::OsString::from(engine),
+    ];
+    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
+        args.push(std::ffi::OsString::from(flag));
+        args.push(path.into_os_string());
+    }
+    for arg in ["exec", "-"] {
+        args.push(std::ffi::OsString::from(arg));
+    }
+    let resume_session = (automation.session_mode == AutomationSessionMode::Continue)
+        .then_some(automation.last_session.as_deref())
+        .flatten();
+    if resume_session.is_none() {
+        args.push(std::ffi::OsString::from("--cwd"));
+        args.push(automation.cwd.clone().into_os_string());
+    }
+    for arg in ["--permission", automation.permission.as_str(), "--json"] {
+        args.push(std::ffi::OsString::from(arg));
+    }
+    if let Some(session) = resume_session {
+        args.push(std::ffi::OsString::from("--session"));
+        args.push(std::ffi::OsString::from(session));
+    }
+    if let Some(account) = &automation.account {
+        args.push(std::ffi::OsString::from("--account"));
+        args.push(std::ffi::OsString::from(account));
+    }
+    if let Some(model) = &automation.model {
+        args.push(std::ffi::OsString::from("--model"));
+        args.push(std::ffi::OsString::from(model));
+    }
+    if let Some(effort) = &automation.effort {
+        args.push(std::ffi::OsString::from("--effort"));
+        args.push(std::ffi::OsString::from(effort));
+    }
+    if let Some(timeout) = automation.timeout_seconds {
+        args.push(std::ffi::OsString::from("--timeout"));
+        args.push(std::ffi::OsString::from(timeout.to_string()));
+    }
+    if automation.worktree && resume_session.is_none() {
+        args.push(std::ffi::OsString::from("--worktree"));
+        args.push(std::ffi::OsString::from("--branch"));
+        args.push(std::ffi::OsString::from(automation_branch_name(
+            automation.branch.as_deref(),
+            started_at,
+        )));
+    }
+    args
+}
+
 async fn execute_automation(
     paths: &Paths,
     name: String,
@@ -1075,39 +1186,14 @@ async fn execute_automation(
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
-    command.arg("--engine").arg(engine);
-    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
-        command.arg(flag).arg(path);
-    }
-    command
-        .arg("exec")
-        .arg("-")
-        .arg("--cwd")
-        .arg(&automation.cwd)
-        .arg("--permission")
-        .arg(&automation.permission)
-        .arg("--json");
-    if let Some(account) = &automation.account {
-        command.arg("--account").arg(account);
-    }
-    if let Some(model) = &automation.model {
-        command.arg("--model").arg(model);
-    }
-    if let Some(effort) = &automation.effort {
-        command.arg("--effort").arg(effort);
-    }
-    if let Some(timeout) = automation.timeout_seconds {
-        command.arg("--timeout").arg(timeout.to_string());
-    }
-    if automation.worktree {
-        command.arg("--worktree");
-    }
-    if automation.worktree {
-        command.arg("--branch").arg(automation_branch_name(
-            automation.branch.as_deref(),
-            started_at,
-        ));
-    }
+    command.args(automation_exec_args(
+        paths,
+        &automation,
+        engine,
+        explicit_config,
+        explicit_data,
+        started_at,
+    ));
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1231,7 +1317,9 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     automation.last_success = (!outcome.skipped).then_some(outcome.success);
     automation.last_skipped = outcome.skipped;
     automation.last_error = outcome.error.clone();
-    automation.last_session = outcome.session.clone();
+    if let Some(session) = &outcome.session {
+        automation.last_session = Some(session.clone());
+    }
     automation.last_log = Some(outcome.log.clone());
     store.save(path)
 }
@@ -1269,6 +1357,7 @@ mod tests {
                 worktree: true,
                 branch: Some("automation".into()),
                 gate: Some(r#"test -n "$(git status --porcelain)""#.into()),
+                session_mode: AutomationSessionMode::Continue,
                 enabled: true,
                 runs: 0,
                 last_started_at: None,
@@ -1285,10 +1374,68 @@ mod tests {
         assert_eq!(loaded.automations["nightly"].prompt, "check the repository");
         assert!(loaded.automations["nightly"].worktree);
         assert_eq!(
+            loaded.automations["nightly"].session_mode,
+            AutomationSessionMode::Continue
+        );
+        assert_eq!(
             loaded.automations["nightly"].gate.as_deref(),
             Some(r#"test -n "$(git status --porcelain)""#)
         );
     }
+
+    #[test]
+    fn automation_stores_default_to_fresh_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automations.toml");
+        let automation = automation_for_test(temp.path().to_path_buf());
+        AutomationStore {
+            automations: BTreeMap::from([("nightly".into(), automation)]),
+        }
+        .save(&path)
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("session_mode = \"fresh\"\n", "")).unwrap();
+        let loaded = AutomationStore::load(&path).unwrap();
+        assert_eq!(
+            loaded.automations["nightly"].session_mode,
+            AutomationSessionMode::Fresh
+        );
+    }
+
+    #[test]
+    fn automation_exec_args_continue_only_the_previous_session_in_continue_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let mut automation = automation_for_test(temp.path().to_path_buf());
+        automation.last_session = Some("session-to-continue".into());
+        automation.session_mode = AutomationSessionMode::Continue;
+        automation.worktree = true;
+        let started_at = Utc::now();
+        let args = automation_exec_args(&paths, &automation, "fake", false, false, started_at)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--session" && pair[1] == "session-to-continue"),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--cwd"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--worktree"), "{args:?}");
+
+        automation.session_mode = AutomationSessionMode::Fresh;
+        let args = automation_exec_args(&paths, &automation, "fake", false, false, started_at)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!args.iter().any(|arg| arg == "--session"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "--cwd"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "--worktree"), "{args:?}");
+    }
+
     fn automation_for_test(cwd: PathBuf) -> Automation {
         Automation {
             prompt: "check the repository".into(),
@@ -1302,6 +1449,7 @@ mod tests {
             worktree: false,
             branch: None,
             gate: None,
+            session_mode: AutomationSessionMode::Fresh,
             enabled: true,
             runs: 0,
             last_started_at: None,
@@ -1535,6 +1683,7 @@ mod tests {
             worktree: false,
             branch: None,
             gate: Some(Box::new("exit 0".into())),
+            session_mode: AutomationSessionMode::Fresh,
             disabled: false,
         };
         let result = run(paths.clone(), command(), "fake", false, false).await;
@@ -1549,6 +1698,7 @@ mod tests {
         let capabilities = serde_json::to_string(&DaemonCapabilities {
             pid: std::process::id(),
             gates: true,
+            session_modes: true,
         })
         .unwrap();
         std::fs::write(daemon_capabilities_path(&paths), capabilities).unwrap();
@@ -1557,6 +1707,66 @@ mod tests {
             .unwrap();
         let store = AutomationStore::load(&automation_store_path(&paths)).unwrap();
         assert_eq!(store.automations["gated"].gate.as_deref(), Some("exit 0"));
+    }
+
+    #[tokio::test]
+    async fn continuing_automations_require_a_session_mode_aware_scheduler() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let cwd = temp.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(pid_path(&paths), format!("{}\n", std::process::id())).unwrap();
+        std::fs::write(
+            daemon_capabilities_path(&paths),
+            format!("{{\"pid\":{},\"gates\":true}}", std::process::id()),
+        )
+        .unwrap();
+
+        let command = || AutomationCommand::Add {
+            name: "continuing".into(),
+            prompt: "check the repository".into(),
+            every: "60s".into(),
+            cwd: Some(cwd.clone()),
+            account: None,
+            model: None,
+            effort: None,
+            permission: Permission::Auto,
+            timeout: None,
+            worktree: false,
+            branch: None,
+            gate: None,
+            session_mode: AutomationSessionMode::Continue,
+            disabled: false,
+        };
+        let result = run(paths.clone(), command(), "fake", false, false).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("before adding a continuing automation")
+        );
+
+        let capabilities = serde_json::to_string(&DaemonCapabilities {
+            pid: std::process::id(),
+            gates: true,
+            session_modes: true,
+        })
+        .unwrap();
+        std::fs::write(daemon_capabilities_path(&paths), capabilities).unwrap();
+        run(paths.clone(), command(), "fake", false, false)
+            .await
+            .unwrap();
+        let store = AutomationStore::load(&automation_store_path(&paths)).unwrap();
+        assert_eq!(
+            store.automations["continuing"].session_mode,
+            AutomationSessionMode::Continue
+        );
     }
 
     #[tokio::test]
@@ -1586,6 +1796,7 @@ mod tests {
                 worktree: false,
                 branch: None,
                 gate: Some(Box::new("   ".into())),
+                session_mode: AutomationSessionMode::Fresh,
                 disabled: false,
             },
             "fake",
@@ -1610,6 +1821,7 @@ mod tests {
         let mut store = AutomationStore::default();
         let mut automation = automation_for_test(temp.path().to_path_buf());
         automation.runs = 3;
+        automation.last_session = Some("session-to-continue".into());
         store.automations.insert("gated".into(), automation);
         store.save(&path).unwrap();
         let now = Utc::now();
@@ -1636,6 +1848,10 @@ mod tests {
         assert_eq!(automation.last_success, None);
         assert!(automation.last_skipped);
         assert_eq!(automation.last_error, None);
+        assert_eq!(
+            automation.last_session.as_deref(),
+            Some("session-to-continue")
+        );
     }
 
     #[test]

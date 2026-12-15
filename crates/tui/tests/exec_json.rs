@@ -614,3 +614,69 @@ fn unsuccessful_stop_reasons_fail_without_saving_the_last_message() {
         assert!(!saved.exists(), "{prompt}");
     }
 }
+
+#[test]
+fn continuing_automation_resumes_its_stored_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let data = dir.path().join("data");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session = "00000000-0000-0000-0000-000000000c03";
+    let cwd = workspace.display().to_string().replace('\\', "\\\\");
+    std::fs::write(
+        data.join("automations.toml"),
+        format!(
+            "[automations.continuing]\nprompt = \"Say hello\"\nevery_seconds = 60\ncwd = \"{cwd}\"\npermission = \"auto\"\nworktree = false\nsession_mode = \"continue\"\nenabled = true\nlast_session = \"{session}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(&workspace)
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["automation", "run", "continuing"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let store = std::fs::read_to_string(data.join("automations.toml")).unwrap();
+    assert!(store.contains("session_mode = \"continue\""), "{store}");
+    assert!(
+        store.contains(&format!("last_session = \"{session}\"")),
+        "{store}"
+    );
+    let log = std::fs::read_dir(data.join("automation-logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let events: Vec<Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_started" && event["session"] == session),
+        "{events:?}"
+    );
+    let result = events.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["success"], true);
+    assert_eq!(result["session"], session);
+}
