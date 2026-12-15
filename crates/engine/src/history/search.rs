@@ -75,16 +75,6 @@ fn trigram_key(bytes: &[u8]) -> u32 {
         | u32::from(bytes[2].to_ascii_lowercase())
 }
 
-fn bigram_key(bytes: &[u8]) -> u32 {
-    0x0100_0000
-        | u32::from(bytes[0].to_ascii_lowercase()) << 8
-        | u32::from(bytes[1].to_ascii_lowercase())
-}
-
-fn unigram_key(byte: u8) -> u32 {
-    0x0200_0000 | u32::from(byte.to_ascii_lowercase())
-}
-
 fn bloom_positions(key: u32) -> [usize; 3] {
     let x = u64::from(key);
     let a = x.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
@@ -109,68 +99,37 @@ fn bloom_maybe(bloom: &[u64; BLOOM_WORDS], key: u32) -> bool {
         .all(|bit| bloom[bit / 64] & (1_u64 << (bit % 64)) != 0)
 }
 
-fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
+fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) -> [u64; 4] {
+    debug_assert!(bytes.is_ascii());
+    let mut present = 0_u128;
     if bytes.len() < 64 {
-        for byte in bytes {
-            bloom_insert(bloom, unigram_key(*byte));
-        }
-        for window in bytes.windows(2) {
-            bloom_insert(bloom, bigram_key(window));
+        for raw in bytes {
+            present |= 1_u128 << raw.to_ascii_lowercase();
         }
         for window in bytes.windows(3) {
             bloom_insert(bloom, trigram_key(window));
         }
-        return;
+        return [present as u64, (present >> 64) as u64, 0, 0];
     }
 
-    let mut unigrams = [0_u64; 2];
-    let mut bigrams = [0_u64; 256];
-    let mut seen = [[u32::MAX; 2]; 1024];
-    let mut insert_unigram = |bloom: &mut [u64; BLOOM_WORDS], byte: u8| {
-        let unigram = usize::from(byte);
-        let bit = 1_u64 << (unigram % 64);
-        if unigrams[unigram / 64] & bit == 0 {
-            unigrams[unigram / 64] |= bit;
-            bloom_insert(bloom, unigram_key(byte));
-        }
-    };
-    let first = bytes[0].to_ascii_lowercase();
-    insert_unigram(bloom, first);
-    let second = bytes[1].to_ascii_lowercase();
-    insert_unigram(bloom, second);
-    let bigram = usize::from(first) << 7 | usize::from(second);
-    bigrams[bigram / 64] |= 1_u64 << (bigram % 64);
-    bloom_insert(bloom, bigram_key(&[first, second]));
-
-    let mut trigram = u32::from(first) << 8 | u32::from(second);
-    let mut previous = second;
-    for raw in &bytes[2..] {
+    let mut seen = [u32::MAX; 512];
+    let mut trigram = 0_u32;
+    for (index, raw) in bytes.iter().enumerate() {
         let byte = raw.to_ascii_lowercase();
-        insert_unigram(bloom, byte);
-        let bigram = usize::from(previous) << 7 | usize::from(byte);
-        let bit = 1_u64 << (bigram % 64);
-        if bigrams[bigram / 64] & bit == 0 {
-            bigrams[bigram / 64] |= bit;
-            bloom_insert(bloom, bigram_key(&[previous, byte]));
-        }
+        present |= 1_u128 << byte;
         trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
+        if index < 2 {
+            continue;
+        }
         let key = trigram;
-        let slot = (key ^ key >> 8 ^ key >> 16) as usize % seen.len();
+        let slot = (key ^ key >> 12) as usize & (seen.len() - 1);
         let entry = &mut seen[slot];
-        if entry[0] != key && entry[1] != key {
-            entry[1] = entry[0];
-            entry[0] = key;
+        if *entry != key {
+            *entry = key;
             bloom_insert(bloom, key);
         }
-        previous = byte;
     }
-}
-
-fn byte_insert_bytes(bitmap: &mut [u64; 4], bytes: &[u8]) {
-    for byte in bytes {
-        let byte = usize::from(byte.to_ascii_lowercase());
-        bitmap[byte / 64] |= 1_u64 << (byte % 64);
-    }
+    [present as u64, (present >> 64) as u64, 0, 0]
 }
 
 fn byte_maybe(bitmap: &[u64; 4], byte: u8) -> bool {
@@ -198,16 +157,16 @@ fn compressed_block_bytes(bytes: &[u8]) -> Vec<u8> {
     })
 }
 
-fn compressed_block_bloom(bytes: &[u8], previous_end: &[u8]) -> [u64; BLOOM_WORDS] {
+fn compressed_block_bloom(bytes: &[u8], previous_end: &[u8]) -> ([u64; BLOOM_WORDS], [u64; 4]) {
     let mut bloom = [0_u64; BLOOM_WORDS];
-    bloom_insert_bytes(&mut bloom, bytes);
+    let bytes_present = bloom_insert_bytes(&mut bloom, bytes);
     if !previous_end.is_empty() && !bytes.is_empty() {
         let mut boundary = Vec::with_capacity(previous_end.len() + bytes.len().min(2));
         boundary.extend_from_slice(previous_end);
         boundary.extend_from_slice(&bytes[..bytes.len().min(2)]);
         bloom_insert_bytes(&mut bloom, &boundary);
     }
-    bloom
+    (bloom, bytes_present)
 }
 
 fn compressed_block(original: &str) -> CompressedBlock {
@@ -232,7 +191,7 @@ struct AsciiText {
     len: usize,
     compressed_end: [u8; 2],
     compressed_end_len: usize,
-    bytes_present: [u64; 4],
+    compressed_bytes_present: [u64; 4],
     bloom: [u64; BLOOM_WORDS],
 }
 
@@ -263,11 +222,20 @@ impl AsciiText {
     }
 
     fn append_raw(&mut self, text: &str) {
+        self.append_raw_with_suffix(text, "");
+    }
+
+    fn append_line(&mut self, text: &str) {
+        self.append_raw_with_suffix(text, "\n");
+    }
+
+    fn append_raw_with_suffix(&mut self, text: &str, suffix: &str) {
         debug_assert!(text.is_ascii());
-        byte_insert_bytes(&mut self.bytes_present, text.as_bytes());
+        debug_assert!(suffix.is_ascii());
         let (prior_end, prior_end_len) = self.trailing_end();
-        self.len += text.len();
+        self.len += text.len() + suffix.len();
         self.original_tail.push_str(text);
+        self.original_tail.push_str(suffix);
         if self.original_tail.len() >= COMPRESSED_BLOCK_SIZE {
             let tail = std::mem::take(&mut self.original_tail);
             let compressed_len = tail.len() / COMPRESSED_BLOCK_SIZE * COMPRESSED_BLOCK_SIZE;
@@ -283,9 +251,10 @@ impl AsciiText {
             added.extend_from_slice(self.original_tail.as_bytes());
             bloom_insert_bytes(&mut self.bloom, &added);
         } else {
-            let mut added = Vec::with_capacity(prior_end_len + text.len());
+            let mut added = Vec::with_capacity(prior_end_len + text.len() + suffix.len());
             added.extend_from_slice(&prior_end[..prior_end_len]);
             added.extend_from_slice(text.as_bytes());
+            added.extend_from_slice(suffix.as_bytes());
             bloom_insert_bytes(&mut self.bloom, &added);
         }
     }
@@ -298,7 +267,11 @@ impl AsciiText {
         let previous_end_len = self.compressed_end_len;
         let bytes = block.as_bytes();
         let compressed = compressed_block(block);
-        let block_bloom = compressed_block_bloom(bytes, &previous_end[..previous_end_len]);
+        let (block_bloom, block_bytes) =
+            compressed_block_bloom(bytes, &previous_end[..previous_end_len]);
+        for (target, source) in self.compressed_bytes_present.iter_mut().zip(block_bytes) {
+            *target |= source;
+        }
         let start = self
             .starts
             .last()
@@ -353,7 +326,11 @@ impl AsciiText {
             return;
         }
         let source_compressed_len = source.compressed_len();
-        for (target, source_bits) in self.bytes_present.iter_mut().zip(source.bytes_present) {
+        for (target, source_bits) in self
+            .compressed_bytes_present
+            .iter_mut()
+            .zip(source.compressed_bytes_present)
+        {
             *target |= source_bits;
         }
         for (target, source_bits) in self.bloom.iter_mut().zip(source.bloom) {
@@ -447,8 +424,7 @@ impl AsciiText {
     fn needle_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
         match needle.len() {
             0 => true,
-            1 => self.group_bloom_maybe(block_index, unigram_key(needle[0])),
-            2 => self.group_bloom_maybe(block_index, bigram_key(needle)),
+            1 | 2 => true,
             _ => self.group_bloom_maybe(block_index, trigram_key(&needle[..3])),
         }
     }
@@ -456,8 +432,7 @@ impl AsciiText {
     fn needle_part_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
         match needle.len() {
             0 => true,
-            1 => self.group_bloom_maybe(block_index, unigram_key(needle[0])),
-            2 => self.group_bloom_maybe(block_index, bigram_key(needle)),
+            1 | 2 => true,
             _ => needle
                 .windows(3)
                 .any(|window| self.group_bloom_maybe(block_index, trigram_key(window))),
@@ -473,12 +448,18 @@ impl AsciiText {
             .max_by_key(|byte| ascii_frequency_class(**byte))
             .copied()
             .unwrap_or_default();
-        if !byte_maybe(&self.bytes_present, rarest) {
+        let rarest = rarest.to_ascii_lowercase();
+        if !byte_maybe(&self.compressed_bytes_present, rarest)
+            && !self
+                .original_tail
+                .bytes()
+                .any(|byte| byte.to_ascii_lowercase() == rarest)
+        {
             return false;
         }
         match needle.len() {
             1 => true,
-            2 => bloom_maybe(&self.bloom, bigram_key(needle)),
+            2 => true,
             _ => needle
                 .windows(3)
                 .all(|window| bloom_maybe(&self.bloom, trigram_key(window))),
@@ -1128,8 +1109,7 @@ impl Text {
         }
         if let Some(compressed) = &mut self.compressed {
             if text.is_ascii() {
-                compressed.append_raw(text);
-                compressed.append_raw("\n");
+                compressed.append_line(text);
                 return;
             }
             self.materialize_compressed();
@@ -2828,12 +2808,6 @@ mod tests {
     }
 
     fn reference_bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
-        for byte in bytes {
-            bloom_insert(bloom, unigram_key(*byte));
-        }
-        for window in bytes.windows(2) {
-            bloom_insert(bloom, bigram_key(window));
-        }
         for window in bytes.windows(3) {
             bloom_insert(bloom, trigram_key(window));
         }
@@ -2854,9 +2828,15 @@ mod tests {
                 .collect();
             let mut actual = [0_u64; BLOOM_WORDS];
             let mut expected = [0_u64; BLOOM_WORDS];
-            bloom_insert_bytes(&mut actual, &bytes);
+            let actual_bytes = bloom_insert_bytes(&mut actual, &bytes);
             reference_bloom_insert_bytes(&mut expected, &bytes);
             assert_eq!(actual, expected, "len {len}");
+            let mut expected_bytes = [0_u64; 4];
+            for byte in &bytes {
+                let byte = usize::from(byte.to_ascii_lowercase());
+                expected_bytes[byte / 64] |= 1_u64 << (byte % 64);
+            }
+            assert_eq!(actual_bytes, expected_bytes, "len {len} bytes");
         }
     }
 
@@ -3106,6 +3086,28 @@ mod tests {
         assert!(snippet.contains("alpha"));
         assert!(snippet.contains("padding line 0000"));
     }
+    #[test]
+    fn append_compressed_preserves_ungrouped_source_bloom_bits() {
+        let mut target = AsciiText::default();
+        for block in ["aa", "bb", "cc"] {
+            target.append_raw(block);
+            target.compact();
+        }
+        let mut source = AsciiText::default();
+        for block in ["dd", "ee", "ff", "gg", "zzneedle"] {
+            source.append_raw(block);
+            source.compact();
+        }
+        target.append_compressed(source);
+
+        let needle = "zzneedle";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            target.find_needle(needle, &finder, needle.len()),
+            Some((14, 22))
+        );
+    }
+
     #[test]
     fn compressed_appends_preserve_cross_owner_boundary_matches() {
         let mut left = AsciiText::default();
