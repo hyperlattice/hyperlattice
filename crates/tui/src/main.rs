@@ -520,6 +520,12 @@ enum CliCommand {
         last: bool,
         #[arg(long, help = "Fork an existing session instead of creating one")]
         fork: Option<String>,
+        #[arg(
+            long,
+            hide = true,
+            help = "Require an existing session's working directory to exist locally"
+        )]
+        require_local_session_cwd: bool,
         #[arg(long, help = "Run the prompt in a new Git worktree")]
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
@@ -2779,6 +2785,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         session,
                         last: false,
                         fork: None,
+                        require_local_session_cwd: false,
                         worktree: false,
                         branch: None,
                         account: account.clone(),
@@ -2812,6 +2819,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
             jobs,
             last,
             fork,
+            require_local_session_cwd,
             worktree,
             branch,
             account,
@@ -2861,6 +2869,9 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
                 if fork.is_some() && (!sessions.is_empty() || last) {
                     bail!("--fork cannot be used with --session or --last");
+                }
+                if require_local_session_cwd && sessions.is_empty() && !last && fork.is_none() {
+                    bail!("--require-local-session-cwd requires --session, --last, or --fork");
                 }
                 if worktree && (!sessions.is_empty() || last || fork.is_some()) {
                     bail!("--worktree cannot be used with --session, --last, or --fork");
@@ -2957,6 +2968,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 session,
                 last,
                 fork,
+                require_local_session_cwd,
                 worktree,
                 branch: branch.clone(),
                 account: account.clone(),

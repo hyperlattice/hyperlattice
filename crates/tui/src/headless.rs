@@ -26,6 +26,7 @@ pub struct ExecOptions {
     pub session: Option<SessionId>,
     pub last: bool,
     pub fork: Option<SessionId>,
+    pub require_local_session_cwd: bool,
     pub worktree: bool,
     pub branch: Option<String>,
     pub account: Option<String>,
@@ -332,6 +333,16 @@ async fn execute(
     };
     let default_account = Prefs::load(&options.prefs_path).default_account;
     let source = resume.as_ref().or(fork.as_ref());
+    if options.require_local_session_cwd
+        && let Some(meta) = source
+        && !meta.cwd.is_dir()
+    {
+        bail!(
+            "session {session} working directory {} does not exist",
+            meta.cwd.display(),
+            session = meta.id
+        );
+    }
     let account = if let Some(meta) = source {
         let slug = snapshot
             .accounts
@@ -819,6 +830,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_resume_rejects_a_missing_session_working_directory() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let session = hl_core::SessionId::from_u128(91);
+        let missing = PathBuf::from("/definitely/missing/hyperlattice-automation-worktree");
+        events_out
+            .send(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+                sessions: vec![hl_core::SessionMeta {
+                    id: session,
+                    account: hl_core::AccountId::from_u128(1),
+                    project: hl_core::ProjectId::from_u128(2),
+                    title: "automation".into(),
+                    cwd: missing.clone(),
+                    branch: None,
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: true,
+                    parent: None,
+                }],
+                ..hl_core::Snapshot::default()
+            }))
+            .unwrap();
+        drop(events_out);
+        let mut outcome = super::Outcome::default();
+        let error = super::execute(
+            hl_engine::EngineHandle { commands, events },
+            super::ExecOptions {
+                cwd: PathBuf::from("."),
+                prompt: "test".into(),
+                attachments: Vec::new(),
+                session: Some(session),
+                last: false,
+                fork: None,
+                require_local_session_cwd: true,
+                worktree: false,
+                branch: None,
+                account: None,
+                model: None,
+                effort: None,
+                permission: super::Permission::Auto,
+                timeout_seconds: Some(1),
+                output_last_message: None,
+                json: true,
+                prefs_path: PathBuf::from("prefs.json"),
+                remote_repository: None,
+            },
+            &mut outcome,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("working directory")
+                && error.to_string().contains("does not exist"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn execute_accepts_remote_metadata_before_the_snapshot() {
         let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
         let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
@@ -843,6 +912,7 @@ mod tests {
                 session: None,
                 last: false,
                 fork: None,
+                require_local_session_cwd: false,
                 worktree: false,
                 branch: None,
                 account: None,
