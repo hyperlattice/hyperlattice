@@ -260,7 +260,14 @@ pub async fn run(
             }
             let gate = match gate {
                 Some(gate) if gate.trim().is_empty() => bail!("--gate cannot be empty"),
-                Some(gate) => Some(gate.trim().to_owned()),
+                Some(gate) => {
+                    let gate = gate.trim();
+                    #[cfg(windows)]
+                    if gate.contains(['\r', '\n']) {
+                        bail!("--gate cannot contain newlines on Windows");
+                    }
+                    Some(gate.to_owned())
+                }
                 None => None,
             };
             if gate.is_some() && !running_scheduler_supports_gates(&paths) {
@@ -455,6 +462,23 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     #[cfg(not(unix))]
     std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("path has no parent: {}", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(file.as_file_mut(), bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.persist(path)?;
     Ok(())
 }
 
@@ -710,6 +734,26 @@ fn stop_process_tree(pid: u32) -> bool {
     }
 }
 
+fn kill_process_tree(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        if rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).is_ok() {
+            return true;
+        }
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        stop_process_tree(pid)
+    }
+}
+
 fn stop_active_runs(paths: &Paths) {
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
@@ -733,6 +777,7 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
     let stopped = stop_process_tree(pid);
     if stopped {
         let _ = std::fs::remove_file(pid_path(paths));
+        let _ = std::fs::remove_file(daemon_capabilities_path(paths));
         println!("stopped automation scheduler pid {pid}");
         Ok(())
     } else {
@@ -783,12 +828,15 @@ async fn daemon(
     {
         bail!("automation scheduler is already running with pid {pid}");
     }
-    std::fs::write(pid_path(paths), format!("{}\n", std::process::id()))?;
     let capabilities = serde_json::to_string(&DaemonCapabilities {
         pid: std::process::id(),
         gates: true,
     })?;
-    write_private(&daemon_capabilities_path(paths), capabilities.as_bytes())?;
+    write_private_atomic(&daemon_capabilities_path(paths), capabilities.as_bytes())?;
+    write_private_atomic(
+        &pid_path(paths),
+        format!("{}\n", std::process::id()).as_bytes(),
+    )?;
     std::fs::create_dir_all(automation_log_dir(paths))?;
     let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
     let mut active = HashSet::new();
@@ -909,6 +957,7 @@ async fn check_gate(
         Err(_) => {
             if let Some(pid) = child.id() {
                 let _ = stop_process_tree(pid);
+                let _ = kill_process_tree(pid);
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -975,27 +1024,6 @@ async fn execute_automation(
         if let Some(active) = &active {
             active.update_pid(std::process::id(), kind);
         }
-        if let Some((message, skipped)) = gated {
-            let finished_at = Utc::now();
-            let log = log_dir.join(format!(
-                "{}-{}-gate.jsonl",
-                name,
-                started_at.format("%Y%m%dT%H%M%SZ")
-            ));
-            let _ = write_private(&log, format!("{message}\n").as_bytes());
-            return RunOutcome {
-                name,
-                started_at,
-                finished_at,
-                success: skipped,
-                skipped,
-                error: (!skipped).then_some(message),
-                session: None,
-                log,
-                overlapped: false,
-                abandoned: false,
-            };
-        }
         let current = AutomationStore::load(&automation_store_path(paths))
             .ok()
             .and_then(|store| store.automations.get(&name).cloned());
@@ -1019,6 +1047,27 @@ async fn execute_automation(
                 log,
                 overlapped: false,
                 abandoned: true,
+            };
+        }
+        if let Some((message, skipped)) = gated {
+            let finished_at = Utc::now();
+            let log = log_dir.join(format!(
+                "{}-{}-gate.jsonl",
+                name,
+                started_at.format("%Y%m%dT%H%M%SZ")
+            ));
+            let _ = write_private(&log, format!("{message}\n").as_bytes());
+            return RunOutcome {
+                name,
+                started_at,
+                finished_at,
+                success: skipped,
+                skipped,
+                error: (!skipped).then_some(message),
+                session: None,
+                log,
+                overlapped: false,
+                abandoned: false,
             };
         }
     }
@@ -1265,6 +1314,14 @@ mod tests {
         }
     }
 
+    fn save_test_automation(paths: &Paths, name: &str, automation: &Automation) {
+        AutomationStore {
+            automations: BTreeMap::from([(name.to_owned(), automation.clone())]),
+        }
+        .save(&automation_store_path(paths))
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn gate_scripts_pass_skip_or_fail() {
         let temp = tempfile::tempdir().unwrap();
@@ -1295,6 +1352,7 @@ mod tests {
         std::fs::create_dir(&cwd).unwrap();
         let mut automation = automation_for_test(cwd);
         automation.gate = Some("exit 3".into());
+        save_test_automation(&paths, "gated", &automation);
 
         let outcome = execute_automation(
             &paths,
@@ -1313,6 +1371,45 @@ mod tests {
         assert_eq!(outcome.session, None);
         let log = std::fs::read_to_string(outcome.log).unwrap();
         assert!(log.contains("prompt not run"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_automation_abandons_a_stale_skipped_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let cwd = temp.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut automation = automation_for_test(cwd);
+        automation.gate = Some("exit 3".into());
+        save_test_automation(
+            &paths,
+            "gated",
+            &Automation {
+                prompt: "replacement prompt".into(),
+                ..automation.clone()
+            },
+        );
+
+        let outcome = execute_automation(
+            &paths,
+            "gated".into(),
+            automation,
+            "fake",
+            false,
+            false,
+            AutomationRunKind::Scheduled,
+        )
+        .await;
+
+        assert!(outcome.success);
+        assert!(outcome.skipped);
+        assert!(outcome.abandoned);
+        assert_eq!(outcome.error, None);
     }
 
     #[tokio::test]
@@ -1376,6 +1473,7 @@ mod tests {
         std::fs::create_dir(&cwd).unwrap();
         let mut automation = automation_for_test(cwd);
         automation.gate = Some("sleep 1; exit 3".into());
+        save_test_automation(&paths, "gated", &automation);
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
             execute_automation(
