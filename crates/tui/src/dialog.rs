@@ -692,7 +692,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             let other_index = question.options.len();
             let option_height =
                 |option: &hl_core::QuestionOption| 1 + usize::from(!option.description.is_empty());
-            let capacity = usize::from(content_bottom.saturating_sub(y).saturating_sub(1));
+            let capacity = usize::from(content_bottom.saturating_sub(y).saturating_sub(1)).max(1);
             let anchor = q.cursor.min(question.options.len().saturating_sub(1));
             let mut start = 0;
             while start < anchor {
@@ -706,11 +706,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             let mut option_rows = 0;
             for (idx, option) in question.options.iter().enumerate().skip(start) {
-                let rows_for_option = option_height(option);
-                if option_rows + rows_for_option > capacity {
+                if option_rows >= capacity {
                     break;
                 }
-                option_rows += rows_for_option;
+                let rows_for_option = option_height(option);
+                let show_description = option_rows + rows_for_option <= capacity;
+                option_rows += if show_description { rows_for_option } else { 1 };
                 let active = idx == q.cursor && !q.typing_other;
                 let style = if active {
                     cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
@@ -737,7 +738,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     style,
                 );
                 y += 1;
-                if !option.description.is_empty() {
+                if show_description && !option.description.is_empty() {
                     buf.set_stringn(
                         inner.x + 5,
                         y,
@@ -1368,6 +1369,34 @@ mod tests {
                 answers: vec![("Retry".into(), "Linear".into())].into(),
             })]
         );
+    }
+
+    #[test]
+    fn short_terminals_keep_the_highlighted_option_label_visible() {
+        let mut state = booted(100, 6);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-short"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        let screen = render(&state);
+        assert!(screen.contains("Exponential"), "{screen}");
     }
 
     #[test]
