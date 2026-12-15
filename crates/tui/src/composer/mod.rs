@@ -3972,8 +3972,14 @@ fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
         && (state.attachments.is_empty()
             || slash_name == "attach"
             || (project_slash && !builtin_slash_name(slash_name)))
-        && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
+        && let Some(mut command) = resolve_slash_command(text, cx, cx.active, None)
     {
+        if matches!(
+            command.id.as_str(),
+            "sidebar.projectIcon" | "sidebar.projectColor"
+        ) {
+            command.target = cx.active;
+        }
         if command.id == "session.bugCatcher" && cx.active.is_none() {
             return vec![Action::Notify(Notice {
                 level: NoticeLevel::Info,
@@ -5566,6 +5572,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
     ("pin-project", "sidebar.pinProject"),
+    ("project-icon", "sidebar.projectIcon"),
+    ("project-color", "sidebar.projectColor"),
     ("archive-project", "sidebar.archiveProject"),
     ("archived-projects", "sidebar.archivedProjects"),
     ("filter", "sidebar.filter"),

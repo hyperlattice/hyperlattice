@@ -89,6 +89,55 @@ pub struct Template {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTint {
+    Gray,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Violet,
+}
+
+impl ProjectTint {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gray" | "grey" => Some(Self::Gray),
+            "red" => Some(Self::Red),
+            "orange" => Some(Self::Orange),
+            "yellow" | "amber" => Some(Self::Yellow),
+            "green" | "lime" | "emerald" => Some(Self::Green),
+            "cyan" | "teal" | "sky" => Some(Self::Cyan),
+            "blue" | "indigo" => Some(Self::Blue),
+            "violet" | "purple" | "fuchsia" | "pink" | "rose" | "magenta" => Some(Self::Violet),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gray => "gray",
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectAppearance {
+    pub icon: Option<String>,
+    pub color: Option<ProjectTint>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -99,6 +148,7 @@ pub struct Prefs {
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_projects: Vec<ProjectId>,
     pub archived_projects: Vec<ProjectId>,
+    pub project_appearances: BTreeMap<ProjectId, ProjectAppearance>,
     pub pinned_sessions: Vec<SessionId>,
     pub manual_unread_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
@@ -137,6 +187,7 @@ impl Default for Prefs {
             collapsed_projects: Vec::new(),
             pinned_projects: Vec::new(),
             archived_projects: Vec::new(),
+            project_appearances: BTreeMap::new(),
             pinned_sessions: Vec::new(),
             manual_unread_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
@@ -220,6 +271,13 @@ mod tests {
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_projects: vec![ProjectId::from_u128(8)],
             archived_projects: vec![ProjectId::from_u128(12)],
+            project_appearances: BTreeMap::from([(
+                ProjectId::from_u128(8),
+                ProjectAppearance {
+                    icon: Some("🚀".into()),
+                    color: Some(ProjectTint::Cyan),
+                },
+            )]),
             pinned_sessions: vec![SessionId::from_u128(11)],
             manual_unread_sessions: vec![SessionId::from_u128(12)],
             snoozed_sessions: BTreeMap::from([
