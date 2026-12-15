@@ -254,6 +254,67 @@ def generate(root, sessions, turns, output_bytes):
         os.utime(claude_project / f"session-{index:05}.jsonl", (stamp, stamp))
 
 
+def append_benchmark_turn(home, sessions):
+    originals = []
+    codex_day = home / "accounts/codex-main/sessions/2026/01/01"
+    claude_project = home / "accounts/claude-main/projects/project"
+    for index in range(sessions):
+        codex = codex_day / f"rollout-2026-01-01T00-00-00-{index:05}.jsonl"
+        claude = claude_project / f"session-{index:05}.jsonl"
+        for path in (codex, claude):
+            stat = path.stat()
+            originals.append((path, stat.st_size, stat.st_mtime_ns))
+        ts = "2026-01-01T02:00:00Z"
+        with codex.open("a") as handle:
+            handle.write(line({
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Please close out the release checklist"}],
+                },
+            }))
+            handle.write(line({
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Release checklist closed without parser changes."}],
+                },
+            }))
+        with claude.open("a") as handle:
+            handle.write(line({
+                "type": "user",
+                "timestamp": ts,
+                "cwd": "/code/project",
+                "isSidechain": False,
+                "isMeta": False,
+                "message": {"role": "user", "content": "Please close out the release checklist"},
+            }))
+            handle.write(line({
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {
+                    "id": f"append-{index}",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                    "content": [{"type": "text", "text": "Release checklist closed without tokenizer changes."}],
+                },
+            }))
+        stamp = 1767225600 + index + 5000
+        os.utime(codex, (stamp, stamp))
+        os.utime(claude, (stamp, stamp))
+    return originals
+
+
+def restore_appended_files(originals):
+    for path, size, mtime_ns in originals:
+        with path.open("r+b") as handle:
+            handle.truncate(size)
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
 def fixture_manifest(root):
     digest = hashlib.sha256()
     files = 0
@@ -335,7 +396,7 @@ def run(binary, home, args):
     }
 
 
-def sequence(binary, home, export_dir):
+def sequence(binary, home, export_dir, sessions):
     rows = []
 
     def add(label, args, export=False):
@@ -364,6 +425,23 @@ def sequence(binary, home, export_dir):
     shutil.rmtree(home / "session-search", ignore_errors=True)
     add("search-primed-novel", ["sessions", "--json", "--search", "tokenizer", "--jobs", "8"])
     add("search-repeat", ["sessions", "--json", "--search", "tokenizer", "--jobs", "8"])
+
+    clear_derived(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"search append prime failed with exit {prime['exit']}")
+    appended = append_benchmark_turn(home, sessions)
+    add("search-appended-repeat", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_appended_files(appended)
+
+    clear_derived(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"search novel append prime failed with exit {prime['exit']}")
+    appended = append_benchmark_turn(home, sessions)
+    add("search-appended-novel", ["sessions", "--json", "--search", "tokenizer", "--jobs", "8"])
+    add("search-appended-cross-query", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_appended_files(appended)
 
     clear_derived(home)
     add("search-cold-miss", ["sessions", "--json", "--search", "zz-no-such-token", "--jobs", "8"])
@@ -433,7 +511,7 @@ def main():
     for round_index in range(args.rounds):
         order = list(binaries) if round_index % 2 == 0 else list(reversed(binaries))
         for name in order:
-            rows = sequence(binaries[name], homes[name], args.work / f"{name}-exports")
+            rows = sequence(binaries[name], homes[name], args.work / f"{name}-exports", args.sessions)
             for row in rows:
                 row["round"] = round_index
             measurements[name].extend(rows)
