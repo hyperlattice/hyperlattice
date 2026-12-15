@@ -1910,18 +1910,19 @@ fn read_search_header(file: &mut std::fs::File) -> Option<SearchCacheHeader> {
     decode_search_header(&bytes)
 }
 
-fn count_search_entries<R: Read>(
+fn count_search_entries<R: BufRead + Seek>(
     reader: &mut R,
     events: u64,
     needle: &[u8],
 ) -> Option<(usize, u64)> {
     let mut matches = 0;
     let mut bytes = 0u64;
+    let mut scratch = SearchScanScratch::default();
     for _ in 0..events {
         let mut len_bytes = [0; 4];
         reader.read_exact(&mut len_bytes).ok()?;
         let text_len = u32::from_le_bytes(len_bytes) as usize;
-        if stream_contains(reader, text_len, needle)? {
+        if stream_contains_with_scratch(reader, text_len, needle, &mut scratch)? {
             matches += 1;
         }
         bytes = bytes.checked_add(4 + text_len as u64)?;
@@ -2086,51 +2087,82 @@ fn write_search_tail(
     Ok(())
 }
 
-fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8]) -> Option<bool> {
-    const CHUNK: usize = 64 * 1024;
+#[derive(Default)]
+struct SearchScanScratch {
+    tail: Vec<u8>,
+    boundary: Vec<u8>,
+}
+
+#[cfg(test)]
+fn stream_contains<R: Read + Seek>(
+    reader: &mut R,
+    remaining: usize,
+    needle: &[u8],
+) -> Option<bool> {
+    let mut buffered = BufReader::with_capacity(64 * 1024, reader);
+    stream_contains_with_scratch(
+        &mut buffered,
+        remaining,
+        needle,
+        &mut SearchScanScratch::default(),
+    )
+}
+
+fn stream_contains_with_scratch<R: BufRead + Seek>(
+    reader: &mut R,
+    mut remaining: usize,
+    needle: &[u8],
+    scratch: &mut SearchScanScratch,
+) -> Option<bool> {
     let can_match = needle.len() <= remaining;
     let overlap = needle.len().saturating_sub(1);
-    let mut tail = if can_match {
-        Vec::with_capacity(overlap)
-    } else {
-        Vec::new()
-    };
-    let mut buffer = vec![0; CHUNK.min(remaining)];
-    let mut boundary = if can_match {
-        Vec::with_capacity(overlap.saturating_mul(2))
-    } else {
-        Vec::new()
-    };
+    scratch.tail.clear();
+    scratch.boundary.clear();
     let mut found = needle.is_empty();
     while remaining > 0 {
-        let amount = buffer.len().min(remaining);
-        let read = reader.read(&mut buffer[..amount]).ok()?;
-        if read == 0 {
-            return None;
+        if found {
+            // A match anywhere in an entry counts that entry once. The rest of a
+            // matched entry cannot change the result, so seek past large outputs
+            // instead of copying them through the search buffer.
+            reader.seek_relative(remaining as i64).ok()?;
+            break;
         }
-        remaining -= read;
-        if !found && can_match {
-            if memchr::memmem::find(&buffer[..read], needle).is_some() {
-                found = true;
-            } else if overlap > 0 && !tail.is_empty() {
-                let boundary_read = overlap.min(read);
-                boundary.clear();
-                boundary.extend_from_slice(&tail);
-                boundary.extend_from_slice(&buffer[..boundary_read]);
-                found = memchr::memmem::find(&boundary, needle).is_some();
+        let amount = {
+            let buffer = reader.fill_buf().ok()?;
+            if buffer.is_empty() {
+                return None;
             }
-            if overlap > 0 {
-                if read >= overlap {
-                    tail.clear();
-                    tail.extend_from_slice(&buffer[read - overlap..read]);
-                } else {
-                    tail.extend_from_slice(&buffer[..read]);
-                    if tail.len() > overlap {
-                        tail.drain(..tail.len() - overlap);
+            let amount = buffer.len().min(remaining);
+            let chunk = &buffer[..amount];
+            if !found && can_match {
+                if overlap > 0 && !scratch.tail.is_empty() {
+                    let boundary_read = overlap.min(amount);
+                    scratch.boundary.clear();
+                    scratch.boundary.extend_from_slice(&scratch.tail);
+                    scratch.boundary.extend_from_slice(&chunk[..boundary_read]);
+                    found = memchr::memmem::find(&scratch.boundary, needle).is_some();
+                }
+                if !found {
+                    found = memchr::memmem::find(chunk, needle).is_some();
+                }
+                if overlap > 0 {
+                    if amount >= overlap {
+                        scratch.tail.clear();
+                        scratch
+                            .tail
+                            .extend_from_slice(&chunk[amount - overlap..amount]);
+                    } else {
+                        scratch.tail.extend_from_slice(&chunk[..amount]);
+                        if scratch.tail.len() > overlap {
+                            scratch.tail.drain(..scratch.tail.len() - overlap);
+                        }
                     }
                 }
             }
-        }
+            amount
+        };
+        reader.consume(amount);
+        remaining -= amount;
     }
     Some(found)
 }
@@ -2330,12 +2362,24 @@ fn count_and_update_search_cache(
         .open(cache)
         .ok()?;
     let header = read_search_header(&mut file)?;
-    if !header.stable
-        || header.parsed_offset != header.len
-        || fingerprint.len <= header.parsed_offset
-    {
+    if header.parsed_offset != header.len || fingerprint.len <= header.parsed_offset {
         return None;
     }
+    let parse_start = if header.stable {
+        header.parsed_offset
+    } else {
+        // An unterminated final record is already represented in the cache. It can be
+        // reused only when the append completes that exact record with a newline; any
+        // other byte changes the record and requires a rebuild.
+        let mut source = std::fs::File::open(path).ok()?;
+        source.seek(SeekFrom::Start(header.parsed_offset)).ok()?;
+        let mut byte = [0];
+        source.read_exact(&mut byte).ok()?;
+        if byte[0] != b'\n' {
+            return None;
+        }
+        header.parsed_offset + 1
+    };
     let prefix_valid = source_hashes(path, header.parsed_offset).is_some_and(|(head, boundary)| {
         head == header.head_hash && boundary == header.boundary_hash
     });
@@ -2391,7 +2435,7 @@ fn count_and_update_search_cache(
         let result = builder_since_streaming(
             source,
             StreamOptions {
-                start: header.parsed_offset,
+                start: parse_start,
                 tool_content: true,
                 preserve_prefix: seed_len,
                 event_limit: None,
@@ -5053,6 +5097,29 @@ mod tests {
     }
 
     #[test]
+    fn streamed_search_cache_skips_matched_entry_remainders_without_losing_position() {
+        let needle = b"needle";
+        let matched = [b"needle".as_slice(), &[b'x'; 129]].concat();
+        let unmatched = vec![b'y'; 41];
+        let mut bytes = Vec::new();
+        for entry in [&matched, &unmatched] {
+            bytes.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(entry);
+        }
+        let entries_len = bytes.len();
+        bytes.push(b'!');
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut reader = BufReader::with_capacity(16, &mut cursor);
+        assert_eq!(
+            count_search_entries(&mut reader, 2, needle),
+            Some((1, entries_len as u64))
+        );
+        let mut trailing = [0];
+        reader.read_exact(&mut trailing).unwrap();
+        assert_eq!(trailing, [b'!']);
+    }
+
+    #[test]
     fn streamed_search_cache_skips_impossible_needles() {
         let bytes = vec![b'x'; 128];
         let needle = vec![b'y'; 4096];
@@ -5255,6 +5322,47 @@ mod tests {
             assert_eq!(
                 count_matches_cached(&source, &cache_root, query, None),
                 Ok(expected_count),
+                "query={query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn appended_newline_can_complete_an_unterminated_cached_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = directory.path().join("rollout.jsonl");
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"initial question"}]}}"#;
+        let first = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"alpha answer"}]}}"#;
+        let second = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"beta continuation"}]}}"#;
+        std::fs::write(&transcript, format!("{user}\n{first}")).unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_root = directory.path().join("cache");
+        assert_eq!(
+            count_matches_cached(&source, &cache_root, "alpha", None),
+            Ok(1)
+        );
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(file).unwrap();
+        writeln!(file, "{second}").unwrap();
+        drop(file);
+
+        let fingerprint = FileFingerprint::at(&transcript).unwrap();
+        let cache = cache_root
+            .join("history-search-events")
+            .join(search_cache_key("codex", &transcript));
+        assert_eq!(
+            count_and_update_search_cache(&source, &transcript, &cache, fingerprint, b"beta"),
+            Some(Ok(1))
+        );
+        for (query, expected) in [("alpha", 1), ("\n\nbeta", 1), ("beta", 1)] {
+            assert_eq!(
+                count_matches_cached(&source, &cache_root, query, None),
+                Ok(expected),
                 "query={query:?}"
             );
         }

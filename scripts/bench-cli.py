@@ -238,13 +238,15 @@ def generate(root, sessions, turns, output_bytes):
             output_bytes,
         )
         write_claude(claude_project / f"session-{index:05}.jsonl", index, turns, output_bytes)
-    (root / "accounts/codex-main/session_index.jsonl").write_text(
+    session_index = root / "accounts/codex-main/session_index.jsonl"
+    session_index.write_text(
         "".join(
             js({"id": f"session-{index}", "thread_name": f"Retry backoff session {index}"})
             + "\n"
             for index in range(sessions)
         )
     )
+    os.utime(session_index, (1767225600, 1767225600))
     for index in range(sessions):
         stamp = 1767225600 + index
         os.utime(
@@ -254,7 +256,22 @@ def generate(root, sessions, turns, output_bytes):
         os.utime(claude_project / f"session-{index:05}.jsonl", (stamp, stamp))
 
 
-def append_benchmark_turn(home, sessions):
+def truncate_final_newlines(home):
+    originals = []
+    for path in sorted(home.rglob("*.jsonl")):
+        stat = path.stat()
+        with path.open("r+b") as handle:
+            handle.seek(-1, 2)
+            final_byte = handle.read(1)
+            originals.append((path, stat.st_size, stat.st_mtime_ns, final_byte))
+            if final_byte == b"\n":
+                handle.truncate(stat.st_size - 1)
+        stamp = 1767225600 + 2500 + len(originals)
+        os.utime(path, (stamp, stamp))
+    return originals
+
+
+def append_benchmark_turn(home, sessions, leading_newline=False):
     originals = []
     codex_day = home / "accounts/codex-main/sessions/2026/01/01"
     claude_project = home / "accounts/claude-main/projects/project"
@@ -266,6 +283,8 @@ def append_benchmark_turn(home, sessions):
             originals.append((path, stat.st_size, stat.st_mtime_ns))
         ts = "2026-01-01T02:00:00Z"
         with codex.open("a") as handle:
+            if leading_newline:
+                handle.write("\n")
             handle.write(line({
                 "type": "response_item",
                 "timestamp": ts,
@@ -285,6 +304,8 @@ def append_benchmark_turn(home, sessions):
                 },
             }))
         with claude.open("a") as handle:
+            if leading_newline:
+                handle.write("\n")
             handle.write(line({
                 "type": "user",
                 "timestamp": ts,
@@ -314,6 +335,25 @@ def restore_appended_files(originals):
         with path.open("r+b") as handle:
             handle.truncate(size)
         os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def restore_truncated_files(originals):
+    for path, size, mtime_ns, final_byte in originals:
+        with path.open("r+b") as handle:
+            handle.truncate(size)
+            if final_byte:
+                handle.seek(size - 1)
+                handle.write(final_byte)
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def fixture_state(root):
+    return [
+        (str(path.relative_to(root)), path.stat().st_size, path.stat().st_mtime_ns)
+        for path in sorted(item for item in root.rglob("*") if item.is_file())
+        if not any(part in DERIVED for part in path.parts)
+    ]
+
 
 def fixture_manifest(root):
     digest = hashlib.sha256()
@@ -397,6 +437,7 @@ def run(binary, home, args):
 
 
 def sequence(binary, home, export_dir, sessions):
+    initial_state = fixture_state(home)
     rows = []
 
     def add(label, args, export=False):
@@ -444,6 +485,15 @@ def sequence(binary, home, export_dir, sessions):
     restore_appended_files(appended)
 
     clear_derived(home)
+    truncated = truncate_final_newlines(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"unterminated append prime failed with exit {prime['exit']}")
+    append_benchmark_turn(home, sessions, leading_newline=True)
+    add("search-unterminated-append", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_truncated_files(truncated)
+
+    clear_derived(home)
     add("search-cold-miss", ["sessions", "--json", "--search", "zz-no-such-token", "--jobs", "8"])
 
     clear_derived(home)
@@ -463,6 +513,8 @@ def sequence(binary, home, export_dir, sessions):
     add("export-jsonl-cold", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
     shutil.rmtree(export_dir, ignore_errors=True)
     add("export-jsonl-warm", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
+    if fixture_state(home) != initial_state:
+        raise RuntimeError("fixture files or timestamps were not restored after the benchmark sequence")
     return rows
 
 
