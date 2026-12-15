@@ -1571,6 +1571,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 effects.push(Effect::LoadPromptHistory);
             }
             sidebar::apply_prefs(&mut state.sidebar, &prefs);
+            if sidebar::split_active_session_aliases(&mut state.sidebar, &state.model) {
+                effects.push(Effect::SavePrefs);
+            }
             settings::apply_prefs(&mut state.settings, &prefs);
             composer::apply_prefs(&mut state.composer, &prefs);
             composer::apply_prefs(&mut state.idle_composer, &prefs);
@@ -2488,8 +2491,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     };
     let split_alias_event = is_snapshot
         || matches!(
-            event,
-            EngineEvent::SessionUpserted(_) | EngineEvent::SessionBound { .. }
+            &event,
+            EngineEvent::SessionUpserted(meta)
+                if !meta.archived
+                    && state
+                        .model
+                        .session(meta.id)
+                        .is_some_and(|previous| previous.archived)
         );
     if !suppress_prompt_echo {
         state.model.apply(event);
@@ -7341,6 +7349,63 @@ mod tests {
             }))
         );
         assert_eq!(state.model.active, Some(SessionId::from_u128(0xF01)));
+    }
+
+    #[test]
+    fn handoff_aliases_survive_import_order_and_split_on_unarchive() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let source_meta = state.model.active_session().unwrap().clone();
+        let mut prefs = state.prefs();
+        prefs.session_groups.insert("release".into(), vec![source]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        let handoff_cwd = PathBuf::from("/tmp/handoff-worktree");
+        update(
+            &mut state,
+            Action::SessionImported {
+                title: source_meta.title.clone(),
+                cwd: handoff_cwd.clone(),
+                events: Vec::new(),
+                provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
+                archive_source: Some(source),
+            },
+        );
+
+        let mut imported = source_meta.clone();
+        imported.id = SessionId::from_u128(0xF01);
+        imported.cwd = handoff_cwd;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(imported.clone())),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut archived_source = state.model.session(source).unwrap().clone();
+        archived_source.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived_source)),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut restored_source = state.model.session(source).unwrap().clone();
+        restored_source.archived = false;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(restored_source)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::session_in_group(&state.sidebar, source));
+        assert!(!sidebar::session_in_group(&state.sidebar, imported.id));
     }
 
     #[test]
