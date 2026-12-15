@@ -112,11 +112,24 @@ fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) -> [u64; 4] 
         return [present as u64, (present >> 64) as u64, 0, 0];
     }
 
-    let mut seen = [u32::MAX; 512];
+    if bytes.len() < 1024 {
+        bloom_insert_trigrams::<512>(bloom, bytes, &mut present);
+    } else {
+        bloom_insert_trigrams::<4096>(bloom, bytes, &mut present);
+    }
+    [present as u64, (present >> 64) as u64, 0, 0]
+}
+
+fn bloom_insert_trigrams<const SEEN_ENTRIES: usize>(
+    bloom: &mut [u64; BLOOM_WORDS],
+    bytes: &[u8],
+    present: &mut u128,
+) {
+    let mut seen = [u32::MAX; SEEN_ENTRIES];
     let mut trigram = 0_u32;
     for (index, raw) in bytes.iter().enumerate() {
         let byte = raw.to_ascii_lowercase();
-        present |= 1_u128 << byte;
+        *present |= 1_u128 << byte;
         trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
         if index < 2 {
             continue;
@@ -127,6 +140,15 @@ fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) -> [u64; 4] 
         if *entry != key {
             *entry = key;
             bloom_insert(bloom, key);
+        }
+    }
+}
+
+fn ascii_bytes_present(parts: [&[u8]; 3]) -> [u64; 4] {
+    let mut present = 0_u128;
+    for part in parts {
+        for raw in part {
+            present |= 1_u128 << raw.to_ascii_lowercase();
         }
     }
     [present as u64, (present >> 64) as u64, 0, 0]
@@ -248,20 +270,21 @@ impl AsciiText {
                 self.push_block(std::str::from_utf8(chunk).expect("ascii history block"));
             }
             self.original_tail = tail[compressed_len..].to_owned();
-            let mut added = Vec::with_capacity(2 + self.original_tail.len());
-            added.extend_from_slice(&self.compressed_end[..self.compressed_end_len]);
-            added.extend_from_slice(self.original_tail.as_bytes());
-            let added_bytes = bloom_insert_bytes(&mut self.bloom, &added);
+            let added_bytes = ascii_bytes_present([
+                &self.compressed_end[..self.compressed_end_len],
+                self.original_tail.as_bytes(),
+                b"",
+            ]);
             self.tail_byte_filter = [0; 4];
             for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
                 *target |= source;
             }
         } else {
-            let mut added = Vec::with_capacity(prior_end_len + text.len() + suffix.len());
-            added.extend_from_slice(&prior_end[..prior_end_len]);
-            added.extend_from_slice(text.as_bytes());
-            added.extend_from_slice(suffix.as_bytes());
-            let added_bytes = bloom_insert_bytes(&mut self.bloom, &added);
+            let added_bytes = ascii_bytes_present([
+                &prior_end[..prior_end_len],
+                text.as_bytes(),
+                suffix.as_bytes(),
+            ]);
             for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
                 *target |= source;
             }
@@ -467,9 +490,12 @@ impl AsciiText {
         match needle.len() {
             1 => true,
             2 => true,
-            _ => needle
-                .windows(3)
-                .all(|window| bloom_maybe(&self.bloom, trigram_key(window))),
+            _ => {
+                !self.original_tail.is_empty()
+                    || needle
+                        .windows(3)
+                        .all(|window| bloom_maybe(&self.bloom, trigram_key(window)))
+            }
         }
     }
 
