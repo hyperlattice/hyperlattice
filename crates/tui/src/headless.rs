@@ -568,12 +568,14 @@ async fn execute(
                 }
                 break;
             }
-            EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+            EngineEvent::Notice(notice)
+                if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+            {
                 if options.json {
                     emit(&JsonLine::Notice { notice: &notice })?;
                 }
                 eprintln!("{}", notice.text);
-                if failed.is_none() {
+                if notice.level == NoticeLevel::Error && failed.is_none() {
                     *failed = Some(notice.text);
                 }
             }
