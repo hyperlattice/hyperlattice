@@ -38,7 +38,7 @@ Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+
 | `Ctrl+P` | Find chats, projects, and commands |
 | `/accounts` | Connect accounts and check usage |
 | `/diff` | Review staged, unstaged, and untracked Git changes |
-| `/pr-status` | Show, approve, merge, or auto-merge the linked pull request |
+| `/pr-status` | Show, inspect checks, approve, merge, or auto-merge the linked pull request |
 | `/spawn [command]` | Open a shell or agent in a split pane |
 | `/clipboard` | Search and paste from local clipboard history |
 | `/quit` | Exit Hyperlattice |
