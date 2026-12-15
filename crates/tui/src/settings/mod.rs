@@ -9,7 +9,9 @@ use crate::prefs::Prefs;
 use crate::{model::Model, theme::Role, ui};
 use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId, fold_search_text};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Margin, Rect};
 use std::collections::{HashMap, HashSet};
 
@@ -311,6 +313,140 @@ struct KeybindingRow {
     when: Option<When>,
 }
 
+fn keybinding_key_part_count(key: KeyCombo) -> usize {
+    [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT,
+        KeyModifiers::SUPER,
+    ]
+    .into_iter()
+    .filter(|modifier| key.modifiers.contains(*modifier))
+    .count()
+        + 1
+}
+
+fn keybinding_char_matches(c: char, token: &str) -> bool {
+    let mut buffer = [0; 4];
+    let text = c.encode_utf8(&mut buffer);
+    if c.is_ascii() {
+        text.eq_ignore_ascii_case(token)
+    } else {
+        c.to_lowercase().eq(token.chars()) || fold_search_text(text) == token
+    }
+}
+
+fn keybinding_key_name_matches(code: KeyCode, token: &str) -> bool {
+    match code {
+        KeyCode::Char(' ') => token == "space",
+        KeyCode::Char(c) => keybinding_char_matches(c, token),
+        KeyCode::F(number) => {
+            token
+                .strip_prefix('f')
+                .and_then(|number| number.parse::<u8>().ok())
+                == Some(number)
+        }
+        KeyCode::Esc => token == "esc",
+        KeyCode::Enter => token == "enter",
+        KeyCode::Tab => token == "tab",
+        KeyCode::Backspace => token == "backspace",
+        KeyCode::Delete => token == "delete",
+        KeyCode::Insert => token == "insert",
+        KeyCode::Up => token == "up",
+        KeyCode::Down => token == "down",
+        KeyCode::Left => token == "left",
+        KeyCode::Right => token == "right",
+        KeyCode::Home => token == "home",
+        KeyCode::End => token == "end",
+        KeyCode::PageUp => token == "pageup",
+        KeyCode::PageDown => token == "pagedown",
+        other => fold_search_text(&format!("{other:?}")) == token,
+    }
+}
+
+fn keybinding_modifier_has_token(key: KeyCombo, token: &str) -> bool {
+    [
+        (KeyModifiers::CONTROL, "ctrl"),
+        (KeyModifiers::ALT, "alt"),
+        (KeyModifiers::SHIFT, "shift"),
+        (KeyModifiers::SUPER, "super"),
+    ]
+    .into_iter()
+    .any(|(modifier, name)| token == name && key.modifiers.contains(modifier))
+}
+
+fn keybinding_key_has_token(key: KeyCombo, token: &str) -> bool {
+    keybinding_modifier_has_token(key, token) || keybinding_key_name_matches(key.code, token)
+}
+
+fn keybinding_key_has_literal_token(key: KeyCombo, token: &str) -> bool {
+    keybinding_modifier_has_token(key, token)
+        || match key.code {
+            KeyCode::Char(' ') => token == "space",
+            KeyCode::Char(c) => c.to_lowercase().eq(token.chars()),
+            other => keybinding_key_name_matches(other, token),
+        }
+}
+
+fn push_keybinding_query_token(tokens: &mut Vec<String>, token: &str) {
+    let token = match token {
+        "control" => "ctrl",
+        "option" => "alt",
+        "cmd" | "command" | "meta" | "win" => "super",
+        "escape" => "esc",
+        "return" => "enter",
+        "del" => "delete",
+        other => other,
+    };
+    if !tokens.iter().any(|existing| existing == token) {
+        tokens.push(token.into());
+    }
+}
+
+fn keybinding_query_tokens(query: &str) -> Vec<String> {
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut tokens = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if *word == "+" {
+            if index == 0 || index + 1 == words.len() {
+                push_keybinding_query_token(&mut tokens, "+");
+            }
+            continue;
+        }
+        let mut rest = *word;
+        let leading_plus_key = rest.starts_with("++");
+        if leading_plus_key {
+            push_keybinding_query_token(&mut tokens, "+");
+            rest = &rest[1..];
+        }
+        let trailing_plus_key = rest.ends_with("++");
+        if trailing_plus_key {
+            rest = &rest[..rest.len() - 1];
+        }
+        for token in rest.split('+').filter(|token| !token.is_empty()) {
+            push_keybinding_query_token(&mut tokens, token);
+        }
+        if trailing_plus_key {
+            push_keybinding_query_token(&mut tokens, "+");
+        }
+    }
+    tokens
+}
+
+fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| keybinding_key_has_token(key, token))
+}
+
+fn keybinding_shortcut_exactly_matches(key: KeyCombo, tokens: &[String]) -> bool {
+    keybinding_key_part_count(key) == tokens.len()
+        && tokens
+            .iter()
+            .all(|token| keybinding_key_has_literal_token(key, token))
+}
+
 fn keybinding_rows(
     bindings: &[Binding],
     specs: &[CommandSpec],
@@ -360,6 +496,8 @@ fn keybinding_rows(
     );
     let query = fold_search_text(filter.trim());
     if !query.is_empty() {
+        let shortcut_query = filter.trim().to_lowercase();
+        let shortcut_tokens = keybinding_query_tokens(&shortcut_query);
         rows.retain(|row| {
             let key = row.key.map_or_else(String::new, |key| key.to_string());
             let arg = row.command.arg.as_deref().unwrap_or_default();
@@ -376,6 +514,13 @@ fn keybinding_rows(
             ]
             .into_iter()
             .any(|text| fold_search_text(text).contains(&query))
+                || row
+                    .key
+                    .is_some_and(|key| keybinding_shortcut_matches(key, &shortcut_tokens))
+        });
+        rows.sort_by_key(|row| {
+            !row.key
+                .is_some_and(|key| keybinding_shortcut_exactly_matches(key, &shortcut_tokens))
         });
     }
     rows
@@ -714,13 +859,106 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::node_connect_command;
+    use super::{keybinding_rows, node_connect_command};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::keymap::{Binding, KeyCombo};
     use crate::terminal::Operation;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
+
+    #[test]
+    fn keybinding_search_matches_modifier_and_key_in_any_order() {
+        let bindings = vec![Binding {
+            key: KeyCombo::parse("ctrl+k").unwrap(),
+            command: Command::new("palette.open"),
+            when: None,
+        }];
+        let specs = vec![crate::commands::CommandSpec::new(
+            "palette.open",
+            "Open command palette",
+        )];
+        for query in ["ctrl k", "k ctrl", "control+k", "K CONTROL"] {
+            let rows = keybinding_rows(&bindings, &specs, query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "palette.open");
+        }
+        assert!(keybinding_rows(&bindings, &specs, "shift k").is_empty());
+
+        let shifted = vec![
+            Binding {
+                key: KeyCombo::parse("ctrl+shift+g").unwrap(),
+                command: Command::new("terminal.grid"),
+                when: None,
+            },
+            Binding {
+                key: KeyCombo::parse("ctrl+g").unwrap(),
+                command: Command::new("editor.external"),
+                when: None,
+            },
+        ];
+        let rows = keybinding_rows(&shifted, &[], "ctrl g");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].command.id, "editor.external");
+        assert_eq!(rows[1].command.id, "terminal.grid");
+        for query in ["shift g", "g shift", "shift+g", "g+shift"] {
+            let rows = keybinding_rows(&shifted, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "terminal.grid");
+        }
+        assert_eq!(keybinding_rows(&shifted, &[], "ctrl").len(), 2);
+
+        let plus = vec![Binding {
+            key: KeyCombo::parse("ctrl++").unwrap(),
+            command: Command::new("test.plus"),
+            when: None,
+        }];
+        for query in ["ctrl++", "ctrl +", "+ ctrl", "++ctrl"] {
+            let rows = keybinding_rows(&plus, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.plus");
+        }
+
+        let rows = keybinding_rows(&bindings, &specs, "control+");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command.id, "palette.open");
+        let rows = keybinding_rows(&bindings, &specs, "ctrl + k");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command.id, "palette.open");
+
+        let accented = vec![
+            Binding {
+                key: KeyCombo::parse("ctrl+é").unwrap(),
+                command: Command::new("test.accented"),
+                when: None,
+            },
+            Binding {
+                key: KeyCombo::parse("ctrl+e").unwrap(),
+                command: Command::new("test.literal"),
+                when: None,
+            },
+        ];
+        for query in ["é ctrl", "É CTRL"] {
+            let rows = keybinding_rows(&accented, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.accented");
+        }
+        let rows = keybinding_rows(&accented, &[], "e ctrl");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].command.id, "test.literal");
+        assert_eq!(rows[1].command.id, "test.accented");
+
+        for (key, query) in [("ctrl+enter", "ctrl return"), ("ctrl+delete", "ctrl del")] {
+            let aliases = vec![Binding {
+                key: KeyCombo::parse(key).unwrap(),
+                command: Command::new("test.alias"),
+                when: None,
+            }];
+            let rows = keybinding_rows(&aliases, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.alias");
+        }
+    }
 
     #[test]
     fn keybindings_filter_finds_unassigned_commands_and_rebinds() {
@@ -735,6 +973,12 @@ mod tests {
         assert!(render(&state).contains("Filter: /"));
         press(&mut state, "esc");
 
+        type_text(&mut state, "k ctrl");
+        let screen = render(&state);
+        assert!(screen.contains("Filter: k ctrl"), "{screen}");
+        assert!(screen.contains("palette.open"), "{screen}");
+
+        press(&mut state, "esc");
         type_text(&mut state, "display");
         let screen = render(&state);
         assert!(screen.contains("Filter: display"), "{screen}");
