@@ -1916,6 +1916,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             "sidebar.toggleGroup" => {
+                if filtering_active(state) {
+                    return Vec::new();
+                }
                 if let Some(group) = group_for_command(&command, &rows, selected, state)
                     && let Some(name) = group_name(state, group).map(str::to_owned)
                 {
@@ -4042,6 +4045,23 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         assert!(state.prefs().session_groups.is_empty());
+    }
+
+    #[test]
+    fn filtered_chat_groups_do_not_toggle_hidden_collapse_state() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.filter = "release".into();
+        let group = super::group_row_id("release");
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.toggleGroup", group.to_string())),
+        );
+
+        assert!(effects.is_empty());
+        assert!(state.sidebar.collapsed_groups.is_empty());
     }
 
     #[test]
