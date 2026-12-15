@@ -81,6 +81,8 @@ pub enum AutomationCommand {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Automation {
+    #[serde(default)]
+    pub id: String,
     pub prompt: String,
     pub every_seconds: u64,
     pub cwd: PathBuf,
@@ -180,6 +182,7 @@ fn active_marker(text: &str) -> Option<(u32, bool)> {
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
+    automation_id: String,
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
     success: bool,
@@ -256,6 +259,7 @@ pub async fn run(
             store.automations.insert(
                 name.clone(),
                 Automation {
+                    id: uuid::Uuid::new_v4().simple().to_string(),
                     prompt,
                     every_seconds,
                     cwd,
@@ -864,7 +868,10 @@ fn automation_exec_command(
         command.arg("--timeout").arg(timeout.to_string());
     }
     if let Some(session) = continued_session {
-        command.arg("--session").arg(session);
+        command
+            .arg("--session")
+            .arg(session)
+            .arg("--require-local-session-cwd");
     }
     if automation.worktree && continued_session.is_none() {
         command.arg("--worktree");
@@ -910,6 +917,7 @@ async fn execute_automation(
 ",
         );
         return RunOutcome {
+            automation_id: automation.id.clone(),
             name,
             started_at,
             finished_at,
@@ -975,8 +983,7 @@ async fn execute_automation(
                     })
                     .or_else(|| Some(format!("exec exited with {}", output.status)))
             };
-            let session = parse_exec_resume_session(&stdout)
-                .or_else(|| result.and_then(|result| result.session));
+            let session = exec_outcome_session(&stdout, continued_session(&automation).is_some());
             let mut contents = stdout;
             if !stderr.trim().is_empty() {
                 contents.push_str("\n[stderr]\n");
@@ -998,6 +1005,7 @@ async fn execute_automation(
         );
     }
     RunOutcome {
+        automation_id: automation.id.clone(),
         name,
         started_at,
         finished_at,
@@ -1049,12 +1057,23 @@ fn parse_exec_resume_session(stdout: &str) -> Option<String> {
         })
 }
 
+fn exec_outcome_session(stdout: &str, had_continued_session: bool) -> Option<String> {
+    parse_exec_resume_session(stdout).or_else(|| {
+        had_continued_session
+            .then(|| parse_exec_result(stdout).and_then(|result| result.session))
+            .flatten()
+    })
+}
+
 fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     let _lock = StoreLock::acquire(path)?;
     let mut store = AutomationStore::load(path)?;
     let Some(automation) = store.automations.get_mut(&outcome.name) else {
         return Ok(());
     };
+    if automation.id != outcome.automation_id {
+        return Ok(());
+    }
     automation.runs += 1;
     automation.last_started_at = Some(outcome.started_at);
     automation.last_finished_at = Some(outcome.finished_at);
@@ -1089,6 +1108,7 @@ mod tests {
         store.automations.insert(
             "nightly".into(),
             Automation {
+                id: String::new(),
                 prompt: "check the repository".into(),
                 every_seconds: 3_600,
                 cwd: PathBuf::from("/tmp"),
@@ -1118,6 +1138,7 @@ mod tests {
     }
     fn automation_fixture() -> Automation {
         Automation {
+            id: "automation-1".into(),
             prompt: "check".into(),
             every_seconds: 60,
             cwd: PathBuf::from("/tmp"),
@@ -1170,6 +1191,7 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair == ["--session", "session-1"])
         );
+        assert!(args.iter().any(|arg| arg == "--require-local-session-cwd"));
         assert!(!args.iter().any(|arg| arg == "--cwd"));
         assert!(!args.iter().any(|arg| arg == "--worktree"));
         assert!(!args.iter().any(|arg| arg == "--branch"));
@@ -1189,6 +1211,7 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        assert!(!args.iter().any(|arg| arg == "--require-local-session-cwd"));
         assert!(args.iter().any(|arg| arg == "--cwd"));
         assert!(args.iter().any(|arg| arg == "--worktree"));
         assert!(args.iter().any(|arg| arg == "--branch"));
@@ -1210,6 +1233,52 @@ mod tests {
                 .as_deref(),
             Some("temporary")
         );
+    }
+
+    #[test]
+    fn first_run_failure_without_a_binding_does_not_persist_the_draft_session() {
+        let stdout = concat!(
+            "{\"type\":\"result\",\"success\":false,",
+            "\"session\":\"draft-1\",\"error\":\"provider missing\"}\n"
+        );
+        assert_eq!(exec_outcome_session(stdout, false), None);
+        assert_eq!(
+            exec_outcome_session(stdout, true).as_deref(),
+            Some("draft-1")
+        );
+    }
+
+    #[test]
+    fn stale_replacement_outcome_is_not_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automations.toml");
+        let mut replacement = automation_fixture();
+        replacement.id = "replacement".into();
+        replacement.continue_session = true;
+        let mut store = AutomationStore::default();
+        store.automations.insert("continued".into(), replacement);
+        store.save(&path).unwrap();
+        let now = Utc::now();
+        record_outcome(
+            &path,
+            &RunOutcome {
+                name: "continued".into(),
+                automation_id: "old-automation".into(),
+                started_at: now,
+                finished_at: now,
+                success: true,
+                error: None,
+                session: Some("old-session".into()),
+                log: PathBuf::from("/tmp/old.log"),
+                overlapped: false,
+            },
+        )
+        .unwrap();
+        let loaded = AutomationStore::load(&path).unwrap();
+        let automation = &loaded.automations["continued"];
+        assert_eq!(automation.runs, 0);
+        assert_eq!(automation.last_session, None);
+        assert_eq!(automation.last_success, None);
     }
 
     #[test]
@@ -1238,6 +1307,7 @@ mod tests {
             &path,
             &RunOutcome {
                 name: "continued".into(),
+                automation_id: "automation-1".into(),
                 started_at: now,
                 finished_at: now,
                 success: false,
