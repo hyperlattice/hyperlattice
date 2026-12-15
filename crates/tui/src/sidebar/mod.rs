@@ -2451,6 +2451,17 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     return Vec::new();
                 }
+                if let Some(Row::Session(session)) = rows.get(selected)
+                    && let Some(name) = session_group(state, *session)
+                {
+                    let group = group_row_id(name);
+                    let collapsed = state.collapsed_groups.contains(name);
+                    state.cursor = Some(Row::Group(group));
+                    if !filtering_active(state) && collapsed == (key.code == KeyCode::Right) {
+                        return vec![cmd("sidebar.toggleGroup", group)];
+                    }
+                    return Vec::new();
+                }
                 let project = match rows.get(selected) {
                     Some(Row::Project(project) | Row::More(project)) => Some(*project),
                     Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
@@ -4045,6 +4056,35 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         assert!(state.prefs().session_groups.is_empty());
+    }
+
+    #[test]
+    fn left_arrow_on_a_grouped_chat_collapses_its_group() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.shape_revision += 1;
+        state.sidebar.cursor = Some(Row::Session(session));
+
+        state.focus = crate::app::Focus::Sidebar;
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        let group = super::group_row_id("release");
+        assert_eq!(state.sidebar.cursor, Some(Row::Group(group)));
+        assert_eq!(state.prefs().collapsed_session_groups, vec!["release"]);
+        assert!(state.prefs().collapsed_projects.is_empty());
     }
 
     #[test]
