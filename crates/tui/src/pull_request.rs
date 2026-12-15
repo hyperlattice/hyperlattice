@@ -11,7 +11,96 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+const BASE_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+const AUTO_MERGE_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,isInMergeQueue,updatedAt";
+pub(crate) const ACTION_APPROVE: &str = "pull-request-action:approve";
+pub(crate) const ACTION_MERGE: &str = "pull-request-action:merge";
+pub(crate) const ACTION_AUTO_MERGE: &str = "pull-request-action:auto-merge";
+pub(crate) const ACTION_DISABLE_AUTO_MERGE: &str = "pull-request-action:disable-auto-merge";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckState {
+    Passed,
+    Failed,
+    Pending,
+    Skipped,
+}
+
+impl CheckState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Pending => "pending",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+fn check_state(entry: &Value) -> CheckState {
+    let field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    let status = field("status");
+    let state = field("state");
+    if status.is_empty() && !state.is_empty() {
+        match state.as_str() {
+            "SUCCESS" => CheckState::Passed,
+            "FAILURE" | "ERROR" => CheckState::Failed,
+            _ => CheckState::Pending,
+        }
+    } else if !status.is_empty() && status != "COMPLETED" {
+        CheckState::Pending
+    } else {
+        match field("conclusion").as_str() {
+            "SUCCESS" => CheckState::Passed,
+            "NEUTRAL" | "SKIPPED" | "STALE" => CheckState::Skipped,
+            "" => CheckState::Pending,
+            _ => CheckState::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckDetail {
+    pub name: String,
+    pub state: String,
+    pub url: Option<String>,
+}
+
+impl CheckDetail {
+    fn parse(entry: &Value) -> Self {
+        let text = |name: &str| {
+            entry
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let name = text("name")
+            .or_else(|| text("context"))
+            .or_else(|| text("workflowName"))
+            .unwrap_or_else(|| "check".into());
+        let url = text("detailsUrl")
+            .or_else(|| text("targetUrl"))
+            .or_else(|| text("url"));
+        Self {
+            name,
+            state: check_state(entry).label().into(),
+            url,
+        }
+    }
+
+    fn needs_attention(&self) -> bool {
+        matches!(self.state.as_str(), "failed" | "pending")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -48,30 +137,11 @@ impl Checks {
     }
 
     fn record(&mut self, entry: &Value) {
-        let field = |name: &str| {
-            entry
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_uppercase()
-        };
-        let status = field("status");
-        let state = field("state");
-        let bucket = if status.is_empty() && !state.is_empty() {
-            match state.as_str() {
-                "SUCCESS" => &mut self.passed,
-                "FAILURE" | "ERROR" => &mut self.failed,
-                _ => &mut self.pending,
-            }
-        } else if !status.is_empty() && status != "COMPLETED" {
-            &mut self.pending
-        } else {
-            match field("conclusion").as_str() {
-                "SUCCESS" => &mut self.passed,
-                "NEUTRAL" | "SKIPPED" | "STALE" => &mut self.skipped,
-                "" => &mut self.pending,
-                _ => &mut self.failed,
-            }
+        let bucket = match check_state(entry) {
+            CheckState::Passed => &mut self.passed,
+            CheckState::Failed => &mut self.failed,
+            CheckState::Pending => &mut self.pending,
+            CheckState::Skipped => &mut self.skipped,
         };
         *bucket += 1;
     }
@@ -124,7 +194,10 @@ pub(crate) struct PullRequest {
     pub mergeable: Option<String>,
     pub merge_state: Option<String>,
     pub review: Option<String>,
+    pub auto_merge_method: Option<String>,
+    pub in_merge_queue: bool,
     pub checks: Checks,
+    pub check_details: Vec<CheckDetail>,
     pub updated: Option<DateTime<Utc>>,
 }
 
@@ -145,6 +218,7 @@ impl PullRequest {
             .and_then(Value::as_u64)
             .ok_or("gh returned pull request data without a number")?;
         let mut checks = Checks::default();
+        let mut check_details = Vec::new();
         let mut latest: HashMap<String, &Value> = HashMap::new();
         for entry in value
             .get("statusCheckRollup")
@@ -159,12 +233,21 @@ impl PullRequest {
                         *slot = entry;
                     }
                 }
-                None => checks.record(entry),
+                None => {
+                    checks.record(entry);
+                    check_details.push(CheckDetail::parse(entry));
+                }
             }
         }
         for entry in latest.into_values() {
             checks.record(entry);
+            check_details.push(CheckDetail::parse(entry));
         }
+        check_details.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.state.cmp(&right.state))
+        });
         Ok(Self {
             number,
             title: text("title").unwrap_or_default(),
@@ -179,11 +262,38 @@ impl PullRequest {
             mergeable: text("mergeable").map(|text| text.to_ascii_uppercase()),
             merge_state: text("mergeStateStatus").map(|text| text.to_ascii_uppercase()),
             review: text("reviewDecision").map(|text| text.to_ascii_uppercase()),
+            auto_merge_method: value
+                .get("autoMergeRequest")
+                .and_then(|request| request.get("mergeMethod"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|method| !method.is_empty())
+                .map(|method| method.to_ascii_uppercase()),
+            in_merge_queue: value
+                .get("isInMergeQueue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             checks,
+            check_details,
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
         })
+    }
+
+    fn action_target(&self) -> String {
+        if self.url.is_empty() {
+            self.number.to_string()
+        } else {
+            self.url.clone()
+        }
+    }
+
+    fn auto_merge_would_be_immediate(&self) -> bool {
+        matches!(
+            self.merge_state.as_deref(),
+            Some("CLEAN" | "HAS_HOOKS" | "UNSTABLE")
+        )
     }
 
     fn finished(&self) -> bool {
@@ -285,7 +395,7 @@ impl Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    Found(PullRequest),
+    Found(Box<PullRequest>),
     Missing { branch: String },
     Unavailable(Problem),
 }
@@ -327,32 +437,49 @@ impl Client {
             Ok(output) => return Lookup::Unavailable(Problem::Failed(first_line(&output.stderr))),
             Err(problem) => return Lookup::Unavailable(problem),
         }
+        let mut fields = FIELDS;
+        let mut output = match self.view(cwd, fields).await {
+            Ok(output) => output,
+            Err(problem) => return Lookup::Unavailable(problem),
+        };
+        while !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let Some(retry_fields) = fallback_fields(fields, &stderr) else {
+                break;
+            };
+            fields = retry_fields;
+            output = match self.view(cwd, fields).await {
+                Ok(output) => output,
+                Err(problem) => return Lookup::Unavailable(problem),
+            };
+        }
+        if output.status.success() {
+            return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
+                Ok(pull_request) => Lookup::Found(Box::new(pull_request)),
+                Err(message) => Lookup::Unavailable(Problem::Failed(message)),
+            };
+        }
+        classify_failure(branch, &String::from_utf8_lossy(&output.stderr))
+    }
+
+    async fn view(&self, cwd: &Path, fields: &str) -> Result<std::process::Output, Problem> {
         let mut command = hl_engine::process::command(&self.gh);
         command
             .current_dir(cwd)
-            .args(["pr", "view", "--json", FIELDS])
+            .args(["pr", "view", "--json", fields])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let output = match tokio::time::timeout(self.timeout, command.output()).await {
-            Err(_) => return Lookup::Unavailable(Problem::TimedOut),
+        match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => Err(Problem::TimedOut),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Lookup::Unavailable(Problem::GhMissing);
+                Err(Problem::GhMissing)
             }
-            Ok(Err(error)) => {
-                return Lookup::Unavailable(Problem::Failed(format!("Could not run gh: {error}")));
-            }
-            Ok(Ok(output)) => output,
-        };
-        if output.status.success() {
-            return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
-                Ok(pull_request) => Lookup::Found(pull_request),
-                Err(message) => Lookup::Unavailable(Problem::Failed(message)),
-            };
+            Ok(Err(error)) => Err(Problem::Failed(format!("Could not run gh: {error}"))),
+            Ok(Ok(output)) => Ok(output),
         }
-        classify_failure(branch, &String::from_utf8_lossy(&output.stderr))
     }
 
     async fn current_branch(&self, cwd: &Path) -> Result<String, Problem> {
@@ -395,6 +522,16 @@ impl Client {
     }
 }
 
+fn fallback_fields(fields: &str, stderr: &str) -> Option<&'static str> {
+    if fields == FIELDS && stderr.contains("Unknown JSON field: \"isInMergeQueue\"") {
+        Some(AUTO_MERGE_FIELDS)
+    } else if fields != BASE_FIELDS && stderr.contains("Unknown JSON field: \"autoMergeRequest\"") {
+        Some(BASE_FIELDS)
+    } else {
+        None
+    }
+}
+
 fn first_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -432,7 +569,11 @@ fn classify_failure(branch: String, stderr: &str) -> Lookup {
     }
 }
 
-pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice> {
+pub(crate) fn status_view(
+    lookup: Lookup,
+    watching: bool,
+    cwd: std::path::PathBuf,
+) -> Result<Spec, Notice> {
     let pull_request = match lookup {
         Lookup::Found(pull_request) => pull_request,
         Lookup::Missing { branch } => {
@@ -450,16 +591,52 @@ pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice
     };
     let row = |label: &str, value: String| {
         let text = format!("{label}: {value}");
-        Item::new(text.clone(), text)
+        Item::new(text.clone(), text).detail("Enter copies")
     };
     let mut items = vec![
-        Item::new(pull_request.heading(), pull_request.heading()),
+        Item::new(pull_request.heading(), pull_request.heading()).detail("Enter copies"),
         Item::new(pull_request.url.clone(), pull_request.url.clone()).detail("Enter copies"),
         row("State", pull_request.state_label()),
         row("Mergeability", pull_request.mergeable_label()),
         row("Review", pull_request.review_label()),
         row("Checks", pull_request.checks.summary()),
     ];
+    let mut ordered_checks: Vec<_> = pull_request.check_details.iter().collect();
+    ordered_checks.sort_by_key(|check| !check.needs_attention());
+    for check in ordered_checks.iter().take(8) {
+        let text = format!("Check: {} — {}", check.name, check.state);
+        let value = check.url.clone().unwrap_or_else(|| text.clone());
+        items.push(Item::new(value, text).detail(if check.url.is_some() {
+            "Enter copies the check link"
+        } else {
+            "Enter copies"
+        }));
+    }
+    if ordered_checks.len() > 8 {
+        items.push(row(
+            "More checks",
+            format!("{} not shown", ordered_checks.len() - 8),
+        ));
+    }
+    if pull_request.in_merge_queue {
+        let detail = pull_request
+            .auto_merge_method
+            .as_ref()
+            .map(|method| format!(" ({})", method.to_ascii_lowercase().replace('_', " ")))
+            .unwrap_or_default();
+        items.push(row(
+            "Auto-merge",
+            format!("queued in the merge queue{detail}"),
+        ));
+    } else if let Some(method) = &pull_request.auto_merge_method {
+        items.push(row(
+            "Auto-merge",
+            format!(
+                "enabled ({})",
+                method.to_ascii_lowercase().replace('_', " ")
+            ),
+        ));
+    }
     if let Some(updated) = pull_request.updated {
         items.push(row(
             "Updated",
@@ -474,10 +651,40 @@ pub(crate) fn status_view(lookup: Lookup, watching: bool) -> Result<Spec, Notice
             "off (/pr-watch starts)".into()
         },
     ));
+    if pull_request.state == "OPEN" {
+        if pull_request.review.as_deref() != Some("APPROVED") {
+            items.push(
+                Item::new(ACTION_APPROVE, "Approve this pull request")
+                    .detail("Enter asks for confirmation"),
+            );
+        }
+        if !pull_request.in_merge_queue {
+            if pull_request.auto_merge_method.is_some() {
+                items.push(
+                    Item::new(ACTION_DISABLE_AUTO_MERGE, "Disable auto-merge")
+                        .detail("Enter asks for confirmation"),
+                );
+            } else if !pull_request.draft {
+                items.push(
+                    Item::new(ACTION_MERGE, "Merge this pull request")
+                        .detail("Enter chooses a merge method"),
+                );
+                if !pull_request.auto_merge_would_be_immediate() {
+                    items.push(
+                        Item::new(ACTION_AUTO_MERGE, "Enable auto-merge")
+                            .detail("Enter chooses a merge method"),
+                    );
+                }
+            }
+        }
+    }
     Ok(Spec {
-        title: format!("Pull request #{} (Enter copies)", pull_request.number),
+        title: format!("Pull request #{}", pull_request.number),
         kind: Kind::List(items),
-        purpose: Purpose::CopyChoice,
+        purpose: Purpose::PullRequestStatus {
+            cwd,
+            target: pull_request.action_target(),
+        },
     })
 }
 
@@ -497,7 +704,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub fn observe(&mut self, lookup: Lookup, interval: Duration) -> Step {
         match lookup {
-            Lookup::Found(pull_request) => self.found(pull_request, interval),
+            Lookup::Found(pull_request) => self.found(*pull_request, interval),
             Lookup::Missing { branch } => {
                 let text = match &self.last {
                     Some(last) => format!(
@@ -774,7 +981,7 @@ mod tests {
 
     fn pr_json(state: &str, review: &str, checks: &str) -> String {
         format!(
-            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"updatedAt":"2026-12-14T16:40:00Z"}}"#
+            r#"{{"number":42,"title":"Add watcher","url":"https://github.com/acme/widgets/pull/42","state":"{state}","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"{review}","statusCheckRollup":[{checks}],"autoMergeRequest":null,"updatedAt":"2026-12-14T16:40:00Z"}}"#
         )
     }
 
@@ -787,7 +994,9 @@ mod tests {
     const CONTEXT_OK: &str = r#"{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}"#;
 
     fn found(state: &str, review: &str, checks: &str) -> Lookup {
-        Lookup::Found(PullRequest::parse(&pr_json(state, review, checks)).unwrap())
+        Lookup::Found(Box::new(
+            PullRequest::parse(&pr_json(state, review, checks)).unwrap(),
+        ))
     }
 
     #[test]
@@ -903,9 +1112,60 @@ mod tests {
     }
 
     #[test]
+    fn status_view_lists_attention_checks_with_copyable_links() {
+        let checks = [
+            r#"{"__typename":"StatusContext","context":"ci","state":"PENDING","targetUrl":"https://ci.example/build/1"}"#.to_owned(),
+            r#"{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci.example/lint/1"}"#.to_owned(),
+            PASSED.to_owned(),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "APPROVED", &checks)).unwrap();
+        assert_eq!(pull_request.check_details.len(), 3);
+        assert_eq!(
+            pull_request.checks.summary(),
+            "1 failed, 1 pending, 1 passed"
+        );
+        let spec = status_view(
+            Lookup::Found(Box::new(pull_request)),
+            false,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(items) = spec.kind else {
+            panic!("expected a list");
+        };
+        let ci = items
+            .iter()
+            .find(|item| item.label == "Check: ci — pending")
+            .expect("pending check row");
+        assert_eq!(ci.value, "https://ci.example/build/1");
+        let lint = items
+            .iter()
+            .find(|item| item.label == "Check: lint — failed")
+            .expect("failed check row");
+        assert_eq!(lint.value, "https://ci.example/lint/1");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "Check: test — passed")
+        );
+    }
+
+    #[test]
     fn status_view_lists_details_and_degrades_to_notices() {
-        let spec = status_view(found("OPEN", "APPROVED", PASSED), true).unwrap();
-        assert_eq!(spec.purpose, Purpose::CopyChoice);
+        let spec = status_view(
+            found("OPEN", "REVIEW_REQUIRED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        assert_eq!(
+            spec.purpose,
+            Purpose::PullRequestStatus {
+                cwd: std::path::PathBuf::from("/tmp/repo"),
+                target: "https://github.com/acme/widgets/pull/42".into()
+            }
+        );
         let Kind::List(items) = spec.kind else {
             panic!("expected a list");
         };
@@ -917,24 +1177,142 @@ mod tests {
                 "https://github.com/acme/widgets/pull/42",
                 "State: open",
                 "Mergeability: mergeable (blocked)",
-                "Review: approved",
+                "Review: review required",
                 "Checks: 1 passed",
+                "Check: test — passed",
                 "Updated: 2026-12-14 16:40 UTC",
                 "Watch: on (/pr-watch off stops)",
+                "Approve this pull request",
+                "Merge this pull request",
+                "Enable auto-merge",
             ]
         );
         assert_eq!(items[1].value, "https://github.com/acme/widgets/pull/42");
+
+        let approved = status_view(
+            found("OPEN", "APPROVED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(approved_items) = approved.kind else {
+            panic!("expected a list");
+        };
+        assert!(
+            !approved_items
+                .iter()
+                .any(|item| item.value == ACTION_APPROVE)
+        );
+        assert!(approved_items.iter().any(|item| item.value == ACTION_MERGE));
+
+        let auto_json = pr_json("OPEN", "APPROVED", PASSED).replace(
+            "\"autoMergeRequest\":null",
+            "\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}",
+        );
+        let auto = PullRequest::parse(&auto_json).unwrap();
+        assert_eq!(auto.auto_merge_method.as_deref(), Some("SQUASH"));
+        let auto = status_view(
+            Lookup::Found(Box::new(auto)),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(auto_items) = auto.kind else {
+            panic!("expected a list");
+        };
+        let auto_labels: Vec<_> = auto_items.iter().map(|item| item.label.as_str()).collect();
+        assert!(auto_labels.contains(&"Auto-merge: enabled (squash)"));
+        assert!(
+            auto_items
+                .iter()
+                .any(|item| item.value == ACTION_DISABLE_AUTO_MERGE)
+        );
+        assert!(
+            !auto_items
+                .iter()
+                .any(|item| item.value == ACTION_MERGE || item.value == ACTION_AUTO_MERGE)
+        );
+
+        for state in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+            let json = pr_json("OPEN", "APPROVED", PENDING).replace("BLOCKED", state);
+            let immediate = status_view(
+                Lookup::Found(Box::new(PullRequest::parse(&json).unwrap())),
+                true,
+                std::path::PathBuf::from("/tmp/repo"),
+            )
+            .unwrap();
+            let Kind::List(immediate_items) = immediate.kind else {
+                panic!("expected a list");
+            };
+            assert!(
+                immediate_items
+                    .iter()
+                    .any(|item| item.value == ACTION_MERGE),
+                "{state} should still allow an explicit immediate merge"
+            );
+            assert!(
+                !immediate_items
+                    .iter()
+                    .any(|item| item.value == ACTION_AUTO_MERGE),
+                "{state} would ignore --auto and merge immediately"
+            );
+        }
+
+        let queued_json = pr_json("OPEN", "APPROVED", PASSED).replace(
+            "\"autoMergeRequest\":null",
+            "\"autoMergeRequest\":null,\"isInMergeQueue\":true",
+        );
+        let queued = status_view(
+            Lookup::Found(Box::new(PullRequest::parse(&queued_json).unwrap())),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(queued_items) = queued.kind else {
+            panic!("expected a list");
+        };
+        let queued_labels: Vec<_> = queued_items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert!(queued_labels.contains(&"Auto-merge: queued in the merge queue"));
+        assert!(!queued_items.iter().any(|item| {
+            item.value == ACTION_MERGE
+                || item.value == ACTION_AUTO_MERGE
+                || item.value == ACTION_DISABLE_AUTO_MERGE
+        }));
+
+        let closed = status_view(
+            found("CLOSED", "APPROVED", PASSED),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(closed_items) = closed.kind else {
+            panic!("expected a list");
+        };
+        assert!(
+            !closed_items
+                .iter()
+                .any(|item| item.value == ACTION_APPROVE || item.value == ACTION_MERGE)
+        );
 
         let missing = status_view(
             Lookup::Missing {
                 branch: "feature".into(),
             },
             false,
+            std::path::PathBuf::from("/tmp/repo"),
         )
         .unwrap_err();
         assert_eq!(missing.level, NoticeLevel::Info);
         assert!(missing.text.contains("No pull request for branch feature"));
-        let missing_gh = status_view(Lookup::Unavailable(Problem::GhMissing), false).unwrap_err();
+        let missing_gh = status_view(
+            Lookup::Unavailable(Problem::GhMissing),
+            false,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap_err();
         assert_eq!(missing_gh.level, NoticeLevel::Warning);
         assert!(missing_gh.text.contains("gh) is not installed"));
     }
@@ -992,13 +1370,13 @@ mod tests {
         tracker.observe(found("OPEN", "", PASSED), interval);
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         assert_eq!(step.notice, None);
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&conflicting).unwrap())),
             interval,
         );
         let notice = step.notice.unwrap();
@@ -1016,24 +1394,24 @@ mod tests {
         let mut tracker = Tracker::default();
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
         tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         let mergeable = pr_json("OPEN", "", PASSED);
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&mergeable).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&mergeable).unwrap())),
             interval,
         );
         assert_eq!(step.notice, None);
         let mut tracker = Tracker::default();
         tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
         let notice = tracker
             .observe(
-                Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
+                Lookup::Found(Box::new(PullRequest::parse(&conflicting).unwrap())),
                 interval,
             )
             .notice
@@ -1095,13 +1473,19 @@ mod tests {
         let other = pr_json("OPEN", "", PASSED)
             .replace("\"number\":42", "\"number\":43")
             .replace("pull/42", "pull/43");
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(
+            Lookup::Found(Box::new(PullRequest::parse(&other).unwrap())),
+            interval,
+        );
         assert_eq!(step.next, Some(interval));
         assert_eq!(
             step.notice.unwrap().text,
             "Branch now links PR #43 Add watcher instead of PR #42: open · mergeable (blocked) · no review decision · checks: 1 passed."
         );
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(
+            Lookup::Found(Box::new(PullRequest::parse(&other).unwrap())),
+            interval,
+        );
         assert_eq!(step.notice, None);
     }
 
@@ -1217,6 +1601,16 @@ n=$(cat "$state/count" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$state/count"
 if [ -f "$state/sleep" ]; then sleep 5; fi
+if [ -f "$state/reject-auto" ]; then
+  case "$*" in
+    *autoMergeRequest*) echo 'Unknown JSON field: "autoMergeRequest"' >&2; exit 1;;
+  esac
+fi
+if [ -f "$state/reject-queue" ]; then
+  case "$*" in
+    *isInMergeQueue*) echo 'Unknown JSON field: "isInMergeQueue"' >&2; exit 1;;
+  esac
+fi
 reply="$state/reply-$n"
 if [ ! -e "$reply.out" ] && [ ! -e "$reply.err" ]; then reply="$state/reply"; fi
 if [ -e "$reply.err" ]; then cat "$reply.err" >&2; exit 1; fi
@@ -1263,13 +1657,67 @@ cat "$reply.out"
         #[tokio::test]
         async fn lookup_reads_the_branch_pull_request() {
             let fixture = Fixture::new(true);
-            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", PASSED)));
+            let failing = r#"{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci.example/lint/1"}"#;
+            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", failing)));
             let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
                 panic!("expected a pull request");
             };
             assert_eq!(pull_request.number, 42);
             assert_eq!(pull_request.review_label(), "approved");
+            let spec =
+                status_view(Lookup::Found(pull_request), false, fixture.repo.clone()).unwrap();
+            let Kind::List(items) = spec.kind else {
+                panic!("expected a list");
+            };
+            let check = items
+                .iter()
+                .find(|item| item.label == "Check: lint — failed")
+                .expect("failed check row");
+            assert_eq!(check.value, "https://ci.example/lint/1");
             assert_eq!(fixture.calls(), [format!("pr view --json {FIELDS}")]);
+        }
+
+        #[tokio::test]
+        async fn lookup_retries_without_extended_fields_for_older_gh() {
+            let fixture = Fixture::new(true);
+            std::fs::write(fixture.dir.path().join("reject-auto"), "").unwrap();
+            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", PASSED)));
+            let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
+                panic!("expected a pull request");
+            };
+            assert_eq!(pull_request.number, 42);
+            assert_eq!(pull_request.auto_merge_method, None);
+            assert!(!pull_request.in_merge_queue);
+            assert_eq!(
+                fixture.calls(),
+                [
+                    format!("pr view --json {FIELDS}"),
+                    format!("pr view --json {BASE_FIELDS}")
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn lookup_preserves_auto_merge_when_only_queue_fields_are_unsupported() {
+            let fixture = Fixture::new(true);
+            std::fs::write(fixture.dir.path().join("reject-queue"), "").unwrap();
+            let json = pr_json("OPEN", "APPROVED", PASSED).replace(
+                "\"autoMergeRequest\":null",
+                "\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}",
+            );
+            fixture.reply(None, Ok(&json));
+            let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
+                panic!("expected a pull request");
+            };
+            assert_eq!(pull_request.auto_merge_method.as_deref(), Some("SQUASH"));
+            assert!(!pull_request.in_merge_queue);
+            assert_eq!(
+                fixture.calls(),
+                [
+                    format!("pr view --json {FIELDS}"),
+                    format!("pr view --json {AUTO_MERGE_FIELDS}")
+                ]
+            );
         }
 
         #[tokio::test]
