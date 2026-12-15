@@ -69,6 +69,12 @@ hyperlattice automation start
 hyperlattice automation ls
 ```
 
+Use `--after` instead of `--every` to run an automation after another automation succeeds. The trigger is stored, so a chained run still starts after the scheduler restarts; a new success by the parent can trigger the chain again.
+
+```sh
+hyperlattice automation add review-fix "Fix the review findings" --after nightly-review --worktree
+```
+
 ## Agent orchestration
 
 Use `orchestrate` to run and inspect several agents from the command line. Workers continue after the command exits. Give each worker a worktree when it needs to edit files independently.

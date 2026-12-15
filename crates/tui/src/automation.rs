@@ -31,9 +31,17 @@ pub enum AutomationCommand {
         #[arg(
             long,
             value_name = "DURATION",
+            required_unless_present = "after",
+            conflicts_with = "after",
             help = "Run interval such as 30s, 15m, 2h, or 1d"
         )]
-        every: String,
+        every: Option<String>,
+        #[arg(
+            long,
+            value_name = "AUTOMATION",
+            help = "Run after another automation succeeds"
+        )]
+        after: Option<String>,
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -123,6 +131,8 @@ pub struct Automation {
     pub pool: Option<String>,
     #[serde(default)]
     pub pool_limit: Option<u64>,
+    #[serde(default)]
+    pub after: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -259,6 +269,7 @@ pub async fn run(
             name,
             prompt,
             every,
+            after,
             cwd,
             account,
             model,
@@ -304,10 +315,15 @@ pub async fn run(
             if !cwd.is_dir() {
                 bail!("{} is not a folder", cwd.display());
             }
-            let every_seconds = parse_duration_seconds(&every)?;
-            if every_seconds == 0 {
-                bail!("--every must be at least one second");
-            }
+            let every_seconds = if let Some(every) = &every {
+                let seconds = parse_duration_seconds(every)?;
+                if seconds == 0 {
+                    bail!("--every must be at least one second");
+                }
+                seconds
+            } else {
+                0
+            };
             let path = automation_store_path(&paths);
             let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
@@ -318,6 +334,9 @@ pub async fn run(
                 .as_deref()
                 .map(|pool| configure_pool_limit(&store, pool, pool_limit))
                 .transpose()?;
+            if let Some(parent) = &after {
+                validate_after_chain(&store, &name, parent)?;
+            }
             store.automations.insert(
                 name.clone(),
                 Automation {
@@ -334,6 +353,7 @@ pub async fn run(
                     gate,
                     pool,
                     pool_limit,
+                    after,
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -359,7 +379,10 @@ pub async fn run(
                         "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
-                        automation.every_seconds,
+                        automation.after.as_deref().map_or_else(
+                            || format!("{}s", automation.every_seconds),
+                            |parent| format!("after:{parent}"),
+                        ),
                         automation.runs,
                         automation
                             .last_finished_at
@@ -1426,7 +1449,7 @@ async fn daemon(
             .automations
             .iter()
             .filter(|(name, automation)| {
-                automation.enabled && !active.contains(*name) && due(automation, now)
+                automation.enabled && !active.contains(*name) && due(&store, automation, now)
             })
             .collect();
         due_automations.sort_by(|(first_name, first), (second_name, second)| {
@@ -1477,7 +1500,45 @@ fn last_pool_attempt(automation: &Automation) -> Option<DateTime<Utc>> {
         .cloned()
 }
 
-fn due(automation: &Automation, now: DateTime<Utc>) -> bool {
+fn validate_after_chain(store: &AutomationStore, name: &str, parent: &str) -> Result<()> {
+    if !store.automations.contains_key(parent) {
+        bail!("automation not found: {parent}");
+    }
+    let mut current = Some(parent.to_owned());
+    let mut seen = HashSet::new();
+    while let Some(step) = current {
+        if step == name {
+            bail!("--after would create an automation cycle");
+        }
+        if !seen.insert(step.clone()) {
+            break;
+        }
+        current = store
+            .automations
+            .get(&step)
+            .and_then(|automation| automation.after.clone());
+    }
+    Ok(())
+}
+
+fn due(store: &AutomationStore, automation: &Automation, now: DateTime<Utc>) -> bool {
+    if let Some(parent) = &automation.after {
+        let Some(parent) = store.automations.get(parent) else {
+            return false;
+        };
+        if parent.last_success != Some(true) {
+            return false;
+        }
+        let Some(finished) = parent.last_finished_at else {
+            return false;
+        };
+        let last_attempt = automation
+            .last_started_at
+            .iter()
+            .chain(automation.last_gate_skipped_at.iter())
+            .max();
+        return last_attempt.is_none_or(|attempt| finished > *attempt);
+    }
     if let Some(skipped) = automation.last_gate_skipped_at
         && (now - skipped).num_seconds() < automation.every_seconds as i64
     {
@@ -1836,6 +1897,7 @@ mod tests {
                 gate: Some("test -f ready".into()),
                 pool: Some("builders".into()),
                 pool_limit: Some(2),
+                after: Some("prepare".into()),
                 enabled: true,
                 runs: 0,
                 last_started_at: None,

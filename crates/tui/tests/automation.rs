@@ -839,3 +839,190 @@ while :; do sleep 1; done
     let _ = replacement.wait();
     let _ = replacement_job.wait();
 }
+
+fn add_recurring_automation(dir: &Path, name: &str, disabled: bool) {
+    let mut args = vec![
+        "add",
+        name,
+        "summarize the repository",
+        "--every",
+        "1h",
+        "--cwd",
+        dir.to_str().unwrap(),
+    ];
+    if disabled {
+        args.push("--disabled");
+    }
+    let output = run(dir, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn chained_automations_are_stored_and_cycles_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    add_recurring_automation(dir.path(), "first", true);
+
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "second",
+            "inspect the first result",
+            "--after",
+            "first",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json = automation_json(dir.path(), "second");
+    assert_eq!(json["after"], "first");
+    assert_eq!(json["every_seconds"], 0);
+    let output = run(dir.path(), &["ls"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("after:first"), "{stdout}");
+
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "missing-parent",
+            "inspect nothing",
+            "--after",
+            "missing",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("automation not found: missing"));
+
+    let output = run(dir.path(), &["remove", "first"]);
+    assert!(output.status.success());
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "first",
+            "close the cycle",
+            "--after",
+            "second",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("automation cycle"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_scheduler_runs_a_chain_once_after_the_parent_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    add_recurring_automation(dir.path(), "parent", true);
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "child",
+            "inspect the parent result",
+            "--after",
+            "parent",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run(dir.path(), &["start"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _scheduler = SchedulerGuard { dir: dir.path() };
+    wait_for(
+        || dir.path().join("data/automation-daemon.pid").exists(),
+        Duration::from_secs(5),
+        "the scheduler to start",
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(runs_count(dir.path(), "child"), 0);
+
+    let output = run(dir.path(), &["run", "parent"]);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for(
+        || runs_count(dir.path(), "child") == 1,
+        Duration::from_secs(8),
+        "the chained automation to run",
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(runs_count(dir.path(), "child"), 1);
+}
+
+#[test]
+fn a_chain_trigger_survives_a_scheduler_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    add_recurring_automation(dir.path(), "parent", true);
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "child",
+            "inspect the parent result",
+            "--after",
+            "parent",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run(dir.path(), &["run", "parent"]);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(runs_count(dir.path(), "child"), 0);
+
+    let output = run(dir.path(), &["start"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _scheduler = SchedulerGuard { dir: dir.path() };
+    wait_for(
+        || runs_count(dir.path(), "child") == 1,
+        Duration::from_secs(8),
+        "the stored chain trigger to run after scheduler startup",
+    );
+}
