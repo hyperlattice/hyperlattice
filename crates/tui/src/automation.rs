@@ -983,7 +983,10 @@ async fn execute_automation(
                     })
                     .or_else(|| Some(format!("exec exited with {}", output.status)))
             };
-            let session = exec_outcome_session(&stdout, continued_session(&automation).is_some());
+            let session = exec_outcome_session(
+                &stdout,
+                !automation.continue_session || continued_session(&automation).is_some(),
+            );
             let mut contents = stdout;
             if !stderr.trim().is_empty() {
                 contents.push_str("\n[stderr]\n");
@@ -1057,9 +1060,9 @@ fn parse_exec_resume_session(stdout: &str) -> Option<String> {
         })
 }
 
-fn exec_outcome_session(stdout: &str, had_continued_session: bool) -> Option<String> {
+fn exec_outcome_session(stdout: &str, allow_result_fallback: bool) -> Option<String> {
     parse_exec_resume_session(stdout).or_else(|| {
-        had_continued_session
+        allow_result_fallback
             .then(|| parse_exec_result(stdout).and_then(|result| result.session))
             .flatten()
     })
