@@ -27,6 +27,21 @@ fn marker(index: usize, adjacent: bool) -> &'static str {
     }
 }
 
+fn fixture_found(root: &Path, sessions: usize) -> Vec<Found> {
+    (0..sessions)
+        .map(|session| Found {
+            account: AccountRef::from_slot(AccountSlot::CodexMain),
+            native_id: format!("native-{session}"),
+            title: format!("Search bench {session}"),
+            cwd: PathBuf::from("/code"),
+            updated_at: Utc
+                .timestamp_opt(1_800_000_000 + session as i64, 0)
+                .unwrap(),
+            source: Source::Codex(root.join(format!("session-{session:04}.jsonl"))),
+        })
+        .collect()
+}
+
 fn write_fixture(
     root: &Path,
     sessions: usize,
@@ -34,7 +49,6 @@ fn write_fixture(
     event_bytes: usize,
     adjacent: bool,
 ) -> Vec<Found> {
-    let mut found = Vec::new();
     for session in 0..sessions {
         let path = root.join(format!("session-{session:04}.jsonl"));
         let mut text = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\"}}\n");
@@ -53,18 +67,8 @@ fn write_fixture(
             text.push_str(&codex_line("assistant", &body));
         }
         std::fs::write(&path, text).unwrap();
-        found.push(Found {
-            account: AccountRef::from_slot(AccountSlot::CodexMain),
-            native_id: format!("native-{session}"),
-            title: format!("Search bench {session}"),
-            cwd: PathBuf::from("/code"),
-            updated_at: Utc
-                .timestamp_opt(1_800_000_000 + session as i64, 0)
-                .unwrap(),
-            source: Source::Codex(path),
-        });
     }
-    found
+    fixture_found(root, sessions)
 }
 
 fn digest_hits(hits: &[hl_core::HistorySearchHit], snippets: bool) -> String {
@@ -91,6 +95,8 @@ fn main() {
     let mut iterations = 20;
     let mut adjacent = true;
     let mut query = "alpha".to_string();
+    let mut fixture_root = None::<PathBuf>;
+    let mut write_fixture_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -100,11 +106,29 @@ fn main() {
             "--iterations" => iterations = args.next().unwrap().parse().unwrap(),
             "--scattered" => adjacent = false,
             "--query" => query = args.next().unwrap(),
+            "--fixture-root" => fixture_root = Some(PathBuf::from(args.next().unwrap())),
+            "--write-fixture-only" => write_fixture_only = true,
             _ => panic!("unknown argument {arg}"),
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let found = write_fixture(dir.path(), sessions, events, event_bytes, adjacent);
+    let dir = fixture_root
+        .is_none()
+        .then(tempfile::tempdir)
+        .transpose()
+        .unwrap();
+    let root = fixture_root
+        .as_deref()
+        .or_else(|| dir.as_ref().map(|dir| dir.path()))
+        .unwrap();
+    if write_fixture_only {
+        write_fixture(root, sessions, events, event_bytes, adjacent);
+        return;
+    }
+    let found = if fixture_root.is_some() {
+        fixture_found(root, sessions)
+    } else {
+        write_fixture(root, sessions, events, event_bytes, adjacent)
+    };
     let mut index = SearchIndex::new();
     index.refresh(&found);
     let mut times = Vec::new();

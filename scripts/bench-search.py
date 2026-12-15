@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare exact history-search iterations across two benchmark harness binaries."""
-import argparse, json, statistics, subprocess, time
+import argparse, json, shutil, statistics, subprocess, time
 from pathlib import Path
 
 SCENARIOS = {
@@ -16,8 +16,22 @@ SCENARIOS = {
     "stress-large-miss": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha zzzmissing"],
 }
 
-def run(binary, scenario, home):
+def prepare_fixture(binary, scenario, root):
     args = SCENARIOS[scenario]
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    proc = subprocess.run(
+        [str(binary), *args, "--fixture-root", str(root), "--write-fixture-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{scenario} fixture generation failed: {proc.stderr}")
+
+
+def run(binary, scenario, home, fixture_root):
+    args = [*SCENARIOS[scenario], "--fixture-root", str(fixture_root)]
     stderr = home / "time.txt"
     with stderr.open("w") as errors:
         start = time.perf_counter()
@@ -52,12 +66,17 @@ def main():
     rows = {"baseline": [], "candidate": []}
     work = Path("/tmp/hyperlattice-search-bench")
     work.mkdir(parents=True, exist_ok=True)
+    fixture_roots = {}
+    for scenario in scenarios:
+        root = work / "fixtures" / scenario
+        prepare_fixture(args.baseline.resolve(), scenario, root)
+        fixture_roots[scenario] = root
     for round_index in range(args.rounds):
         order = ["baseline", "candidate"] if round_index % 2 == 0 else ["candidate", "baseline"]
         for side in order:
             binary = args.baseline if side == "baseline" else args.candidate
             for scenario in scenarios:
-                row = run(binary.resolve(), scenario, work)
+                row = run(binary.resolve(), scenario, work, fixture_roots[scenario])
                 row.update(side=side, scenario=scenario, round=round_index)
                 rows[side].append(row)
     summary = []
@@ -77,10 +96,12 @@ def main():
             "peak_rss_reduction": med(base, "maxrss_kb") / med(cand, "maxrss_kb"),
             "baseline_median_spread_ms": med(base, "spread_ms"),
             "candidate_median_spread_ms": med(cand, "spread_ms"),
+            "baseline_wall_round_spread_ms": (max(row["wall_s"] for row in base) - min(row["wall_s"] for row in base)) * 1000,
+            "candidate_wall_round_spread_ms": (max(row["wall_s"] for row in cand) - min(row["wall_s"] for row in cand)) * 1000,
             "output_match": all(row["hit_hash"] == cand[0]["hit_hash"] and row["snippet_hash"] == cand[0]["snippet_hash"] for row in base) and all(row["hit_hash"] == base[0]["hit_hash"] and row["snippet_hash"] == base[0]["snippet_hash"] for row in cand),
         }
         summary.append(item)
-    report = {"settings": {"rounds": args.rounds, "scenarios": scenarios}, "summary": summary, "rows": rows}
+    report = {"settings": {"rounds": args.rounds, "scenarios": scenarios, "fixture_generation": "shared files generated once per scenario outside the measured processes"}, "summary": summary, "rows": rows}
     text = json.dumps(report, indent=2)
     if args.json:
         args.json.write_text(text + "\n")
