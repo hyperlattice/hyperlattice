@@ -594,6 +594,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.turn_queues = snapshot.turn_queues.into_iter().collect();
+                self.configs = snapshot.configs.into_iter().collect();
                 self.workspace = snapshot.workspace;
                 self.status.clear();
                 self.snapshot_loaded = true;
@@ -1980,6 +1981,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         }));
 
         assert_eq!(
@@ -2020,6 +2022,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
             })
         };
         let mut model = Model::new(Utc::now());
@@ -2063,6 +2066,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
             })
         };
         let mut model = Model::new(base);
@@ -2137,6 +2141,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         }));
         assert_eq!(model.session(session_id).unwrap().title, "session-2");
         assert_eq!(model.project(project_id).unwrap().name, "first");
@@ -3709,6 +3714,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         }));
 
         model
@@ -3720,6 +3726,37 @@ mod tests {
         model.attention_pending.insert(unread.id);
 
         assert_eq!(model.attention_count(), 2);
+    }
+
+    #[test]
+    fn snapshot_loads_session_configs() {
+        let proj = project(1, "app");
+        let configured = session(2, proj.id, 5, false);
+        let config = SessionConfig {
+            fast: true,
+            ..SessionConfig::default()
+        };
+        let mut model = Model::new(Utc::now());
+        model.configs.insert(
+            configured.id,
+            SessionConfig {
+                model: Some("stale".into()),
+                ..SessionConfig::default()
+            },
+        );
+
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![configured.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+            configs: vec![(configured.id, config.clone())],
+        }));
+
+        assert_eq!(model.configs.get(&configured.id), Some(&config));
     }
 
     #[test]
@@ -3736,6 +3773,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         }));
         model.status.insert(first.id, SessionStatus::Running);
         model.unread.insert(first.id);
@@ -3804,6 +3842,7 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         }));
 
         assert!(model.add_tag(first.id, "#Urgent".into()));

@@ -545,6 +545,8 @@ pub struct Snapshot {
     pub workspace: Option<ProjectId>,
     #[serde(default)]
     pub turn_queues: Vec<(SessionId, Vec<TurnQueueEntry>)>,
+    #[serde(default)]
+    pub configs: Vec<(SessionId, SessionConfig)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

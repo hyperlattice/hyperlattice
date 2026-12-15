@@ -367,6 +367,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             capabilities,
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
         },
         histories,
         spend: vec![

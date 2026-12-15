@@ -4,8 +4,8 @@ use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
     NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
-    SessionId, SessionMeta, SessionStatus, TurnQueueChange, TurnQueueEntry, TurnQueueId,
-    UsageState, apply_turn_queue_changes,
+    SessionConfig, SessionId, SessionMeta, SessionStatus, TurnQueueChange, TurnQueueEntry,
+    TurnQueueId, UsageState, apply_turn_queue_changes,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 19;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 20;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -139,7 +139,7 @@ pub enum EngineServerFrame {
         capabilities: NodeCapabilities,
         load: NodeLoad,
         sessions: Vec<NodeSessionSummary>,
-        snapshot: Option<hl_core::Snapshot>,
+        snapshot: Option<Box<hl_core::Snapshot>>,
         epoch: Option<u64>,
         session_summary_version: u64,
     },
@@ -2079,6 +2079,7 @@ struct Hub {
     restart_requests: Mutex<Vec<Arc<JournalEntry>>>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    session_configs: RwLock<HashMap<SessionId, SessionConfig>>,
     turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
@@ -2172,6 +2173,7 @@ impl Hub {
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
                 *self.turn_queues.write().unwrap() = snapshot.turn_queues.iter().cloned().collect();
+                *self.session_configs.write().unwrap() = snapshot.configs.iter().cloned().collect();
                 *self.workspace.write().unwrap() = snapshot.workspace;
                 self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
@@ -2238,6 +2240,12 @@ impl Hub {
                     .unwrap()
                     .insert(*session, *status);
             }
+            EngineEvent::SessionConfig { session, config } => {
+                self.session_configs
+                    .write()
+                    .unwrap()
+                    .insert(*session, config.clone());
+            }
             EngineEvent::TurnQueue { session, entries } => {
                 if entries.is_empty() {
                     self.turn_queues.write().unwrap().remove(session);
@@ -2264,6 +2272,7 @@ impl Hub {
             }
             EngineEvent::SessionRemoved(session) => {
                 self.session_status.write().unwrap().remove(session);
+                self.session_configs.write().unwrap().remove(session);
                 self.turn_queues.write().unwrap().remove(session);
                 self.sessions.write().unwrap().remove(session);
                 self.session_meta.write().unwrap().remove(session);
@@ -2293,6 +2302,11 @@ impl Hub {
                     queues.insert(new.id, entries);
                 }
                 drop(queues);
+                let mut configs = self.session_configs.write().unwrap();
+                if let Some(config) = configs.remove(old) {
+                    configs.insert(new.id, config);
+                }
+                drop(configs);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
             }
@@ -2479,6 +2493,14 @@ impl Hub {
             .map(|(session, entries)| (*session, entries.clone()))
             .collect();
         turn_queues.sort_by_key(|(session, _)| *session);
+        let mut configs: Vec<_> = self
+            .session_configs
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(session, config)| (*session, config.clone()))
+            .collect();
+        configs.sort_by_key(|(session, _)| *session);
         hl_core::Snapshot {
             accounts,
             projects,
@@ -2487,6 +2509,7 @@ impl Hub {
             capabilities,
             turn_queues,
             workspace: *self.workspace.read().unwrap(),
+            configs,
         }
     }
 
@@ -2680,6 +2703,7 @@ async fn serve_remote_engine_inner(
         restart_requests: Mutex::new(restart_requests),
         capabilities: RwLock::new(capabilities),
         session_status: RwLock::new(HashMap::new()),
+        session_configs: RwLock::new(HashMap::new()),
         turn_queues: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
@@ -3942,7 +3966,7 @@ async fn handle_client_with_first_payload(
         } else {
             Vec::new()
         };
-        let snapshot = control_snapshot.then(|| hub.snapshot());
+        let snapshot = control_snapshot.then(|| Box::new(hub.snapshot()));
         write_frame(
             &mut writer,
             &EngineServerFrame::HelloOk {
@@ -4325,7 +4349,9 @@ async fn write_client(
             capabilities: hub.capabilities.read().unwrap().clone(),
             load,
             sessions,
-            snapshot: hello_options.control_snapshot.then(|| hub.snapshot()),
+            snapshot: hello_options
+                .control_snapshot
+                .then(|| Box::new(hub.snapshot())),
             epoch: Some(hub.epoch),
             session_summary_version,
         },
@@ -5017,6 +5043,7 @@ mod tests {
             restart_requests: Mutex::new(Vec::new()),
             capabilities: RwLock::new(local_capabilities()),
             session_status: RwLock::new(HashMap::new()),
+            session_configs: RwLock::new(HashMap::new()),
             turn_queues: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashSet::new()),
             session_meta: RwLock::new(HashMap::new()),
@@ -5063,6 +5090,14 @@ mod tests {
             entries: vec![entry.clone()],
         })
         .unwrap();
+        hub.append_ordered_event(&EngineEvent::SessionConfig {
+            session: old,
+            config: SessionConfig {
+                fast: true,
+                ..SessionConfig::default()
+            },
+        })
+        .unwrap();
 
         hub.append_ordered_event(&EngineEvent::SessionReplaced {
             old,
@@ -5089,6 +5124,14 @@ mod tests {
             hub.turn_queues.read().unwrap().get(&new.id),
             Some(&vec![entry.clone()])
         );
+        assert!(!hub.session_configs.read().unwrap().contains_key(&old));
+        assert!(
+            hub.session_configs
+                .read()
+                .unwrap()
+                .get(&new.id)
+                .is_some_and(|config| config.fast)
+        );
         let snapshot = hub.snapshot();
         assert!(
             snapshot
@@ -5098,6 +5141,50 @@ mod tests {
                     && entries.len() == 1
                     && entries[0] == entry)
         );
+        assert!(
+            snapshot
+                .configs
+                .iter()
+                .any(|(session, config)| *session == new.id && config.fast)
+        );
+    }
+
+    #[test]
+    fn snapshot_events_replace_and_recover_session_configs() {
+        let hub = test_hub();
+        let session = SessionId::from_u128(8120);
+        let config = SessionConfig {
+            fast: true,
+            ..SessionConfig::default()
+        };
+        hub.append_ordered_event(&EngineEvent::Snapshot(Snapshot {
+            sessions: vec![SessionMeta {
+                id: session,
+                account: AccountId::from_u128(8121),
+                project: ProjectId::from_u128(8122),
+                title: "configured".into(),
+                cwd: "/tmp/configured".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: false,
+                worktree: false,
+                parent: None,
+            }],
+            configs: vec![(session, config.clone())],
+            ..Snapshot::default()
+        }))
+        .unwrap();
+
+        assert_eq!(
+            hub.session_configs.read().unwrap().get(&session),
+            Some(&config)
+        );
+        assert_eq!(hub.snapshot().configs, vec![(session, config)]);
+
+        hub.append_ordered_event(&EngineEvent::SessionRemoved(session))
+            .unwrap();
+        assert!(!hub.session_configs.read().unwrap().contains_key(&session));
+        assert!(hub.snapshot().configs.is_empty());
     }
 
     async fn read_replay_server_event<R>(
@@ -6844,6 +6931,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: Some(project.id),
+                configs: Vec::new(),
             }))
             .unwrap();
         engine_outbox
@@ -7931,6 +8019,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
             }))
             .unwrap();
         engine_outbox
@@ -8210,6 +8299,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
             }))
             .unwrap();
         let (imported_sender, mut imported) = mpsc::unbounded_channel();
@@ -8320,6 +8410,7 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
             }))
             .unwrap();
         source_outbox

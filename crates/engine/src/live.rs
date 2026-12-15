@@ -745,6 +745,11 @@ async fn run(
             .map(|(session, queue)| (*session, Live::queue_entries_for(queue)))
             .collect(),
         workspace,
+        configs: live
+            .configs
+            .iter()
+            .map(|(session, config)| (*session, config.clone()))
+            .collect(),
     }));
     let resumed_configs: Vec<_> = live
         .configs
@@ -1568,12 +1573,20 @@ impl Live {
                     .filter(|entry| entry.meta.project == project)
                     .map(|entry| entry.meta.id)
                     .collect();
+                let mut removed_usage_resume = false;
                 for session in removed {
                     self.close_agent(session);
                     self.sessions.remove(&session);
+                    removed_usage_resume |= self
+                        .configs
+                        .remove(&session)
+                        .is_some_and(|config| config.usage_resume_reset.is_some());
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
+                }
+                if removed_usage_resume {
+                    save_usage_resumes(&self.data, &self.configs);
                 }
                 self.projects.remove(&project);
                 self.emit(EngineEvent::ProjectRemoved(project));
@@ -1905,6 +1918,7 @@ impl Live {
                 scope,
             } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
+                self.clear_usage_resume(session);
                 *self.history_generation.entry(session).or_insert(0) += 1;
                 self.close_agent(session);
                 self.steered.remove(&session);
@@ -2226,6 +2240,7 @@ impl Live {
                 }
             }
             EngineCommand::CancelTurn { session } => {
+                self.clear_usage_resume(session);
                 self.cancel_turn_queue(session);
                 self.forward(session, SessionControl::Cancel);
             }
@@ -2466,13 +2481,17 @@ impl Live {
                 history_cutoff: at_turn,
             },
         );
-        let config = self.configs.get(&session).cloned().unwrap_or_default();
+        let mut config = self.configs.get(&session).cloned().unwrap_or_default();
+        let copied_usage_resume = config.usage_resume_reset.take().is_some();
         self.configs.insert(id, config.clone());
         self.emit(EngineEvent::SessionUpserted(forked));
         self.emit(EngineEvent::SessionConfig {
             session: id,
             config,
         });
+        if copied_usage_resume {
+            save_usage_resumes(&self.data, &self.configs);
+        }
         if let Some(goal) = self.goals.get(&session).cloned() {
             self.goals.insert(id, goal.clone());
             self.emit(EngineEvent::SessionGoal {
@@ -2972,7 +2991,12 @@ impl Live {
         self.try_dispatch(session, control).is_ok()
     }
 
-    fn dispatch_or_queue(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
+    fn dispatch_or_queue(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        control: SessionControl,
+    ) -> bool {
         let queueable = matches!(
             control,
             SessionControl::Prompt { .. }
@@ -2981,8 +3005,9 @@ impl Live {
         );
         if queueable && self.active_turns.contains(&session) {
             self.enqueue_work(session, id, control);
+            true
         } else {
-            self.dispatch(session, control);
+            self.dispatch(session, control)
         }
     }
 
@@ -3015,15 +3040,15 @@ impl Live {
                 .sessions
                 .get(&session)
                 .is_some_and(|entry| !entry.meta.archived)
-            {
-                self.dispatch_or_queue(
+                && self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
                     SessionControl::Prompt {
                         text: "Continue where you left off.".into(),
                         attachments: Vec::new(),
                     },
-                );
+                )
+            {
                 self.notice(
                     NoticeLevel::Info,
                     "Resumed a usage-limited chat after its reset.",
@@ -3545,10 +3570,13 @@ impl Live {
             self.history_generation.insert(id, generation);
         }
         self.history_tail_fingerprints.remove(&session);
-        if let Some(config) = self.configs.remove(&session) {
-            let had_usage_resume = config.usage_resume_reset.is_some();
+        let mut replacement_config = None;
+        if let Some(mut config) = self.configs.remove(&session) {
+            if config.usage_resume_reset.take().is_some() {
+                replacement_config = Some(config.clone());
+            }
             self.configs.insert(id, config);
-            if had_usage_resume {
+            if replacement_config.is_some() {
                 save_usage_resumes(&self.data, &self.configs);
             }
         }
@@ -3568,6 +3596,12 @@ impl Live {
             old: session,
             new: meta,
         });
+        if let Some(config) = replacement_config {
+            self.emit(EngineEvent::SessionConfig {
+                session: id,
+                config,
+            });
+        }
         if let Some(native_id) = native_id {
             self.emit(EngineEvent::SessionBound {
                 session: id,
@@ -4750,6 +4784,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lifecycle_actions_clear_usage_resume_schedules() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (cancelled, _) = insert_test_session(&mut live, 84);
+        let (cleared, _) = insert_test_session(&mut live, 85);
+        let (forked_parent, _) = insert_test_session(&mut live, 86);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        for session in [cancelled, cleared, forked_parent] {
+            live.handle(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            });
+        }
+
+        live.handle(EngineCommand::CancelTurn { session: cancelled });
+        live.handle(EngineCommand::ClearSession { session: cleared });
+        live.fork_session(forked_parent, None, "fork");
+
+        assert_eq!(
+            live.configs
+                .get(&cancelled)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert_eq!(
+            live.configs
+                .get(&cleared)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert_eq!(
+            live.configs
+                .get(&forked_parent)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset),
+            "forking does not cancel the parent's own schedule"
+        );
+        let fork = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.parent == Some(forked_parent))
+            .map(|entry| entry.meta.id)
+            .expect("the fork is created");
+        assert!(
+            live.configs
+                .get(&fork)
+                .and_then(|config| config.usage_resume_reset)
+                .is_none(),
+            "forks do not inherit a pending usage resume"
+        );
+        assert_eq!(
+            load_usage_resumes(data.path()),
+            vec![(forked_parent, reset)]
+        );
+    }
+
+    #[test]
+    fn removing_a_project_prunes_usage_resume_schedules() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 87);
+        let project = live.sessions[&session].meta.project;
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+
+        live.handle(EngineCommand::RemoveProject { project });
+
+        assert!(!live.configs.contains_key(&session));
+        assert!(load_usage_resumes(data.path()).is_empty());
+    }
+
+    #[tokio::test]
     async fn finishing_a_turn_starts_the_next_shared_prompt_with_user_echo() {
         let (_data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
@@ -5270,9 +5379,14 @@ mod tests {
 
     #[tokio::test]
     async fn replacing_a_session_preserves_and_rebroadcasts_its_shared_queue() {
-        let (_data, mut live, mut events, _notices) =
+        let (data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 85);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
         let queued_id = TurnQueueId::from_u128(8501);
         live.turn_queues.insert(
             session,
@@ -5311,6 +5425,15 @@ mod tests {
 
         assert!(!live.turn_queues.contains_key(&session));
         assert_eq!(live.turn_queues[&replacement].len(), 1);
+        assert!(!live.configs.contains_key(&session));
+        assert_eq!(
+            live.configs
+                .get(&replacement)
+                .and_then(|config| config.usage_resume_reset),
+            None,
+            "replacement clears the pending usage resume"
+        );
+        assert!(load_usage_resumes(data.path()).is_empty());
         assert!(!live.handoffs.contains_key(&session));
         assert_eq!(
             live.handoffs[&replacement].id.as_str(),
@@ -5320,6 +5443,7 @@ mod tests {
         assert_eq!(live.history_generation[&replacement], 8);
         let mut saw_replacement = false;
         let mut saw_bound = false;
+        let mut saw_cleared_config = false;
         let mut rebroadcast = None;
         while let Ok(event) = events.try_recv() {
             match event {
@@ -5333,6 +5457,12 @@ mod tests {
                 } if bound_session == replacement => {
                     saw_bound = native_id == "replacement-native" && resume_session == replacement;
                 }
+                EngineEvent::SessionConfig {
+                    session: configured_session,
+                    config,
+                } if configured_session == replacement => {
+                    saw_cleared_config = config.usage_resume_reset.is_none();
+                }
                 EngineEvent::TurnQueue {
                     session: queued_session,
                     entries,
@@ -5344,6 +5474,7 @@ mod tests {
         }
         assert!(saw_replacement);
         assert!(saw_bound);
+        assert!(saw_cleared_config);
         let entries = rebroadcast.expect("migrated queues are rebroadcast for replay clients");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, queued_id);
