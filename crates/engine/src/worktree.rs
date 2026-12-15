@@ -3,9 +3,7 @@ use crate::process::git_command;
 use sha2::{Digest as _, Sha256};
 #[cfg(target_os = "macos")]
 use std::ffi::OsString;
-use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct CreatedWorktree {
@@ -41,62 +39,162 @@ impl Default for CheckoutPlan {
     }
 }
 
-/// Deinitialize clean submodules before removing a worktree. Returns whether
-/// submodule metadata is present, meaning the caller must use Git's forced
-/// worktree removal after this safety-checked deinitialization.
+/// Validate submodule checkouts before removing a worktree. Returns whether
+/// indexed submodules are present, meaning the caller must use Git's forced
+/// worktree removal after these checks. Removal must not deinitialize
+/// submodules: linked worktrees share the repository's submodule
+/// configuration, and deinitializing from one checkout would erase settings
+/// used by the others.
 pub fn prepare_for_removal(target: &Path) -> Result<bool, String> {
-    if !git_blob_exists(target, "HEAD:.gitmodules") {
-        return Ok(false);
+    validate_gitlinks(target, target, 0)
+}
+
+fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<bool, String> {
+    if depth > 16 {
+        return Err("submodules are nested too deeply to remove safely".to_owned());
     }
-    let status = git_command()
-        .current_dir(target)
-        .args(["submodule", "status", "--recursive"])
+    let output = git_command()
+        .current_dir(repository)
+        .args(["ls-files", "--stage", "-z"])
         .output()
         .map_err(|error| format!("could not inspect worktree submodules: {error}"))?;
-    if !status.status.success() {
+    if !output.status.success() {
         return Err(format!(
             "could not inspect worktree submodules: {}",
+            command_error(&output)
+        ));
+    }
+
+    let mut found = false;
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let Some((metadata, path)) = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .map(|separator| (&record[..separator], &record[separator + 1..]))
+        else {
+            continue;
+        };
+        if !metadata.starts_with(b"160000 ") {
+            continue;
+        }
+        found = true;
+        let relative = String::from_utf8(path.to_vec()).map_err(|_| {
+            "non-UTF-8 submodule paths are not supported during worktree removal".to_owned()
+        })?;
+        validate_gitlink(root, repository, &relative, depth)?;
+    }
+    Ok(found)
+}
+
+fn validate_gitlink(
+    root: &Path,
+    repository: &Path,
+    relative: &str,
+    depth: usize,
+) -> Result<(), String> {
+    let path = repository.join(relative);
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(());
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "submodule {relative} contains a local file or symlink; remove it before removing the worktree"
+        ));
+    }
+    let mut entries = std::fs::read_dir(&path)
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if entries.next().is_none() {
+        return Ok(());
+    }
+    let git_marker = path.join(".git");
+    if git_marker.is_dir() {
+        return Err(format!(
+            "submodule {relative} has embedded repository metadata; move it with git submodule absorbgitdirs or remove it before removing the worktree"
+        ));
+    }
+    if !git_marker.is_file() {
+        return Err(format!(
+            "submodule {relative} contains local files but is not initialized; clean it before removing the worktree"
+        ));
+    }
+
+    let git_dir = git_command()
+        .current_dir(&path)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !git_dir.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
+            command_error(&git_dir)
+        ));
+    }
+    let git_dir = String::from_utf8_lossy(&git_dir.stdout).trim().to_owned();
+    let git_dir = PathBuf::from(git_dir)
+        .canonicalize()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("could not inspect the worktree: {error}"))?;
+    if git_dir.starts_with(&root) {
+        return Err(format!(
+            "submodule {relative} stores repository metadata inside the worktree; move it with git submodule absorbgitdirs before removal"
+        ));
+    }
+
+    let status = git_command()
+        .current_dir(&path)
+        .args([
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !status.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
             command_error(&status)
         ));
     }
-    let initialized = String::from_utf8_lossy(&status.stdout)
-        .lines()
-        .any(|line| !line.starts_with('-'));
-    if !initialized {
-        return Ok(false);
-    }
-
-    let safe = git_command()
-        .current_dir(target)
-        .args([
-            "submodule",
-            "foreach",
-            "--recursive",
-            "test -z \"$(git status --porcelain)\" && test -n \"$(git for-each-ref --format='%(refname)' --contains HEAD refs/remotes refs/tags)\"",
-        ])
-        .output()
-        .map_err(|error| format!("could not inspect worktree submodule contents: {error}"))?;
-    if !safe.status.success() {
-        return Err(
-            "Initialized submodules contain local work or commits that are not known to be reachable from a remote ref; clean or publish them before removing the worktree."
-                .to_owned(),
-        );
-    }
-
-    // The clean+published check above makes forced deinitialization safe; Git
-    // also reports a false local-modification error for some sparse gitlinks.
-    let deinit = git_command()
-        .current_dir(target)
-        .args(["submodule", "deinit", "--force", "--all"])
-        .output()
-        .map_err(|error| format!("could not deinitialize worktree submodules: {error}"))?;
-    if !deinit.status.success() {
+    if !status.stdout.iter().all(u8::is_ascii_whitespace) {
         return Err(format!(
-            "could not deinitialize worktree submodules: {}",
-            command_error(&deinit)
+            "submodule {relative} contains local work; clean it before removing the worktree"
         ));
     }
-    Ok(true)
+
+    let published = git_command()
+        .current_dir(&path)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            "HEAD",
+            "refs/remotes",
+            "refs/tags",
+        ])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !published.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
+            command_error(&published)
+        ));
+    }
+    if published.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Err(format!(
+            "submodule {relative} is not known to be reachable from a remote ref; publish it before removing the worktree"
+        ));
+    }
+
+    validate_gitlinks(&root, &path, depth + 1)?;
+    Ok(())
 }
 
 pub fn create(root: &Path, branch: &str, target: &Path) -> Result<CreatedWorktree, String> {
@@ -533,29 +631,12 @@ fn run_git(target: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn run_git_output_with_input(
+fn piped_git_output(
     target: &Path,
     args: &[&str],
     input: &[u8],
-) -> Option<std::process::Output> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-
-    let mut child = git_command()
-        .current_dir(target)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(input).ok()?;
-    let output = child.wait_with_output().ok()?;
-    output.status.success().then_some(output)
-}
-
-fn run_git_with_input(target: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
+) -> Result<std::process::Output, String> {
+    use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
     let mut child = git_command()
@@ -566,15 +647,65 @@ fn run_git_with_input(target: &Path, args: &[&str], input: &[u8]) -> Result<(), 
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("could not run git {}: {error}", args[0]))?;
-    child
+    let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "could not open git stdin".to_owned())?
-        .write_all(input)
-        .map_err(|error| format!("could not write to git {}: {error}", args[0]))?;
-    let output = child
-        .wait_with_output()
+        .ok_or_else(|| "could not open git stdin".to_owned())?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not open git stdout".to_owned())?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stdout_pipe
+            .read_to_end(&mut output)
+            .map(move |_| output)
+            .map_err(|error| error.to_string())
+    });
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "could not open git stderr".to_owned())?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stderr_pipe
+            .read_to_end(&mut output)
+            .map(move |_| output)
+            .map_err(|error| error.to_string())
+    });
+    let status = child
+        .wait()
         .map_err(|error| format!("could not wait for git {}: {error}", args[0]))?;
+    writer
+        .join()
+        .map_err(|_| "git input writer panicked".to_owned())?
+        .map_err(|error| format!("could not write to git {}: {error}", args[0]))?;
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "git stdout reader panicked".to_owned())??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "git stderr reader panicked".to_owned())??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_git_output_with_input(
+    target: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Option<std::process::Output> {
+    let output = piped_git_output(target, args, input).ok()?;
+    output.status.success().then_some(output)
+}
+
+fn run_git_with_input(target: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    let output = piped_git_output(target, args, input)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -2262,7 +2393,7 @@ printf ran > hook-ran.txt
 
 #[cfg(test)]
 mod checkout_option_tests {
-    use super::{checkout_parallel_config, create, prepare_for_removal};
+    use super::{checkout_parallel_config, create, prepare_for_removal, run_git_output_with_input};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -2352,6 +2483,33 @@ mod checkout_option_tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    #[test]
+    fn sparse_rule_probes_drain_large_input_and_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_file_repository(&root);
+        git(&root, &["sparse-checkout", "set", "--no-cone", "/*"]);
+        let mut probes = Vec::new();
+        for index in 0..350 {
+            let path = format!("vendor/very-long-submodule-path-{index:03}");
+            probes.extend_from_slice(path.as_bytes());
+            probes.push(0);
+            probes.extend_from_slice(path.as_bytes());
+            probes.extend_from_slice(b"/ ");
+        }
+        let output =
+            run_git_output_with_input(&root, &["sparse-checkout", "check-rules", "-z"], &probes)
+                .expect("large sparse-checkout probe should finish");
+        assert_eq!(
+            output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .count(),
+            700
+        );
     }
 
     #[test]
@@ -2542,7 +2700,7 @@ mod checkout_option_tests {
     }
 
     #[test]
-    fn prepare_for_removal_deinitializes_only_clean_published_submodules() {
+    fn prepare_for_removal_allows_only_clean_published_submodule_removal() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let Some(daemon) = GitDaemon::start(temp.path()) else {
@@ -2561,6 +2719,8 @@ mod checkout_option_tests {
         create(&root, "submodules/clean", &clean).unwrap();
         assert!(clean.join("inner/INNER.md").is_file());
         assert!(prepare_for_removal(&clean).unwrap());
+        let clean_path = clean.to_string_lossy().into_owned();
+        git(&root, &["worktree", "remove", "--force", &clean_path]);
         assert!(!clean.join("inner/INNER.md").exists());
 
         let dirty = temp.path().join("worktrees/dirty");
@@ -2593,6 +2753,33 @@ mod checkout_option_tests {
         assert!(error.contains("not known to be reachable"), "{error}");
         assert!(unpublished.join("inner/.git").exists());
 
+        let hidden = temp.path().join("worktrees/hidden");
+        create(&root, "submodules/hidden", &hidden).unwrap();
+        git(
+            &hidden.join("inner"),
+            &["config", "status.showUntrackedFiles", "no"],
+        );
+        std::fs::write(hidden.join("inner/notes.txt"), "untracked\n").unwrap();
+        let error = prepare_for_removal(&hidden).unwrap_err();
+        assert!(error.contains("local work"), "{error}");
+        assert!(hidden.join("inner/notes.txt").is_file());
+
+        let embedded = temp.path().join("worktrees/embedded");
+        create(&root, "submodules/embedded", &embedded).unwrap();
+        std::fs::remove_dir_all(embedded.join("inner")).unwrap();
+        let clone = Command::new("git")
+            .current_dir(&embedded)
+            .args(["clone", "-q", &daemon.url("inner-source"), "inner"])
+            .output()
+            .unwrap();
+        assert!(
+            clone.status.success(),
+            "clone embedded submodule: {}",
+            String::from_utf8_lossy(&clone.stderr)
+        );
+        let error = prepare_for_removal(&embedded).unwrap_err();
+        assert!(error.contains("embedded repository metadata"), "{error}");
+
         std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
         std::fs::write(
             root.join(".hyperlattice.toml"),
@@ -2604,6 +2791,36 @@ mod checkout_option_tests {
         create(&root, "submodules/sparse", &sparse).unwrap();
         assert!(sparse.join("inner/INNER.md").is_file());
         assert!(prepare_for_removal(&sparse).unwrap());
+        let sparse_path = sparse.to_string_lossy().into_owned();
+        git(&root, &["worktree", "remove", "--force", &sparse_path]);
         assert!(!sparse.join("inner/INNER.md").exists());
+
+        let uninitialized = temp.path().join("worktrees/uninitialized");
+        create(&root, "submodules/uninitialized", &uninitialized).unwrap();
+        std::fs::create_dir_all(uninitialized.join("vendor/sdk")).unwrap();
+        std::fs::write(uninitialized.join("vendor/sdk/notes.txt"), "local\n").unwrap();
+        let error = prepare_for_removal(&uninitialized).unwrap_err();
+        assert!(error.contains("not initialized"), "{error}");
+        assert!(uninitialized.join("vendor/sdk/notes.txt").is_file());
+
+        git(
+            &root,
+            &["config", "submodule.inner.url", &daemon.url("inner-source")],
+        );
+        let shared = temp.path().join("worktrees/shared");
+        create(&root, "submodules/shared", &shared).unwrap();
+        assert!(prepare_for_removal(&shared).unwrap());
+        let shared_path = shared.to_string_lossy().into_owned();
+        git(&root, &["worktree", "remove", "--force", &shared_path]);
+        let configured = Command::new("git")
+            .current_dir(&root)
+            .args(["config", "--get", "submodule.inner.url"])
+            .output()
+            .unwrap();
+        assert!(configured.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&configured.stdout).trim(),
+            daemon.url("inner-source")
+        );
     }
 }

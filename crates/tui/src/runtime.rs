@@ -3484,17 +3484,17 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
-            let force_after_submodule_deinit = match hl_engine::worktree::prepare_for_removal(&cwd)
-            {
-                Ok(force) => force,
-                Err(error) => {
-                    notify(NoticeLevel::Warning, error);
-                    return;
-                }
-            };
+            let force_after_submodule_validation =
+                match hl_engine::worktree::prepare_for_removal(&cwd) {
+                    Ok(force) => force,
+                    Err(error) => {
+                        notify(NoticeLevel::Warning, error);
+                        return;
+                    }
+                };
             let mut remove = git_command(&root);
             remove.args(["worktree", "remove"]);
-            if force_after_submodule_deinit {
+            if force_after_submodule_validation {
                 remove.arg("--force");
             }
             let removed = remove.arg(&cwd).output();
