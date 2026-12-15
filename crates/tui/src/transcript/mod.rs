@@ -1533,6 +1533,9 @@ impl Selection {
         if index < start.0 || index > end.0 {
             return None;
         }
+        if row.copy.as_ref().is_some_and(|copy| copy.is_empty()) {
+            return None;
+        }
         if row.copy.is_some() {
             return Some((0, u16::MAX));
         }
@@ -1552,6 +1555,10 @@ fn selected_text(rows: &Rows, selection: Selection) -> String {
     let mut last: Option<&std::sync::Arc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
+            if copy.is_empty() {
+                last = Some(copy);
+                continue;
+            }
             if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
@@ -2948,6 +2955,32 @@ mod tests {
         expected.set_line(0, 0, &line, area.width);
         set_line(&mut actual, 0, 0, &line, area.width);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn display_only_rows_are_skipped_by_text_selection() {
+        let row = |text: &'static str, copy: Option<&'static str>| render::Row {
+            line: Arc::new(Line::from(text)),
+            fold: None,
+            user_marker: false,
+            copy: copy.map(Arc::from),
+        };
+        let rows = Rows {
+            prefix: Vec::new(),
+            middle: Arc::new(vec![
+                row("── src/main.rs", Some("")),
+                row("fn main() {}", None),
+            ]),
+            suffix: Vec::new(),
+        };
+        let selection = Selection {
+            anchor: (0, 0),
+            head: (1, u16::MAX),
+            dragging: false,
+        };
+        assert_eq!(selected_text(&rows, selection), "fn main() {}");
+        assert_eq!(selection.columns(&rows.middle[0], 0), None);
+        assert_eq!(selection.columns(&rows.middle[1], 1), Some((0, u16::MAX)));
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(super) struct Row {
     pub line: Arc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
+    // An empty copy string marks a display-only row that transcript selection skips.
     pub copy: Option<Arc<str>>,
 }
 
@@ -1478,6 +1479,91 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
     Some(lines)
 }
 
+fn filename_token(token: &str) -> bool {
+    let basename = token.rsplit('/').next().unwrap_or(token);
+    let mut chars = basename.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '@' || first == '_' || first == '.' || first.is_alphanumeric()) {
+        return false;
+    }
+    if !token.chars().all(|char| {
+        char == '@'
+            || char == '_'
+            || char == '/'
+            || char == '.'
+            || char == '-'
+            || char.is_alphanumeric()
+    }) {
+        return false;
+    }
+    basename.contains('.')
+        && basename.rsplit('.').next().is_some_and(|extension| {
+            !extension.is_empty()
+                && extension.chars().all(|char| char.is_ascii_alphanumeric())
+                && (token.contains('/') || extension.chars().any(|char| char.is_ascii_alphabetic()))
+        })
+}
+
+fn code_fence_tokens(info: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for char in info.chars() {
+        if let Some(closing) = quote {
+            if char == closing {
+                quote = None;
+            } else {
+                current.push(char);
+            }
+        } else if char.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else if char == '"' || char == '\'' {
+            quote = Some(char);
+        } else {
+            current.push(char);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn split_code_fence_info(info: &str) -> (String, Option<String>) {
+    let tokens = code_fence_tokens(info);
+    let language = tokens.first().cloned().unwrap_or_default();
+    let mut fallback = None;
+    for token in tokens {
+        let mut parts = token.splitn(2, '=');
+        let key = parts.next().unwrap_or_default();
+        if let Some(value) = parts.next()
+            && matches!(
+                key.to_ascii_lowercase().as_str(),
+                "title" | "file" | "filename"
+            )
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                return (language, Some(value.to_owned()));
+            }
+        } else if fallback.is_none() && filename_token(&token) {
+            fallback = Some(token);
+        }
+    }
+    (language, fallback)
+}
+
+fn code_title_line(title: &str, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("── {title}"),
+        theme.pair(Role::TextMuted, Role::MarkdownCodeBg),
+    ))
+}
+
 fn markdown(
     state: &State,
     text: &str,
@@ -1492,7 +1578,7 @@ fn markdown(
     let mut lines = Vec::new();
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut raw: Vec<(usize, String)> = Vec::new();
-    let mut code: Option<(String, String)> = None;
+    let mut code: Option<(String, Option<String>, String)> = None;
     let mut table_state = None::<TableState>;
     let mut lists = Vec::new();
     let finish_line =
@@ -1523,9 +1609,12 @@ fn markdown(
         | Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
-        if let Some((language, content)) = &mut code {
+        if let Some((language, title, content)) = &mut code {
             match event {
                 Event::End(TagEnd::CodeBlock) => {
+                    if let Some(title) = title.as_deref() {
+                        lines.push((code_title_line(title, theme), Some(Arc::from(""))));
+                    }
                     if language.eq_ignore_ascii_case("mermaid")
                         && let Some(diagram) = cached_mermaid(state, content, width.into())
                     {
@@ -1700,13 +1789,11 @@ fn markdown(
                 if !line.is_empty() {
                     finish_line(&mut lines, &mut line, &mut raw);
                 }
-                let language = match kind {
-                    CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_owned()
-                    }
-                    CodeBlockKind::Indented => String::new(),
+                let (language, title) = match kind {
+                    CodeBlockKind::Fenced(info) => split_code_fence_info(&info),
+                    CodeBlockKind::Indented => (String::new(), None),
                 };
-                code = Some((language, String::new()));
+                code = Some((language, title, String::new()));
             }
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::Start(Tag::Item) => {
@@ -2538,6 +2625,66 @@ mod tests {
             copies
                 .iter()
                 .any(|copy| !Arc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
+        );
+    }
+
+    #[test]
+    fn code_fence_info_extracts_explicit_and_filename_titles() {
+        assert_eq!(
+            split_code_fence_info("rust title=src/main.rs"),
+            ("rust".to_owned(), Some("src/main.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("rust title=\"\" src/lib.rs"),
+            ("rust".to_owned(), Some("src/lib.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("rust file='examples/demo.rs'"),
+            ("rust".to_owned(), Some("examples/demo.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("rust title=\"src/debug output.rs\""),
+            ("rust".to_owned(), Some("src/debug output.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("src/main.rs"),
+            ("src/main.rs".to_owned(), Some("src/main.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("rust ./src/main.rs"),
+            ("rust".to_owned(), Some("./src/main.rs".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("yaml .github/workflows/ci.yml"),
+            (
+                "yaml".to_owned(),
+                Some(".github/workflows/ci.yml".to_owned())
+            )
+        );
+        assert_eq!(
+            split_code_fence_info("text .eslintrc.json"),
+            ("text".to_owned(), Some(".eslintrc.json".to_owned()))
+        );
+        assert_eq!(
+            split_code_fence_info("text v1.2"),
+            ("text".to_owned(), None)
+        );
+        assert_eq!(split_code_fence_info("rust"), ("rust".to_owned(), None));
+    }
+
+    #[test]
+    fn fenced_code_filename_renders_a_muted_heading() {
+        let rows = markdown_item_rows(
+            &State::default(),
+            "```rust src/main.rs\nfn main() {}\n```",
+            &Theme::dark(),
+            80,
+        );
+        let rendered: Vec<String> = rows.iter().map(|row| row.line.to_string()).collect();
+        assert_eq!(rendered.first().map(String::as_str), Some("── src/main.rs"));
+        assert_eq!(
+            rows[0].line.spans[0].style,
+            Theme::dark().pair(Role::TextMuted, Role::MarkdownCodeBg)
         );
     }
 
