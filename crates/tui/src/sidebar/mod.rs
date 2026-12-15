@@ -311,24 +311,24 @@ fn prune_session_group_order(state: &mut State) {
         .retain(|name| state.session_groups.contains_key(name));
 }
 
-fn model_sessions_for_group<'a>(
+fn model_session_for_group<'a>(
     state: &State,
     model: &'a Model,
     session: SessionId,
-) -> Vec<&'a hl_core::SessionMeta> {
+) -> Option<&'a hl_core::SessionMeta> {
     let mut fallback = None;
-    let mut active = Vec::new();
-    let mut seen = HashSet::new();
+    let mut active = None;
     let mut consider = |meta: Option<&'a hl_core::SessionMeta>| {
         let Some(meta) = meta else { return };
-        if !seen.insert(meta.id) {
-            return;
-        }
         if fallback.is_none() {
             fallback = Some(meta);
         }
         if !meta.archived {
-            active.push(meta);
+            match active {
+                None => active = Some(meta),
+                Some(current) if meta.updated_at > current.updated_at => active = Some(meta),
+                _ => {}
+            }
         }
     };
     consider(model.session(session));
@@ -344,11 +344,7 @@ fn model_sessions_for_group<'a>(
     for live in reverse {
         consider(model.session(live));
     }
-    if active.is_empty() {
-        fallback.into_iter().collect()
-    } else {
-        active
-    }
+    active.or(fallback)
 }
 
 fn group_member_metas<'a>(
@@ -361,7 +357,7 @@ fn group_member_metas<'a>(
         .get(name)
         .into_iter()
         .flatten()
-        .flat_map(|session| model_sessions_for_group(state, model, *session))
+        .filter_map(|session| model_session_for_group(state, model, *session))
         .enumerate()
         .collect();
     sort_sessions_by_activity(&mut sessions);
@@ -1127,6 +1123,26 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.by_account = prefs.sidebar_by_account;
     state.recent_chat_filters = normalize_filter_history(prefs.recent_chat_filters.iter().cloned());
     state.shape_revision += 1;
+}
+
+pub fn split_active_session_aliases(state: &mut State, model: &Model) -> bool {
+    let split: Vec<_> = state
+        .resume_sessions
+        .iter()
+        .filter_map(|(live, resume)| {
+            let live_active = model.session(*live).is_some_and(|meta| !meta.archived);
+            let resume_active = model.session(*resume).is_some_and(|meta| !meta.archived);
+            (live_active && resume_active).then_some(*live)
+        })
+        .collect();
+    if split.is_empty() {
+        return false;
+    }
+    for live in split {
+        state.resume_sessions.remove(&live);
+    }
+    state.shape_revision += 1;
+    true
 }
 
 pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) -> bool {
@@ -4382,7 +4398,7 @@ mod tests {
     }
 
     #[test]
-    fn unarchiving_a_grouped_handoff_source_shows_it_with_the_active_handoff() {
+    fn unarchiving_a_grouped_handoff_source_splits_it_from_the_active_handoff() {
         let mut state = booted(100, 30);
         let source = state.model.sessions().next().unwrap().clone();
         let resume = hl_core::SessionId::from_u128(0x8888);
@@ -4409,13 +4425,19 @@ mod tests {
             .model
             .apply(hl_core::EngineEvent::SessionUpserted(original));
 
-        let mut members =
+        assert!(super::split_active_session_aliases(
+            &mut state.sidebar,
+            &state.model
+        ));
+        assert!(!state.sidebar.resume_sessions.contains_key(&imported));
+        assert_eq!(
             super::visible_group_member_metas(&state.sidebar, &state.model, "release")
                 .iter()
                 .map(|session| session.id)
-                .collect::<Vec<_>>();
-        members.sort_unstable();
-        assert_eq!(members, vec![resume, imported]);
+                .collect::<Vec<_>>(),
+            vec![resume]
+        );
+        assert!(super::session_group(&state.sidebar, imported).is_none());
         let visible = rows(&state.sidebar, &state.model);
         for session in [resume, imported] {
             assert_eq!(
@@ -4426,6 +4448,16 @@ mod tests {
                 1
             );
         }
+        assert!(!super::remove_session_from_groups(
+            &mut state.sidebar,
+            imported
+        ));
+        assert!(state.sidebar.session_groups.contains_key("release"));
+        assert!(super::remove_session_from_groups(
+            &mut state.sidebar,
+            resume
+        ));
+        assert!(state.sidebar.session_groups.is_empty());
     }
 
     #[test]

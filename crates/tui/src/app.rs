@@ -2486,8 +2486,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .then(|| (*session, error.clone())),
         _ => None,
     };
+    let split_alias_event = is_snapshot
+        || matches!(
+            event,
+            EngineEvent::SessionUpserted(_) | EngineEvent::SessionBound { .. }
+        );
     if !suppress_prompt_echo {
         state.model.apply(event);
+    }
+    if split_alias_event && sidebar::split_active_session_aliases(&mut state.sidebar, &state.model)
+    {
+        follow_ups.push(Action::Effect(Effect::SavePrefs));
     }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
