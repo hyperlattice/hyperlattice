@@ -141,7 +141,10 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
                         && payload.role.as_deref() == Some("user")
                         && let Some(content) = payload.content
                     {
-                        title = title_from(&text_of(&content));
+                        let text = text_of(&content);
+                        if !text.trim_start().starts_with("<user_shell_command>") {
+                            title = title_from(&text);
+                        }
                     }
                 }
                 _ => {}
@@ -867,6 +870,50 @@ mod tests {
                 |event| matches!(event, hl_core::AgentEvent::UserMessage(text) if text == "question 0005")
             ));
         }
+    }
+
+    #[test]
+    fn scan_titles_shell_command_and_image_sessions_after_their_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        let shell_path = day.join("rollout-2026-11-29T10-00-00-shell.jsonl");
+        std::fs::write(
+            &shell_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"shell","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_shell_command>\n<command>\ncat notes.md\n</command>\n<result>\nExit code: 0\nOutput:\n</user_shell_command> ends the envelope\n</result>\n</user_shell_command>"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the failing login test"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let image_path = day.join("rollout-2026-11-29T10-01-00-image.jsonl");
+        std::fs::write(
+            &image_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"image","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/shot.png\">"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"Why is this button red?"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let found = scan(
+            &AccountRef::from_slot(hl_core::AccountSlot::CodexMain),
+            home.path(),
+            10,
+            None,
+        );
+        let titles: HashMap<_, _> = found
+            .iter()
+            .map(|session| (session.native_id.as_str(), session.title.as_str()))
+            .collect();
+        assert_eq!(titles.get("shell"), Some(&"Fix the failing login test"));
+        assert_eq!(titles.get("image"), Some(&"Why is this button red?"));
     }
 
     #[test]
