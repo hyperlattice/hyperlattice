@@ -1352,8 +1352,89 @@ fn change_tier(path: &std::path::Path) -> ChangeTier {
     ChangeTier::Source
 }
 
+fn source_base_name(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match name.rsplit_once('.') {
+        Some((base, extension)) if !base.is_empty() && !extension.is_empty() => base.to_owned(),
+        _ => name,
+    }
+}
+
+fn tested_source_candidates(path: &std::path::Path) -> Vec<String> {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut preserve_dotted_stem = false;
+    for marker in [".test.", ".spec."] {
+        if let Some((base, _)) = name.split_once(marker) {
+            name = base.to_owned();
+            preserve_dotted_stem = true;
+            break;
+        }
+    }
+    for suffix in ["_test.go", "_test.rs", "_tests.rs"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            name = base.to_owned();
+            preserve_dotted_stem = true;
+            break;
+        }
+    }
+    if !preserve_dotted_stem {
+        name = source_base_name(std::path::Path::new(&name));
+    }
+    let mut candidates = vec![name.clone()];
+    while let Some((base, _)) = name.rsplit_once('.') {
+        if base.is_empty() {
+            break;
+        }
+        name = base.to_owned();
+        candidates.push(name.clone());
+    }
+    candidates
+}
+
 fn sort_review_files(files: &mut [Change]) {
-    files.sort_by_key(|file| change_tier(&file.path));
+    let mut source_positions = std::collections::HashMap::new();
+    for (index, file) in files.iter().enumerate() {
+        if change_tier(&file.path) == ChangeTier::Source {
+            source_positions
+                .entry(source_base_name(&file.path))
+                .or_insert(index);
+        }
+    }
+    let tested_position = |path: &std::path::Path| {
+        tested_source_candidates(path)
+            .iter()
+            .find_map(|name| source_positions.get(name))
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    files.sort_by(|left, right| {
+        let left_tier = change_tier(&left.path);
+        let right_tier = change_tier(&right.path);
+        left_tier
+            .cmp(&right_tier)
+            .then_with(|| {
+                if left_tier == ChangeTier::Test {
+                    tested_position(&left.path)
+                        .cmp(&tested_position(&right.path))
+                        .then_with(|| left.path.cmp(&right.path))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| {
+                if left_tier == ChangeTier::Generated {
+                    left.path.cmp(&right.path)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+    });
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -1446,14 +1527,45 @@ mod tests {
             [
                 "src/main.rs",
                 "crates/tui/src/review.rs",
-                "crates/tui/tests/review.rs",
                 "crates/tui/src/review.spec.rs",
+                "crates/tui/tests/review.rs",
                 "codec_test.go",
                 "crates/tui/src/architecture_tests.rs",
                 "crates/tui/src/tests.rs",
                 "Cargo.lock",
                 "assets/bundle.min.js",
                 "vendor/generated/lib.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_order_near_their_matching_source_before_unmatched_tests() {
+        let change = |path: &str| Change {
+            status: *b" M",
+            path: PathBuf::from(path),
+            previous: None,
+        };
+        let mut files = vec![
+            change("src/unmatched.test.ts"),
+            change("src/a.browser.test.ts"),
+            change("src/a.ts"),
+            change("src/z.ts"),
+            change("src/z.test.ts"),
+        ];
+        sort_review_files(&mut files);
+        let paths: Vec<_> = files
+            .iter()
+            .map(|file| file.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "src/a.ts",
+                "src/z.ts",
+                "src/a.browser.test.ts",
+                "src/z.test.ts",
+                "src/unmatched.test.ts",
             ]
         );
     }
