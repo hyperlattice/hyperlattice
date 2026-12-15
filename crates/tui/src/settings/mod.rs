@@ -313,27 +313,59 @@ struct KeybindingRow {
     when: Option<When>,
 }
 
-fn keybinding_key_parts(key: KeyCombo) -> Vec<String> {
-    let mut parts = Vec::new();
+fn keybinding_key_part_count(key: KeyCombo) -> usize {
+    [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT,
+        KeyModifiers::SUPER,
+    ]
+    .into_iter()
+    .filter(|modifier| key.modifiers.contains(*modifier))
+    .count()
+        + 1
+}
+
+fn keybinding_key_name_matches(code: KeyCode, token: &str) -> bool {
+    match code {
+        KeyCode::Char(' ') => token == "space",
+        KeyCode::Char(c) => c.to_lowercase().eq(token.chars()),
+        KeyCode::F(number) => {
+            token
+                .strip_prefix('f')
+                .and_then(|number| number.parse::<u8>().ok())
+                == Some(number)
+        }
+        KeyCode::Esc => token == "esc",
+        KeyCode::Enter => token == "enter",
+        KeyCode::Tab => token == "tab",
+        KeyCode::Backspace => token == "backspace",
+        KeyCode::Delete => token == "delete",
+        KeyCode::Insert => token == "insert",
+        KeyCode::Up => token == "up",
+        KeyCode::Down => token == "down",
+        KeyCode::Left => token == "left",
+        KeyCode::Right => token == "right",
+        KeyCode::Home => token == "home",
+        KeyCode::End => token == "end",
+        KeyCode::PageUp => token == "pageup",
+        KeyCode::PageDown => token == "pagedown",
+        other => fold_search_text(&format!("{other:?}")) == token,
+    }
+}
+
+fn keybinding_key_has_token(key: KeyCombo, token: &str) -> bool {
     for (modifier, name) in [
         (KeyModifiers::CONTROL, "ctrl"),
         (KeyModifiers::ALT, "alt"),
         (KeyModifiers::SHIFT, "shift"),
         (KeyModifiers::SUPER, "super"),
     ] {
-        if key.modifiers.contains(modifier) {
-            parts.push(name.to_string());
+        if token == name && key.modifiers.contains(modifier) {
+            return true;
         }
     }
-    let key_name = match key.code {
-        KeyCode::Char(' ') => "space".into(),
-        KeyCode::Char(c) => fold_search_text(&c.to_string()),
-        KeyCode::F(number) => format!("f{number}"),
-        KeyCode::Esc => "esc".into(),
-        other => fold_search_text(&format!("{other:?}")),
-    };
-    parts.push(key_name);
-    parts
+    keybinding_key_name_matches(key.code, token)
 }
 
 fn push_keybinding_query_token(tokens: &mut Vec<String>, token: &str) {
@@ -385,16 +417,15 @@ fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    let parts = keybinding_key_parts(key);
     let includes_key_token = tokens
         .iter()
         .any(|token| !matches!(token.as_str(), "ctrl" | "alt" | "shift" | "super"));
-    if includes_key_token && parts.len() != tokens.len() {
+    if includes_key_token && keybinding_key_part_count(key) != tokens.len() {
         return false;
     }
     tokens
         .iter()
-        .all(|token| parts.iter().any(|part| part == token))
+        .all(|token| keybinding_key_has_token(key, token))
 }
 
 fn keybinding_rows(
