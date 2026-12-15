@@ -9,7 +9,9 @@ use crate::prefs::Prefs;
 use crate::{model::Model, theme::Role, ui};
 use hl_core::{AccountId, EngineCommand, Notice, NoticeLevel, ProviderId, fold_search_text};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Margin, Rect};
 use std::collections::{HashMap, HashSet};
 
@@ -311,6 +313,57 @@ struct KeybindingRow {
     when: Option<When>,
 }
 
+fn keybinding_key_parts(key: KeyCombo) -> Vec<String> {
+    let mut parts = Vec::new();
+    for (modifier, name) in [
+        (KeyModifiers::CONTROL, "ctrl"),
+        (KeyModifiers::ALT, "alt"),
+        (KeyModifiers::SHIFT, "shift"),
+        (KeyModifiers::SUPER, "super"),
+    ] {
+        if key.modifiers.contains(modifier) {
+            parts.push(name.to_string());
+        }
+    }
+    let key_name = match key.code {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) => fold_search_text(&c.to_string()),
+        KeyCode::F(number) => format!("f{number}"),
+        KeyCode::Esc => "esc".into(),
+        other => fold_search_text(&format!("{other:?}")),
+    };
+    parts.push(key_name);
+    parts
+}
+
+fn keybinding_query_tokens(query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = query
+        .split(|c: char| c == '+' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .map(|token| match token {
+            "control" => "ctrl".into(),
+            "option" => "alt".into(),
+            "cmd" | "command" | "meta" | "win" => "super".into(),
+            "escape" => "esc".into(),
+            _ => token.into(),
+        })
+        .collect();
+    if query == "+" || query.ends_with('+') {
+        tokens.push("+".into());
+    }
+    tokens
+}
+
+fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let parts = keybinding_key_parts(key);
+    tokens
+        .iter()
+        .all(|token| parts.iter().any(|part| part == token))
+}
+
 fn keybinding_rows(
     bindings: &[Binding],
     specs: &[CommandSpec],
@@ -360,6 +413,7 @@ fn keybinding_rows(
     );
     let query = fold_search_text(filter.trim());
     if !query.is_empty() {
+        let shortcut_tokens = keybinding_query_tokens(&query);
         rows.retain(|row| {
             let key = row.key.map_or_else(String::new, |key| key.to_string());
             let arg = row.command.arg.as_deref().unwrap_or_default();
@@ -376,6 +430,9 @@ fn keybinding_rows(
             ]
             .into_iter()
             .any(|text| fold_search_text(text).contains(&query))
+                || row
+                    .key
+                    .is_some_and(|key| keybinding_shortcut_matches(key, &shortcut_tokens))
         });
     }
     rows
@@ -714,13 +771,41 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::node_connect_command;
+    use super::{keybinding_rows, node_connect_command};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::keymap::{Binding, KeyCombo};
     use crate::terminal::Operation;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
+
+    #[test]
+    fn keybinding_search_matches_modifier_and_key_in_any_order() {
+        let bindings = vec![Binding {
+            key: KeyCombo::parse("ctrl+k").unwrap(),
+            command: Command::new("palette.open"),
+            when: None,
+        }];
+        let specs = vec![crate::commands::CommandSpec::new(
+            "palette.open",
+            "Open command palette",
+        )];
+        for query in ["ctrl k", "k ctrl", "control+k", "K CONTROL"] {
+            let rows = keybinding_rows(&bindings, &specs, query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "palette.open");
+        }
+        assert!(keybinding_rows(&bindings, &specs, "shift k").is_empty());
+
+        let plus = vec![Binding {
+            key: KeyCombo::parse("ctrl++").unwrap(),
+            command: Command::new("test.plus"),
+            when: None,
+        }];
+        let rows = keybinding_rows(&plus, &[], "ctrl++");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command.id, "test.plus");
+    }
 
     #[test]
     fn keybindings_filter_finds_unassigned_commands_and_rebinds() {
@@ -735,6 +820,12 @@ mod tests {
         assert!(render(&state).contains("Filter: /"));
         press(&mut state, "esc");
 
+        type_text(&mut state, "k ctrl");
+        let screen = render(&state);
+        assert!(screen.contains("Filter: k ctrl"), "{screen}");
+        assert!(screen.contains("palette.open"), "{screen}");
+
+        press(&mut state, "esc");
         type_text(&mut state, "display");
         let screen = render(&state);
         assert!(screen.contains("Filter: display"), "{screen}");
