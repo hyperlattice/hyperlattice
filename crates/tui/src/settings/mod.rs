@@ -342,6 +342,8 @@ fn push_keybinding_query_token(tokens: &mut Vec<String>, token: &str) {
         "option" => "alt",
         "cmd" | "command" | "meta" | "win" => "super",
         "escape" => "esc",
+        "return" => "enter",
+        "del" => "delete",
         other => other,
     };
     if !tokens.iter().any(|existing| existing == token) {
@@ -862,6 +864,17 @@ mod tests {
         let rows = keybinding_rows(&bindings, &specs, "ctrl + k");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command.id, "palette.open");
+
+        for (key, query) in [("ctrl+enter", "ctrl return"), ("ctrl+delete", "ctrl del")] {
+            let aliases = vec![Binding {
+                key: KeyCombo::parse(key).unwrap(),
+                command: Command::new("test.alias"),
+                when: None,
+            }];
+            let rows = keybinding_rows(&aliases, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.alias");
+        }
     }
 
     #[test]
