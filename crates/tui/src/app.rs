@@ -2614,7 +2614,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                                 .first()
                                 .copied()
                         });
-                    follow_ups.extend(restored.map(Action::SelectSession));
+                    if let Some(session) = restored {
+                        follow_ups.extend(select_session_with_read(state, session, false));
+                    }
                 }
             }
         }
@@ -2689,6 +2691,14 @@ pub(crate) fn chat_session_settled(state: &AppState) -> bool {
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    select_session_with_read(state, session, true)
+}
+
+fn select_session_with_read(
+    state: &mut AppState,
+    session: SessionId,
+    mark_read: bool,
+) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
     }
@@ -2697,7 +2707,9 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.note_session_visit(session);
-    state.model.mark_session_read(session);
+    if mark_read {
+        state.model.mark_session_read(session);
+    }
     state.chat_open = true;
     state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
