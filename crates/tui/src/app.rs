@@ -2060,7 +2060,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             resume_session,
             ..
         } => {
-            sidebar::note_session_resume(&mut state.sidebar, *session, *resume_session);
+            let changed =
+                sidebar::note_session_resume(&mut state.sidebar, *session, *resume_session);
+            if changed
+                && (sidebar::session_in_group(&state.sidebar, *session)
+                    || sidebar::session_in_group(&state.sidebar, *resume_session))
+            {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);

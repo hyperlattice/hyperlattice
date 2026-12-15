@@ -259,15 +259,36 @@ fn group_name(state: &State, id: u64) -> Option<&str> {
         .map(String::as_str)
 }
 
+fn same_aliased_session(state: &State, left: SessionId, right: SessionId) -> bool {
+    left == right
+        || state.resume_sessions.get(&left) == Some(&right)
+        || state.resume_sessions.get(&right) == Some(&left)
+}
+
 fn session_group(state: &State, session: SessionId) -> Option<&str> {
-    state
-        .session_groups
-        .iter()
-        .find_map(|(name, sessions)| sessions.contains(&session).then_some(name.as_str()))
+    state.session_groups.iter().find_map(|(name, sessions)| {
+        sessions
+            .iter()
+            .any(|member| same_aliased_session(state, *member, session))
+            .then_some(name.as_str())
+    })
+}
+
+pub fn session_in_group(state: &State, session: SessionId) -> bool {
+    session_group(state, session).is_some()
 }
 
 fn grouped_session_ids(state: &State) -> HashSet<SessionId> {
-    state.session_groups.values().flatten().copied().collect()
+    let mut grouped: HashSet<_> = state.session_groups.values().flatten().copied().collect();
+    for (session, resume) in &state.resume_sessions {
+        if grouped.contains(session) {
+            grouped.insert(*resume);
+        }
+        if grouped.contains(resume) {
+            grouped.insert(*session);
+        }
+    }
+    grouped
 }
 
 fn ordered_group_names(state: &State) -> Vec<&str> {
@@ -290,6 +311,26 @@ fn prune_session_group_order(state: &mut State) {
         .retain(|name| state.session_groups.contains_key(name));
 }
 
+fn model_session_for_group<'a>(
+    state: &State,
+    model: &'a Model,
+    session: SessionId,
+) -> Option<&'a hl_core::SessionMeta> {
+    if let Some(meta) = model.session(session) {
+        return Some(meta);
+    }
+    if let Some(resume) = state.resume_sessions.get(&session)
+        && let Some(meta) = model.session(*resume)
+    {
+        return Some(meta);
+    }
+    state
+        .resume_sessions
+        .iter()
+        .find(|(_, resume)| **resume == session)
+        .and_then(|(live, _)| model.session(*live))
+}
+
 fn group_member_metas<'a>(
     state: &State,
     model: &'a Model,
@@ -300,7 +341,7 @@ fn group_member_metas<'a>(
         .get(name)
         .into_iter()
         .flatten()
-        .filter_map(|session| model.session(*session))
+        .filter_map(|session| model_session_for_group(state, model, *session))
         .enumerate()
         .collect();
     sort_sessions_by_activity(&mut sessions);
@@ -765,6 +806,9 @@ pub fn replace_session_order(state: &mut State, old: SessionId, new: SessionId) 
         members.retain(|session| seen.insert(*session));
         changed = true;
     }
+    if state.resume_sessions.remove(&old).is_some() {
+        changed = true;
+    }
     if changed {
         state.shape_revision += 1;
     }
@@ -773,6 +817,11 @@ pub fn replace_session_order(state: &mut State, old: SessionId, new: SessionId) 
 
 pub fn remove_session(state: &mut State, session: SessionId) -> bool {
     let removed = remove_session_from_groups(state, session);
+    let aliases = state.resume_sessions.len();
+    state
+        .resume_sessions
+        .retain(|live, resume| *live != session && *resume != session);
+    let aliases_changed = state.resume_sessions.len() != aliases;
     if removed {
         state
             .collapsed_groups
@@ -780,7 +829,7 @@ pub fn remove_session(state: &mut State, session: SessionId) -> bool {
         prune_session_group_order(state);
         state.shape_revision += 1;
     }
-    removed
+    removed || aliases_changed
 }
 
 pub fn wake(state: &mut State, session: SessionId) -> bool {
@@ -1020,6 +1069,12 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
         .filter(|session| seen_session_order.insert(*session))
         .collect();
     state.session_groups = normalize_session_groups(&prefs.session_groups);
+    state.resume_sessions = prefs
+        .session_resume_ids
+        .iter()
+        .filter(|(session, resume)| session != resume)
+        .map(|(session, resume)| (*session, *resume))
+        .collect();
     let mut seen_group_order = HashSet::new();
     state.session_group_order = prefs
         .session_group_order
@@ -1055,11 +1110,11 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.shape_revision += 1;
 }
 
-pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) {
+pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) -> bool {
     if session == resume {
-        state.resume_sessions.remove(&session);
+        state.resume_sessions.remove(&session).is_some()
     } else {
-        state.resume_sessions.insert(session, resume);
+        state.resume_sessions.insert(session, resume) != Some(resume)
     }
 }
 
@@ -1089,6 +1144,18 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
                 .collect();
             (!members.is_empty()).then(|| (name.clone(), members))
         })
+        .collect();
+    let grouped_members: HashSet<_> = state.session_groups.values().flatten().copied().collect();
+    prefs.session_resume_ids = state
+        .resume_sessions
+        .iter()
+        .filter(|(session, resume)| {
+            grouped_members.iter().any(|member| {
+                same_aliased_session(state, *member, **session)
+                    || same_aliased_session(state, *member, **resume)
+            })
+        })
+        .map(|(session, resume)| (*session, *resume))
         .collect();
     prefs.session_group_order = state.session_group_order.clone();
     prefs.collapsed_session_groups = state.collapsed_groups.iter().cloned().collect();
@@ -1740,9 +1807,18 @@ fn remember_filter(state: &mut State, value: &str) -> bool {
 
 fn remove_session_from_groups(state: &mut State, session: SessionId) -> bool {
     let mut removed = false;
+    let mut aliases = HashSet::from([session]);
+    if let Some(resume) = state.resume_sessions.get(&session) {
+        aliases.insert(*resume);
+    }
+    for (live, resume) in &state.resume_sessions {
+        if *resume == session {
+            aliases.insert(*live);
+        }
+    }
     for members in state.session_groups.values_mut() {
         let before = members.len();
-        members.retain(|member| *member != session);
+        members.retain(|member| !aliases.contains(member));
         removed |= before != members.len();
     }
     state
@@ -4187,6 +4263,70 @@ mod tests {
         crate::sidebar::write_prefs(&sidebar, &mut prefs);
 
         assert_eq!(prefs.session_groups.get("release"), Some(&vec![resume]));
+        assert_eq!(prefs.session_resume_ids.get(&live), Some(&resume));
+    }
+
+    #[test]
+    fn saved_group_aliases_match_live_daemon_sessions() {
+        let mut state = booted(100, 30);
+        let live = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x3333);
+        let prefs = crate::prefs::Prefs {
+            session_groups: std::collections::BTreeMap::from([(
+                "release".to_string(),
+                vec![resume],
+            )]),
+            session_resume_ids: std::collections::BTreeMap::from([(live, resume)]),
+            ..crate::prefs::Prefs::default()
+        };
+
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+
+        assert!(crate::sidebar::session_in_group(&state.sidebar, live));
+        assert_eq!(
+            super::group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            vec![live]
+        );
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[0], Row::Group(super::group_row_id("release")));
+        assert_eq!(visible[1], Row::Session(live));
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| **row == Row::Session(live))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn binding_a_grouped_chat_saves_its_resume_alias() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x4444);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+
+        let effects = update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionBound {
+                session,
+                native_id: "native".into(),
+                resume_session: resume,
+            }),
+        );
+
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(
+            state.prefs().session_resume_ids.get(&session),
+            Some(&resume)
+        );
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![resume])
+        );
     }
 
     #[test]
