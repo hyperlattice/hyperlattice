@@ -2312,7 +2312,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         target
                             .and_then(|session| cx.model.transcripts.get(&session))
                             .and_then(|transcript| transcript.user_messages().next())
-                            .filter(|text| !text.trim().is_empty())
+                            .filter(|text| !text.trim().is_empty() && text.trim() != "[attachment]")
                             .map(|text| text.trim_end().to_owned())
                     });
                 let Some(body) = body else {
@@ -10626,6 +10626,19 @@ mod tests {
             templates(&state),
             vec![("summary".into(), "Summarize the failing tests".into())]
         );
+    }
+
+    #[test]
+    fn save_template_ignores_an_attachment_only_transcript_placeholder() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.push_user("[attachment]");
+        state.model.transcripts.insert(session, transcript);
+        type_text(&mut state, "/save-template attachment");
+        assert_ne!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.composer.templates.is_empty());
     }
 
     #[test]

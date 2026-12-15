@@ -1403,6 +1403,17 @@ impl Model {
         }
     }
 
+    pub fn note_local_history_event(&mut self, session: SessionId, event: &AgentEvent) {
+        if !history_durable(event) {
+            return;
+        }
+        let pending = self.pending_history_events.entry(session).or_default();
+        if pending_text_kind(event).is_none() {
+            close_pending_text(pending);
+        }
+        push_pending_history_event(pending, event);
+    }
+
     pub fn history_base_seq(&self, session: SessionId) -> Option<u64> {
         self.history_base_seqs.get(&session).copied()
     }
