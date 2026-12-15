@@ -69,6 +69,13 @@ hyperlattice automation start
 hyperlattice automation ls
 ```
 
+Pass `--gate` to skip a scheduled run without starting the agent unless a shell command succeeds in the automation directory. Manual `automation run` invocations ignore the gate.
+
+```sh
+hyperlattice automation add dirty-review "Review uncommitted changes" --every 30m \
+  --gate 'test -n "$(git status --porcelain)"'
+```
+
 ## Agent orchestration
 
 Use `orchestrate` to run and inspect several agents from the command line. Workers continue after the command exits. Give each worker a worktree when it needs to edit files independently.
