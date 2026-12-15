@@ -46,7 +46,9 @@ impl Default for CheckoutPlan {
 /// configuration, and deinitializing from one checkout would erase settings
 /// used by the others.
 pub fn prepare_for_removal(target: &Path) -> Result<bool, String> {
-    validate_gitlinks(target, target, 0)
+    let indexed = validate_gitlinks(target, target, 0)?;
+    let retained = validate_retained_metadata(target)?;
+    Ok(indexed || retained)
 }
 
 fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<bool, String> {
@@ -89,7 +91,7 @@ fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<boo
     Ok(requires_force)
 }
 
-fn retained_gitdir(repository: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
+fn worktree_gitdir(repository: &Path) -> Result<PathBuf, String> {
     let output = git_command()
         .current_dir(repository)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -101,56 +103,70 @@ fn retained_gitdir(repository: &Path, relative: &str) -> Result<Option<PathBuf>,
             command_error(&output)
         ));
     }
-    let git_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    let mut retained = git_dir.join("modules");
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(format!("submodule {relative} has an unsafe path"));
-        }
-        retained.push(part);
-    }
-    if !retained.exists() {
-        return Ok(None);
-    }
-    let canonical = retained
-        .canonicalize()
-        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
-    let expected = git_dir
-        .join("modules")
-        .canonicalize()
-        .unwrap_or_else(|_| git_dir.join("modules"));
-    if !canonical.starts_with(expected) {
-        return Err(format!(
-            "submodule {relative} metadata resolves outside the worktree metadata directory; move it before removal"
-        ));
-    }
-    Ok(Some(canonical))
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    ))
 }
 
-fn retained_child_gitdir(gitdir: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
-    let mut retained = gitdir.join("modules");
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(format!("submodule {relative} has an unsafe path"));
+fn scan_retained_gitdirs(
+    dir: &Path,
+    depth: usize,
+    gitdirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > 32 {
+        return Err("retained submodule metadata is nested too deeply to remove safely".to_owned());
+    }
+    if dir.join("HEAD").is_file() && dir.join("config").is_file() {
+        gitdirs.push(dir.to_path_buf());
+        let nested = dir.join("modules");
+        if nested.is_dir() {
+            scan_retained_gitdirs(&nested, depth + 1, gitdirs)?;
         }
-        retained.push(part);
+        return Ok(());
     }
-    if !retained.exists() {
-        return Ok(None);
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("could not inspect retained submodule metadata: {error}"))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("could not inspect retained submodule metadata: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("could not inspect retained submodule metadata: {error}"))?;
+        if file_type.is_symlink() {
+            return Err(
+                "retained submodule metadata contains a symlink; repair it before removing the worktree"
+                    .to_owned(),
+            );
+        }
+        if file_type.is_dir() {
+            scan_retained_gitdirs(&entry.path(), depth + 1, gitdirs)?;
+        }
     }
-    let canonical = retained
-        .canonicalize()
-        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
-    let expected = gitdir
-        .join("modules")
-        .canonicalize()
-        .unwrap_or_else(|_| gitdir.join("modules"));
-    if !canonical.starts_with(expected) {
-        return Err(format!(
-            "submodule {relative} metadata resolves outside the parent submodule metadata directory; move it before removal"
-        ));
+    Ok(())
+}
+
+fn validate_retained_metadata(target: &Path) -> Result<bool, String> {
+    let modules = worktree_gitdir(target)?.join("modules");
+    let Ok(metadata) = modules.symlink_metadata() else {
+        return Ok(false);
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(
+            "retained submodule metadata is not a directory; repair it before removing the worktree"
+                .to_owned(),
+        );
     }
-    Ok(Some(canonical))
+    let mut gitdirs = Vec::new();
+    scan_retained_gitdirs(&modules, 0, &mut gitdirs)?;
+    for gitdir in &gitdirs {
+        let relative = gitdir
+            .strip_prefix(&modules)
+            .unwrap_or(gitdir)
+            .display()
+            .to_string();
+        validate_retained_gitlink(&relative, gitdir)?;
+    }
+    Ok(!gitdirs.is_empty())
 }
 
 fn retained_git_command(gitdir: &Path) -> std::process::Command {
@@ -164,10 +180,7 @@ fn retained_git_command(gitdir: &Path) -> std::process::Command {
     command
 }
 
-fn validate_retained_gitlink(relative: &str, gitdir: &Path, depth: usize) -> Result<(), String> {
-    if depth > 16 {
-        return Err("submodules are nested too deeply to remove safely".to_owned());
-    }
+fn validate_retained_gitlink(relative: &str, gitdir: &Path) -> Result<(), String> {
     for operation in [
         "rebase-merge",
         "rebase-apply",
@@ -179,39 +192,6 @@ fn validate_retained_gitlink(relative: &str, gitdir: &Path, depth: usize) -> Res
             return Err(format!(
                 "submodule {relative} has a Git operation in progress; finish or abort it before removing the worktree"
             ));
-        }
-    }
-
-    let entries = retained_git_command(gitdir)
-        .args(["ls-files", "--stage", "-z"])
-        .output()
-        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
-    if !entries.status.success() {
-        return Err(format!(
-            "could not inspect submodule {relative}: {}",
-            command_error(&entries)
-        ));
-    }
-    for record in entries
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let Some((metadata, path)) = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .map(|separator| (&record[..separator], &record[separator + 1..]))
-        else {
-            continue;
-        };
-        if !metadata.starts_with(b"160000 ") {
-            continue;
-        }
-        let child = String::from_utf8(path.to_vec()).map_err(|_| {
-            "non-UTF-8 submodule paths are not supported during worktree removal".to_owned()
-        })?;
-        if let Some(child_gitdir) = retained_child_gitdir(gitdir, &child)? {
-            validate_retained_gitlink(&format!("{relative}/{child}"), &child_gitdir, depth + 1)?;
         }
     }
 
@@ -250,20 +230,6 @@ fn validate_retained_gitlink(relative: &str, gitdir: &Path, depth: usize) -> Res
     Ok(())
 }
 
-fn validate_unpopulated_gitlink(
-    repository: &Path,
-    relative: &str,
-    depth: usize,
-) -> Result<bool, String> {
-    match retained_gitdir(repository, relative)? {
-        Some(gitdir) => {
-            validate_retained_gitlink(relative, &gitdir, depth)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
 fn validate_gitlink(
     root: &Path,
     repository: &Path,
@@ -272,7 +238,7 @@ fn validate_gitlink(
 ) -> Result<bool, String> {
     let path = repository.join(relative);
     let Ok(metadata) = path.symlink_metadata() else {
-        return validate_unpopulated_gitlink(repository, relative, depth);
+        return Ok(false);
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
@@ -282,7 +248,7 @@ fn validate_gitlink(
     let mut entries = std::fs::read_dir(&path)
         .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
     if entries.next().is_none() {
-        return validate_unpopulated_gitlink(repository, relative, depth);
+        return Ok(false);
     }
     let git_marker = path.join(".git");
     if git_marker.is_dir() {
@@ -2973,6 +2939,33 @@ mod checkout_option_tests {
             &["worktree", "remove", "--force", &deinitialized_path],
         );
         assert!(!deinitialized.exists());
+
+        let removed_submodule = temp.path().join("worktrees/removed-submodule");
+        create(&root, "submodules/removed-submodule", &removed_submodule).unwrap();
+        git(&removed_submodule, &["rm", "-q", "inner"]);
+        git(
+            &removed_submodule,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "remove inner submodule",
+            ],
+        );
+        assert!(!removed_submodule.join("inner").exists());
+        assert!(prepare_for_removal(&removed_submodule).unwrap());
+        let removed_path = removed_submodule.to_string_lossy().into_owned();
+        let ordinary = Command::new("git")
+            .current_dir(&root)
+            .args(["worktree", "remove", &removed_path])
+            .output()
+            .unwrap();
+        assert!(!ordinary.status.success());
+        git(&root, &["worktree", "remove", "--force", &removed_path]);
+        assert!(!removed_submodule.exists());
 
         let retained_unpublished = temp.path().join("worktrees/retained-unpublished");
         create(
