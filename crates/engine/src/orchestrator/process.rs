@@ -39,6 +39,9 @@ pub(super) fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine)
             cwd,
             branch,
         } => {
+            if cursor.session_id != Some(session) {
+                cursor.native_session_id = None;
+            }
             cursor.session_id = Some(session);
             cursor.session_cwd = Some(cwd);
             cursor.session_branch = branch;

@@ -167,6 +167,10 @@ pub enum WorkerDriver {
         model: Option<SharedText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<SharedText>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_model: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_effort: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
     },
@@ -955,6 +959,8 @@ mod tests {
                 provider_wide_account: false,
                 model: Some(Arc::from("devin")),
                 effort: None,
+                clear_model: false,
+                clear_effort: false,
                 session_id: Some(SessionId::from_u128(3)),
             },
             owns: vec![Arc::from("crates/core/**")],

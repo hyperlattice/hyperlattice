@@ -1269,6 +1269,8 @@ impl World {
                 match setting {
                     SessionSetting::Model(value) => config.model = Some(value),
                     SessionSetting::Effort(value) => config.effort = Some(value),
+                    SessionSetting::ClearModel => config.model = None,
+                    SessionSetting::ClearEffort => config.effort = None,
                     SessionSetting::Mode(value) => config.mode = Some(value),
                     SessionSetting::Permission(value) => config.permission = Some(value),
                     SessionSetting::Fast(value) => config.fast = value,
@@ -1795,6 +1797,63 @@ mod tests {
                 .iter()
                 .any(|a| a.id == session.account)
         }));
+    }
+
+    #[tokio::test]
+    async fn clear_model_and_effort_restore_provider_defaults() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let session = snapshot.sessions[0].id;
+        while engine.events.try_recv().is_ok() {}
+
+        for setting in [
+            SessionSetting::Model("model-a".into()),
+            SessionSetting::Effort("high".into()),
+        ] {
+            engine
+                .commands
+                .send(EngineCommand::SetSessionConfig { session, setting })
+                .unwrap();
+        }
+        let EngineEvent::SessionConfig { config, .. } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionConfig { session: got, config }
+                    if *got == session && config.model.as_deref() == Some("model-a") && config.effort.as_deref() == Some("high")
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(config.model.as_deref(), Some("model-a"));
+        assert_eq!(config.effort.as_deref(), Some("high"));
+
+        for setting in [SessionSetting::ClearModel, SessionSetting::ClearEffort] {
+            engine
+                .commands
+                .send(EngineCommand::SetSessionConfig { session, setting })
+                .unwrap();
+        }
+        let EngineEvent::SessionConfig { config, .. } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionConfig { session: got, config }
+                    if *got == session && config.model.is_none() && config.effort.is_none()
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert!(config.model.is_none());
+        assert!(config.effort.is_none());
     }
 
     #[tokio::test]

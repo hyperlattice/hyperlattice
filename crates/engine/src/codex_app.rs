@@ -515,6 +515,20 @@ impl Client {
                 self.config.model = Some(value);
             }
             SessionSetting::Effort(value) => self.config.effort = Some(value),
+            SessionSetting::ClearModel => {
+                self.config.model = self.default_model.clone();
+            }
+            SessionSetting::ClearEffort => {
+                let model = self
+                    .config
+                    .model
+                    .clone()
+                    .or_else(|| self.default_model.clone());
+                self.config.effort = model
+                    .as_deref()
+                    .and_then(|model| self.efforts.get(model))
+                    .and_then(|(_, default)| default.clone());
+            }
             SessionSetting::Mode(value) => self.config.mode = Some(value),
             SessionSetting::Permission(value) => self.config.permission = Some(value),
             SessionSetting::Fast(value) => self.config.fast = value,
@@ -1900,6 +1914,58 @@ mod tests {
         assert_eq!(result.overall_confidence_pct, Some(75));
         assert!(parse_review_result(&format!("```json\n{payload}\n```")).is_some());
         assert!(parse_review_result("No findings.").is_none());
+    }
+
+    #[tokio::test]
+    async fn clearing_model_and_effort_uses_the_advertised_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig {
+            model: Some("gpt-b".into()),
+            effort: Some("low".into()),
+            ..SessionConfig::default()
+        };
+        let spec = spec(dir.path().to_owned(), None, config);
+        let (verified, mut verified_rx) = mpsc::unbounded_channel();
+        let (handle, _watch) = start(
+            spec,
+            mock_connector(Vec::new(), move |_, mut peer| {
+                let verified = verified.clone();
+                async move {
+                    let init = peer.expect("initialize").await;
+                    peer.reply(&init, json!({ "userAgent": "test" })).await;
+                    peer.expect("initialized").await;
+                    let start = peer.expect("thread/start").await;
+                    assert_eq!(start["params"]["model"], "gpt-b");
+                    peer.reply(&start, json!({ "thread": { "id": "thr-defaults" } }))
+                        .await;
+                    let list = peer.expect("model/list").await;
+                    peer.reply(
+                        &list,
+                        json!({ "data": [
+                        { "model": "gpt-a", "displayName": "GPT A", "isDefault": true,
+                          "defaultReasoningEffort": "high",
+                          "supportedReasoningEfforts": [{ "reasoningEffort": "high" }] },
+                        { "model": "gpt-b", "displayName": "GPT B",
+                          "defaultReasoningEffort": "low",
+                          "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] }
+                    ] }),
+                    )
+                    .await;
+                    let turn = peer.expect("turn/start").await;
+                    assert_eq!(turn["params"]["model"], "gpt-a");
+                    assert_eq!(turn["params"]["effort"], "high");
+                    peer.reply(&turn, json!({ "turn": { "id": "turn-defaults" } }))
+                        .await;
+                    let _ = verified.send(());
+                }
+            }),
+        );
+        let _ = handle.send(SessionControl::SetSetting(SessionSetting::ClearModel));
+        let _ = handle.send(SessionControl::SetSetting(SessionSetting::ClearEffort));
+        let _ = handle.send(prompt("use defaults"));
+        timeout(Duration::from_secs(5), verified_rx.recv())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

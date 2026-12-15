@@ -12,7 +12,7 @@ use hl_engine::orchestrator::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn build_structured_driver(
+pub(super) fn build_structured_driver(
     context: &OrchestrateContext,
     provider: &str,
     account: Option<&str>,
@@ -179,6 +179,27 @@ fn structured_worker_account_selection(
     }
 }
 
+fn push_driver_override_args(
+    args: &mut Vec<String>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    clear_model: bool,
+    clear_effort: bool,
+) {
+    if let Some(model) = model {
+        args.push("--model".into());
+        args.push(model.to_string());
+    } else if clear_model {
+        args.push("--clear-model".into());
+    }
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    } else if clear_effort {
+        args.push("--clear-effort".into());
+    }
+}
+
 fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
@@ -212,6 +233,8 @@ fn spawn_structured(
             provider_wide_account,
             model,
             effort,
+            clear_model,
+            clear_effort,
             ..
         } = &worker.driver
         else {
@@ -266,14 +289,13 @@ fn spawn_structured(
             args.push("--account".into());
             args.push(account);
         }
-        if let Some(model) = model {
-            args.push("--model".into());
-            args.push(model.to_string());
-        }
-        if let Some(effort) = effort {
-            args.push("--effort".into());
-            args.push(effort.to_string());
-        }
+        push_driver_override_args(
+            &mut args,
+            model.as_deref(),
+            effort.as_deref(),
+            *clear_model,
+            *clear_effort,
+        );
         let mut env = BTreeMap::new();
         env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
         env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
@@ -466,6 +488,21 @@ pub(super) fn send_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_driver_overrides_are_explicitly_reset_for_headless_runs() {
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, None, None, true, true);
+        assert_eq!(args, ["--clear-model", "--clear-effort"]);
+
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, None, None, false, false);
+        assert!(args.is_empty());
+
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, Some("model-a"), Some("high"), true, true);
+        assert_eq!(args, ["--model", "model-a", "--effort", "high"]);
+    }
 
     #[test]
     fn automatic_placement_infers_the_explicit_worker_provider() {

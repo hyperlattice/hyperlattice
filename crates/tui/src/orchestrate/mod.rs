@@ -1,4 +1,5 @@
 mod attach;
+mod configure;
 mod print;
 mod spawn;
 mod wait;
@@ -77,6 +78,26 @@ pub enum OrchestrateCommand {
         requirements: Vec<String>,
         #[command(flatten)]
         selector: Box<RunSelector>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Configure a structured worker for future prompts")]
+    Configure {
+        label: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, conflicts_with = "clear_model")]
+        model: Option<String>,
+        #[arg(long, help = "Use the provider default model for future prompts")]
+        clear_model: bool,
+        #[arg(long, conflicts_with = "clear_effort")]
+        effort: Option<String>,
+        #[arg(long, help = "Use the provider default effort for future prompts")]
+        clear_effort: bool,
+        #[command(flatten)]
+        selector: RunSelector,
         #[arg(long)]
         json: bool,
     },
@@ -208,6 +229,30 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             )
             .await?
         }
+        OrchestrateCommand::Configure {
+            label,
+            provider,
+            account,
+            model,
+            clear_model,
+            effort,
+            clear_effort,
+            selector,
+            json,
+        } => configure::configure_worker(
+            &context,
+            label,
+            configure::ConfigureChanges {
+                provider,
+                account,
+                model,
+                clear_model,
+                effort,
+                clear_effort,
+            },
+            selector,
+            json,
+        )?,
         OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
         OrchestrateCommand::Status {
             label,
