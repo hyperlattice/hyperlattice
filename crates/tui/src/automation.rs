@@ -539,7 +539,25 @@ impl Drop for StoreLock {
     }
 }
 
-struct ActiveRun(PathBuf);
+struct ActiveRun {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+fn active_lock_path(marker: &Path) -> PathBuf {
+    marker.with_extension("lock")
+}
+
+fn open_active_lock(marker: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(marker.parent()?).ok()?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(active_lock_path(marker))
+        .ok()
+}
 
 impl ActiveRun {
     fn acquire(paths: &Paths, name: &str, kind: AutomationRunKind) -> Option<Self> {
@@ -547,14 +565,17 @@ impl ActiveRun {
             .data
             .join("automation-active")
             .join(format!("{name}.pid"));
-        std::fs::create_dir_all(path.parent()?).ok()?;
+        let lock = open_active_lock(&path)?;
+        if lock.try_lock().is_err() {
+            return None;
+        }
         for _ in 0..2 {
             let mut options = std::fs::OpenOptions::new();
             match options.create_new(true).write(true).open(&path) {
                 Ok(mut file) => {
                     use std::io::Write as _;
                     writeln!(file, "{}\n{}", std::process::id(), kind.marker()).ok()?;
-                    return Some(Self(path));
+                    return Some(Self { path, _lock: lock });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let live = std::fs::read_to_string(&path)
@@ -575,7 +596,7 @@ impl ActiveRun {
 impl ActiveRun {
     fn update_pid(&self, pid: u32, kind: AutomationRunKind) {
         let _ = write_private(
-            &self.0,
+            &self.path,
             format!("{}\n{}\n{pid}\n", std::process::id(), kind.marker()).as_bytes(),
         );
     }
@@ -584,7 +605,7 @@ impl ActiveRun {
 impl Drop for ActiveRun {
     fn drop(&mut self) {
         if !scheduler_stopping() {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -1224,21 +1245,38 @@ fn cleanup_legacy_active_runs(runs: Vec<LegacyActiveRun>) {
         if std::fs::read_to_string(&run.path).ok().as_deref() != Some(run.content.as_str()) {
             continue;
         }
+        let lock_guard = match open_active_lock(&run.path) {
+            Some(lock) if lock.try_lock().is_ok() => Some(lock),
+            _ => None,
+        };
         #[cfg(unix)]
         {
-            let members = unix_process_group_members(run.pid);
-            let verified = run.members.iter().any(|member| members.contains(member));
-            if verified {
+            let members_still_running = || {
+                let members = unix_process_group_members(run.pid);
+                run.members.iter().any(|member| members.contains(member))
+            };
+            if members_still_running() {
                 let _ = signal_process_group_only(run.pid, false);
                 std::thread::sleep(Duration::from_millis(300));
-                let members = unix_process_group_members(run.pid);
-                let verified = run.members.iter().any(|member| members.contains(member));
-                if verified {
+                if members_still_running() {
                     let _ = signal_process_group_only(run.pid, true);
                 }
+                for _ in 0..40 {
+                    if !members_still_running() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if members_still_running() {
+                continue;
             }
         }
-        let _ = std::fs::remove_file(&run.path);
+        if lock_guard.is_some()
+            && std::fs::read_to_string(&run.path).ok().as_deref() == Some(run.content.as_str())
+        {
+            let _ = std::fs::remove_file(&run.path);
+        }
     }
 }
 
@@ -1871,6 +1909,21 @@ mod tests {
         assert_eq!(active_marker("123\n"), Some((123, true)));
         assert_eq!(controlled_marker_pid("123\nscheduled\n456\n"), Some(456));
         assert_eq!(controlled_marker_pid("123\nscheduled\n"), None);
+    }
+
+    #[test]
+    fn active_runs_remain_exclusive_while_their_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let first = ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).unwrap();
+        let marker = paths.data.join("automation-active/nightly.pid");
+        std::fs::write(&marker, "999999999\nmanual\n").unwrap();
+        assert!(ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).is_none());
+        drop(first);
+        assert!(ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).is_some());
     }
 
     #[test]
