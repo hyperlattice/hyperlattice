@@ -642,13 +642,16 @@ impl Model {
             },
             EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
+                let manual_identities = self.manual_unread_identity(session);
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
                 self.native_ids.remove(&session);
                 self.resume_sessions.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
-                self.manual_unread.remove(&session);
+                for identity in manual_identities {
+                    self.manual_unread.remove(&identity);
+                }
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -809,7 +812,9 @@ impl Model {
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
                 self.unread.remove(&session);
-                self.manual_unread.remove(&session);
+                for identity in self.manual_unread_identity(session) {
+                    self.manual_unread.remove(&identity);
+                }
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History {
@@ -1240,6 +1245,12 @@ impl Model {
             } => {
                 self.native_ids.insert(session, native_id);
                 self.resume_sessions.insert(session, resume_session);
+                if self.manual_unread.contains(&session)
+                    || self.manual_unread.contains(&resume_session)
+                {
+                    self.manual_unread.insert(session);
+                    self.manual_unread.insert(resume_session);
+                }
             }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
@@ -1608,18 +1619,41 @@ impl Model {
         self.unread.contains(&session) || self.manual_unread.contains(&session)
     }
 
+    fn manual_unread_identity(&self, session: SessionId) -> Vec<SessionId> {
+        let mut identity = vec![session];
+        if let Some(resume_session) = self.resume_sessions.get(&session) {
+            identity.push(*resume_session);
+        }
+        identity.extend(
+            self.resume_sessions
+                .iter()
+                .filter_map(|(bound, resume_session)| {
+                    (*resume_session == session).then_some(*bound)
+                }),
+        );
+        identity
+    }
+
     pub fn mark_session_read(&mut self, session: SessionId) -> bool {
         self.unread.remove(&session);
-        self.manual_unread.remove(&session)
+        let mut removed = false;
+        for identity in self.manual_unread_identity(session) {
+            removed |= self.manual_unread.remove(&identity);
+        }
+        removed
     }
 
     pub fn toggle_session_read(&mut self, session: SessionId) -> bool {
         if self.read_state_unread(session) {
             self.unread.remove(&session);
-            self.manual_unread.remove(&session);
+            for identity in self.manual_unread_identity(session) {
+                self.manual_unread.remove(&identity);
+            }
             false
         } else {
-            self.manual_unread.insert(session);
+            for identity in self.manual_unread_identity(session) {
+                self.manual_unread.insert(identity);
+            }
             true
         }
     }

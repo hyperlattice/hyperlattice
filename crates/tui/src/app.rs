@@ -8065,6 +8065,14 @@ mod tests {
         assert_eq!(saved.len(), 2);
         assert!(saved.contains(&session));
         assert!(saved.contains(&resume));
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.manual_unread.contains(&session));
+        assert!(!state.model.manual_unread.contains(&resume));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
     }
 
     #[test]
