@@ -1556,7 +1556,10 @@ impl Live {
                 let wt_dir = root.join(".worktrees").join(branch.replace('/', "-"));
                 let created = crate::worktree::create(&root, &branch, &wt_dir);
                 match created {
-                    Ok(()) => {
+                    Ok(created) => {
+                        for warning in created.warnings {
+                            self.notice(NoticeLevel::Warning, warning);
+                        }
                         let meta = SessionMeta {
                             id: SessionId::random(),
                             account,

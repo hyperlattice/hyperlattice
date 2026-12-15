@@ -3475,7 +3475,9 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
             root,
             branch,
         } => {
-            let status = git_command(&cwd).args(["status", "--porcelain"]).output();
+            let status = git_command(&cwd)
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .output();
             match status {
                 Ok(out) if out.status.success() && out.stdout.is_empty() => {}
                 Ok(out) if out.status.success() => {
@@ -3543,10 +3545,44 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
-            let removed = git_command(&root)
-                .args(["worktree", "remove"])
-                .arg(&cwd)
+            let force_after_submodule_validation =
+                match hl_engine::worktree::prepare_for_removal(&cwd) {
+                    Ok(force) => force,
+                    Err(error) => {
+                        notify(NoticeLevel::Warning, error);
+                        return;
+                    }
+                };
+            let final_status = git_command(&cwd)
+                .args(["status", "--porcelain", "--untracked-files=all"])
                 .output();
+            match final_status {
+                Ok(out) if out.status.success() && out.stdout.is_empty() => {}
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree changed while cleanup was being prepared; commit, stash, or remove the new files first.".into(),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not reinspect the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let mut remove = git_command(&root);
+            remove.args(["worktree", "remove"]);
+            if force_after_submodule_validation {
+                remove.arg("--force");
+            }
+            let removed = remove.arg(&cwd).output();
             match removed {
                 Ok(out) if out.status.success() => {}
                 Ok(out) => {

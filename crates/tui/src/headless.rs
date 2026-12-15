@@ -397,8 +397,15 @@ async fn execute(
         }
         let existing: std::collections::HashSet<SessionId> =
             snapshot.sessions.iter().map(|session| session.id).collect();
-        let meta =
-            wait_for_session(&mut engine, account, project, &existing, options.worktree).await?;
+        let meta = wait_for_session(
+            &mut engine,
+            account,
+            project,
+            &existing,
+            options.worktree,
+            options.json,
+        )
+        .await?;
         (meta.id, meta)
     };
     outcome.session = Some(session);
@@ -625,6 +632,7 @@ async fn wait_for_session(
     project: ProjectId,
     existing: &std::collections::HashSet<SessionId>,
     worktree: bool,
+    json: bool,
 ) -> Result<hl_core::SessionMeta> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(10) {
@@ -639,9 +647,20 @@ async fn wait_for_session(
             Ok(Some(EngineEvent::Notice(notice)))
                 if worktree
                     && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error)
-                    && notice.text.contains("worktree") =>
+                    && (notice.text.starts_with("Could not create worktree:")
+                        || (notice.level == NoticeLevel::Error
+                            && notice.text.contains("worktree"))) =>
             {
                 bail!(notice.text);
+            }
+            Ok(Some(EngineEvent::Notice(notice)))
+                if worktree && notice.level == NoticeLevel::Warning =>
+            {
+                if json {
+                    emit(&JsonLine::Notice { notice: &notice })?;
+                } else {
+                    eprintln!("{}", notice.text);
+                }
             }
             Ok(Some(_)) => {}
             Ok(None) => bail!("engine stopped while creating the session"),
@@ -932,6 +951,74 @@ mod tests {
         assert!(
             !error.to_string().contains("startup"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_creation_warnings_do_not_fail_session_wait() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let account = hl_core::AccountId::from_u128(11);
+        let project = hl_core::ProjectId::from_u128(12);
+        let meta = hl_core::SessionMeta {
+            id: hl_core::SessionId::from_u128(13),
+            account,
+            project,
+            title: "worktree:test".into(),
+            cwd: PathBuf::from("/tmp/worktree"),
+            branch: Some("test".into()),
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: true,
+            parent: None,
+        };
+        events_out
+            .send(hl_core::EngineEvent::Notice(hl_core::Notice {
+                level: hl_core::NoticeLevel::Warning,
+                text: ".hyperlattice.toml is invalid; using the default worktree checkout".into(),
+            }))
+            .unwrap();
+        events_out
+            .send(hl_core::EngineEvent::SessionUpserted(meta.clone()))
+            .unwrap();
+        let mut engine = hl_engine::EngineHandle { commands, events };
+        let found = super::wait_for_session(
+            &mut engine,
+            account,
+            project,
+            &std::collections::HashSet::new(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, meta);
+    }
+
+    #[tokio::test]
+    async fn fatal_worktree_creation_warnings_fail_session_wait() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        events_out
+            .send(hl_core::EngineEvent::Notice(hl_core::Notice {
+                level: hl_core::NoticeLevel::Warning,
+                text: "Could not create worktree: target exists".into(),
+            }))
+            .unwrap();
+        let mut engine = hl_engine::EngineHandle { commands, events };
+        let error = super::wait_for_session(
+            &mut engine,
+            hl_core::AccountId::from_u128(11),
+            hl_core::ProjectId::from_u128(12),
+            &std::collections::HashSet::new(),
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not create worktree: target exists"
         );
     }
 
