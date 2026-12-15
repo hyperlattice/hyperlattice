@@ -508,6 +508,7 @@ impl AppState {
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
+        model.apply_unread_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let status_title = options.prefs.status_title;
         let mut state = Self {
@@ -594,6 +595,7 @@ impl AppState {
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
         self.model.write_note_prefs(&mut prefs);
+        self.model.write_unread_prefs(&mut prefs);
         prefs
     }
 
@@ -991,6 +993,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze"),
+        ("session.toggleRead", "Session: mark read or unread"),
         ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
@@ -1166,7 +1169,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         Action::Tree(tree::Msg::SessionChanged),
     ]);
     if let Some(session) = state.model.active {
-        state.model.unread.remove(&session);
+        if state.model.mark_session_read(session) {
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
         actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
         if !state.model.transcripts.contains_key(&session) {
             if !state.model.forward_syncing(session) {
@@ -2001,6 +2006,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 entries: snapshot.turn_queues.clone(),
             }));
         }
+        EngineEvent::SessionBound { session, .. }
+            if state.model.manual_unread.contains(session) =>
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
+        }
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
             follow_ups.push(Action::Effect(Effect::Launch(launch.clone())));
@@ -2091,6 +2101,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            if state.model.manual_unread.contains(session) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
             follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
                 session: *session,
                 suggestion: None,
@@ -2110,6 +2123,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .retain(|(submitted_session, _), _| submitted_session != session);
             if !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
+                || state.model.manual_unread.contains(session)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
@@ -2172,6 +2186,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             terminal::replace_session(&mut state.terminal, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
+                || state.model.manual_unread.contains(old)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
@@ -2604,7 +2619,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                                 .first()
                                 .copied()
                         });
-                    follow_ups.extend(restored.map(Action::SelectSession));
+                    if let Some(session) = restored {
+                        follow_ups.extend(select_session_with_read(state, session, false));
+                    }
                 }
             }
         }
@@ -2679,6 +2696,14 @@ pub(crate) fn chat_session_settled(state: &AppState) -> bool {
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    select_session_with_read(state, session, true)
+}
+
+fn select_session_with_read(
+    state: &mut AppState,
+    session: SessionId,
+    mark_read: bool,
+) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
     }
@@ -2687,7 +2712,9 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.note_session_visit(session);
-    state.model.unread.remove(&session);
+    if mark_read {
+        state.model.mark_session_read(session);
+    }
     state.chat_open = true;
     state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
@@ -4725,6 +4752,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }),
         },
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
+        "session.toggleRead" => target_session(state, &command).map(|session| {
+            if state.model.session(session).is_none() {
+                return vec![notice(NoticeLevel::Info, "That chat no longer exists.")];
+            }
+            let unread = state.model.toggle_session_read(session);
+            vec![
+                Action::Effect(Effect::SavePrefs),
+                notice(
+                    NoticeLevel::Success,
+                    if unread { "Marked chat unread." } else { "Marked chat read." },
+                ),
+            ]
+        }),
         "session.wake" => match &command.arg {
             Some(arg) => Some(match arg.parse::<SessionId>() {
                 Ok(session) => wake_session(state, session),
@@ -7898,6 +7938,141 @@ mod tests {
             },
         );
         assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
+    fn toggle_read_marks_a_chat_unread_and_persists_it() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.read_state_unread(session));
+        assert!(state.model.manual_unread.contains(&session));
+        assert!(!state.model.unread.contains(&session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.read_state_unread(session));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn manual_unread_survives_background_output_and_clears_on_revisit() {
+        let mut state = booted(100, 30);
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.toggleRead",
+                background.to_string(),
+            )),
+        );
+        assert!(state.model.read_state_unread(background));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(state.model.unread.contains(&background));
+        assert!(state.model.manual_unread.contains(&background));
+
+        update(&mut state, Action::SelectSession(background));
+        assert!(!state.model.read_state_unread(background));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn automatic_startup_restore_preserves_manual_unread() {
+        let session = SessionId::from_u128(0xC06);
+        let prefs = crate::prefs::Prefs {
+            save_prompt_history: false,
+            last_session: Some(session),
+            manual_unread_sessions: vec![session],
+            ..crate::prefs::Prefs::default()
+        };
+        let state = crate::testing::booted_with_prefs(100, 30, prefs);
+        assert_eq!(state.model.active, Some(session));
+        assert!(state.model.read_state_unread(session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+    }
+
+    #[test]
+    fn manual_unread_lifecycle_changes_save_prefs() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&session));
+
+        state.model.manual_unread.insert(session);
+        let mut replacement = state.model.session(session).unwrap().clone();
+        replacement.id = SessionId::from_u128(0xD01);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: session,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.manual_unread.contains(&replacement.id));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(replacement.id)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&replacement.id));
+    }
+
+    #[test]
+    fn manual_unread_persists_the_bound_resume_identity() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let resume = SessionId::from_u128(0xABC);
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        let saved = state.prefs().manual_unread_sessions;
+        assert_eq!(saved.len(), 2);
+        assert!(saved.contains(&session));
+        assert!(saved.contains(&resume));
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.manual_unread.contains(&session));
+        assert!(!state.model.manual_unread.contains(&resume));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
     }
 
     #[test]

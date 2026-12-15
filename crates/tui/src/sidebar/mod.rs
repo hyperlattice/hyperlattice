@@ -454,7 +454,7 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
 fn attention_snapshot(model: &Model, session: SessionId) -> SnoozeAttention {
     let transcript = model.transcripts.get(&session);
     SnoozeAttention {
-        unread: model.unread.contains(&session),
+        unread: model.read_state_unread(session),
         waiting: model.attention_pending.contains(&session)
             || model.status_of(session) == SessionStatus::WaitingPermission,
         failed: model.status_of(session) == SessionStatus::Failed,
@@ -560,7 +560,7 @@ pub fn wake_for_attention_change(
                 && (model.attention_pending.contains(&session)
                     || model.status_of(session) == SessionStatus::WaitingPermission))
                 || (!snooze.attention.failed && model.status_of(session) == SessionStatus::Failed)
-                || (!snooze.attention.unread && model.unread.contains(&session))
+                || (!snooze.attention.unread && model.read_state_unread(session))
         }
     };
     if !evidence {
@@ -748,7 +748,7 @@ fn read_idle_chats(state: &State, cx: &UpdateCx) -> Vec<SessionId> {
         .filter(|&id| {
             model.status_of(id) == SessionStatus::Idle
                 && model.attention(id).is_none()
-                && !model.unread.contains(&id)
+                && !model.read_state_unread(id)
                 && !model.attention_pending.contains(&id)
                 && model.active != Some(id)
                 && cx.active != Some(id)
@@ -930,6 +930,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Account(_) => &[],
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
+            ("Mark read/unread", "session.toggleRead"),
             ("Rename", "session.rename"),
             ("Move to project", "session.move"),
             ("Snooze", "session.snooze"),
@@ -2298,7 +2299,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..6 {
+        for _ in 0..7 {
             press(&mut state, "down");
         }
         let path = state
