@@ -19,6 +19,89 @@ pub(crate) const ACTION_MERGE: &str = "pull-request-action:merge";
 pub(crate) const ACTION_AUTO_MERGE: &str = "pull-request-action:auto-merge";
 pub(crate) const ACTION_DISABLE_AUTO_MERGE: &str = "pull-request-action:disable-auto-merge";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckState {
+    Passed,
+    Failed,
+    Pending,
+    Skipped,
+}
+
+impl CheckState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Pending => "pending",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+fn check_state(entry: &Value) -> CheckState {
+    let field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    let status = field("status");
+    let state = field("state");
+    if status.is_empty() && !state.is_empty() {
+        match state.as_str() {
+            "SUCCESS" => CheckState::Passed,
+            "FAILURE" | "ERROR" => CheckState::Failed,
+            _ => CheckState::Pending,
+        }
+    } else if !status.is_empty() && status != "COMPLETED" {
+        CheckState::Pending
+    } else {
+        match field("conclusion").as_str() {
+            "SUCCESS" => CheckState::Passed,
+            "NEUTRAL" | "SKIPPED" | "STALE" => CheckState::Skipped,
+            "" => CheckState::Pending,
+            _ => CheckState::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckDetail {
+    pub name: String,
+    pub state: String,
+    pub url: Option<String>,
+}
+
+impl CheckDetail {
+    fn parse(entry: &Value) -> Self {
+        let text = |name: &str| {
+            entry
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let name = text("name")
+            .or_else(|| text("context"))
+            .or_else(|| text("workflowName"))
+            .unwrap_or_else(|| "check".into());
+        let url = text("detailsUrl")
+            .or_else(|| text("targetUrl"))
+            .or_else(|| text("url"));
+        Self {
+            name,
+            state: check_state(entry).label().into(),
+            url,
+        }
+    }
+
+    fn needs_attention(&self) -> bool {
+        matches!(self.state.as_str(), "failed" | "pending")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
     pub passed: usize,
@@ -54,30 +137,11 @@ impl Checks {
     }
 
     fn record(&mut self, entry: &Value) {
-        let field = |name: &str| {
-            entry
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_uppercase()
-        };
-        let status = field("status");
-        let state = field("state");
-        let bucket = if status.is_empty() && !state.is_empty() {
-            match state.as_str() {
-                "SUCCESS" => &mut self.passed,
-                "FAILURE" | "ERROR" => &mut self.failed,
-                _ => &mut self.pending,
-            }
-        } else if !status.is_empty() && status != "COMPLETED" {
-            &mut self.pending
-        } else {
-            match field("conclusion").as_str() {
-                "SUCCESS" => &mut self.passed,
-                "NEUTRAL" | "SKIPPED" | "STALE" => &mut self.skipped,
-                "" => &mut self.pending,
-                _ => &mut self.failed,
-            }
+        let bucket = match check_state(entry) {
+            CheckState::Passed => &mut self.passed,
+            CheckState::Failed => &mut self.failed,
+            CheckState::Pending => &mut self.pending,
+            CheckState::Skipped => &mut self.skipped,
         };
         *bucket += 1;
     }
@@ -133,6 +197,7 @@ pub(crate) struct PullRequest {
     pub auto_merge_method: Option<String>,
     pub in_merge_queue: bool,
     pub checks: Checks,
+    pub check_details: Vec<CheckDetail>,
     pub updated: Option<DateTime<Utc>>,
 }
 
@@ -153,6 +218,7 @@ impl PullRequest {
             .and_then(Value::as_u64)
             .ok_or("gh returned pull request data without a number")?;
         let mut checks = Checks::default();
+        let mut check_details = Vec::new();
         let mut latest: HashMap<String, &Value> = HashMap::new();
         for entry in value
             .get("statusCheckRollup")
@@ -167,12 +233,21 @@ impl PullRequest {
                         *slot = entry;
                     }
                 }
-                None => checks.record(entry),
+                None => {
+                    checks.record(entry);
+                    check_details.push(CheckDetail::parse(entry));
+                }
             }
         }
         for entry in latest.into_values() {
             checks.record(entry);
+            check_details.push(CheckDetail::parse(entry));
         }
+        check_details.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.state.cmp(&right.state))
+        });
         Ok(Self {
             number,
             title: text("title").unwrap_or_default(),
@@ -199,6 +274,7 @@ impl PullRequest {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             checks,
+            check_details,
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
@@ -319,7 +395,7 @@ impl Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    Found(PullRequest),
+    Found(Box<PullRequest>),
     Missing { branch: String },
     Unavailable(Problem),
 }
@@ -379,7 +455,7 @@ impl Client {
         }
         if output.status.success() {
             return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
-                Ok(pull_request) => Lookup::Found(pull_request),
+                Ok(pull_request) => Lookup::Found(Box::new(pull_request)),
                 Err(message) => Lookup::Unavailable(Problem::Failed(message)),
             };
         }
@@ -525,6 +601,23 @@ pub(crate) fn status_view(
         row("Review", pull_request.review_label()),
         row("Checks", pull_request.checks.summary()),
     ];
+    let mut ordered_checks: Vec<_> = pull_request.check_details.iter().collect();
+    ordered_checks.sort_by_key(|check| !check.needs_attention());
+    for check in ordered_checks.iter().take(8) {
+        let text = format!("Check: {} — {}", check.name, check.state);
+        let value = check.url.clone().unwrap_or_else(|| text.clone());
+        items.push(Item::new(value, text).detail(if check.url.is_some() {
+            "Enter copies the check link"
+        } else {
+            "Enter copies"
+        }));
+    }
+    if ordered_checks.len() > 8 {
+        items.push(row(
+            "More checks",
+            format!("{} not shown", ordered_checks.len() - 8),
+        ));
+    }
     if pull_request.in_merge_queue {
         let detail = pull_request
             .auto_merge_method
@@ -611,7 +704,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub fn observe(&mut self, lookup: Lookup, interval: Duration) -> Step {
         match lookup {
-            Lookup::Found(pull_request) => self.found(pull_request, interval),
+            Lookup::Found(pull_request) => self.found(*pull_request, interval),
             Lookup::Missing { branch } => {
                 let text = match &self.last {
                     Some(last) => format!(
@@ -901,7 +994,9 @@ mod tests {
     const CONTEXT_OK: &str = r#"{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}"#;
 
     fn found(state: &str, review: &str, checks: &str) -> Lookup {
-        Lookup::Found(PullRequest::parse(&pr_json(state, review, checks)).unwrap())
+        Lookup::Found(Box::new(
+            PullRequest::parse(&pr_json(state, review, checks)).unwrap(),
+        ))
     }
 
     #[test]
@@ -1017,6 +1112,46 @@ mod tests {
     }
 
     #[test]
+    fn status_view_lists_attention_checks_with_copyable_links() {
+        let checks = [
+            r#"{"__typename":"StatusContext","context":"ci","state":"PENDING","targetUrl":"https://ci.example/build/1"}"#.to_owned(),
+            r#"{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci.example/lint/1"}"#.to_owned(),
+            PASSED.to_owned(),
+        ]
+        .join(",");
+        let pull_request = PullRequest::parse(&pr_json("OPEN", "APPROVED", &checks)).unwrap();
+        assert_eq!(pull_request.check_details.len(), 3);
+        assert_eq!(
+            pull_request.checks.summary(),
+            "1 failed, 1 pending, 1 passed"
+        );
+        let spec = status_view(
+            Lookup::Found(Box::new(pull_request)),
+            false,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(items) = spec.kind else {
+            panic!("expected a list");
+        };
+        let ci = items
+            .iter()
+            .find(|item| item.label == "Check: ci — pending")
+            .expect("pending check row");
+        assert_eq!(ci.value, "https://ci.example/build/1");
+        let lint = items
+            .iter()
+            .find(|item| item.label == "Check: lint — failed")
+            .expect("failed check row");
+        assert_eq!(lint.value, "https://ci.example/lint/1");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "Check: test — passed")
+        );
+    }
+
+    #[test]
     fn status_view_lists_details_and_degrades_to_notices() {
         let spec = status_view(
             found("OPEN", "REVIEW_REQUIRED", PASSED),
@@ -1044,6 +1179,7 @@ mod tests {
                 "Mergeability: mergeable (blocked)",
                 "Review: review required",
                 "Checks: 1 passed",
+                "Check: test — passed",
                 "Updated: 2026-12-14 16:40 UTC",
                 "Watch: on (/pr-watch off stops)",
                 "Approve this pull request",
@@ -1076,7 +1212,7 @@ mod tests {
         let auto = PullRequest::parse(&auto_json).unwrap();
         assert_eq!(auto.auto_merge_method.as_deref(), Some("SQUASH"));
         let auto = status_view(
-            Lookup::Found(auto),
+            Lookup::Found(Box::new(auto)),
             true,
             std::path::PathBuf::from("/tmp/repo"),
         )
@@ -1100,7 +1236,7 @@ mod tests {
         for state in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
             let json = pr_json("OPEN", "APPROVED", PENDING).replace("BLOCKED", state);
             let immediate = status_view(
-                Lookup::Found(PullRequest::parse(&json).unwrap()),
+                Lookup::Found(Box::new(PullRequest::parse(&json).unwrap())),
                 true,
                 std::path::PathBuf::from("/tmp/repo"),
             )
@@ -1127,7 +1263,7 @@ mod tests {
             "\"autoMergeRequest\":null,\"isInMergeQueue\":true",
         );
         let queued = status_view(
-            Lookup::Found(PullRequest::parse(&queued_json).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&queued_json).unwrap())),
             true,
             std::path::PathBuf::from("/tmp/repo"),
         )
@@ -1234,13 +1370,13 @@ mod tests {
         tracker.observe(found("OPEN", "", PASSED), interval);
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         assert_eq!(step.notice, None);
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&conflicting).unwrap())),
             interval,
         );
         let notice = step.notice.unwrap();
@@ -1258,24 +1394,24 @@ mod tests {
         let mut tracker = Tracker::default();
         let unknown = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"UNKNOWN\"");
         tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         let mergeable = pr_json("OPEN", "", PASSED);
         let step = tracker.observe(
-            Lookup::Found(PullRequest::parse(&mergeable).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&mergeable).unwrap())),
             interval,
         );
         assert_eq!(step.notice, None);
         let mut tracker = Tracker::default();
         tracker.observe(
-            Lookup::Found(PullRequest::parse(&unknown).unwrap()),
+            Lookup::Found(Box::new(PullRequest::parse(&unknown).unwrap())),
             interval,
         );
         let conflicting = pr_json("OPEN", "", PASSED).replace("\"MERGEABLE\"", "\"CONFLICTING\"");
         let notice = tracker
             .observe(
-                Lookup::Found(PullRequest::parse(&conflicting).unwrap()),
+                Lookup::Found(Box::new(PullRequest::parse(&conflicting).unwrap())),
                 interval,
             )
             .notice
@@ -1337,13 +1473,19 @@ mod tests {
         let other = pr_json("OPEN", "", PASSED)
             .replace("\"number\":42", "\"number\":43")
             .replace("pull/42", "pull/43");
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(
+            Lookup::Found(Box::new(PullRequest::parse(&other).unwrap())),
+            interval,
+        );
         assert_eq!(step.next, Some(interval));
         assert_eq!(
             step.notice.unwrap().text,
             "Branch now links PR #43 Add watcher instead of PR #42: open · mergeable (blocked) · no review decision · checks: 1 passed."
         );
-        let step = tracker.observe(Lookup::Found(PullRequest::parse(&other).unwrap()), interval);
+        let step = tracker.observe(
+            Lookup::Found(Box::new(PullRequest::parse(&other).unwrap())),
+            interval,
+        );
         assert_eq!(step.notice, None);
     }
 
@@ -1515,12 +1657,23 @@ cat "$reply.out"
         #[tokio::test]
         async fn lookup_reads_the_branch_pull_request() {
             let fixture = Fixture::new(true);
-            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", PASSED)));
+            let failing = r#"{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci.example/lint/1"}"#;
+            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", failing)));
             let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
                 panic!("expected a pull request");
             };
             assert_eq!(pull_request.number, 42);
             assert_eq!(pull_request.review_label(), "approved");
+            let spec =
+                status_view(Lookup::Found(pull_request), false, fixture.repo.clone()).unwrap();
+            let Kind::List(items) = spec.kind else {
+                panic!("expected a list");
+            };
+            let check = items
+                .iter()
+                .find(|item| item.label == "Check: lint — failed")
+                .expect("failed check row");
+            assert_eq!(check.value, "https://ci.example/lint/1");
             assert_eq!(fixture.calls(), [format!("pr view --json {FIELDS}")]);
         }
 
