@@ -35,6 +35,11 @@ pub enum AutomationCommand {
         permission: Permission,
         #[arg(long, help = "Maximum runtime for each turn in seconds")]
         timeout: Option<u64>,
+        #[arg(
+            long,
+            help = "Reuse the first session created by this automation on later runs"
+        )]
+        continue_session: bool,
         #[arg(long, help = "Run each prompt in a new Git worktree")]
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
@@ -89,6 +94,8 @@ pub struct Automation {
     pub permission: String,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub continue_session: bool,
     #[serde(default)]
     pub worktree: bool,
     #[serde(default)]
@@ -213,6 +220,7 @@ pub async fn run(
             effort,
             permission,
             timeout,
+            continue_session,
             worktree,
             branch,
             disabled,
@@ -256,6 +264,7 @@ pub async fn run(
                     effort,
                     permission: permission_name(permission).into(),
                     timeout_seconds: timeout,
+                    continue_session,
                     worktree,
                     branch,
                     enabled: !disabled,
@@ -276,14 +285,19 @@ pub async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&store.automations)?);
             } else {
-                println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD");
+                println!("NAME\tENABLED\tEVERY\tRUNS\tMODE\tLAST\tSTATUS\tCWD");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
                         automation.every_seconds,
                         automation.runs,
+                        if automation.continue_session {
+                            "continue"
+                        } else {
+                            "new"
+                        },
                         automation
                             .last_finished_at
                             .map(|time| time.to_rfc3339())
@@ -805,6 +819,71 @@ fn automation_branch_name(branch: Option<&str>, started_at: DateTime<Utc>) -> St
     )
 }
 
+fn continued_session(automation: &Automation) -> Option<&str> {
+    automation
+        .continue_session
+        .then_some(automation.last_session.as_deref())
+        .flatten()
+}
+
+fn automation_exec_command(
+    paths: &Paths,
+    automation: &Automation,
+    engine: &str,
+    explicit_config: bool,
+    explicit_data: bool,
+    kind: AutomationRunKind,
+    started_at: DateTime<Utc>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
+    );
+    command.arg("--engine").arg(engine);
+    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
+        command.arg(flag).arg(path);
+    }
+    let continued_session = continued_session(automation);
+    command.arg("exec").arg("-");
+    if continued_session.is_none() {
+        command.arg("--cwd").arg(&automation.cwd);
+    }
+    command
+        .arg("--permission")
+        .arg(&automation.permission)
+        .arg("--json");
+    if let Some(account) = &automation.account {
+        command.arg("--account").arg(account);
+    }
+    if let Some(model) = &automation.model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(effort) = &automation.effort {
+        command.arg("--effort").arg(effort);
+    }
+    if let Some(timeout) = automation.timeout_seconds {
+        command.arg("--timeout").arg(timeout.to_string());
+    }
+    if let Some(session) = continued_session {
+        command.arg("--session").arg(session);
+    }
+    if automation.worktree && continued_session.is_none() {
+        command.arg("--worktree");
+        command.arg("--branch").arg(automation_branch_name(
+            automation.branch.as_deref(),
+            started_at,
+        ));
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    if kind == AutomationRunKind::Scheduled {
+        command.process_group(0);
+    }
+    command
+}
+
 async fn execute_automation(
     paths: &Paths,
     name: String,
@@ -841,50 +920,15 @@ async fn execute_automation(
             overlapped: true,
         };
     }
-    let mut command = tokio::process::Command::new(
-        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
+    let mut command = automation_exec_command(
+        paths,
+        &automation,
+        engine,
+        explicit_config,
+        explicit_data,
+        kind,
+        started_at,
     );
-    command.arg("--engine").arg(engine);
-    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
-        command.arg(flag).arg(path);
-    }
-    command
-        .arg("exec")
-        .arg("-")
-        .arg("--cwd")
-        .arg(&automation.cwd)
-        .arg("--permission")
-        .arg(&automation.permission)
-        .arg("--json");
-    if let Some(account) = &automation.account {
-        command.arg("--account").arg(account);
-    }
-    if let Some(model) = &automation.model {
-        command.arg("--model").arg(model);
-    }
-    if let Some(effort) = &automation.effort {
-        command.arg("--effort").arg(effort);
-    }
-    if let Some(timeout) = automation.timeout_seconds {
-        command.arg("--timeout").arg(timeout.to_string());
-    }
-    if automation.worktree {
-        command.arg("--worktree");
-    }
-    if automation.worktree {
-        command.arg("--branch").arg(automation_branch_name(
-            automation.branch.as_deref(),
-            started_at,
-        ));
-    }
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    if kind == AutomationRunKind::Scheduled {
-        command.process_group(0);
-    }
     let output = match command.spawn() {
         Ok(mut child) => {
             if let Some(pid) = child.id()
@@ -931,7 +975,8 @@ async fn execute_automation(
                     })
                     .or_else(|| Some(format!("exec exited with {}", output.status)))
             };
-            let session = result.and_then(|result| result.session);
+            let session = parse_exec_resume_session(&stdout)
+                .or_else(|| result.and_then(|result| result.session));
             let mut contents = stdout;
             if !stderr.trim().is_empty() {
                 contents.push_str("\n[stderr]\n");
@@ -984,6 +1029,26 @@ fn parse_exec_result(stdout: &str) -> Option<ExecResultLine> {
         .find(|line| line.kind == "result")
 }
 
+#[derive(Deserialize)]
+struct ExecSessionBoundLine {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    resume_session: Option<String>,
+}
+
+fn parse_exec_resume_session(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<ExecSessionBoundLine>(line).ok())
+        .find_map(|line| {
+            (line.kind == "session_bound")
+                .then_some(line.resume_session)
+                .flatten()
+        })
+}
+
 fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     let _lock = StoreLock::acquire(path)?;
     let mut store = AutomationStore::load(path)?;
@@ -995,7 +1060,9 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     automation.last_finished_at = Some(outcome.finished_at);
     automation.last_success = Some(outcome.success);
     automation.last_error = outcome.error.clone();
-    automation.last_session = outcome.session.clone();
+    if outcome.session.is_some() || !automation.continue_session {
+        automation.last_session = outcome.session.clone();
+    }
     automation.last_log = Some(outcome.log.clone());
     store.save(path)
 }
@@ -1030,6 +1097,7 @@ mod tests {
                 effort: None,
                 permission: "auto".into(),
                 timeout_seconds: Some(60),
+                continue_session: true,
                 worktree: true,
                 branch: Some("automation".into()),
                 enabled: true,
@@ -1046,7 +1114,147 @@ mod tests {
         let loaded = AutomationStore::load(&path).unwrap();
         assert_eq!(loaded.automations["nightly"].prompt, "check the repository");
         assert!(loaded.automations["nightly"].worktree);
+        assert!(loaded.automations["nightly"].continue_session);
     }
+    fn automation_fixture() -> Automation {
+        Automation {
+            prompt: "check".into(),
+            every_seconds: 60,
+            cwd: PathBuf::from("/tmp"),
+            account: None,
+            model: None,
+            effort: None,
+            permission: "auto".into(),
+            timeout_seconds: None,
+            continue_session: false,
+            worktree: false,
+            branch: None,
+            enabled: true,
+            runs: 0,
+            last_started_at: None,
+            last_finished_at: None,
+            last_success: None,
+            last_error: None,
+            last_session: None,
+            last_log: None,
+        }
+    }
+
+    #[test]
+    fn continued_exec_command_resumes_without_cwd_or_a_new_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let mut automation = automation_fixture();
+        automation.continue_session = true;
+        automation.worktree = true;
+        automation.branch = Some("auto".into());
+        automation.last_session = Some("session-1".into());
+        let command = automation_exec_command(
+            &paths,
+            &automation,
+            "fake",
+            true,
+            true,
+            AutomationRunKind::Manual,
+            Utc::now(),
+        );
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--session", "session-1"])
+        );
+        assert!(!args.iter().any(|arg| arg == "--cwd"));
+        assert!(!args.iter().any(|arg| arg == "--worktree"));
+        assert!(!args.iter().any(|arg| arg == "--branch"));
+
+        automation.last_session = None;
+        let command = automation_exec_command(
+            &paths,
+            &automation,
+            "fake",
+            true,
+            true,
+            AutomationRunKind::Manual,
+            Utc::now(),
+        );
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--cwd"));
+        assert!(args.iter().any(|arg| arg == "--worktree"));
+        assert!(args.iter().any(|arg| arg == "--branch"));
+    }
+
+    #[test]
+    fn exec_output_prefers_the_stable_resume_session() {
+        let stdout = concat!(
+            "{\"type\":\"session_bound\",\"session\":\"temporary\",\"native_id\":\"native-1\",\"resume_session\":\"stable-1\"}\n",
+            "{\"type\":\"result\",\"success\":true,\"session\":\"temporary\"}\n"
+        );
+        assert_eq!(
+            parse_exec_resume_session(stdout).as_deref(),
+            Some("stable-1")
+        );
+        assert_eq!(
+            parse_exec_result(stdout)
+                .and_then(|result| result.session)
+                .as_deref(),
+            Some("temporary")
+        );
+    }
+
+    #[test]
+    fn continued_session_requires_opt_in_and_a_recorded_session() {
+        let mut automation = automation_fixture();
+        automation.last_session = Some("session-1".into());
+        assert_eq!(continued_session(&automation), None);
+        automation.continue_session = true;
+        assert_eq!(continued_session(&automation), Some("session-1"));
+        automation.last_session = None;
+        assert_eq!(continued_session(&automation), None);
+    }
+
+    #[test]
+    fn failed_continued_runs_keep_their_session_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("automations.toml");
+        let mut automation = automation_fixture();
+        automation.continue_session = true;
+        automation.last_session = Some("session-1".into());
+        let mut store = AutomationStore::default();
+        store.automations.insert("continued".into(), automation);
+        store.save(&path).unwrap();
+        let now = Utc::now();
+        record_outcome(
+            &path,
+            &RunOutcome {
+                name: "continued".into(),
+                started_at: now,
+                finished_at: now,
+                success: false,
+                error: Some("transient".into()),
+                session: None,
+                log: PathBuf::from("/tmp/continued.log"),
+                overlapped: false,
+            },
+        )
+        .unwrap();
+        let loaded = AutomationStore::load(&path).unwrap();
+        assert_eq!(
+            loaded.automations["continued"].last_session.as_deref(),
+            Some("session-1")
+        );
+    }
+
     #[test]
     fn unreadable_automation_store_is_an_error() {
         let temp = tempfile::tempdir().unwrap();

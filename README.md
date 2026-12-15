@@ -69,6 +69,8 @@ hyperlattice automation start
 hyperlattice automation ls
 ```
 
+By default each run starts a fresh chat. Add `--continue-session` when later runs should resume the first chat the automation created, preserving its conversation context. With `--worktree`, the first run creates the isolated worktree and later continued runs reuse it; archiving or deleting that chat makes later runs fail until the automation is recreated.
+
 ## Agent orchestration
 
 Use `orchestrate` to run and inspect several agents from the command line. Workers continue after the command exits. Give each worker a worktree when it needs to edit files independently.
