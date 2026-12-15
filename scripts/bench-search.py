@@ -18,6 +18,7 @@ SCENARIOS = {
     "stress-late-unique-hit": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "127"],
     "stress-incremental-append": ["--sessions", "64", "--events", "64", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha zzzmissing", "--append-events", "8"],
     "stress-incremental-append-hit": ["--sessions", "64", "--events", "64", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha omega", "--append-events", "8"],
+    "stress-incremental-append-unique-hit": ["--sessions", "64", "--events", "64", "--event-bytes", "4096", "--iterations", "20", "--query", "append0007", "--append-events", "8"],
     "stress-varied-hit": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha omega", "--varied"],
     "stress-varied-miss": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha zzzmissing", "--varied"],
     "stress-varied-common-miss": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha missing", "--varied"],
