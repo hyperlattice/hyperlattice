@@ -2000,8 +2000,9 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         reasoning_tokens: update
-            .get("thoughtTokens")
+            .get("reasoningTokens")
             .and_then(Value::as_u64)
+            .or_else(|| update.get("thoughtTokens").and_then(Value::as_u64))
             .map(|tokens| tokens.min(output_tokens)),
         context_window: size.unwrap_or(0),
         cost_usd,
@@ -2063,6 +2064,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(clamped.reasoning_tokens, Some(4));
+        for (reasoning, expected) in [(Some(7), 7), (None, 3)] {
+            let usage = parse_usage_update(&json!({
+                "outputTokens": 12, "reasoningTokens": reasoning, "thoughtTokens": 3
+            }))
+            .unwrap();
+            assert_eq!(usage.reasoning_tokens, Some(expected));
+        }
     }
 
     #[test]

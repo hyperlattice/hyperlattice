@@ -26,7 +26,7 @@ pub(super) async fn wait_command(
     Ok(())
 }
 
-async fn wait_workers(
+pub(crate) async fn wait_workers(
     store: &mut OrchestratorStore,
     labels: &[String],
     any: bool,
@@ -69,7 +69,7 @@ async fn wait_workers(
         sleep(Duration::from_millis(100)).await;
     }
 }
-pub(super) fn parse_duration(value: &str) -> Result<Duration> {
+pub(crate) fn parse_duration(value: &str) -> Result<Duration> {
     let split = value
         .find(|character: char| character.is_ascii_alphabetic())
         .unwrap_or(value.len());

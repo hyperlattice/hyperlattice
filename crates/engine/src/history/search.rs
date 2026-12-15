@@ -6,15 +6,31 @@ use hl_core::{
 };
 use memchr::memmem::Finder;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::LazyLock;
 use xxhash_rust::xxh3::Xxh3;
+use zstd::stream::raw::Operation;
 
 static CODEX_MARKER: LazyLock<Finder<'static>> =
     LazyLock::new(|| Finder::new(b"\"response_item\""));
 static CLAUDE_USER_MARKER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"user\""));
 static CLAUDE_ASSISTANT_MARKER: LazyLock<Finder<'static>> =
     LazyLock::new(|| Finder::new(b"\"assistant\""));
+
+thread_local! {
+    static COMPRESSED_BLOCK_DECODER: RefCell<zstd::stream::raw::Decoder<'static>> =
+        RefCell::new(zstd::stream::raw::Decoder::new().expect("compressed history decoder"));
+    static COMPRESSED_BLOCK_COMPRESSOR: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new({
+        let mut compressor =
+            zstd::bulk::Compressor::new(1).expect("compressed history compressor");
+        compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(COMPRESSED_BLOCK_SIZE.trailing_zeros()))
+            .expect("compressed history window");
+        compressor
+    });
+}
 
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
@@ -30,24 +46,9 @@ pub struct RefreshStats {
     pub bytes_read: u64,
 }
 
+#[derive(Default)]
 pub struct SearchIndex {
     docs: HashMap<SessionId, Doc>,
-    byte_presence: u128,
-    word_pairs: [u64; WORD_ALPHABET],
-    metadata: bool,
-    metadata_dirty: bool,
-}
-
-impl Default for SearchIndex {
-    fn default() -> Self {
-        Self {
-            docs: HashMap::new(),
-            byte_presence: 0,
-            word_pairs: [0; WORD_ALPHABET],
-            metadata: true,
-            metadata_dirty: true,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,59 +62,1225 @@ enum Revision {
     Missing,
 }
 
-const WORD_ALPHABET: usize = 37;
-const WORD_SENTINEL: u8 = WORD_ALPHABET as u8;
+const COMPRESSED_BLOCK_SIZE: usize = 32 * 1024;
+const COMPRESSION_THRESHOLD: usize = 256 * 1024;
+const INCREMENTAL_COMPRESSION_THRESHOLD: usize = 8 * 1024;
+const FILE_COMPRESSION_THRESHOLD: u64 = 128 * 1024;
+const BLOOM_WORDS: usize = 32;
+const BLOOM_BITS: usize = BLOOM_WORDS * 64;
 
-const fn ascii_byte_bits() -> [u128; 256] {
-    let mut table = [0; 256];
-    let mut byte = 0;
-    while byte < 128 {
-        table[byte] = 1_u128 << byte;
-        byte += 1;
+const fn ascii_lowercase_table() -> [u8; 256] {
+    let mut table = [0_u8; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = if index >= b'A' as usize && index <= b'Z' as usize {
+            index as u8 + 32
+        } else {
+            index as u8
+        };
+        index += 1;
     }
     table
 }
 
-static ASCII_BYTE_BITS: [u128; 256] = ascii_byte_bits();
-static WORD_INDEXES: [u8; 256] = word_indexes();
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TextMetadata {
-    // ASCII byte and ordered word-character-pair presence let case-insensitive
-    // searches skip transcripts that cannot contain a query.
-    byte_presence: u128,
-    word_pairs: [u64; WORD_ALPHABET],
-    first_word_index: Option<u8>,
-    last_word_index: Option<u8>,
+const fn ascii_presence_table() -> [u128; 256] {
+    let mut table = [0_u128; 256];
+    let mut index = 0;
+    while index < 256 {
+        let lower = if index >= b'A' as usize && index <= b'Z' as usize {
+            index + 32
+        } else {
+            index
+        };
+        table[index] = if lower < 128 { 1_u128 << lower } else { 0 };
+        index += 1;
+    }
+    table
 }
 
-impl Default for TextMetadata {
-    fn default() -> Self {
-        Self {
-            byte_presence: 0,
-            word_pairs: [0; WORD_ALPHABET],
-            first_word_index: None,
-            last_word_index: None,
+static ASCII_LOWER: [u8; 256] = ascii_lowercase_table();
+static ASCII_PRESENT_BIT: [u128; 256] = ascii_presence_table();
+
+fn trigram_key(bytes: &[u8]) -> u32 {
+    u32::from(bytes[0].to_ascii_lowercase()) << 16
+        | u32::from(bytes[1].to_ascii_lowercase()) << 8
+        | u32::from(bytes[2].to_ascii_lowercase())
+}
+
+fn bloom_positions(key: u32) -> [usize; 3] {
+    let x = u64::from(key);
+    let a = x.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+    let b = (x ^ 0xbf58_476d_1ce4_e5b9).wrapping_mul(0x94d0_49bb_1331_11eb) >> 32;
+    let c = (x ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 32;
+    [
+        (a as usize) & (BLOOM_BITS - 1),
+        (b as usize) & (BLOOM_BITS - 1),
+        (c as usize) & (BLOOM_BITS - 1),
+    ]
+}
+
+fn bloom_insert(bloom: &mut [u64; BLOOM_WORDS], key: u32) {
+    for bit in bloom_positions(key) {
+        bloom[bit / 64] |= 1_u64 << (bit % 64);
+    }
+}
+
+fn bloom_maybe(bloom: &[u64; BLOOM_WORDS], key: u32) -> bool {
+    bloom_positions(key)
+        .into_iter()
+        .all(|bit| bloom[bit / 64] & (1_u64 << (bit % 64)) != 0)
+}
+
+fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) -> [u64; 4] {
+    debug_assert!(bytes.is_ascii());
+    let mut present = 0_u128;
+    if bytes.len() < 64 {
+        for raw in bytes {
+            present |= 1_u128 << raw.to_ascii_lowercase();
+        }
+        for window in bytes.windows(3) {
+            bloom_insert(bloom, trigram_key(window));
+        }
+        return [present as u64, (present >> 64) as u64, 0, 0];
+    }
+
+    if bytes.len() < 1024 {
+        bloom_insert_trigrams::<512>(bloom, bytes, &mut present);
+    } else {
+        bloom_insert_trigrams::<4096>(bloom, bytes, &mut present);
+    }
+    [present as u64, (present >> 64) as u64, 0, 0]
+}
+
+fn bloom_insert_trigrams<const SEEN_ENTRIES: usize>(
+    bloom: &mut [u64; BLOOM_WORDS],
+    bytes: &[u8],
+    present: &mut u128,
+) {
+    let mut seen = [u32::MAX; SEEN_ENTRIES];
+    let mut trigram = 0_u32;
+    for (index, raw) in bytes.iter().enumerate() {
+        let byte = ASCII_LOWER[usize::from(*raw)];
+        *present |= ASCII_PRESENT_BIT[usize::from(*raw)];
+        trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
+        if index < 2 {
+            continue;
+        }
+        let key = trigram;
+        let slot = (key ^ key >> 12) as usize & (seen.len() - 1);
+        let entry = &mut seen[slot];
+        if *entry != key {
+            *entry = key;
+            bloom_insert(bloom, key);
         }
     }
 }
 
+fn ascii_bytes_present(parts: [&[u8]; 3]) -> [u64; 4] {
+    let mut present = 0_u128;
+    for part in parts {
+        for raw in part {
+            present |= ASCII_PRESENT_BIT[usize::from(*raw)];
+        }
+    }
+    [present as u64, (present >> 64) as u64, 0, 0]
+}
+
+fn byte_maybe(bitmap: &[u64; 4], byte: u8) -> bool {
+    let byte = usize::from(byte.to_ascii_lowercase());
+    bitmap[byte / 64] & (1_u64 << (byte % 64)) != 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompressedBlock {
+    compressed: Vec<u8>,
+    len: usize,
+}
+
+const COMPRESSED_BLOOM_GROUP_SIZE: usize = 4;
+
+fn compressed_block_bytes(bytes: &[u8]) -> Vec<u8> {
+    COMPRESSED_BLOCK_COMPRESSOR.with(|cell| {
+        let mut compressor = cell.borrow_mut();
+        let mut compressed = Vec::with_capacity(zstd::compress_bound(bytes.len()));
+        compressor
+            .compress_to_buffer(bytes, &mut compressed)
+            .expect("compress history block");
+        compressed.shrink_to_fit();
+        compressed
+    })
+}
+
+fn compressed_block_bloom(bytes: &[u8], previous_end: &[u8]) -> ([u64; BLOOM_WORDS], [u64; 4]) {
+    let mut bloom = [0_u64; BLOOM_WORDS];
+    let bytes_present = bloom_insert_bytes(&mut bloom, bytes);
+    if !previous_end.is_empty() && !bytes.is_empty() {
+        let mut boundary = Vec::with_capacity(previous_end.len() + bytes.len().min(2));
+        boundary.extend_from_slice(previous_end);
+        boundary.extend_from_slice(&bytes[..bytes.len().min(2)]);
+        bloom_insert_bytes(&mut bloom, &boundary);
+    }
+    (bloom, bytes_present)
+}
+
+fn compressed_block(original: &str) -> CompressedBlock {
+    let bytes = original.as_bytes();
+    CompressedBlock {
+        compressed: compressed_block_bytes(bytes),
+        len: bytes.len(),
+    }
+}
+
+fn decompress(block: &CompressedBlock) -> Vec<u8> {
+    zstd::bulk::decompress(&block.compressed, COMPRESSED_BLOCK_SIZE)
+        .expect("compressed history block")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AsciiText {
+    blocks: Vec<CompressedBlock>,
+    block_blooms: Vec<[u64; BLOOM_WORDS]>,
+    starts: Vec<usize>,
+    original_tail: String,
+    len: usize,
+    compressed_end: [u8; 2],
+    compressed_end_len: usize,
+    compressed_bytes_present: [u64; 4],
+    // Includes up to two boundary bytes, so absence is exact but presence is conservative.
+    tail_byte_filter: [u64; 4],
+    bloom: [u64; BLOOM_WORDS],
+}
+
+impl AsciiText {
+    fn bloom_group_mut(&mut self, block_index: usize) -> &mut [u64; BLOOM_WORDS] {
+        let group = block_index / COMPRESSED_BLOOM_GROUP_SIZE;
+        if self.block_blooms.len() <= group {
+            self.block_blooms.resize(group + 1, [0_u64; BLOOM_WORDS]);
+        }
+        &mut self.block_blooms[group]
+    }
+
+    fn trailing_end(&self) -> ([u8; 2], usize) {
+        let tail = self.original_tail.as_bytes();
+        if tail.len() >= 2 {
+            let mut end = [0; 2];
+            end.copy_from_slice(&tail[tail.len() - 2..]);
+            (end, 2)
+        } else if let [byte] = tail {
+            if self.compressed_end_len == 0 {
+                ([*byte, 0], 1)
+            } else {
+                ([self.compressed_end[self.compressed_end_len - 1], *byte], 2)
+            }
+        } else {
+            (self.compressed_end, self.compressed_end_len)
+        }
+    }
+
+    fn append_raw(&mut self, text: &str) {
+        self.append_raw_with_suffix(text, "");
+    }
+
+    fn append_line(&mut self, text: &str) {
+        self.append_raw_with_suffix(text, "\n");
+    }
+
+    fn append_raw_with_suffix(&mut self, text: &str, suffix: &str) {
+        debug_assert!(text.is_ascii());
+        debug_assert!(suffix.is_ascii());
+        let (prior_end, prior_end_len) = self.trailing_end();
+        self.len += text.len() + suffix.len();
+        self.original_tail.push_str(text);
+        self.original_tail.push_str(suffix);
+        if self.original_tail.len() >= COMPRESSED_BLOCK_SIZE {
+            let tail = std::mem::take(&mut self.original_tail);
+            let compressed_len = tail.len() / COMPRESSED_BLOCK_SIZE * COMPRESSED_BLOCK_SIZE;
+            for chunk in tail.as_bytes()[..compressed_len]
+                .as_chunks::<COMPRESSED_BLOCK_SIZE>()
+                .0
+            {
+                self.push_block(std::str::from_utf8(chunk).expect("ascii history block"));
+            }
+            self.original_tail = tail[compressed_len..].to_owned();
+            let added_bytes = ascii_bytes_present([
+                &self.compressed_end[..self.compressed_end_len],
+                self.original_tail.as_bytes(),
+                b"",
+            ]);
+            self.tail_byte_filter = [0; 4];
+            for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
+                *target |= source;
+            }
+        } else {
+            let added_bytes = ascii_bytes_present([
+                &prior_end[..prior_end_len],
+                text.as_bytes(),
+                suffix.as_bytes(),
+            ]);
+            for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
+                *target |= source;
+            }
+        }
+    }
+
+    fn push_block(&mut self, block: &str) {
+        if block.is_empty() {
+            return;
+        }
+        let previous_end = self.compressed_end;
+        let previous_end_len = self.compressed_end_len;
+        let bytes = block.as_bytes();
+        let compressed = compressed_block(block);
+        let (block_bloom, block_bytes) =
+            compressed_block_bloom(bytes, &previous_end[..previous_end_len]);
+        for (target, source) in self.compressed_bytes_present.iter_mut().zip(block_bytes) {
+            *target |= source;
+        }
+        let start = self
+            .starts
+            .last()
+            .zip(self.blocks.last())
+            .map_or(0, |(start, block)| start + block.len);
+        for (target, source) in self.bloom.iter_mut().zip(block_bloom) {
+            *target |= source;
+        }
+        let block_index = self.blocks.len();
+        for (target, source) in self
+            .bloom_group_mut(block_index)
+            .iter_mut()
+            .zip(block_bloom)
+        {
+            *target |= source;
+        }
+        self.starts.push(start);
+        self.blocks.push(compressed);
+        self.compressed_end = [0; 2];
+        if bytes.len() >= 2 {
+            self.compressed_end_len = 2;
+            self.compressed_end
+                .copy_from_slice(&bytes[bytes.len() - 2..]);
+        } else if let [byte] = bytes {
+            if previous_end_len == 0 {
+                self.compressed_end_len = 1;
+                self.compressed_end[0] = *byte;
+            } else {
+                self.compressed_end_len = 2;
+                self.compressed_end = [previous_end[previous_end_len - 1], *byte];
+            }
+        } else {
+            self.compressed_end_len = 0;
+        }
+    }
+
+    fn compact(&mut self) {
+        if !self.original_tail.is_empty() {
+            let tail = std::mem::take(&mut self.original_tail);
+            self.tail_byte_filter = [0; 4];
+            self.push_block(&tail);
+        }
+    }
+
+    fn append_compressed(&mut self, source: AsciiText) {
+        if self.len == 0 {
+            *self = source;
+            return;
+        }
+        self.compact();
+        if source.blocks.is_empty() {
+            self.append_raw(&source.original_tail);
+            return;
+        }
+        let source_compressed_len = source.compressed_len();
+        for (target, source_bits) in self
+            .compressed_bytes_present
+            .iter_mut()
+            .zip(source.compressed_bytes_present)
+        {
+            *target |= source_bits;
+        }
+        for (target, source_bits) in self.bloom.iter_mut().zip(source.bloom) {
+            *target |= source_bits;
+        }
+        let target_block_base = self.blocks.len();
+        let first = decompress(&source.blocks[0]);
+        if !first.is_empty() && self.compressed_end_len > 0 {
+            let mut boundary = Vec::with_capacity(self.compressed_end_len + first.len().min(2));
+            boundary.extend_from_slice(&self.compressed_end[..self.compressed_end_len]);
+            boundary.extend_from_slice(&first[..first.len().min(2)]);
+            bloom_insert_bytes(self.bloom_group_mut(target_block_base), &boundary);
+            bloom_insert_bytes(&mut self.bloom, &boundary);
+            if first.len() == 1 && source.blocks.len() > 1 {
+                let second = decompress(&source.blocks[1]);
+                if let Some(&next) = second.first() {
+                    let boundary = [
+                        self.compressed_end[self.compressed_end_len - 1],
+                        first[0],
+                        next,
+                    ];
+                    bloom_insert_bytes(self.bloom_group_mut(target_block_base + 1), &boundary);
+                    bloom_insert_bytes(&mut self.bloom, &boundary);
+                }
+            }
+        }
+        let source_block_count = source.blocks.len();
+        for (source_group, bits) in source.block_blooms.iter().enumerate() {
+            let source_start = source_group * COMPRESSED_BLOOM_GROUP_SIZE;
+            if source_start >= source_block_count {
+                break;
+            }
+            let source_end =
+                (source_start + COMPRESSED_BLOOM_GROUP_SIZE).min(source_block_count) - 1;
+            let first_target = target_block_base + source_start;
+            let last_target = target_block_base + source_end;
+            for target_group in first_target / COMPRESSED_BLOOM_GROUP_SIZE
+                ..=last_target / COMPRESSED_BLOOM_GROUP_SIZE
+            {
+                if self.block_blooms.len() <= target_group {
+                    self.block_blooms
+                        .resize(target_group + 1, [0_u64; BLOOM_WORDS]);
+                }
+                for (target, source) in self.block_blooms[target_group].iter_mut().zip(bits.iter())
+                {
+                    *target |= *source;
+                }
+            }
+        }
+        let base = self.compressed_len();
+        for (start, block) in source.starts.into_iter().zip(source.blocks) {
+            self.starts.push(base + start);
+            self.blocks.push(block);
+        }
+        self.len += source_compressed_len;
+        if source.compressed_end_len == 1 && self.compressed_end_len > 0 {
+            self.compressed_end = [
+                self.compressed_end[self.compressed_end_len - 1],
+                source.compressed_end[0],
+            ];
+            self.compressed_end_len = 2;
+        } else {
+            self.compressed_end = source.compressed_end;
+            self.compressed_end_len = source.compressed_end_len;
+        }
+        self.append_raw(&source.original_tail);
+    }
+
+    fn compressed_len(&self) -> usize {
+        self.starts
+            .last()
+            .zip(self.blocks.last())
+            .map_or(0, |(start, block)| start + block.len)
+    }
+
+    fn materialize(&self) -> String {
+        let mut bytes = Vec::with_capacity(self.len);
+        for block in &self.blocks {
+            bytes.extend_from_slice(&decompress(block));
+        }
+        bytes.extend_from_slice(self.original_tail.as_bytes());
+        String::from_utf8(bytes).expect("ascii history block")
+    }
+
+    fn group_bloom_maybe(&self, block_index: usize, key: u32) -> bool {
+        self.block_blooms
+            .get(block_index / COMPRESSED_BLOOM_GROUP_SIZE)
+            .is_none_or(|bloom| bloom_maybe(bloom, key))
+    }
+
+    fn needle_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
+        match needle.len() {
+            0 => true,
+            1 | 2 => true,
+            _ => self.group_bloom_maybe(block_index, trigram_key(&needle[..3])),
+        }
+    }
+
+    fn needle_part_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
+        match needle.len() {
+            0 => true,
+            1 | 2 => true,
+            _ => needle
+                .windows(3)
+                .any(|window| self.group_bloom_maybe(block_index, trigram_key(window))),
+        }
+    }
+
+    fn tail_has_trigram(&self, key: u32) -> bool {
+        let tail = self.original_tail.as_bytes();
+        if tail.windows(3).any(|window| trigram_key(window) == key) {
+            return true;
+        }
+        if self.compressed_end_len == 0 || tail.is_empty() {
+            return false;
+        }
+        let mut boundary = [0_u8; 4];
+        let mut len = 0;
+        for byte in self
+            .compressed_end
+            .iter()
+            .take(self.compressed_end_len)
+            .chain(tail.iter().take(2))
+        {
+            boundary[len] = *byte;
+            len += 1;
+        }
+        boundary[..len]
+            .windows(3)
+            .any(|window| trigram_key(window) == key)
+    }
+
+    fn document_can_match(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let rarest = needle
+            .iter()
+            .max_by_key(|byte| ascii_frequency_class(**byte))
+            .copied()
+            .unwrap_or_default();
+        let rarest = rarest.to_ascii_lowercase();
+        if !byte_maybe(&self.compressed_bytes_present, rarest)
+            && !byte_maybe(&self.tail_byte_filter, rarest)
+        {
+            return false;
+        }
+        match needle.len() {
+            1 => true,
+            2 => true,
+            _ => needle.windows(3).all(|window| {
+                let key = trigram_key(window);
+                bloom_maybe(&self.bloom, key)
+                    || (!self.original_tail.is_empty()
+                        && window
+                            .iter()
+                            .all(|byte| byte_maybe(&self.tail_byte_filter, *byte))
+                        && self.tail_has_trigram(key))
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn find_needle(&self, needle: &str, finder: &Finder<'_>, len: usize) -> Option<(usize, usize)> {
+        let mut cache = AsciiScanCache::default();
+        self.find_needle_from_with_cache(
+            needle,
+            finder,
+            AsciiNeedle::new(needle),
+            len,
+            0,
+            &mut cache,
+        )
+    }
+
+    fn find_needle_from_with_cache(
+        &self,
+        needle: &str,
+        finder: &Finder<'_>,
+        ascii: AsciiNeedle,
+        len: usize,
+        from: usize,
+        cache: &mut AsciiScanCache,
+    ) -> Option<(usize, usize)> {
+        if len == 0 || from >= self.len || len > self.len - from {
+            return None;
+        }
+        let needle_bytes = needle.as_bytes();
+        if !self.document_can_match(needle_bytes) {
+            return None;
+        }
+        let mut needed = vec![false; self.blocks.len()];
+        let mut has_candidate = false;
+        for index in 0..self.blocks.len() {
+            if !self.needle_can_match(index, needle_bytes) {
+                continue;
+            }
+            needed[index] = true;
+            has_candidate = true;
+            let boundary_start = self.starts[index].saturating_sub(2);
+            for previous in (0..index).rev() {
+                let end = self.starts[previous] + self.blocks[previous].len;
+                if end <= boundary_start {
+                    break;
+                }
+                needed[previous] = true;
+            }
+            let prefix_len = needle_bytes.len().min(3);
+            let mut continuation = needle_bytes.len() - prefix_len;
+            for next in index + 1..self.blocks.len() {
+                if continuation == 0 {
+                    break;
+                }
+                let next_block = &self.blocks[next];
+                if next_block.len >= 3 && !self.needle_part_can_match(next, needle_bytes) {
+                    break;
+                }
+                needed[next] = true;
+                continuation = continuation.saturating_sub(next_block.len);
+            }
+        }
+        if !self.original_tail.is_empty() {
+            let boundary_start = self.compressed_len().saturating_sub(2);
+            for previous in (0..self.blocks.len()).rev() {
+                let end = self.starts[previous] + self.blocks[previous].len;
+                if end <= boundary_start {
+                    break;
+                }
+                needed[previous] = true;
+            }
+        } else if !has_candidate {
+            return None;
+        }
+
+        let mut carry = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            let position = self.starts[index];
+            let block_end = position + block.len;
+            if block_end <= from {
+                continue;
+            }
+            if !needed[index] {
+                carry.clear();
+                continue;
+            }
+            let skip = from.saturating_sub(position).min(block.len);
+            if let Some(found) = scan_compressed_block(
+                self as *const Self as usize,
+                index,
+                block,
+                position,
+                skip,
+                needle,
+                finder,
+                ascii,
+                len,
+                &mut carry,
+                cache,
+            ) {
+                return Some(found);
+            }
+        }
+        let position = self.compressed_len();
+        let skip = from.saturating_sub(position).min(self.original_tail.len());
+        find_ascii_streaming(
+            &self.original_tail.as_bytes()[skip..],
+            position + skip,
+            needle,
+            finder,
+            ascii,
+            len,
+            &mut carry,
+        )
+    }
+
+    fn validate_phrase(
+        &self,
+        start: usize,
+        first_end: usize,
+        rest: &[String],
+        cache: &AsciiScanCache,
+    ) -> Option<usize> {
+        if cache.owner == Some(self as *const Self as usize) {
+            let block_start = self.starts[cache.block_index];
+            if start >= block_start {
+                let byte_at = |position: usize| {
+                    position
+                        .checked_sub(block_start)
+                        .and_then(|offset| cache.bytes.get(offset))
+                        .copied()
+                };
+                let mut missing = false;
+                let mut byte_or_missing = |position: usize| {
+                    let byte = byte_at(position);
+                    missing |= byte.is_none();
+                    byte
+                };
+                let mut validate = || {
+                    if start > 0
+                        && byte_or_missing(start - 1)
+                            .is_some_and(|byte| ascii_word_byte(Some(byte)))
+                    {
+                        return None;
+                    }
+                    let mut position = first_end;
+                    if byte_or_missing(position).is_some_and(|byte| ascii_word_byte(Some(byte))) {
+                        return None;
+                    }
+                    let mut end = first_end;
+                    for word in rest {
+                        loop {
+                            let byte = byte_or_missing(position)?;
+                            if ascii_word_byte(Some(byte)) {
+                                break;
+                            }
+                            position += 1;
+                            end += 1;
+                        }
+                        for expected in word.as_bytes() {
+                            let byte = byte_or_missing(position)?;
+                            if byte.to_ascii_lowercase() != *expected {
+                                return None;
+                            }
+                            position += 1;
+                            end += 1;
+                        }
+                        if byte_or_missing(position).is_some_and(|byte| ascii_word_byte(Some(byte)))
+                        {
+                            return None;
+                        }
+                    }
+                    Some(end)
+                };
+                let validated = validate();
+                if !missing {
+                    return validated;
+                }
+            }
+        }
+        let mut cursor = AsciiByteCursor::new(self);
+        if start > 0 {
+            cursor.seek(start - 1);
+            if ascii_word_byte(cursor.next_byte()) {
+                return None;
+            }
+        }
+        cursor.seek(first_end);
+        if ascii_word_byte(cursor.peek_byte()) {
+            return None;
+        }
+        let mut end = first_end;
+        for word in rest {
+            loop {
+                let byte = cursor.peek_byte()?;
+                if ascii_word_byte(Some(byte)) {
+                    break;
+                }
+                cursor.next_byte();
+                end += 1;
+            }
+            for expected in word.as_bytes() {
+                if cursor.next_byte()?.to_ascii_lowercase() != *expected {
+                    return None;
+                }
+                end += 1;
+            }
+            if ascii_word_byte(cursor.peek_byte()) {
+                return None;
+            }
+        }
+        Some(end)
+    }
+
+    #[cfg(test)]
+    fn find_phrase(
+        &self,
+        first: &str,
+        first_finder: &Finder<'_>,
+        first_len: usize,
+        rest: &[String],
+    ) -> Option<(usize, usize)> {
+        let mut cache = AsciiScanCache::default();
+        self.find_phrase_with_cache(
+            first,
+            first_finder,
+            first_len,
+            AsciiNeedle::new(first),
+            rest,
+            &mut cache,
+        )
+    }
+
+    fn find_phrase_with_cache(
+        &self,
+        first: &str,
+        first_finder: &Finder<'_>,
+        first_len: usize,
+        first_ascii: AsciiNeedle,
+        rest: &[String],
+        cache: &mut AsciiScanCache,
+    ) -> Option<(usize, usize)> {
+        let mut search_from = 0;
+        while let Some((start, first_end)) = self.find_needle_from_with_cache(
+            first,
+            first_finder,
+            first_ascii,
+            first_len,
+            search_from,
+            cache,
+        ) {
+            if let Some(end) = self.validate_phrase(start, first_end, rest, cache) {
+                return Some((start, end));
+            }
+            search_from = start + first_len.max(1);
+        }
+        None
+    }
+
+    fn original_window(&self, at: usize, end: usize) -> (String, usize) {
+        let wanted_start = at.saturating_sub(SNIPPET_CONTEXT + 1);
+        let wanted_end = (end + SNIPPET_CONTEXT + 1).min(self.len);
+        let mut block_start = self.blocks.len();
+        let mut block_end = 0;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let start = self.starts[index];
+            let stop = start + block.len;
+            if stop > wanted_start && block_start == self.blocks.len() {
+                block_start = index;
+            }
+            if start < wanted_end {
+                block_end = index + 1;
+            }
+            if stop >= wanted_end && block_start != self.blocks.len() {
+                break;
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut global_start = self.len;
+        if block_start < self.blocks.len() {
+            global_start = self.starts[block_start];
+            for block in &self.blocks[block_start..block_end] {
+                bytes.extend_from_slice(&decompress(block));
+            }
+        }
+        let compressed_len = self.compressed_len();
+        if wanted_end > compressed_len {
+            if block_start == self.blocks.len() {
+                global_start = compressed_len;
+            }
+            bytes.extend_from_slice(self.original_tail.as_bytes());
+        }
+        let text = String::from_utf8(bytes).expect("ascii original block");
+        (text, global_start)
+    }
+
+    fn cached_snippet_at(&self, at: usize, end: usize, cache: &AsciiScanCache) -> Option<String> {
+        if cache.owner != Some(self as *const Self as usize) {
+            return None;
+        }
+        let block_start = *self.starts.get(cache.block_index)?;
+        let at_offset = at.checked_sub(block_start)?;
+        let end_offset = end.checked_sub(block_start)?;
+        if end_offset > cache.bytes.len() || at_offset > end_offset {
+            return None;
+        }
+        memchr::memchr(b'\n', &cache.bytes[end_offset..])?;
+        if block_start > 0 && memchr::memrchr(b'\n', &cache.bytes[..at_offset]).is_none() {
+            return None;
+        }
+        let original = ascii_text(&cache.bytes);
+        Some(make_snippet(
+            original,
+            at_offset,
+            end_offset.saturating_sub(at_offset),
+        ))
+    }
+
+    fn snippet_at(&self, at: usize, end: usize) -> String {
+        let (original, global_start) = self.original_window(at, end);
+        let at = at.saturating_sub(global_start).min(original.len());
+        let end = end.saturating_sub(global_start).min(original.len());
+        make_snippet(&original, at, end.saturating_sub(at))
+    }
+}
+
+struct AsciiByteCursor<'a> {
+    text: &'a AsciiText,
+    position: usize,
+    block_index: Option<usize>,
+    block: Vec<u8>,
+}
+
+impl<'a> AsciiByteCursor<'a> {
+    fn new(text: &'a AsciiText) -> Self {
+        Self {
+            text,
+            position: 0,
+            block_index: None,
+            block: Vec::new(),
+        }
+    }
+
+    fn seek(&mut self, position: usize) {
+        self.position = position;
+    }
+
+    fn peek_byte(&mut self) -> Option<u8> {
+        if self.position >= self.text.len {
+            return None;
+        }
+        let compressed_len = self.text.compressed_len();
+        if self.position >= compressed_len {
+            return self
+                .text
+                .original_tail
+                .as_bytes()
+                .get(self.position - compressed_len)
+                .copied();
+        }
+        let index = self
+            .text
+            .starts
+            .partition_point(|start| *start <= self.position)
+            .saturating_sub(1);
+        if self.block_index != Some(index) {
+            self.block = decompress(&self.text.blocks[index]);
+            self.block_index = Some(index);
+        }
+        self.block
+            .get(self.position - self.text.starts[index])
+            .copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.peek_byte()?;
+        self.position += 1;
+        Some(byte)
+    }
+}
+
+#[derive(Default)]
+struct AsciiScanCache {
+    owner: Option<usize>,
+    block_index: usize,
+    bytes: Vec<u8>,
+    complete: bool,
+    decoder_position: usize,
+    decoder_compressed_position: usize,
+    decoder_active: bool,
+}
+
+impl AsciiScanCache {
+    fn matches(&self, owner: usize, block_index: usize) -> bool {
+        self.owner == Some(owner) && self.block_index == block_index && !self.bytes.is_empty()
+    }
+
+    fn reset(&mut self, owner: usize, block_index: usize) {
+        self.owner = Some(owner);
+        self.block_index = block_index;
+        self.bytes.clear();
+        self.complete = false;
+        self.decoder_position = 0;
+        self.decoder_compressed_position = 0;
+        self.decoder_active = false;
+    }
+}
+
+fn ascii_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("ascii history block")
+}
+
+fn find_ascii_streaming(
+    bytes: &[u8],
+    position: usize,
+    needle: &str,
+    finder: &Finder<'_>,
+    ascii: AsciiNeedle,
+    len: usize,
+    carry: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    if !bytes.is_empty() && !carry.is_empty() {
+        let mut boundary = Vec::with_capacity(carry.len() + (len - 1).min(bytes.len()));
+        boundary.extend_from_slice(carry);
+        boundary.extend_from_slice(&bytes[..(len - 1).min(bytes.len())]);
+        if let Some(at) = find_ascii_case_insensitive(ascii_text(&boundary), needle, finder, ascii)
+            && at < carry.len()
+        {
+            let at = position - carry.len() + at;
+            return Some((at, at + len));
+        }
+    }
+    if let Some(at) = find_ascii_case_insensitive(ascii_text(bytes), needle, finder, ascii) {
+        return Some((position + at, position + at + len));
+    }
+    if len > 1 {
+        carry.extend_from_slice(bytes);
+        if carry.len() > len - 1 {
+            let remove = carry.len() - (len - 1);
+            carry.drain(..remove);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_compressed_block(
+    owner: usize,
+    index: usize,
+    block: &CompressedBlock,
+    position: usize,
+    skip: usize,
+    needle: &str,
+    finder: &Finder<'_>,
+    ascii: AsciiNeedle,
+    len: usize,
+    carry: &mut Vec<u8>,
+    cache: &mut AsciiScanCache,
+) -> Option<(usize, usize)> {
+    let cache_matches = cache.matches(owner, index);
+    let mut tracking = cache_matches;
+    let mut effective_skip = skip;
+    if cache_matches {
+        if skip < cache.bytes.len() {
+            if let Some(found) = find_ascii_streaming(
+                &cache.bytes[skip..],
+                position + skip,
+                needle,
+                finder,
+                ascii,
+                len,
+                carry,
+            ) {
+                return Some(found);
+            }
+            if cache.complete {
+                return None;
+            }
+        } else if cache.complete {
+            return None;
+        }
+        effective_skip = effective_skip.max(cache.bytes.len());
+        if skip >= cache.bytes.len() {
+            carry.clear();
+        }
+    } else if skip == 0 {
+        cache.reset(owner, index);
+        tracking = true;
+    }
+
+    COMPRESSED_BLOCK_DECODER.with(|cell| {
+        let mut decoder = cell.borrow_mut();
+        let continuity = tracking
+            && cache.decoder_active
+            && cache.decoder_position == cache.bytes.len()
+            && cache.decoder_compressed_position <= block.compressed.len();
+        let mut plaintext_position = if continuity {
+            cache.decoder_position
+        } else {
+            0
+        };
+        let mut compressed_position = if continuity {
+            cache.decoder_compressed_position
+        } else {
+            0
+        };
+        if !continuity {
+            decoder.reinit().expect("compressed history decoder");
+        }
+        let mut buffer = [0_u8; 8 * 1024];
+        let mut remaining_skip = effective_skip.saturating_sub(plaintext_position);
+        let mut found = None;
+        let mut newline_after_hit = false;
+        while plaintext_position < block.len {
+            let input = if compressed_position < block.compressed.len() {
+                &block.compressed[compressed_position..]
+            } else {
+                &[]
+            };
+            let status = decoder
+                .run_on_buffers(input, &mut buffer)
+                .expect("compressed history block");
+            compressed_position += status.bytes_read;
+            let read = status.bytes_written;
+            if read == 0 {
+                if compressed_position >= block.compressed.len() {
+                    break;
+                }
+                continue;
+            }
+            let chunk_position = plaintext_position;
+            plaintext_position += read;
+            if tracking && plaintext_position > cache.bytes.len() {
+                let start = cache.bytes.len().saturating_sub(chunk_position).min(read);
+                cache.bytes.extend_from_slice(&buffer[start..read]);
+            }
+            if remaining_skip >= read {
+                remaining_skip -= read;
+                continue;
+            }
+            let start = remaining_skip;
+            remaining_skip = 0;
+            if found.is_none()
+                && let Some(hit) = find_ascii_streaming(
+                    &buffer[start..read],
+                    position + chunk_position + start,
+                    needle,
+                    finder,
+                    ascii,
+                    len,
+                    carry,
+                )
+            {
+                found = Some(hit);
+            }
+            if found.is_some() && !tracking {
+                break;
+            }
+            if let Some((_, hit_end)) = found {
+                let local_hit_end = hit_end.saturating_sub(position);
+                let after_hit = local_hit_end.saturating_sub(chunk_position).min(read);
+                newline_after_hit |=
+                    after_hit < read && memchr::memchr(b'\n', &buffer[after_hit..read]).is_some();
+                if newline_after_hit {
+                    break;
+                }
+            }
+        }
+        if tracking {
+            cache.decoder_position = plaintext_position;
+            cache.decoder_compressed_position = compressed_position;
+            cache.decoder_active = plaintext_position < block.len;
+            cache.complete = plaintext_position >= block.len;
+        } else {
+            cache.decoder_active = false;
+        }
+        found
+    })
+}
+
+const WORD_ALPHABET: usize = 37;
+const WORD_SENTINEL: u8 = WORD_ALPHABET as u8;
+
+const fn ascii_word_index_value(byte: u8) -> u8 {
+    let lower = byte | 0x20;
+    let alpha = lower.wrapping_sub(b'a');
+    if alpha < 26 {
+        alpha
+    } else {
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            digit + 26
+        } else if byte == b'_' {
+            36
+        } else {
+            WORD_SENTINEL
+        }
+    }
+}
+
+fn ascii_word_index(byte: u8) -> Option<usize> {
+    let index = ascii_word_index_value(byte);
+    (index != WORD_SENTINEL).then_some(usize::from(index))
+}
+
+#[inline(always)]
+fn mark_word_pair_indexes(pairs: &mut [u64; WORD_ALPHABET], first: u8, second: u8) {
+    pairs[usize::from(first.min(WORD_SENTINEL - 1))] |= 1_u64 << second.min(WORD_SENTINEL - 1);
+}
+
+fn word_pair_present(pairs: &[u64; WORD_ALPHABET], first: u8, second: u8) -> bool {
+    match (ascii_word_index(first), ascii_word_index(second)) {
+        (Some(first), Some(second)) => pairs[first] & (1_u64 << second) != 0,
+        _ => false,
+    }
+}
+
+fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_ALPHABET]) {
+    let mut previous_token_end = None;
+    let mut previous = WORD_SENTINEL;
+    for byte in bytes.iter().copied() {
+        let index = ascii_word_index_value(byte);
+        if index != WORD_SENTINEL {
+            if previous != WORD_SENTINEL {
+                mark_word_pair_indexes(pairs, previous, index);
+            } else if let Some(last) = previous_token_end {
+                mark_word_pair_indexes(pairs, last, index);
+            }
+        } else if previous != WORD_SENTINEL {
+            previous_token_end = Some(previous);
+        }
+        previous = index;
+    }
+}
+
+fn ascii_term_pairs_present(pairs: &[u64; WORD_ALPHABET], needle: &[u8]) -> bool {
+    if !needle.is_ascii() {
+        return true;
+    }
+    needle.windows(2).all(|pair| {
+        if ascii_word_index(pair[0]).is_some() && ascii_word_index(pair[1]).is_some() {
+            word_pair_present(pairs, pair[0], pair[1])
+        } else {
+            true
+        }
+    })
+}
+
+fn ascii_byte_present(presence: u128, byte: u8) -> bool {
+    byte.is_ascii() && presence & (1_u128 << byte) != 0
+}
+
+fn ascii_needle_present(presence: u128, needle: &[u8]) -> bool {
+    if !needle.is_ascii() {
+        return true;
+    }
+    needle.iter().all(|byte| {
+        if byte.is_ascii_alphabetic() {
+            ascii_byte_present(presence, byte.to_ascii_lowercase())
+                || ascii_byte_present(presence, byte.to_ascii_uppercase())
+        } else {
+            ascii_byte_present(presence, *byte)
+        }
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Text {
+    byte_presence: u128,
+    word_pairs: [u64; WORD_ALPHABET],
     original: String,
     folded: String,
-    metadata: Option<Box<TextMetadata>>,
+    ascii: bool,
+    compressed: Option<AsciiText>,
+    compress_immediately: bool,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            original: String::new(),
+            folded: String::new(),
+            ascii: true,
+            compressed: None,
+            compress_immediately: false,
+            byte_presence: 0,
+            word_pairs: [0; WORD_ALPHABET],
+        }
+    }
 }
 
 impl Text {
-    // `folded` stays empty until the first non-ASCII push materializes it.
-    fn ascii(&self) -> bool {
-        self.folded.is_empty()
+    fn enable_compression(&mut self) {
+        self.compress_immediately = true;
+    }
+
+    fn compress_ascii(&mut self) {
+        let threshold = if self.compress_immediately {
+            INCREMENTAL_COMPRESSION_THRESHOLD
+        } else {
+            COMPRESSION_THRESHOLD
+        };
+        if self.compressed.is_some() || !self.ascii || self.original.len() < threshold {
+            return;
+        }
+        let mut compressed = AsciiText::default();
+        compressed.append_raw(&self.original);
+        compressed.compact();
+        self.compressed = Some(compressed);
+        self.original.clear();
+        self.original.shrink_to_fit();
+    }
+
+    fn materialize_compressed(&mut self) {
+        if let Some(compressed) = self.compressed.take() {
+            self.original = compressed.materialize();
+            debug_assert!(self.folded.is_empty());
+            debug_assert!(self.ascii);
+        }
     }
 
     fn materialize_folded(&mut self) {
-        if self.ascii() {
+        self.materialize_compressed();
+        if self.ascii {
             self.folded = fold_search_text(&self.original);
+            self.ascii = false;
         }
     }
 
@@ -122,139 +1289,167 @@ impl Text {
         if text.is_empty() {
             return;
         }
-        let text_ascii = text.is_ascii();
-        let was_ascii = self.ascii();
-        if was_ascii && !text_ascii {
+        if let Some(compressed) = &mut self.compressed {
+            if text.is_ascii() {
+                compressed.append_line(text);
+                return;
+            }
+            self.materialize_compressed();
+        }
+        if !text.is_ascii() {
             self.materialize_folded();
         }
-        let folded = (!was_ascii || !text_ascii).then(|| fold_search_text(text));
-        if self.metadata.is_some() {
-            self.scan_metadata(folded.as_deref().unwrap_or(text));
-            self.mark_byte(b'\n');
-        }
-        if let Some(folded) = folded {
-            self.folded.push_str(&folded);
-            self.folded.push('\n');
+        if self.ascii {
+            for byte in text.bytes() {
+                self.byte_presence |= 1u128 << byte;
+            }
+            self.byte_presence |= 1u128 << b'\n';
+            scan_word_pairs(text.as_bytes(), &mut self.word_pairs);
         }
         self.original.push_str(text);
         self.original.push('\n');
-    }
-
-    fn ensure_metadata(&mut self) {
-        if self.metadata.is_some() {
-            return;
+        if !self.ascii {
+            self.folded.push_str(&fold_search_text(text));
+            self.folded.push('\n');
         }
-        let text = if self.ascii() {
-            &self.original
-        } else {
-            &self.folded
-        };
-        let mut metadata = TextMetadata::default();
-        scan_metadata_into(
-            text,
-            &mut metadata.byte_presence,
-            &mut metadata.word_pairs,
-            &mut metadata.first_word_index,
-            &mut metadata.last_word_index,
-        );
-        self.metadata = Some(Box::new(metadata));
-    }
-
-    fn clear_metadata(&mut self) {
-        self.metadata = None;
-    }
-
-    fn scan_metadata(&mut self, text: &str) {
-        if let Some(metadata) = &mut self.metadata {
-            scan_metadata_into(
-                text,
-                &mut metadata.byte_presence,
-                &mut metadata.word_pairs,
-                &mut metadata.first_word_index,
-                &mut metadata.last_word_index,
-            );
-        }
+        self.compress_ascii();
     }
 
     fn extend(&mut self, mut other: Text) {
-        if self.original.is_empty() {
+        if self.len() == 0 {
             *self = other;
+            return;
+        }
+        if let Some(compressed) = &mut self.compressed
+            && other.ascii
+        {
+            if let Some(source) = other.compressed.take() {
+                compressed.append_compressed(source);
+            } else {
+                compressed.append_raw(&other.original);
+            }
+            return;
+        }
+        self.materialize_compressed();
+        other.materialize_compressed();
+        if !other.ascii {
+            self.materialize_folded();
+        }
+        self.byte_presence |= other.byte_presence;
+        for (a, b) in self.word_pairs.iter_mut().zip(other.word_pairs) {
+            *a |= b;
+        }
+        self.original.push_str(&other.original);
+        if self.ascii {
+            debug_assert!(other.ascii);
+        } else if other.ascii {
+            self.folded.push_str(&other.original.to_ascii_lowercase());
         } else {
-            if self.metadata.is_some() && other.metadata.is_none() {
-                other.ensure_metadata();
-            }
-            let merge_metadata = self.metadata.is_some() && other.metadata.is_some();
-            if !other.ascii() {
-                self.materialize_folded();
-            }
-            self.original.push_str(&other.original);
-            if merge_metadata {
-                let other_metadata = other.metadata.as_ref().unwrap();
-                let boundary = (
-                    self.metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.last_word_index),
-                    other_metadata.first_word_index,
-                );
-                let first = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.first_word_index);
-                let last = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.last_word_index);
-                self.merge_byte_presence(&other);
-                if let (Some(last), Some(first)) = boundary
-                    && let Some(metadata) = &mut self.metadata
-                {
-                    mark_word_pair_indexes(&mut metadata.word_pairs, last, first);
-                }
-                if let Some(metadata) = &mut self.metadata {
-                    metadata.first_word_index = first.or(other_metadata.first_word_index);
-                    metadata.last_word_index = other_metadata.last_word_index.or(last);
-                }
-            } else {
-                self.clear_metadata();
-            }
-            if self.ascii() {
-                debug_assert!(other.ascii());
-            } else if other.ascii() {
-                let start = self.folded.len();
-                self.folded.push_str(&other.original);
-                self.folded[start..].make_ascii_lowercase();
-            } else {
-                self.folded.push_str(&other.folded);
-            }
+            self.folded.push_str(&other.folded);
         }
+        self.compress_ascii();
     }
 
-    fn mark_byte(&mut self, byte: u8) {
-        if let Some(metadata) = &mut self.metadata {
-            mark_ascii_byte(&mut metadata.byte_presence, byte);
+    fn can_contain(&self, needle: &str) -> bool {
+        if self.len() == 0 {
+            return false;
         }
-    }
-
-    fn merge_byte_presence(&mut self, other: &Text) {
-        if let (Some(metadata), Some(other_metadata)) = (&mut self.metadata, &other.metadata) {
-            metadata.byte_presence |= other_metadata.byte_presence;
-            for (pairs, addition) in metadata
-                .word_pairs
-                .iter_mut()
-                .zip(&other_metadata.word_pairs)
-            {
-                *pairs |= addition;
-            }
+        if let Some(compressed) = &self.compressed {
+            return compressed.document_can_match(needle.as_bytes());
         }
+        !self.ascii
+            || (ascii_needle_present(self.byte_presence, needle.as_bytes())
+                && ascii_term_pairs_present(&self.word_pairs, needle.as_bytes()))
     }
 
     fn len(&self) -> usize {
-        self.original.len()
+        self.compressed
+            .as_ref()
+            .map_or(self.original.len(), |compressed| compressed.len)
     }
 
     fn compact(&mut self) {
+        if let Some(compressed) = &mut self.compressed {
+            compressed.compact();
+        }
         self.original.shrink_to_fit();
         self.folded.shrink_to_fit();
+    }
+
+    fn find_needle_with_cache(
+        &self,
+        needle: &str,
+        finder: &Finder<'_>,
+        len: usize,
+        ascii: AsciiNeedle,
+        cache: &mut AsciiScanCache,
+    ) -> Option<(usize, usize)> {
+        if let Some(compressed) = &self.compressed {
+            return compressed.find_needle_from_with_cache(needle, finder, ascii, len, 0, cache);
+        }
+        if self.ascii {
+            find_ascii_case_insensitive(&self.original, needle, finder, ascii)
+                .map(|at| (at, at + len))
+        } else {
+            finder.find(self.folded.as_bytes()).map(|at| (at, at + len))
+        }
+    }
+
+    #[cfg(test)]
+    fn find_needle(&self, needle: &str, finder: &Finder<'_>, len: usize) -> Option<(usize, usize)> {
+        let mut cache = AsciiScanCache::default();
+        self.find_needle_with_cache(needle, finder, len, AsciiNeedle::new(needle), &mut cache)
+    }
+
+    fn find_phrase_with_cache(
+        &self,
+        first: &str,
+        first_finder: &Finder<'_>,
+        first_len: usize,
+        first_ascii: AsciiNeedle,
+        rest: &[String],
+        cache: &mut AsciiScanCache,
+    ) -> Option<(usize, usize)> {
+        if let Some(compressed) = &self.compressed {
+            return compressed.find_phrase_with_cache(
+                first,
+                first_finder,
+                first_len,
+                first_ascii,
+                rest,
+                cache,
+            );
+        }
+        if self.ascii {
+            find_ascii_phrase(
+                &self.original,
+                first,
+                first_finder,
+                first_len,
+                first_ascii,
+                rest,
+            )
+        } else {
+            find_phrase(&self.folded, first_finder, first_len, rest)
+        }
+    }
+
+    fn cached_snippet_at(&self, at: usize, end: usize, cache: &AsciiScanCache) -> Option<String> {
+        self.compressed
+            .as_ref()
+            .and_then(|compressed| compressed.cached_snippet_at(at, end, cache))
+    }
+
+    fn snippet_at(&self, at: usize, end: usize) -> String {
+        if let Some(compressed) = &self.compressed {
+            return compressed.snippet_at(at, end);
+        }
+        let (start, stop) = if self.ascii {
+            (at, end)
+        } else {
+            original_span_for_folded_match(&self.original, at, end).unwrap_or((at, end))
+        };
+        make_snippet(&self.original, start, stop.saturating_sub(start))
     }
 }
 
@@ -346,7 +1541,6 @@ impl SearchIndex {
                 (doc, stats)
             })
             .collect();
-        let mut metadata_changed = stats.removed > 0;
         for (found, (update, delta)) in unique.into_iter().zip(updates) {
             stats.unchanged += delta.unchanged;
             stats.appended += delta.appended;
@@ -355,71 +1549,31 @@ impl SearchIndex {
             match update {
                 Update::Keep => {}
                 Update::Retitle => {
-                    metadata_changed = true;
                     let doc = self.docs.get_mut(&found.session_id()).unwrap();
                     doc.title_folded = fold_search_text(&found.title);
                     doc.title.clone_from(&found.title);
                     doc.updated_at = found.updated_at;
                 }
                 Update::Append(mut delta) => {
-                    metadata_changed = true;
                     let doc = self.docs.get_mut(&delta.session).unwrap();
                     doc.committed.extend(delta.committed);
                     delta.committed = std::mem::take(&mut doc.committed);
                     *doc = delta;
                 }
                 Update::Replace(doc) => {
-                    metadata_changed = true;
                     self.docs.insert(doc.session, doc);
                 }
             }
         }
-        if metadata_changed {
-            self.metadata_dirty = true;
-        }
         stats
     }
 
-    fn ensure_metadata(&mut self) {
-        if !self.metadata || !self.metadata_dirty {
-            return;
-        }
-        self.docs.par_iter_mut().for_each(|(_, doc)| {
-            doc.committed.ensure_metadata();
-            doc.pending.ensure_metadata();
-        });
-        self.rebuild_byte_presence();
-        self.metadata_dirty = false;
-    }
-
-    fn rebuild_byte_presence(&mut self) {
-        self.byte_presence = 0;
-        self.word_pairs = [0; WORD_ALPHABET];
-        for doc in self.docs.values() {
-            merge_text_presence(
-                &mut self.byte_presence,
-                &mut self.word_pairs,
-                &doc.committed,
-            );
-            merge_text_presence(&mut self.byte_presence, &mut self.word_pairs, &doc.pending);
-            mark_ascii_bytes(&mut self.byte_presence, doc.title_folded.as_bytes());
-            scan_word_pairs(doc.title_folded.as_bytes(), &mut self.word_pairs);
-        }
-    }
-
-    pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchHit> {
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let requirements = parse_requirements(query);
-        if self.metadata {
-            self.ensure_metadata();
-            if requirements_impossible(&requirements, self.byte_presence, &self.word_pairs) {
-                return Vec::new();
-            }
-        }
-        let matcher = Matcher::compile(query, requirements);
+        let matcher = Matcher::new(query);
         let total: usize = self
             .docs
             .values()
@@ -447,18 +1601,8 @@ impl SearchIndex {
     }
 }
 
-impl SearchIndex {
-    fn without_metadata() -> Self {
-        Self {
-            metadata: false,
-            metadata_dirty: false,
-            ..Self::default()
-        }
-    }
-}
-
 pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<SearchHit> {
-    let mut index = SearchIndex::without_metadata();
+    let mut index = SearchIndex::new();
     index.refresh(found);
     index.search(query, limit)
 }
@@ -565,7 +1709,7 @@ fn read_history(
     prefix: Option<(u64, u128)>,
     stats: &mut RefreshStats,
 ) -> Option<Doc> {
-    let file = std::fs::File::open(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
     let mut buffer = vec![0; 64 * 1024];
     let mut digest = Xxh3::new();
     let mut position = 0;
@@ -575,7 +1719,7 @@ fn read_history(
         }
         while position < offset {
             let count = (offset - position).min(buffer.len() as u64) as usize;
-            super::read_exact_at_into(&file, position, &mut buffer[..count]).ok()?;
+            file.read_exact(&mut buffer[..count]).ok()?;
             digest.update(&buffer[..count]);
             position += count as u64;
             stats.bytes_read += count as u64;
@@ -585,31 +1729,28 @@ fn read_history(
         }
     }
     let mut doc = empty_doc(found, Revision::Missing);
-    let mut line_buffer = Vec::new();
+    if fingerprint.len >= FILE_COMPRESSION_THRESHOLD {
+        doc.committed.enable_compression();
+        doc.pending.enable_compression();
+    }
     let mut offset = position;
     let mut committed_digest = digest.clone();
-    let mut line_start = position;
+    let mut line = Vec::new();
     while position < fingerprint.len {
         let count = (fingerprint.len - position).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..count];
-        super::read_exact_at_into(&file, position, chunk).ok()?;
+        file.read_exact(chunk).ok()?;
         stats.bytes_read += count as u64;
-        let chunk_start = position;
         let mut start = 0;
         for end in memchr::memchr_iter(b'\n', chunk) {
             let part = &chunk[start..end];
-            let line_end = chunk_start + end as u64;
-            if line_start >= chunk_start {
+            if line.is_empty() {
                 index_line(&found.source, part, &mut doc.committed);
             } else {
-                let len = usize::try_from(line_end - line_start).ok()?;
-                if len <= MAX_HISTORY_LINE_BYTES {
-                    super::read_line_at(&file, line_start, len, &mut line_buffer).ok()?;
-                    stats.bytes_read += len as u64;
-                    index_line(&found.source, &line_buffer[..len], &mut doc.committed);
-                }
+                super::append_capped(&mut line, part);
+                index_line(&found.source, &line, &mut doc.committed);
+                line.clear();
             }
-            line_start = line_end + 1;
             start = end + 1;
         }
         // Only newline-terminated records survive the next refresh.
@@ -619,15 +1760,10 @@ fn read_history(
             offset = position + start as u64;
         }
         digest.update(&chunk[start..]);
+        super::append_capped(&mut line, &chunk[start..]);
         position += count as u64;
     }
-    let pending_len = fingerprint.len.saturating_sub(line_start);
-    if pending_len > 0 && pending_len <= MAX_HISTORY_LINE_BYTES as u64 {
-        let len = usize::try_from(pending_len).ok()?;
-        super::read_line_at(&file, line_start, len, &mut line_buffer).ok()?;
-        stats.bytes_read += len as u64;
-        index_line(&found.source, &line_buffer[..len], &mut doc.pending);
-    }
+    index_line(&found.source, &line, &mut doc.pending);
     doc.revision = Revision::File {
         fingerprint,
         offset,
@@ -762,16 +1898,12 @@ struct Matcher {
 }
 
 fn snippet_at(indexed: &Text, at: usize, end: usize) -> String {
-    let (start, stop) = if indexed.ascii() {
-        (at, end)
-    } else {
-        original_span_for_folded_match(&indexed.original, at, end).unwrap_or((at, end))
-    };
-    make_snippet(&indexed.original, start, stop.saturating_sub(start))
+    indexed.snippet_at(at, end)
 }
 
 impl Matcher {
-    fn compile(query: &str, parsed: Vec<Requirement>) -> Self {
+    fn new(query: &str) -> Self {
+        let parsed = parse_requirements(query);
         let exact_unquoted = (parsed.len() > 1
             && parsed
                 .iter()
@@ -821,42 +1953,55 @@ impl Matcher {
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let mut title_match = true;
         // Delay Unicode offset conversion and formatting until every term matched.
-        let mut candidate = None;
-        for requirement in &self.requirements {
-            let title_hit = find_requirement(&doc.title_folded, requirement).is_some();
-            title_match &= title_hit;
-            if let Some((at, end)) = find_text_requirement(&doc.committed, requirement) {
-                candidate.get_or_insert((&doc.committed, at, end));
-            } else if let Some((at, end)) = find_text_requirement(&doc.pending, requirement) {
-                candidate.get_or_insert((&doc.pending, at, end));
-            } else if !title_hit {
+        let mut scan_cache = AsciiScanCache::default();
+        let title_hits: Vec<bool> = self
+            .requirements
+            .iter()
+            .map(|requirement| find_requirement(&doc.title_folded, requirement).is_some())
+            .collect();
+        let title_match = title_hits.iter().all(|hit| *hit);
+        for (requirement, title_hit) in self.requirements.iter().zip(&title_hits) {
+            if !title_hit
+                && let CompiledRequirement::Term { term, .. } = requirement
+                && !doc.committed.can_contain(term)
+                && !doc.pending.can_contain(term)
+            {
                 return None;
             }
         }
+        let mut candidate = None;
+        let mut exact_found = false;
         if let Some((needle, finder, len, ascii)) = &self.exact_unquoted {
             for text in [&doc.committed, &doc.pending] {
-                let at = if text.ascii() {
-                    find_ascii_case_insensitive(
-                        &text.original,
-                        needle,
-                        finder,
-                        *ascii,
-                        text.metadata
-                            .as_ref()
-                            .map(|metadata| metadata.byte_presence),
-                    )
-                } else {
-                    finder.find(text.folded.as_bytes())
-                };
-                if let Some(at) = at {
-                    candidate = Some((text, at, at + *len));
+                if let Some((at, end)) =
+                    text.find_needle_with_cache(needle, finder, *len, *ascii, &mut scan_cache)
+                {
+                    candidate = Some((text, at, end));
+                    exact_found = true;
                     break;
                 }
             }
         }
-        let snippet = candidate.map(|(text, at, end)| snippet_at(text, at, end));
+        if !exact_found {
+            for (requirement, title_hit) in self.requirements.iter().zip(&title_hits) {
+                if let Some((at, end)) =
+                    find_text_requirement(&doc.committed, requirement, &mut scan_cache)
+                {
+                    candidate.get_or_insert((&doc.committed, at, end));
+                } else if let Some((at, end)) =
+                    find_text_requirement(&doc.pending, requirement, &mut scan_cache)
+                {
+                    candidate.get_or_insert((&doc.pending, at, end));
+                } else if !title_hit {
+                    return None;
+                }
+            }
+        }
+        let snippet = candidate.map(|(text, at, end)| {
+            text.cached_snippet_at(at, end, &scan_cache)
+                .unwrap_or_else(|| snippet_at(text, at, end))
+        });
         (title_match || snippet.is_some()).then(|| SearchHit {
             session: doc.session,
             title: doc.title.clone(),
@@ -865,85 +2010,6 @@ impl Matcher {
             snippet,
         })
     }
-}
-
-fn scan_metadata_into(
-    text: &str,
-    byte_presence: &mut u128,
-    word_pairs: &mut [u64; WORD_ALPHABET],
-    first_word_index: &mut Option<u8>,
-    last_word_index: &mut Option<u8>,
-) {
-    let mut previous_token_end = *last_word_index;
-    let mut first = *first_word_index;
-    let mut last = *last_word_index;
-    let mut previous = WORD_SENTINEL;
-    for byte in text.bytes() {
-        *byte_presence |= ASCII_BYTE_BITS[byte as usize];
-        let index = WORD_INDEXES[byte as usize];
-        if index != WORD_SENTINEL {
-            if previous != WORD_SENTINEL {
-                mark_word_pair_indexes(word_pairs, previous, index);
-            } else {
-                if first.is_none() {
-                    first = Some(index);
-                }
-                if let Some(previous_end) = previous_token_end {
-                    mark_word_pair_indexes(word_pairs, previous_end, index);
-                }
-            }
-        } else if previous != WORD_SENTINEL {
-            previous_token_end = Some(previous);
-            last = Some(previous);
-        }
-        previous = index;
-    }
-    if previous != WORD_SENTINEL {
-        last = Some(previous);
-    }
-    *first_word_index = first;
-    *last_word_index = last;
-}
-
-fn mark_ascii_byte(presence: &mut u128, byte: u8) {
-    debug_assert!(byte.is_ascii());
-    *presence |= 1_u128 << byte;
-}
-
-fn mark_ascii_bytes(presence: &mut u128, bytes: &[u8]) {
-    for byte in bytes {
-        if byte.is_ascii() {
-            mark_ascii_byte(presence, *byte);
-        }
-    }
-}
-
-fn merge_text_presence(presence: &mut u128, word_pairs: &mut [u64; WORD_ALPHABET], text: &Text) {
-    if let Some(metadata) = &text.metadata {
-        *presence |= metadata.byte_presence;
-        for (merged, present) in word_pairs.iter_mut().zip(&metadata.word_pairs) {
-            *merged |= present;
-        }
-    }
-}
-
-fn requirements_impossible(
-    requirements: &[Requirement],
-    presence: u128,
-    word_pairs: &[u64; WORD_ALPHABET],
-) -> bool {
-    requirements.iter().any(|requirement| match requirement {
-        Requirement::Term(term) => {
-            !ascii_needle_present(presence, term.as_bytes())
-                || !ascii_term_pairs_present(word_pairs, term.as_bytes())
-        }
-        Requirement::Phrase(words) => {
-            words
-                .iter()
-                .any(|word| !ascii_needle_present(presence, word.as_bytes()))
-                || !ascii_phrase_pairs_present(word_pairs, words)
-        }
-    })
 }
 
 fn parse_requirements(query: &str) -> Vec<Requirement> {
@@ -997,33 +2063,18 @@ fn finish_phrase(current: &mut String, requirements: &mut Vec<Requirement>) {
     current.clear();
 }
 
-fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Option<(usize, usize)> {
-    if !text.ascii() {
-        return find_requirement(&text.folded, requirement);
-    }
+fn find_text_requirement(
+    text: &Text,
+    requirement: &CompiledRequirement,
+    cache: &mut AsciiScanCache,
+) -> Option<(usize, usize)> {
     match requirement {
         CompiledRequirement::Term {
             finder,
             term,
             len,
             ascii,
-        } => {
-            if text.metadata.as_ref().is_some_and(|metadata| {
-                !ascii_term_pairs_present(&metadata.word_pairs, term.as_bytes())
-            }) {
-                return None;
-            }
-            find_ascii_case_insensitive(
-                &text.original,
-                term,
-                finder,
-                *ascii,
-                text.metadata
-                    .as_ref()
-                    .map(|metadata| metadata.byte_presence),
-            )
-            .map(|at| (at, at + *len))
-        }
+        } => text.find_needle_with_cache(term, finder, *len, *ascii, cache),
         CompiledRequirement::Phrase {
             first_finder,
             first,
@@ -1031,22 +2082,7 @@ fn find_text_requirement(text: &Text, requirement: &CompiledRequirement) -> Opti
             first_ascii,
             rest,
         } => {
-            if text.metadata.as_ref().is_some_and(|metadata| {
-                !ascii_phrase_parts_present(&metadata.word_pairs, first, rest)
-            }) {
-                return None;
-            }
-            find_ascii_phrase(
-                &text.original,
-                first,
-                first_finder,
-                *first_len,
-                *first_ascii,
-                rest,
-                text.metadata
-                    .as_ref()
-                    .map(|metadata| metadata.byte_presence),
-            )
+            text.find_phrase_with_cache(first, first_finder, *first_len, *first_ascii, rest, cache)
         }
     }
 }
@@ -1056,7 +2092,6 @@ fn find_ascii_case_insensitive(
     needle: &str,
     finder: &Finder<'_>,
     ascii: AsciiNeedle,
-    byte_presence: Option<u128>,
 ) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -1069,139 +2104,10 @@ fn find_ascii_case_insensitive(
     if needle_bytes.len() > bytes.len() {
         return None;
     }
-    if byte_presence.is_some_and(|presence| !ascii_needle_present(presence, needle_bytes)) {
-        return None;
-    }
     if !ascii.alphabetic {
         return finder.find(bytes);
     }
     find_ascii_case_insensitive_scalar(bytes, needle_bytes, ascii)
-}
-
-#[inline(always)]
-const fn word_indexes() -> [u8; 256] {
-    let mut indexes = [WORD_SENTINEL; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        indexes[byte] = ascii_word_index_value(byte as u8);
-        byte += 1;
-    }
-    indexes
-}
-
-const fn ascii_word_index_value(byte: u8) -> u8 {
-    let lower = byte | 0x20;
-    let alpha = lower.wrapping_sub(b'a');
-    if alpha < 26 {
-        alpha
-    } else {
-        let digit = byte.wrapping_sub(b'0');
-        if digit < 10 {
-            digit + 26
-        } else if byte == b'_' {
-            36
-        } else {
-            WORD_SENTINEL
-        }
-    }
-}
-
-fn ascii_word_index(byte: u8) -> Option<usize> {
-    let index = ascii_word_index_value(byte);
-    (index != WORD_SENTINEL).then_some(usize::from(index))
-}
-
-#[inline(always)]
-fn mark_word_pair_indexes(pairs: &mut [u64; WORD_ALPHABET], first: u8, second: u8) {
-    pairs[usize::from(first.min(WORD_SENTINEL - 1))] |= 1_u64 << second.min(WORD_SENTINEL - 1);
-}
-
-fn word_pair_present(pairs: &[u64; WORD_ALPHABET], first: u8, second: u8) -> bool {
-    match (ascii_word_index(first), ascii_word_index(second)) {
-        (Some(first), Some(second)) => pairs[first] & (1_u64 << second) != 0,
-        _ => false,
-    }
-}
-
-fn scan_word_pairs(bytes: &[u8], pairs: &mut [u64; WORD_ALPHABET]) {
-    let mut previous_token_end = None;
-    let mut previous = WORD_SENTINEL;
-    for byte in bytes.iter().copied() {
-        let index = ascii_word_index_value(byte);
-        if index != WORD_SENTINEL {
-            if previous != WORD_SENTINEL {
-                mark_word_pair_indexes(pairs, previous, index);
-            } else if let Some(last) = previous_token_end {
-                mark_word_pair_indexes(pairs, last, index);
-            }
-        } else if previous != WORD_SENTINEL {
-            previous_token_end = Some(previous);
-        }
-        previous = index;
-    }
-}
-
-fn ascii_term_pairs_present(pairs: &[u64; WORD_ALPHABET], needle: &[u8]) -> bool {
-    if !needle.is_ascii() {
-        return true;
-    }
-    needle.windows(2).all(|pair| {
-        if ascii_word_index(pair[0]).is_some() && ascii_word_index(pair[1]).is_some() {
-            word_pair_present(pairs, pair[0], pair[1])
-        } else {
-            true
-        }
-    })
-}
-
-fn ascii_phrase_parts_present(pairs: &[u64; WORD_ALPHABET], first: &str, rest: &[String]) -> bool {
-    if !ascii_term_pairs_present(pairs, first.as_bytes()) {
-        return false;
-    }
-    let mut previous = first;
-    for word in rest {
-        if !ascii_term_pairs_present(pairs, word.as_bytes()) {
-            return false;
-        }
-        let transition_required = match (previous.as_bytes().last(), word.as_bytes().first()) {
-            (Some(last), Some(first))
-                if ascii_word_index(*last).is_some() && ascii_word_index(*first).is_some() =>
-            {
-                word_pair_present(pairs, *last, *first)
-            }
-            _ => true,
-        };
-        if !transition_required {
-            return false;
-        }
-        previous = word;
-    }
-    true
-}
-
-fn ascii_phrase_pairs_present(pairs: &[u64; WORD_ALPHABET], words: &[String]) -> bool {
-    let Some((first, rest)) = words.split_first() else {
-        return true;
-    };
-    ascii_phrase_parts_present(pairs, first, rest)
-}
-
-fn ascii_byte_present(presence: u128, byte: u8) -> bool {
-    byte.is_ascii() && presence & (1_u128 << byte) != 0
-}
-
-fn ascii_needle_present(presence: u128, needle: &[u8]) -> bool {
-    if !needle.is_ascii() {
-        return true;
-    }
-    needle.iter().all(|byte| {
-        if byte.is_ascii_alphabetic() {
-            ascii_byte_present(presence, byte.to_ascii_lowercase())
-                || ascii_byte_present(presence, byte.to_ascii_uppercase())
-        } else {
-            ascii_byte_present(presence, *byte)
-        }
-    })
 }
 
 fn find_ascii_case_insensitive_scalar(
@@ -1265,20 +2171,11 @@ fn find_ascii_phrase(
     first_len: usize,
     first_ascii: AsciiNeedle,
     rest: &[String],
-    byte_presence: Option<u128>,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    if byte_presence.is_some_and(|presence| {
-        !ascii_needle_present(presence, first.as_bytes())
-            || rest
-                .iter()
-                .any(|word| !ascii_needle_present(presence, word.as_bytes()))
-    }) {
-        return None;
-    }
     let mut offset = 0;
     while let Some(relative) =
-        find_ascii_case_insensitive(&text[offset..], first, first_finder, first_ascii, None)
+        find_ascii_case_insensitive(&text[offset..], first, first_finder, first_ascii)
     {
         let start = offset + relative;
         if !ascii_boundary_before(bytes, start) {
@@ -1518,7 +2415,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_matches_uncached(index: &mut SearchIndex, found: &[Found], queries: &[&str]) {
+    fn assert_matches_uncached(index: &SearchIndex, found: &[Found], queries: &[&str]) {
         for query in queries {
             assert_eq!(
                 index.search(query, 1000),
@@ -1574,30 +2471,41 @@ mod tests {
     fn split_records_survive_renames_and_multiple_appends() {
         let mut fixture = fixture(1);
         let path = &fixture.paths[0];
-        let first = codex_line("user", &format!("{} original", "x".repeat(70000)));
+        let first = codex_line("user", &format!("{} original", "x".repeat(300000)));
         std::fs::write(path, &first).unwrap();
         let mut index = SearchIndex::new();
         index.refresh(&fixture.found);
         let id = fixture.found[0].session_id();
-        let buffer = index.docs[&id].committed.original.as_ptr();
+        let buffer = index.docs[&id]
+            .committed
+            .compressed
+            .as_ref()
+            .and_then(|compressed| compressed.blocks.first())
+            .map(|block| block.compressed.as_ptr())
+            .expect("large history is compressed");
         fixture.found[0].title = "Renamed Café".into();
         assert_eq!(index.refresh(&fixture.found).bytes_read, 0);
-        assert_eq!(index.docs[&id].committed.original.as_ptr(), buffer);
+        assert_eq!(
+            index.docs[&id]
+                .committed
+                .compressed
+                .as_ref()
+                .and_then(|compressed| compressed.blocks.first())
+                .map(|block| block.compressed.as_ptr()),
+            Some(buffer)
+        );
         assert!(index.search("renamed", 1)[0].title_match);
 
-        let second = codex_line("assistant", &format!("{} pending", "y".repeat(80000)));
+        let second = codex_line("assistant", &format!("{} pending", "y".repeat(100000)));
         append_to(path, second.trim_end());
         assert_eq!(index.refresh(&fixture.found).appended, 1);
+        assert!(index.docs[&id].committed.compressed.is_some());
         assert_eq!(index.search("pending", 1).len(), 1);
         append_to(path, "\n");
         assert_eq!(index.refresh(&fixture.found).appended, 1);
         append_to(path, &codex_line("user", "latest"));
         assert_eq!(index.refresh(&fixture.found).appended, 1);
-        assert_matches_uncached(
-            &mut index,
-            &fixture.found,
-            &["original", "pending", "latest"],
-        );
+        assert_matches_uncached(&index, &fixture.found, &["original", "pending", "latest"]);
     }
 
     #[test]
@@ -1639,7 +2547,7 @@ mod tests {
         }
         let mut index = SearchIndex::new();
         index.refresh(&list);
-        let mut titles = |query: &str| {
+        let titles = |query: &str| {
             let mut titles: Vec<_> = index
                 .search(query, 10)
                 .into_iter()
@@ -1683,46 +2591,6 @@ mod tests {
     }
 
     #[test]
-    fn cold_refresh_leaves_pair_metadata_lazy_until_the_first_cached_search() {
-        let fixture = fixture(4);
-        let mut index = SearchIndex::new();
-        index.refresh(&fixture.found);
-        assert!(index.metadata_dirty);
-        assert!(
-            index
-                .docs
-                .values()
-                .all(|doc| doc.committed.metadata.is_none() && doc.pending.metadata.is_none())
-        );
-
-        index.search("retry", 10);
-        assert!(!index.metadata_dirty);
-        assert!(
-            index
-                .docs
-                .values()
-                .all(|doc| doc.committed.metadata.is_some() && doc.pending.metadata.is_some())
-        );
-
-        index.refresh(&fixture.found);
-        assert!(!index.metadata_dirty);
-    }
-
-    #[test]
-    fn uncached_search_does_not_build_pair_metadata() {
-        let fixture = fixture(4);
-        let mut index = SearchIndex::without_metadata();
-        index.refresh(&fixture.found);
-        assert_eq!(index.search("retry", 10).len(), 4);
-        assert!(
-            index
-                .docs
-                .values()
-                .all(|doc| doc.committed.metadata.is_none() && doc.pending.metadata.is_none())
-        );
-    }
-
-    #[test]
     fn unchanged_files_are_not_read_again() {
         let fixture = fixture(4);
         let mut index = SearchIndex::new();
@@ -1730,7 +2598,7 @@ mod tests {
         let stats = index.refresh(&fixture.found);
         assert_eq!(stats.unchanged, 8);
         assert_eq!(stats.bytes_read, 0);
-        assert_matches_uncached(&mut index, &fixture.found, &["retry", "answer 2", "chat"]);
+        assert_matches_uncached(&index, &fixture.found, &["retry", "answer 2", "chat"]);
     }
 
     #[test]
@@ -1748,7 +2616,7 @@ mod tests {
         assert_eq!(stats.unchanged, 6);
         assert_eq!(index.search("brand new needle", 10).len(), 2);
         assert_matches_uncached(
-            &mut index,
+            &index,
             &found,
             &["brand new needle", "retry", "answer", "chat 1", "cargo"],
         );
@@ -1766,13 +2634,13 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert!(index.search("streamed half", 10).is_empty());
-        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
         append_to(path, second.trim_end_matches('\n'));
         let found = refound(&fixture.found);
         let stats = index.refresh(&found);
         assert_eq!(stats.appended, 1);
         assert_eq!(index.search("streamed half", 10).len(), 1);
-        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
         append_to(
             path,
             &format!("\n{}", codex_line("user", "after the newline")),
@@ -1780,7 +2648,7 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert_eq!(index.search("after the newline", 10).len(), 1);
-        assert_matches_uncached(&mut index, &found, &["streamed half", "after the newline"]);
+        assert_matches_uncached(&index, &found, &["streamed half", "after the newline"]);
     }
 
     #[test]
@@ -1800,11 +2668,7 @@ mod tests {
         assert!(index.search("retry loop 0", 10).is_empty());
         assert!(index.search("claude answer 0", 10).is_empty());
         assert_eq!(index.search("rewritten from scratch", 10).len(), 1);
-        assert_matches_uncached(
-            &mut index,
-            &found,
-            &["rewritten", "short", "retry", "answer"],
-        );
+        assert_matches_uncached(&index, &found, &["rewritten", "short", "retry", "answer"]);
     }
 
     #[test]
@@ -1826,7 +2690,7 @@ mod tests {
         let stats = index.refresh(&found);
         assert_eq!(stats.rebuilt, 1);
         assert_matches_uncached(
-            &mut index,
+            &index,
             &found,
             &["swapped line", "filler line 0199", "appended"],
         );
@@ -1854,7 +2718,7 @@ mod tests {
         let stats = index.refresh(&found);
         assert_eq!(stats.rebuilt, 1);
         assert_matches_uncached(
-            &mut index,
+            &index,
             &found,
             &["middle monday", "middle friday", "appended tail"],
         );
@@ -1871,7 +2735,7 @@ mod tests {
         assert_eq!(stats.removed, 1);
         assert_eq!(index.len(), 5);
         assert!(index.search("retry loop 0", 10).is_empty());
-        assert_matches_uncached(&mut index, &found, &["retry", "chat"]);
+        assert_matches_uncached(&index, &found, &["retry", "chat"]);
     }
 
     #[test]
@@ -1910,7 +2774,7 @@ mod tests {
         }];
         assert_eq!(index.refresh(&second).rebuilt, 1);
         assert_eq!(index.search("second draft", 10).len(), 1);
-        assert_matches_uncached(&mut index, &second, &["draft", "plan"]);
+        assert_matches_uncached(&index, &second, &["draft", "plan"]);
     }
 
     #[test]
@@ -1927,181 +2791,6 @@ mod tests {
         ascii_tail.push("MixedCase ASCII");
         text.extend(ascii_tail);
         assert_eq!(text.folded, fold_search_text(&text.original));
-    }
-
-    #[test]
-    fn ascii_word_index_values_match_the_ascii_word_alphabet() {
-        for byte in 0..=u8::MAX {
-            let expected = match byte {
-                b'a'..=b'z' => Some(byte - b'a'),
-                b'A'..=b'Z' => Some(byte - b'A'),
-                b'0'..=b'9' => Some(byte - b'0' + 26),
-                b'_' => Some(36),
-                _ => None,
-            };
-            assert_eq!(
-                ascii_word_index(byte),
-                expected.map(usize::from),
-                "byte={byte}"
-            );
-        }
-    }
-
-    #[test]
-    fn folded_text_presence_covers_unicode_and_later_ascii() {
-        let mut text = Text::default();
-        text.push("Æther");
-        text.ensure_metadata();
-        assert!(word_pair_present(
-            &text.metadata.as_ref().unwrap().word_pairs,
-            b'a',
-            b'e'
-        ));
-        text.push("zqxunique");
-        assert!(ascii_byte_present(
-            text.metadata.as_ref().unwrap().byte_presence,
-            b'z'
-        ));
-        assert!(ascii_byte_present(
-            text.metadata.as_ref().unwrap().byte_presence,
-            b'q'
-        ));
-        assert!(word_pair_present(
-            &text.metadata.as_ref().unwrap().word_pairs,
-            b'z',
-            b'q'
-        ));
-
-        let mut tail = Text::default();
-        tail.push("qyzztail");
-        text.extend(tail);
-        assert!(word_pair_present(
-            &text.metadata.as_ref().unwrap().word_pairs,
-            b'q',
-            b'y'
-        ));
-        assert!(word_pair_present(
-            &text.metadata.as_ref().unwrap().word_pairs,
-            b'z',
-            b'z'
-        ));
-    }
-
-    fn find_indexed_ascii(text: &str, needle: &str, from: usize) -> Option<usize> {
-        let finder = Finder::new(needle.as_bytes()).into_owned();
-        let mut presence = 0;
-        mark_ascii_bytes(&mut presence, text.as_bytes());
-        find_ascii_case_insensitive(
-            &text[from..],
-            needle,
-            &finder,
-            AsciiNeedle::new(needle),
-            Some(presence),
-        )
-        .map(|at| at + from)
-    }
-
-    #[test]
-    fn index_byte_presence_includes_titles_and_resets_after_removals() {
-        let fixture = fixture(1);
-        let mut found_list = fixture.found.clone();
-        found_list[0].title = "zztitle".into();
-        append_to(&fixture.paths[0], &codex_line("user", "transcript qzxbyte"));
-
-        let mut index = SearchIndex::new();
-        index.refresh(&found_list);
-        index.ensure_metadata();
-        assert!(ascii_byte_present(index.byte_presence, b'z'));
-        assert!(ascii_byte_present(index.byte_presence, b'q'));
-        assert!(ascii_byte_present(index.byte_presence, b'x'));
-        assert!(
-            index
-                .search("zztitle", 10)
-                .iter()
-                .any(|hit| hit.title_match)
-        );
-
-        index.refresh(&[]);
-        index.ensure_metadata();
-        assert_eq!(index.byte_presence, 0);
-        assert!(index.word_pairs.iter().all(|pairs| *pairs == 0));
-    }
-
-    #[test]
-    fn ascii_word_pairs_skip_present_byte_misses() {
-        let fixture = fixture(1);
-        let mut index = SearchIndex::new();
-        index.refresh(&fixture.found);
-        for query in ["backtrack", "\"parser filler\""] {
-            assert_eq!(
-                index.search(query, 10),
-                search_uncached(&fixture.found, query, 10)
-            );
-        }
-        assert!(index.search("backtrack", 10).is_empty());
-    }
-
-    #[test]
-    fn ascii_word_pairs_do_not_hide_phrases_across_appends() {
-        let fixture = fixture(1);
-        let mut index = SearchIndex::new();
-        index.refresh(&fixture.found);
-        append_to(&fixture.paths[0], &codex_line("user", "boundary"));
-        let found = refound(&fixture.found);
-        index.refresh(&found);
-        append_to(&fixture.paths[0], &codex_line("assistant", "crossing"));
-        let found = refound(&fixture.found);
-        index.refresh(&found);
-        assert_eq!(index.search("\"boundary crossing\"", 10).len(), 1);
-        assert_eq!(
-            index.search("\"boundary crossing\"", 10),
-            search_uncached(&found, "\"boundary crossing\"", 10)
-        );
-    }
-
-    #[test]
-    fn ascii_byte_presence_search_returns_an_earlier_mixed_case_match() {
-        let prefix = "x".repeat(70);
-        let text = format!("{prefix}aBc filler abc");
-        assert_eq!(find_indexed_ascii(&text, "abc", 0), Some(70));
-        assert_eq!(find_indexed_ascii(&text, "abc", 71), Some(81));
-        assert_eq!(find_indexed_ascii(&text, "missing-zq", 0), None);
-    }
-
-    #[test]
-    fn ascii_byte_presence_search_matches_a_naive_scan_on_mixed_case_inputs() {
-        let alphabet = b"aAbBxX z";
-        let mut state = 0x9e3779b97f4a7c15_u64;
-        let mut random = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for case in 0..500 {
-            let text_len = (random() % 80) as usize + 1;
-            let text: String = (0..text_len)
-                .map(|_| alphabet[(random() % alphabet.len() as u64) as usize] as char)
-                .collect();
-            let needle_len = (random() % 5) as usize + 1;
-            let needle: String = (0..needle_len)
-                .map(|_| b"abxz"[(random() % 4) as usize] as char)
-                .collect();
-            let from = (random() % (text_len as u64 + 1)) as usize;
-            let expected = (needle.len() <= text.len().saturating_sub(from))
-                .then(|| {
-                    (from..=text.len() - needle.len()).find(|start| {
-                        text.as_bytes()[*start..*start + needle.len()]
-                            .eq_ignore_ascii_case(needle.as_bytes())
-                    })
-                })
-                .flatten();
-            assert_eq!(
-                find_indexed_ascii(&text, &needle, from),
-                expected,
-                "case={case} text={text:?} needle={needle:?} from={from}"
-            );
-        }
     }
 
     #[test]
@@ -2132,5 +2821,545 @@ mod tests {
                 .any(|hit| hit.snippet.as_deref() == Some("Überprüfe den Café"))
         );
         assert_eq!(index.search("cafe\u{301}", 10).len(), 2);
+    }
+    #[test]
+    fn compressed_ascii_text_matches_across_compressed_block_boundaries() {
+        let mut ascii = AsciiText::default();
+        ascii.append_raw(&format!("{}ab", "x".repeat(COMPRESSED_BLOCK_SIZE - 2)));
+        ascii.append_raw(&format!("c{}", "y".repeat(COMPRESSED_BLOCK_SIZE - 1)));
+        ascii.compact();
+        let needle = "abc";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            ascii.find_needle(needle, &finder, needle.len()),
+            Some((COMPRESSED_BLOCK_SIZE - 2, COMPRESSED_BLOCK_SIZE + 1))
+        );
+    }
+
+    #[test]
+    fn one_byte_compressed_blocks_preserve_cross_block_trigrams() {
+        let mut ascii = AsciiText::default();
+        ascii.append_raw(&format!("{}z", "x".repeat(COMPRESSED_BLOCK_SIZE - 1)));
+        ascii.append_raw("\n");
+        ascii.compact();
+        ascii.append_raw(&format!("alpha{}\n", "y".repeat(COMPRESSED_BLOCK_SIZE - 6)));
+        ascii.compact();
+        let needle = "z\nalpha";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            ascii.find_needle(needle, &finder, needle.len()),
+            Some((
+                COMPRESSED_BLOCK_SIZE - 1,
+                COMPRESSED_BLOCK_SIZE - 1 + needle.len()
+            ))
+        );
+    }
+
+    #[test]
+    fn compressed_snippets_keep_ellipses_at_block_boundaries() {
+        let mut leading = AsciiText::default();
+        let needle = "needle";
+        let mut text = "x".repeat(COMPRESSED_BLOCK_SIZE + SNIPPET_CONTEXT);
+        text.push_str(needle);
+        text.push_str(&"x".repeat(200));
+        leading.append_raw(&text);
+        let at = COMPRESSED_BLOCK_SIZE + SNIPPET_CONTEXT;
+        let snippet = leading.snippet_at(at, at + needle.len());
+        assert!(
+            snippet.starts_with('…'),
+            "missing leading ellipsis: {snippet}"
+        );
+
+        let mut trailing = AsciiText::default();
+        let end = COMPRESSED_BLOCK_SIZE - SNIPPET_CONTEXT;
+        let at = end - needle.len();
+        let mut text = "x".repeat(at);
+        text.push_str(needle);
+        text.push_str(&"x".repeat(200));
+        trailing.append_raw(&text);
+        let snippet = trailing.snippet_at(at, end);
+        assert!(
+            snippet.ends_with('…'),
+            "missing trailing ellipsis: {snippet}"
+        );
+    }
+
+    #[test]
+    fn compressed_phrases_match_across_block_boundaries() {
+        let mut ascii = AsciiText::default();
+        let mut text = "x".repeat(COMPRESSED_BLOCK_SIZE - 3);
+        text.push(' ');
+        text.push_str("Alpha OMEGA");
+        text.push(' ');
+        text.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE));
+        ascii.append_raw(&text);
+        let first = Finder::new(b"alpha");
+        assert_eq!(
+            ascii.find_phrase("alpha", &first, 5, &["omega".to_string()]),
+            Some((COMPRESSED_BLOCK_SIZE - 2, COMPRESSED_BLOCK_SIZE - 2 + 11))
+        );
+    }
+
+    #[test]
+    fn compressed_streaming_search_matches_plain_search() {
+        let alphabet = b"abcde fg_-  ";
+        let mut bytes = Vec::new();
+        let mut state = 0x9e37_79b9_u64;
+        while bytes.len() < COMPRESSED_BLOCK_SIZE * 2 + 512 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            bytes.push(alphabet[(state >> 32) as usize % alphabet.len()]);
+        }
+        let injection = b" alpha -- omega ";
+        let at = COMPRESSED_BLOCK_SIZE - 2;
+        bytes.splice(at..at + injection.len(), injection.iter().copied());
+        let text = String::from_utf8(bytes).unwrap();
+        let mut ascii = AsciiText::default();
+        ascii.append_raw(&text);
+
+        for (first, rest) in [
+            ("alpha", vec!["omega".to_string()]),
+            ("missing", vec!["omega".to_string()]),
+        ] {
+            let finder = Finder::new(first.as_bytes());
+            assert_eq!(
+                ascii.find_phrase(first, &finder, first.len(), &rest),
+                find_ascii_phrase(
+                    &text,
+                    first,
+                    &finder,
+                    first.len(),
+                    AsciiNeedle::new(first),
+                    &rest
+                ),
+                "phrase {first}"
+            );
+        }
+        for start in [
+            COMPRESSED_BLOCK_SIZE - 2,
+            COMPRESSED_BLOCK_SIZE - 1,
+            COMPRESSED_BLOCK_SIZE,
+            COMPRESSED_BLOCK_SIZE + 1,
+        ] {
+            let needle = &text[start..start + 12];
+            let finder = Finder::new(needle.as_bytes());
+            let plain =
+                find_ascii_case_insensitive(&text, needle, &finder, AsciiNeedle::new(needle))
+                    .map(|at| (at, at + needle.len()));
+            assert_eq!(
+                ascii.find_needle(needle, &finder, needle.len()),
+                plain,
+                "needle at {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_compressed_preserves_boundary_context_after_a_one_byte_source_block() {
+        let mut target = AsciiText::default();
+        target.append_raw("za");
+        target.compact();
+        let mut source = AsciiText::default();
+        source.append_raw("q");
+        source.compact();
+        source.append_raw(&"r".repeat(COMPRESSED_BLOCK_SIZE));
+        target.append_compressed(source);
+
+        let finder = Finder::new(b"aqr");
+        assert_eq!(target.find_needle("aqr", &finder, 3), Some((1, 4)));
+    }
+
+    #[test]
+    fn append_compressed_preserves_boundary_context_before_a_source_tail() {
+        let mut target = AsciiText::default();
+        target.append_raw("za");
+        target.compact();
+        let mut source = AsciiText::default();
+        source.append_raw("q");
+        source.compact();
+        source.append_raw("r");
+        target.append_compressed(source);
+
+        let finder = Finder::new(b"aqr");
+        assert_eq!(target.find_needle("aqr", &finder, 3), Some((1, 4)));
+    }
+
+    #[test]
+    fn compressed_search_matches_when_only_the_term_suffix_crosses_into_the_next_block() {
+        let needle = "bcclfxzvj";
+        let mut plain = "x".repeat(COMPRESSED_BLOCK_SIZE - 4);
+        plain.push_str(needle);
+        plain.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - 5));
+        let mut text = AsciiText::default();
+        text.append_raw(&plain);
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            text.find_needle(needle, &finder, needle.len()),
+            Some((
+                COMPRESSED_BLOCK_SIZE - 4,
+                COMPRESSED_BLOCK_SIZE - 4 + needle.len()
+            ))
+        );
+    }
+
+    fn reference_bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
+        for window in bytes.windows(3) {
+            bloom_insert(bloom, trigram_key(window));
+        }
+    }
+
+    #[test]
+    fn fused_bloom_insertion_matches_reference_bits() {
+        for len in [64_usize, 65, 257, 1024] {
+            let bytes: Vec<u8> = (0..len)
+                .map(|index| {
+                    let value = (index as u32).wrapping_mul(37).wrapping_add(11) % 52;
+                    if value < 26 {
+                        b'a' + value as u8
+                    } else {
+                        b'A' + (value - 26) as u8
+                    }
+                })
+                .collect();
+            let mut actual = [0_u64; BLOOM_WORDS];
+            let mut expected = [0_u64; BLOOM_WORDS];
+            let actual_bytes = bloom_insert_bytes(&mut actual, &bytes);
+            reference_bloom_insert_bytes(&mut expected, &bytes);
+            assert_eq!(actual, expected, "len {len}");
+            let mut expected_bytes = [0_u64; 4];
+            for byte in &bytes {
+                let byte = usize::from(byte.to_ascii_lowercase());
+                expected_bytes[byte / 64] |= 1_u64 << (byte % 64);
+            }
+            assert_eq!(actual_bytes, expected_bytes, "len {len} bytes");
+        }
+    }
+
+    #[test]
+    fn multi_term_compressed_search_falls_back_to_scattered_terms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scattered.jsonl");
+        let mut body = String::from("alpha ");
+        body.push_str(&"filler ".repeat(COMPRESSED_BLOCK_SIZE / 4));
+        body.push_str("omega");
+        let mut text = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\"}}\n");
+        text.push_str(&codex_line("assistant", &body));
+        std::fs::write(&path, text).unwrap();
+        let found = vec![found(Source::Codex(path), "scattered", "Scattered terms")];
+        let mut index = SearchIndex::new();
+        index.refresh(&found);
+        let hits = index.search("alpha omega", 10);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0]
+                .snippet
+                .as_deref()
+                .is_some_and(|snippet| snippet.contains("alpha"))
+        );
+    }
+
+    #[test]
+    fn compressed_ascii_text_matches_across_compressed_and_tail_boundaries() {
+        let mut ascii = AsciiText::default();
+        let first = format!("{}ab", "x".repeat(COMPRESSED_BLOCK_SIZE - 2));
+        ascii.append_raw(&first);
+        ascii.append_raw("\n");
+        ascii.append_raw("tail start");
+        let text = Text {
+            compressed: Some(ascii),
+            ..Text::default()
+        };
+        assert!(text.compressed.is_some());
+
+        let needle = "ab\ntail start";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            text.find_needle(needle, &finder, needle.len()),
+            Some((
+                COMPRESSED_BLOCK_SIZE - 2,
+                COMPRESSED_BLOCK_SIZE - 2 + needle.len()
+            ))
+        );
+    }
+
+    #[test]
+    fn compressed_document_byte_gate_checks_the_uncompressed_tail() {
+        let mut text = AsciiText::default();
+        text.append_raw(&"x".repeat(COMPRESSED_BLOCK_SIZE));
+        text.append_raw("ztail");
+        assert!(text.document_can_match(b"z"));
+        assert!(!text.document_can_match(b"q"));
+    }
+
+    #[test]
+    fn compressed_document_trigram_gate_checks_the_uncompressed_tail() {
+        let mut text = AsciiText::default();
+        text.append_raw(&"abcx y z w ".repeat(3000));
+        assert!(!text.original_tail.is_empty());
+        assert!(text.document_can_match(b"abcx"));
+        assert!(!text.document_can_match(b"abcxyzw"));
+    }
+
+    #[test]
+    fn compressed_document_trigram_gate_checks_the_tail_boundary() {
+        let mut text = AsciiText::default();
+        let mut block = "x".repeat(COMPRESSED_BLOCK_SIZE - 2);
+        block.push_str("ab");
+        text.append_raw(&block);
+        text.append_raw("cdef");
+        assert!(!text.original_tail.is_empty());
+        assert!(text.document_can_match(b"abc"));
+    }
+
+    #[test]
+    fn compressed_tail_byte_filter_tracks_remainders() {
+        let mut text = AsciiText::default();
+        let mut original = "x".repeat(COMPRESSED_BLOCK_SIZE);
+        original.push('z');
+        text.append_raw(&original);
+        assert!(byte_maybe(&text.tail_byte_filter, b'z'));
+        assert!(!byte_maybe(&text.tail_byte_filter, b'q'));
+        text.compact();
+        assert!(!byte_maybe(&text.tail_byte_filter, b'z'));
+        assert!(text.document_can_match(b"z"));
+    }
+
+    #[test]
+    fn compressed_cached_chunks_preserve_boundary_matches() {
+        let mut text = AsciiText::default();
+        let mut original = String::from("alpha");
+        original.push_str(&"x".repeat(8000 - original.len()));
+        original.push('\n');
+        original.push_str(&"x".repeat(8191 - original.len()));
+        original.push('z');
+        original.push('z');
+        original.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - original.len()));
+        text.append_raw(&original);
+        assert_eq!(text.blocks.len(), 1);
+
+        let alpha = Finder::new(b"alpha");
+        let zzz = Finder::new(b"zz");
+        let mut cache = AsciiScanCache::default();
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "alpha",
+                &alpha,
+                AsciiNeedle::new("alpha"),
+                5,
+                0,
+                &mut cache
+            ),
+            Some((0, 5))
+        );
+        assert_eq!(cache.bytes.len(), 8192);
+        assert_eq!(
+            text.find_needle_from_with_cache("zz", &zzz, AsciiNeedle::new("zz"), 2, 0, &mut cache),
+            Some((8191, 8193))
+        );
+    }
+
+    #[test]
+    fn compressed_cached_chunks_respect_later_search_offsets() {
+        let mut text = AsciiText::default();
+        let mut original = String::from("alpha");
+        original.push_str(&"x".repeat(8000 - original.len()));
+        original.push('\n');
+        original.push_str(&"x".repeat(8192 - original.len()));
+        original.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - original.len()));
+        text.append_raw(&original);
+
+        let alpha = Finder::new(b"alpha");
+        let yy = Finder::new(b"yy");
+        let mut cache = AsciiScanCache::default();
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "alpha",
+                &alpha,
+                AsciiNeedle::new("alpha"),
+                5,
+                0,
+                &mut cache
+            ),
+            Some((0, 5))
+        );
+        assert_eq!(cache.bytes.len(), 8192);
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "yy",
+                &yy,
+                AsciiNeedle::new("yy"),
+                2,
+                8200,
+                &mut cache
+            ),
+            Some((8200, 8202))
+        );
+    }
+
+    #[test]
+    fn compressed_cached_chunks_do_not_match_across_skipped_bytes() {
+        let mut text = AsciiText::default();
+        let mut original = String::from("alpha");
+        original.push_str(&"x".repeat(8191 - original.len()));
+        original.push('z');
+        original.push('z');
+        original.push_str(&"y".repeat(COMPRESSED_BLOCK_SIZE - original.len()));
+        text.append_raw(&original);
+
+        let alpha = Finder::new(b"alpha");
+        let zz = Finder::new(b"zz");
+        let mut cache = AsciiScanCache::default();
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "alpha",
+                &alpha,
+                AsciiNeedle::new("alpha"),
+                5,
+                0,
+                &mut cache
+            ),
+            Some((0, 5))
+        );
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "zz",
+                &zz,
+                AsciiNeedle::new("zz"),
+                2,
+                8193,
+                &mut cache
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compressed_cached_scanning_matches_plain_offsets() {
+        let alphabet = b"abcde fg";
+        let mut bytes = Vec::new();
+        let mut state = 0x853c_49e6_u64;
+        while bytes.len() < COMPRESSED_BLOCK_SIZE * 2 + 128 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            bytes.push(alphabet[(state >> 32) as usize % alphabet.len()]);
+        }
+        bytes[8191] = b'z';
+        bytes[8192] = b'z';
+        bytes[COMPRESSED_BLOCK_SIZE - 1] = b'q';
+        bytes[COMPRESSED_BLOCK_SIZE] = b'r';
+        let plain = String::from_utf8(bytes).unwrap();
+        let mut text = AsciiText::default();
+        text.append_raw(&plain);
+
+        for needle in ["z", "zz", "qr", "alpha", &plain[5000..5012]] {
+            let finder = Finder::new(needle.as_bytes());
+            let mut cache = AsciiScanCache::default();
+            let mut from = 0;
+            for _ in 0..6 {
+                let expected = plain[from..]
+                    .find(needle)
+                    .map(|at| (from + at, from + at + needle.len()));
+                let actual = text.find_needle_from_with_cache(
+                    needle,
+                    &finder,
+                    AsciiNeedle::new(needle),
+                    needle.len(),
+                    from,
+                    &mut cache,
+                );
+                assert_eq!(actual, expected, "needle {needle:?} from {from}");
+                let Some((_, end)) = expected else {
+                    break;
+                };
+                from = end;
+            }
+        }
+    }
+
+    #[test]
+    fn small_ascii_appends_keep_large_transcripts_compressed() {
+        let mut target = Text::default();
+        target.push(&"x".repeat(COMPRESSION_THRESHOLD + COMPRESSED_BLOCK_SIZE));
+        target.compact();
+        assert!(target.compressed.is_some());
+
+        let mut source = Text::default();
+        source.push("small append needle");
+        target.extend(source);
+        assert!(target.compressed.is_some());
+        let needle = "small append needle";
+        let finder = Finder::new(needle.as_bytes());
+        assert!(target.find_needle(needle, &finder, needle.len()).is_some());
+
+        let mut plain_target = Text::default();
+        plain_target.push(&"a".repeat(COMPRESSION_THRESHOLD / 2));
+        let mut plain_source = Text::default();
+        plain_source.push(&"b".repeat(COMPRESSION_THRESHOLD / 2));
+        plain_target.extend(plain_source);
+        assert!(plain_target.compressed.is_some());
+    }
+
+    #[test]
+    fn compressed_ascii_text_preserves_snippets_and_phrase_order() {
+        let mut text = Text::default();
+        let first = format!("{} alpha", "x".repeat(COMPRESSED_BLOCK_SIZE - 6));
+        text.push(&first);
+        for index in 0..900 {
+            text.push(&format!("padding line {index:04} padding padding padding"));
+        }
+        text.push("omega ending");
+        text.compact();
+
+        let phrase = Matcher::new("\"alpha padding line 0000\"");
+        let Some((at, end)) = find_text_requirement(
+            &text,
+            &phrase.requirements[0],
+            &mut AsciiScanCache::default(),
+        ) else {
+            panic!("compressed phrase should match");
+        };
+        let snippet = text.snippet_at(at, end);
+        assert!(snippet.contains("alpha"));
+        assert!(snippet.contains("padding line 0000"));
+    }
+    #[test]
+    fn append_compressed_preserves_ungrouped_source_bloom_bits() {
+        let mut target = AsciiText::default();
+        for block in ["aa", "bb", "cc"] {
+            target.append_raw(block);
+            target.compact();
+        }
+        let mut source = AsciiText::default();
+        for block in ["dd", "ee", "ff", "gg", "zzneedle"] {
+            source.append_raw(block);
+            source.compact();
+        }
+        target.append_compressed(source);
+
+        let needle = "zzneedle";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            target.find_needle(needle, &finder, needle.len()),
+            Some((14, 22))
+        );
+    }
+
+    #[test]
+    fn compressed_appends_preserve_cross_owner_boundary_matches() {
+        let mut left = AsciiText::default();
+        left.append_raw(&format!("{}ab", "x".repeat(COMPRESSED_BLOCK_SIZE - 2)));
+        left.compact();
+        let mut right = AsciiText::default();
+        right.append_raw(&format!("c{}", "y".repeat(COMPRESSED_BLOCK_SIZE - 1)));
+        right.compact();
+        left.append_compressed(right);
+        let needle = "abc";
+        let finder = Finder::new(needle.as_bytes());
+        assert_eq!(
+            left.find_needle(needle, &finder, needle.len()),
+            Some((COMPRESSED_BLOCK_SIZE - 2, COMPRESSED_BLOCK_SIZE + 1))
+        );
     }
 }

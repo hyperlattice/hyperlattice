@@ -266,6 +266,9 @@ pub enum EngineCommand {
         /// Attachments to insert at `start`.
         insert: Vec<Attachment>,
     },
+    CancelWorktreeSetup {
+        session: SessionId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +299,7 @@ pub enum SessionSetting {
     Fast(bool),
     ClearModel,
     ClearEffort,
+    UsageResume(Option<chrono::DateTime<chrono::Utc>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +471,10 @@ pub enum EngineEvent {
         session: SessionId,
         suggestion: Option<String>,
     },
+    /// Ordered oldest to newest by when each chat was archived.
+    ArchiveOrder {
+        sessions: Vec<SessionId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +554,11 @@ pub struct Snapshot {
     pub workspace: Option<ProjectId>,
     #[serde(default)]
     pub turn_queues: Vec<(SessionId, Vec<TurnQueueEntry>)>,
+    #[serde(default)]
+    pub configs: Vec<(SessionId, SessionConfig)>,
+    /// Archived sessions ordered oldest to newest by archive time.
+    #[serde(default)]
+    pub archive_order: Vec<SessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,6 +663,7 @@ mod tests {
             }),
             31
         );
+        assert_eq!(variant_index(&SessionSetting::UsageResume(None)), 7);
         assert_eq!(
             variant_index(&EngineEvent::PromptSuggestion {
                 session: SessionId::from_u128(1),

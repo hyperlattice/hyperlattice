@@ -1323,6 +1323,7 @@ dependencies = [
  "image",
  "lz4_flex",
  "memchr",
+ "nix 0.28.0",
  "notify",
  "nucleo-matcher",
  "portable-pty",

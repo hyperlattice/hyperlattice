@@ -1,4 +1,6 @@
-use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
+use crate::app::{
+    self, Action, ActionSender, AppOptions, AppState, Effect, GitAction, OpenCommandContext,
+};
 use crate::clipboard;
 use crate::hosts;
 use crate::keymap::Keymap;
@@ -238,6 +240,7 @@ pub async fn run(
     live_usage: bool,
     launch: Launch,
     requested_session: Option<String>,
+    open_command: OpenCommandContext,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
@@ -262,6 +265,7 @@ pub async fn run(
         now: Utc::now(),
         actions: actions.clone(),
         requested_session,
+        open_command,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {
@@ -949,6 +953,215 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::ApprovePullRequest { cwd, .. } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.state != "OPEN" =>
+                            {
+                                Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is {}; only an open pull request can be approved.",
+                                        pull_request.number,
+                                        pull_request.state_label()
+                                    ),
+                                }
+                            }
+                            pull_request::Lookup::Found(pull_request) => {
+                                match client.viewer_login(&cwd, &pull_request.url).await {
+                                    Ok(login) => {
+                                        match client
+                                            .approved_at_head(&cwd, &pull_request, &login)
+                                            .await
+                                        {
+                                            Ok(true) => Notice {
+                                                level: NoticeLevel::Info,
+                                                text: format!(
+                                                    "You already approved PR #{}.",
+                                                    pull_request.number
+                                                ),
+                                            },
+                                            Ok(false) => {
+                                                match client.approve(&cwd, &pull_request).await {
+                                                    Ok(()) => Notice {
+                                                        level: NoticeLevel::Success,
+                                                        text: format!(
+                                                            "Approved PR #{}.",
+                                                            pull_request.number
+                                                        ),
+                                                    },
+                                                    Err(problem) => Notice {
+                                                        level: NoticeLevel::Warning,
+                                                        text: format!(
+                                                            "Could not approve PR #{}: {}",
+                                                            pull_request.number,
+                                                            problem.message()
+                                                        ),
+                                                    },
+                                                }
+                                            }
+                                            Err(problem) => Notice {
+                                                level: NoticeLevel::Warning,
+                                                text: format!(
+                                                    "Could not inspect pull request reviews: {}",
+                                                    problem.message()
+                                                ),
+                                            },
+                                        }
+                                    }
+                                    Err(problem) => Notice {
+                                        level: NoticeLevel::Warning,
+                                        text: format!(
+                                            "Could not determine the signed-in reviewer: {}",
+                                            problem.message()
+                                        ),
+                                    },
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
+                Effect::PreparePullRequestMerge { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let action = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Action::Notify(Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    })
+                                } else {
+                                    match pull_request::merge_view(&pull_request, session, cwd) {
+                                        Ok(spec) => Action::OpenPicker(spec),
+                                        Err(notice) => Action::Notify(notice),
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            }),
+                            pull_request::Lookup::Unavailable(problem) => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            }),
+                        };
+                        let _ = actions.send(action);
+                    });
+                    None
+                }
+                Effect::MergePullRequest {
+                    session,
+                    cwd,
+                    number,
+                    head,
+                    method,
+                } => {
+                    let Some(method) = pull_request::MergeMethod::parse(&method) else {
+                        let _ = actions.send(Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Unknown pull request merge method.".into(),
+                        }));
+                        continue;
+                    };
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    }
+                                } else if let Some(text) = pull_request::merge_identity_blocker(
+                                    &pull_request,
+                                    number,
+                                    &head,
+                                ) {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    }
+                                } else {
+                                    match client.merge(&cwd, &pull_request, method).await {
+                                        Ok(pull_request::MergeOutcome::Merged) => {
+                                            let _ = actions.send(Action::Effect(
+                                                Effect::StopPullRequestWatch {
+                                                    session,
+                                                    reason: None,
+                                                },
+                                            ));
+                                            Notice {
+                                                level: NoticeLevel::Success,
+                                                text: format!(
+                                                    "Merged PR #{} using {}.",
+                                                    pull_request.number,
+                                                    method.label()
+                                                ),
+                                            }
+                                        }
+                                        Ok(pull_request::MergeOutcome::MergeQueue) => Notice {
+                                            level: NoticeLevel::Info,
+                                            text: format!(
+                                                "GitHub accepted PR #{} for the merge queue; the queue controls the merge method.",
+                                                pull_request.number
+                                            ),
+                                        },
+                                        Err(problem) => Notice {
+                                            level: NoticeLevel::Warning,
+                                            text: format!(
+                                                "Could not merge PR #{}: {}",
+                                                pull_request.number,
+                                                problem.message()
+                                            ),
+                                        },
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
                 Effect::WatchPullRequest {
                     session,
                     cwd,
@@ -1101,8 +1314,8 @@ async fn event_loop(
                     load_prompt_history(paths.prompt_history(), actions.clone());
                     None
                 }
-                Effect::AppendPromptHistory(text) => {
-                    prompt_history::append(&paths.prompt_history(), &text)
+                Effect::AppendPromptHistory(text, literal) => {
+                    prompt_history::append(&paths.prompt_history(), &text, literal)
                         .err()
                         .map(|error| format!("Could not save prompt history: {error}"))
                 }

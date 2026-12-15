@@ -17,6 +17,7 @@ use hyperlattice::daemon::{self, DaemonCommand};
 use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
+use hyperlattice::mcp_server::McpServerOptions;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -394,6 +395,11 @@ enum CliCommand {
         )]
         strict: bool,
     },
+    #[command(about = "Trust the exact worktree setup script configured in a repository")]
+    TrustWorktreeSetup {
+        #[arg(help = "Repository or project folder (defaults to the current directory)")]
+        path: Option<PathBuf>,
+    },
     #[command(about = "List imported projects and session counts")]
     Projects {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -429,6 +435,8 @@ enum CliCommand {
         #[arg(long, help = "Only print MCP status for an account or provider")]
         account: Option<String>,
     },
+    #[command(about = "Serve Hyperlattice control tools over stdio MCP")]
+    McpServer,
     #[command(about = "Export an imported session transcript")]
     Export {
         #[arg(help = "Session id, or @last for the most recently updated session")]
@@ -598,6 +606,8 @@ enum CliCommand {
         image: Vec<PathBuf>,
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
+        #[arg(long, hide = true)]
+        inherited_pool_slot_fd: Option<i32>,
     },
     #[command(about = "Manage recurring prompt automations")]
     Automation {
@@ -920,6 +930,9 @@ async fn configure_session(
             SessionSetting::Mode(value) => config.mode.as_ref() == Some(value),
             SessionSetting::Permission(value) => config.permission.as_ref() == Some(value),
             SessionSetting::Fast(value) => config.fast == *value,
+            SessionSetting::ClearModel => config.model.is_none(),
+            SessionSetting::ClearEffort => config.effort.is_none(),
+            SessionSetting::UsageResume(reset) => config.usage_resume_reset == *reset,
         })
     };
     for setting in settings.iter().cloned() {
@@ -1153,6 +1166,40 @@ async fn run_set_archived(
     Ok(())
 }
 
+fn absolute_cli_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn copied_path_flags(
+    config_arg: bool,
+    data_arg: bool,
+    home_arg: bool,
+    config_env: bool,
+    data_env: bool,
+    home_env: bool,
+) -> (bool, bool) {
+    (
+        config_arg || home_arg || config_env || home_env,
+        data_arg || home_arg || data_env || home_env,
+    )
+}
+
+fn engine_token_unavailable(
+    endpoint: &str,
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    stored: Option<&str>,
+) -> bool {
+    !endpoint.starts_with("ssh://")
+        && explicit.is_some_and(|token| environment != Some(token) && stored != Some(token))
+}
+
 async fn run_cli(mut args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -1164,8 +1211,11 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
-    let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
-    let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
+    let config_arg = args.config_dir.is_some();
+    let data_arg = args.data_dir.is_some();
+    let home_arg = args.home.is_some();
+    let explicit_config_path = config_arg || home_arg;
+    let explicit_data_path = data_arg || home_arg;
     let daemon_connect = match &args.command {
         Some(CliCommand::Daemon {
             command:
@@ -1194,6 +1244,21 @@ async fn run_cli(mut args: Args) -> Result<()> {
         _ => None,
     };
     match args.command {
+        Some(CliCommand::McpServer) => {
+            let engine = engine_name(args.engine);
+            let engine_server = args.engine_server.clone();
+            let engine_token = args.engine_token.clone();
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::mcp_server::run(McpServerOptions {
+                paths,
+                engine,
+                engine_server,
+                engine_token,
+                explicit_config_path,
+                explicit_data_path,
+            })
+            .await;
+        }
         Some(CliCommand::Daemon { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return daemon::run(&paths, adopt_defaults, command).await;
@@ -1924,6 +1989,24 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     pause_before_launch: false,
                 },
             )?);
+        }
+        Some(CliCommand::TrustWorktreeSetup { path }) => {
+            let path = match path {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            match live::trust_worktree_setup(&path) {
+                Ok(Some(key)) => {
+                    println!(
+                        "Trusted the current worktree setup script for {} ({})",
+                        path.display(),
+                        &key[..12]
+                    );
+                    return Ok(());
+                }
+                Ok(None) => bail!("no run_on_worktree_create script is configured there"),
+                Err(error) => bail!("could not trust worktree setup script: {error}"),
+            }
         }
         Some(CliCommand::Projects { json }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -3060,6 +3143,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         prefs_path: paths.prefs(),
                         remote_repository: None,
                     },
+                    None,
                 )
                 .await;
                 match result {
@@ -3098,7 +3182,12 @@ async fn run_cli(mut args: Args) -> Result<()> {
             mut placement,
             image,
             file,
+            inherited_pool_slot_fd,
         }) => {
+            #[cfg(unix)]
+            if let Some(descriptor) = inherited_pool_slot_fd {
+                automation::adopt_pool_slot_fd(descriptor);
+            }
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
                 let prompt = if prompt == "-" {
@@ -3208,21 +3297,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
             };
             let spawn_engine = || {
                 if let Some(options) = remote_engine.clone() {
-                    return hl_engine::remote::connect_remote(options);
+                    return (hl_engine::remote::connect_remote(options), None);
                 }
                 match args.engine {
-                    EngineKind::Live => live::spawn(LiveOptions {
-                        data: paths.data.clone(),
-                        adopt: adopt_defaults,
-                        workspace: Some(cwd.clone()),
-                        scan_history,
-                        startup_usage: false,
-                        startup_spend: false,
-                    }),
-                    EngineKind::Fake => fake::spawn(FakeOptions {
-                        fixture_root: Some(cwd.clone()),
-                        ..FakeOptions::default()
-                    }),
+                    EngineKind::Live => {
+                        let (engine, completion) = live::spawn_headless(LiveOptions {
+                            data: paths.data.clone(),
+                            adopt: adopt_defaults,
+                            workspace: Some(cwd.clone()),
+                            scan_history,
+                            startup_usage: false,
+                            startup_spend: false,
+                        });
+                        (engine, Some(completion))
+                    }
+                    EngineKind::Fake => (
+                        fake::spawn(FakeOptions {
+                            fixture_root: Some(cwd.clone()),
+                            ..FakeOptions::default()
+                        }),
+                        None,
+                    ),
                 }
             };
             let options_for = |session| headless::ExecOptions {
@@ -3254,8 +3349,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }),
             };
             if sessions.len() <= 1 {
+                let (engine, completion) = spawn_engine();
                 let code =
-                    headless::run(spawn_engine(), options_for(sessions.first().copied())).await?;
+                    headless::run(engine, options_for(sessions.first().copied()), completion)
+                        .await?;
                 std::process::exit(code);
             }
             let mut worst_code = 0;
@@ -3264,7 +3361,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     if !json {
                         println!("==> {session} <==");
                     }
-                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                    let (engine, completion) = spawn_engine();
+                    match headless::run(engine, options_for(Some(session)), completion).await {
                         Ok(code) => worst_code = worst_code.max(code),
                         Err(error) => {
                             worst_code = worst_code.max(1);
@@ -3277,10 +3375,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 for chunk in sessions.chunks(jobs) {
                     runs.extend(
                         futures_util::future::join_all(chunk.iter().map(|session| async {
-                            (
-                                *session,
-                                headless::run(spawn_engine(), options_for(Some(*session))).await,
-                            )
+                            (*session, {
+                                let (engine, completion) = spawn_engine();
+                                headless::run(engine, options_for(Some(*session)), completion).await
+                            })
                         }))
                         .await,
                     );
@@ -3334,18 +3432,23 @@ async fn run_cli(mut args: Args) -> Result<()> {
         std::env::set_current_dir(home)?;
     }
     let workspace = launch.dir().map(PathBuf::from);
+    let engine_server = args.engine_server.clone();
+    let engine_token = args.engine_token.clone();
+    let engine_token_unavailable = engine_server.as_deref().is_some_and(|endpoint| {
+        engine_token_unavailable(
+            endpoint,
+            engine_token.as_deref(),
+            std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok().as_deref(),
+            daemon::token_for_endpoint(&paths, endpoint).as_deref(),
+        )
+    });
     let remote_engine = if let Some(endpoint) = args.engine_server {
         if !matches!(args.engine, EngineKind::Live) {
             bail!("--engine-server requires the live engine");
         }
         Some(hl_engine::remote::connect_remote(
-            remote_client_options(
-                &paths,
-                endpoint,
-                args.engine_token,
-                "hyperlattice-tui".into(),
-            )
-            .await?,
+            remote_client_options(&paths, endpoint, engine_token, "hyperlattice-tui".into())
+                .await?,
         ))
     } else {
         None
@@ -3374,7 +3477,21 @@ async fn run_cli(mut args: Args) -> Result<()> {
             ),
         }
     };
-    runtime::run(engine, paths, live, launch, requested_session).await
+    let (copy_config_path, copy_data_path) = copied_path_flags(
+        config_arg,
+        data_arg,
+        home_arg,
+        std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_DATA_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_HOME").is_some(),
+    );
+    let open_command = hyperlattice::app::OpenCommandContext {
+        config_dir: copy_config_path.then(|| absolute_cli_path(&paths.config)),
+        data_dir: copy_data_path.then(|| absolute_cli_path(&paths.data)),
+        engine_server,
+        engine_token_unavailable,
+    };
+    runtime::run(engine, paths, live, launch, requested_session, open_command).await
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -4529,5 +4646,78 @@ mod tests {
             assert!(parse_since(value).is_err(), "{value} should be invalid");
         }
         assert!(parse_since("24h").is_ok());
+    }
+
+    #[test]
+    fn copied_path_flags_track_config_and_data_overrides_independently() {
+        assert_eq!(
+            copied_path_flags(true, false, false, false, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, true, false, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, true, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, true, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, false, true),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn copied_paths_are_absolute_before_being_written_to_the_clipboard() {
+        let relative = PathBuf::from("state");
+        assert_eq!(
+            absolute_cli_path(&relative),
+            std::env::current_dir().unwrap().join("state")
+        );
+        let absolute = PathBuf::from("/tmp/hyperlattice-state");
+        assert_eq!(absolute_cli_path(&absolute), absolute);
+    }
+
+    #[test]
+    fn copied_remote_commands_only_warn_for_unrecoverable_explicit_tokens() {
+        assert!(engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            Some("token"),
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            Some("token")
+        ));
+        assert!(!engine_token_unavailable(
+            "ssh://builder.example",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            None,
+            None,
+            None
+        ));
     }
 }

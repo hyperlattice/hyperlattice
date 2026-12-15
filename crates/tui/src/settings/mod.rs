@@ -897,11 +897,14 @@ mod tests {
             "Open command palette",
         )];
         for query in ["ctrl k", "k ctrl", "control+k", "K CONTROL"] {
-            let rows = keybinding_rows(&bindings, &specs, query);
+            let rows = keybinding_rows(&bindings, &specs, query, crate::i18n::Language::English);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "palette.open");
         }
-        assert!(keybinding_rows(&bindings, &specs, "shift k").is_empty());
+        assert!(
+            keybinding_rows(&bindings, &specs, "shift k", crate::i18n::Language::English)
+                .is_empty()
+        );
 
         let shifted = vec![
             Binding {
@@ -915,16 +918,19 @@ mod tests {
                 when: None,
             },
         ];
-        let rows = keybinding_rows(&shifted, &[], "ctrl g");
+        let rows = keybinding_rows(&shifted, &[], "ctrl g", crate::i18n::Language::English);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].command.id, "editor.external");
         assert_eq!(rows[1].command.id, "terminal.grid");
         for query in ["shift g", "g shift", "shift+g", "g+shift"] {
-            let rows = keybinding_rows(&shifted, &[], query);
+            let rows = keybinding_rows(&shifted, &[], query, crate::i18n::Language::English);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "terminal.grid");
         }
-        assert_eq!(keybinding_rows(&shifted, &[], "ctrl").len(), 2);
+        assert_eq!(
+            keybinding_rows(&shifted, &[], "ctrl", crate::i18n::Language::English).len(),
+            2
+        );
 
         let plus = vec![Binding {
             key: KeyCombo::parse("ctrl++").unwrap(),
@@ -932,15 +938,25 @@ mod tests {
             when: None,
         }];
         for query in ["ctrl++", "ctrl +", "+ ctrl", "++ctrl"] {
-            let rows = keybinding_rows(&plus, &[], query);
+            let rows = keybinding_rows(&plus, &[], query, crate::i18n::Language::English);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "test.plus");
         }
 
-        let rows = keybinding_rows(&bindings, &specs, "control+");
+        let rows = keybinding_rows(
+            &bindings,
+            &specs,
+            "control+",
+            crate::i18n::Language::English,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command.id, "palette.open");
-        let rows = keybinding_rows(&bindings, &specs, "ctrl + k");
+        let rows = keybinding_rows(
+            &bindings,
+            &specs,
+            "ctrl + k",
+            crate::i18n::Language::English,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command.id, "palette.open");
 
@@ -957,11 +973,11 @@ mod tests {
             },
         ];
         for query in ["é ctrl", "É CTRL"] {
-            let rows = keybinding_rows(&accented, &[], query);
+            let rows = keybinding_rows(&accented, &[], query, crate::i18n::Language::English);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "test.accented");
         }
-        let rows = keybinding_rows(&accented, &[], "e ctrl");
+        let rows = keybinding_rows(&accented, &[], "e ctrl", crate::i18n::Language::English);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].command.id, "test.literal");
         assert_eq!(rows[1].command.id, "test.accented");
@@ -972,7 +988,7 @@ mod tests {
                 command: Command::new("test.alias"),
                 when: None,
             }];
-            let rows = keybinding_rows(&aliases, &[], query);
+            let rows = keybinding_rows(&aliases, &[], query, crate::i18n::Language::English);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "test.alias");
         }
@@ -1035,7 +1051,7 @@ mod tests {
         assert!(screen.contains("app.reload"), "{screen}");
 
         press(&mut state, "esc");
-        type_text(&mut state, "archive");
+        type_text(&mut state, "session.archive");
         press(&mut state, "enter");
         assert!(render(&state).contains("Rebind session.archive"));
         press(&mut state, "ctrl+u");

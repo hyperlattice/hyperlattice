@@ -190,11 +190,15 @@ async fn wait_for_launch_commit() -> Result<()> {
     std::process::exit(2);
 }
 
-pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+pub async fn run(
+    engine: EngineHandle,
+    options: ExecOptions,
+    shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+) -> Result<i32> {
     wait_for_launch_commit().await?;
     let json = options.json;
     let mut outcome = Outcome::default();
-    let result = execute(engine, options, &mut outcome).await;
+    let result = execute(engine, options, &mut outcome, shutdown_completion).await;
     if !json {
         return result;
     }
@@ -239,6 +243,7 @@ async fn execute(
     mut engine: EngineHandle,
     mut options: ExecOptions,
     outcome: &mut Outcome,
+    mut shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
 ) -> Result<i32> {
     let mut remote_node = None;
     let snapshot = timeout(Duration::from_secs(30), async {
@@ -602,12 +607,14 @@ async fn execute(
                 }
                 break;
             }
-            EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+            EngineEvent::Notice(notice)
+                if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+            {
                 if options.json {
                     emit(&JsonLine::Notice { notice: &notice })?;
                 }
                 eprintln!("{}", notice.text);
-                if failed.is_none() {
+                if notice.level == NoticeLevel::Error && failed.is_none() {
                     *failed = Some(notice.text);
                 }
             }
@@ -615,6 +622,9 @@ async fn execute(
         }
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
+    if let Some(mut completion) = shutdown_completion.take() {
+        wait_for_shutdown_completion(&engine, session, &mut completion, deadline).await?;
+    }
     if !options.json && !ends_with_newline {
         println!();
     }
@@ -624,6 +634,29 @@ async fn execute(
         std::fs::write(path, &*answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+async fn wait_for_shutdown_completion(
+    engine: &EngineHandle,
+    session: SessionId,
+    completion: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let expired = if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        timeout(remaining, completion.recv()).await.is_err()
+    } else {
+        let _ = completion.recv().await;
+        false
+    };
+    if expired {
+        let _ = engine
+            .commands
+            .send(EngineCommand::CancelWorktreeSetup { session });
+        let _ = timeout(Duration::from_secs(2), completion.recv()).await;
+        bail!("headless run timed out");
+    }
+    Ok(())
 }
 
 async fn wait_for_fork(
@@ -941,6 +974,8 @@ mod tests {
                 account: None,
                 model: None,
                 effort: None,
+                clear_model: false,
+                clear_effort: false,
                 permission: super::Permission::Auto,
                 timeout_seconds: Some(1),
                 output_last_message: None,
@@ -949,6 +984,7 @@ mod tests {
                 remote_repository: None,
             },
             &mut outcome,
+            None,
         )
         .await
         .unwrap_err();
@@ -1000,6 +1036,7 @@ mod tests {
                 remote_repository: None,
             },
             &mut outcome,
+            None,
         )
         .await
         .unwrap_err();
@@ -1075,6 +1112,32 @@ mod tests {
             error.to_string(),
             "Could not create worktree: target exists"
         );
+    }
+    #[tokio::test]
+    async fn shutdown_deadline_cancels_worktree_setup_drain() {
+        let (commands, mut commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (_events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let (completion_out, completion) = tokio::sync::mpsc::unbounded_channel();
+        let session = hl_core::SessionId::from_u128(77);
+        let engine = hl_engine::EngineHandle { commands, events };
+        let task = tokio::spawn(async move {
+            let mut completion = completion;
+            super::wait_for_shutdown_completion(
+                &engine,
+                session,
+                &mut completion,
+                Some(tokio::time::Instant::now()),
+            )
+            .await
+        });
+
+        assert!(matches!(
+            commands_inbox.recv().await,
+            Some(hl_core::EngineCommand::CancelWorktreeSetup { session: id }) if id == session
+        ));
+        completion_out.send(()).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 
     #[test]

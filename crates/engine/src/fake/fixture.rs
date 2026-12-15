@@ -66,7 +66,14 @@ impl Fixture {
                     .unwrap_or_default(),
             })
             .collect();
-        let mut events = vec![EngineEvent::Snapshot(self.snapshot)];
+        let mut snapshot = self.snapshot;
+        snapshot.archive_order = snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.archived)
+            .map(|session| session.id)
+            .collect();
+        let mut events = vec![EngineEvent::Snapshot(snapshot)];
         events.extend(configs);
         events.extend(
             self.histories
@@ -121,6 +128,7 @@ pub fn default_config(capabilities: &Capabilities) -> SessionConfig {
             .first()
             .map(|mode| mode.id.clone()),
         fast: false,
+        usage_resume_reset: None,
     }
 }
 
@@ -369,6 +377,8 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             capabilities,
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         },
         histories,
         spend: vec![

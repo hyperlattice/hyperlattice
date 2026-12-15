@@ -85,6 +85,7 @@ struct World {
     accounts: Vec<hl_core::Account>,
     projects: Vec<Project>,
     sessions: Vec<SessionMeta>,
+    archive_order: Vec<SessionId>,
     configs: HashMap<SessionId, SessionConfig>,
     goals: HashMap<SessionId, SessionGoal>,
     histories: HashMap<SessionId, Vec<AgentEvent>>,
@@ -120,6 +121,13 @@ async fn run(
         events,
         accounts: fixture.snapshot.accounts.clone(),
         projects: fixture.snapshot.projects.clone(),
+        archive_order: fixture
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|meta| meta.archived)
+            .map(|meta| meta.id)
+            .collect(),
         sessions: fixture.snapshot.sessions.clone(),
         configs: HashMap::new(),
         goals: HashMap::new(),
@@ -297,6 +305,12 @@ fn search_fake_histories(
 impl World {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn emit_archive_order(&self) {
+        self.emit(EngineEvent::ArchiveOrder {
+            sessions: self.archive_order.clone(),
+        });
     }
 
     fn emit_history(&self, session: SessionId, events: Vec<AgentEvent>, complete: bool) {
@@ -650,6 +664,7 @@ impl World {
                 self.projects.retain(|candidate| candidate.id != project);
                 for session in removed {
                     self.turns.remove(&session);
+                    self.archive_order.retain(|known| *known != session);
                     self.emit(EngineEvent::SessionRemoved(session));
                 }
                 self.emit(EngineEvent::ProjectRemoved(project));
@@ -1004,12 +1019,19 @@ impl World {
             }
             EngineCommand::ArchiveSession { session } => {
                 self.update_session(session, |meta| meta.archived = true);
+                if !self.archive_order.contains(&session) {
+                    self.archive_order.push(session);
+                }
+                self.emit_archive_order();
             }
             EngineCommand::UnarchiveSession { session } => {
                 self.update_session(session, |meta| meta.archived = false);
+                self.archive_order.retain(|known| *known != session);
+                self.emit_archive_order();
             }
             EngineCommand::DeleteSession { session } => {
                 self.sessions.retain(|meta| meta.id != session);
+                self.archive_order.retain(|known| *known != session);
                 self.turns.remove(&session);
                 self.turn_queues.remove(&session);
                 self.histories.remove(&session);
@@ -1226,6 +1248,7 @@ impl World {
                     self.start_review(session, target);
                 }
             }
+            EngineCommand::CancelWorktreeSetup { .. } => {}
             EngineCommand::CancelTurn { session } => {
                 if let Some(queue) = self.turn_queues.remove(&session) {
                     let entries = queue.iter().map(Self::queue_entry).collect();
@@ -1278,6 +1301,7 @@ impl World {
                     SessionSetting::Mode(value) => config.mode = Some(value),
                     SessionSetting::Permission(value) => config.permission = Some(value),
                     SessionSetting::Fast(value) => config.fast = value,
+                    SessionSetting::UsageResume(reset) => config.usage_resume_reset = reset,
                 }
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });

@@ -30,6 +30,7 @@ fn profile_allocations() {
     resync();
     transcript(false);
     transcript(true);
+    ascii_table();
 }
 
 fn report(start: Instant, output: &str) {
@@ -101,6 +102,52 @@ fn transcript(zen: bool) {
         "{screen}"
     );
     assert_eq!(screen.contains("Block "), !zen);
+}
+
+fn ascii_table() {
+    let mut state = booted(120, 40);
+    let session = state
+        .model
+        .sessions()
+        .find(|s| s.title == "tui-plan")
+        .unwrap()
+        .id;
+    state.model.active = Some(session);
+    state.model.transcripts.remove(&session);
+    let mut table = String::from(
+        "| Item | Owner | Status | Count | Detail |\n| --- | --- | --- | --- | --- |\n",
+    );
+    for row in 0..2048 {
+        let detail = format!("/tmp/build/{row:04}/{}", "very-long-log-segment-".repeat(8));
+        table.push_str(&format!(
+            "| build-log-entry-{row:04} | worker-{:02} | complete | {} | {detail} |\n",
+            row % 16,
+            row * 17
+        ));
+    }
+    state.model.apply(EngineEvent::History {
+        session,
+        events: vec![
+            AgentEvent::UserMessage("Show the build table".into()),
+            AgentEvent::TextDelta(table),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        ],
+        complete: true,
+        base_seq: 0,
+        next_seq: 0,
+        cursor_hash: 0,
+        reset: true,
+        speculative_tail: false,
+        has_more: false,
+    });
+    #[cfg(test)]
+    let initial = ALLOCATOR.stats();
+    let start = Instant::now();
+    let screen = render(&state);
+    #[cfg(test)]
+    allocations("ascii-table", initial);
+    report(start, &screen);
+    assert!(screen.contains("build-log-entry-"), "{screen}");
 }
 
 fn capture() {
@@ -181,9 +228,10 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("zen") => transcript(true),
         Some("markdown") => transcript(false),
+        Some("ascii-table") => ascii_table(),
         Some("capture") => capture(),
         Some("resync") => resync(),
         Some("stderr") => stderr_log(),
-        _ => panic!("expected zen, markdown, capture, resync or stderr"),
+        _ => panic!("expected zen, markdown, ascii-table, capture, resync or stderr"),
     }
 }

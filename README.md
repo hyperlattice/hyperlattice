@@ -37,6 +37,7 @@ Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+
 | `/` | List chat commands |
 | `Ctrl+P` | Find chats, projects, and commands |
 | `/accounts` | Connect accounts and check usage |
+| `/resume-at-reset` | Retry a usage-limited chat when its quota resets |
 | `/diff` | Review staged, unstaged, and untracked Git changes |
 | `/pr-status` | Show, inspect checks, approve, merge, or auto-merge the linked pull request |
 | `/spawn [command]` | Open a shell or agent in a split pane |
@@ -44,6 +45,10 @@ Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+
 | `/quit` | Exit Hyperlattice |
 
 Chat transcripts support Markdown tables, LaTeX math, and Mermaid diagrams.
+
+Use `/move-up` and `/move-down` to reorder chats. The order survives restarts. Use `/reset-order` to restore the default ordering.
+
+For linked GitHub pull requests, `/pr-approve-head` approves the current commit. Use `/pr-merge-pinned` to select a merge method and check that the head is still the commit you reviewed.
 
 ## Use the CLI
 
@@ -71,6 +76,42 @@ hyperlattice automation ls
 ```
 
 By default each run starts a fresh chat. Add `--continue-session` when later runs should resume the first chat the automation created, preserving its conversation context. With `--worktree`, the first run creates the isolated worktree and later continued runs reuse it; archiving or deleting that chat makes later runs fail until the automation is recreated.
+
+The equivalent option is `--session-mode continue`. Use `--session-mode fresh` for a new chat on each run.
+
+Use `--gate` to check a shell command in the automation directory before each scheduled run. A nonzero exit or a 60-second timeout skips the run. Manual runs bypass the gate. Use `--pool` and `--pool-limit` to limit concurrent runs across related jobs.
+
+```sh
+hyperlattice automation add dirty-review "Review uncommitted changes" --every 30m --gate 'test -n "$(git status --porcelain)"' --pool reviews --pool-limit 2
+```
+
+Use `--after` instead of `--every` to run an automation after another automation succeeds. The trigger is stored, so a chained run still starts after the scheduler restarts; a new success by the parent can trigger the chain again.
+
+```sh
+hyperlattice automation add review-fix "Fix the review findings" --after nightly-review --worktree
+```
+
+## Worktree setup scripts
+
+A project can prepare new worktree chats with one setup script in `.hyperlattice.toml`. Hyperlattice reads the file in the original project root, so it does not need to be committed to the branch, and runs the command inside the new worktree.
+
+```toml
+[scripts.setup]
+command = "cargo fetch"
+run_on_worktree_create = true
+async = false
+timeout_secs = 600
+```
+
+Because the command comes from the project, Hyperlattice does not run it until you trust that exact command on this machine:
+
+```sh
+hyperlattice trust-worktree-setup
+```
+
+The trust record is stored in Git's local metadata rather than in the repository. Changing the command requires trusting it again. Only trust projects whose setup you are willing to run; a command can use other files from the project.
+
+`async` defaults to `true`, allowing the agent and prompts to start while setup runs. Set it to `false` to make the agent and queued prompts wait; a failing blocking setup marks the chat failed instead. Setup output is written to a private per-chat log, and the script receives `HYPERLATTICE_WORKTREE_PATH` and `HYPERLATTICE_PROJECT_ROOT`.
 
 ## Agent orchestration
 
@@ -110,6 +151,18 @@ sparse_patterns_path = ".hyperlattice-sparse-checkout"
 Sparse patterns are read from the commit used to create the worktree and require Git 2.35 or newer. Full and sparse checkouts use Git's parallel checkout workers by default (`checkout.workers=0` with a parallelism threshold of 250 files); repository or user Git configuration for `checkout.workers` and `checkout.thresholdForParallelism` is honored. Submodule checkout is opt-in because creating a worktree is synchronous; use `"none"` for the fastest setup, `"top-level"` to omit nested submodules, or `"recursive"` when nested submodule contents are required. In a sparse checkout, only submodules whose path or directory contents are included by the patterns are initialized.
 
 Portable handoff restoration intentionally uses a complete checkout without initializing submodules. A handoff must be able to apply transferred edits to any tracked file, and bundled `.gitmodules` network locations are not contacted implicitly.
+## Control Hyperlattice through MCP
+
+`hyperlattice mcp-server` serves newline-delimited MCP JSON-RPC over standard input and output. Configure an MCP-capable agent or client to launch it as a local stdio server. Use the same `--home`, `--config-dir`, or `--data-dir` options as the Hyperlattice instance whose sessions and workers it should control.
+
+The server exposes tools for searching and reading imported sessions, creating orchestration runs, starting and messaging background workers, reading worker output or diffs, waiting for completion, cancelling work, and reading orchestration events. Workers use the existing orchestration store, so they continue after individual tool calls return and remain visible to `hyperlattice orchestrate` and the TUI.
+
+```sh
+hyperlattice mcp-server
+hyperlattice --home /path/to/isolated-home mcp-server
+```
+
+The protocol stream is machine-readable only. Do not wrap the command in a shell script that writes extra output to standard output.
 
 ## Distributed engine daemon
 

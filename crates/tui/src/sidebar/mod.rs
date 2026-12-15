@@ -11,12 +11,14 @@ use hl_core::{
 };
 use hl_engine::history;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -24,6 +26,7 @@ use unicode_width::UnicodeWidthStr;
 const INITIAL_SESSIONS: usize = 10;
 const RECENT_FILTER_LIMIT: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
+const NEW_GROUP_PICK: &str = "\0new-group";
 
 fn project_pref_contains(set: &HashSet<ProjectId>, project: &hl_core::Project) -> bool {
     !set.is_empty()
@@ -44,6 +47,8 @@ struct Snooze {
     attention: SnoozeAttention,
 }
 
+type SessionOrderPositions = Rc<HashMap<SessionId, usize>>;
+
 #[derive(Clone, Debug)]
 pub struct State {
     open: bool,
@@ -51,10 +56,18 @@ pub struct State {
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
     pinned_projects: HashSet<ProjectId>,
+    project_order: Vec<ProjectId>,
+    session_order: Vec<SessionId>,
     archived_projects: HashSet<ProjectId>,
     project_appearances: HashMap<ProjectId, ProjectAppearance>,
     pinned: HashSet<SessionId>,
+    archived_order: Vec<SessionId>,
     snoozed: HashMap<SessionId, Snooze>,
+    session_groups: BTreeMap<String, Vec<SessionId>>,
+    session_group_order: Vec<String>,
+    collapsed_groups: HashSet<String>,
+    resume_sessions: HashMap<SessionId, SessionId>,
+    split_resume_sessions: HashMap<SessionId, SessionId>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
@@ -65,6 +78,7 @@ pub struct State {
     rows_cache: RefCell<Option<RowsCache>>,
     order_cache: RefCell<Option<OrderCache>>,
     cursor_cache: RefCell<Option<CursorCache>>,
+    session_order_positions: RefCell<Option<(u64, SessionOrderPositions)>>,
 }
 
 impl Default for State {
@@ -75,10 +89,18 @@ impl Default for State {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             pinned_projects: HashSet::new(),
+            project_order: Vec::new(),
+            session_order: Vec::new(),
             archived_projects: HashSet::new(),
             project_appearances: HashMap::new(),
             pinned: HashSet::new(),
+            archived_order: Vec::new(),
             snoozed: HashMap::new(),
+            session_groups: BTreeMap::new(),
+            session_group_order: Vec::new(),
+            collapsed_groups: HashSet::new(),
+            resume_sessions: HashMap::new(),
+            split_resume_sessions: HashMap::new(),
             tag_filter: None,
             menu: None,
             usage_offset: 0,
@@ -89,6 +111,7 @@ impl Default for State {
             rows_cache: RefCell::new(None),
             order_cache: RefCell::new(None),
             cursor_cache: RefCell::new(None),
+            session_order_positions: RefCell::new(None),
         }
     }
 }
@@ -130,6 +153,7 @@ enum Row {
     Account(AccountId),
     Project(ProjectId),
     Session(SessionId),
+    Group(u64),
     More(ProjectId),
 }
 
@@ -137,6 +161,35 @@ enum Row {
 struct Menu {
     target: Row,
     selected: usize,
+}
+
+fn session_order_positions(state: &State) -> SessionOrderPositions {
+    if let Some((revision, positions)) = state.session_order_positions.borrow().as_ref()
+        && *revision == state.shape_revision
+    {
+        return Rc::clone(positions);
+    }
+    let positions = Rc::new(
+        state
+            .session_order
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(position, session)| (session, position))
+            .collect(),
+    );
+    *state.session_order_positions.borrow_mut() =
+        Some((state.shape_revision, Rc::clone(&positions)));
+    positions
+}
+
+fn sort_sessions_by_activity(sessions: &mut [(usize, &hl_core::SessionMeta)]) {
+    sessions.sort_by(|(a_index, a), (b_index, b)| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a_index.cmp(b_index))
+    });
 }
 
 fn pinned_first<'a>(
@@ -152,8 +205,27 @@ fn pinned_first<'a>(
             rest.push(session);
         }
     }
+    if !state.session_order.is_empty() {
+        let positions = session_order_positions(state);
+        let key = |session: &&hl_core::SessionMeta| {
+            positions.get(&session.id).copied().unwrap_or(usize::MAX)
+        };
+        pinned.sort_by_key(key);
+        rest.sort_by_key(key);
+    }
     pinned.extend(rest);
     pinned
+}
+
+fn project_order_key(state: &State, project: ProjectId) -> (bool, usize) {
+    (
+        !state.pinned_projects.contains(&project),
+        state
+            .project_order
+            .iter()
+            .position(|ordered| *ordered == project)
+            .unwrap_or(usize::MAX),
+    )
 }
 
 fn visible_project_groups<'a>(
@@ -161,14 +233,157 @@ fn visible_project_groups<'a>(
     model: &'a Model,
 ) -> Vec<(&'a hl_core::Project, Vec<&'a hl_core::SessionMeta>)> {
     let mut groups = model.session_groups_matching(|id| project_visible(state, id));
-    if !state.pinned_projects.is_empty() {
-        groups.sort_by_key(|(project, _)| !state.pinned_projects.contains(&project.id));
-    }
+    groups.sort_by_key(|(project, _)| project_order_key(state, project.id));
     groups
 }
 
 fn project_visible(state: &State, project: ProjectId) -> bool {
     !state.archived_projects.contains(&project)
+}
+
+fn normalize_group_name(value: &str) -> Option<String> {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()
+        && normalized.chars().count() <= 60
+        && !normalized.chars().any(char::is_control))
+    .then_some(normalized)
+}
+
+fn group_row_id(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn group_name(state: &State, id: u64) -> Option<&str> {
+    state
+        .session_groups
+        .keys()
+        .find(|name| group_row_id(name) == id)
+        .map(String::as_str)
+}
+
+fn same_aliased_session(state: &State, left: SessionId, right: SessionId) -> bool {
+    left == right
+        || state.resume_sessions.get(&left) == Some(&right)
+        || state.resume_sessions.get(&right) == Some(&left)
+}
+
+fn session_group(state: &State, session: SessionId) -> Option<&str> {
+    state.session_groups.iter().find_map(|(name, sessions)| {
+        sessions
+            .iter()
+            .any(|member| same_aliased_session(state, *member, session))
+            .then_some(name.as_str())
+    })
+}
+
+pub fn session_in_group(state: &State, session: SessionId) -> bool {
+    session_group(state, session).is_some()
+}
+
+fn grouped_session_ids(state: &State) -> HashSet<SessionId> {
+    let mut grouped: HashSet<_> = state.session_groups.values().flatten().copied().collect();
+    for (session, resume) in &state.resume_sessions {
+        if grouped.contains(session) {
+            grouped.insert(*resume);
+        }
+        if grouped.contains(resume) {
+            grouped.insert(*session);
+        }
+    }
+    grouped
+}
+
+fn ordered_group_names(state: &State) -> Vec<&str> {
+    let mut names: Vec<_> = state.session_groups.keys().map(String::as_str).collect();
+    if !state.session_group_order.is_empty() {
+        names.sort_by_key(|name| {
+            state
+                .session_group_order
+                .iter()
+                .position(|ordered| ordered == name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    names
+}
+
+fn prune_session_group_order(state: &mut State) {
+    state
+        .session_group_order
+        .retain(|name| state.session_groups.contains_key(name));
+}
+
+fn model_session_for_group<'a>(
+    state: &State,
+    model: &'a Model,
+    session: SessionId,
+) -> Option<&'a hl_core::SessionMeta> {
+    let mut fallback = None;
+    let mut active = None;
+    let mut consider = |meta: Option<&'a hl_core::SessionMeta>| {
+        let Some(meta) = meta else { return };
+        if fallback.is_none() {
+            fallback = Some(meta);
+        }
+        if !meta.archived {
+            match active {
+                None => active = Some(meta),
+                Some(current) if meta.updated_at > current.updated_at => active = Some(meta),
+                _ => {}
+            }
+        }
+    };
+    consider(model.session(session));
+    if let Some(resume) = state.resume_sessions.get(&session) {
+        consider(model.session(*resume));
+    }
+    let mut reverse: Vec<_> = state
+        .resume_sessions
+        .iter()
+        .filter_map(|(live, resume)| (*resume == session).then_some(*live))
+        .collect();
+    reverse.sort_unstable();
+    for live in reverse {
+        consider(model.session(live));
+    }
+    active.or(fallback)
+}
+
+fn group_member_metas<'a>(
+    state: &State,
+    model: &'a Model,
+    name: &str,
+) -> Vec<&'a hl_core::SessionMeta> {
+    let mut sessions: Vec<_> = state
+        .session_groups
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter_map(|session| model_session_for_group(state, model, *session))
+        .enumerate()
+        .collect();
+    sort_sessions_by_activity(&mut sessions);
+    sessions.into_iter().map(|(_, session)| session).collect()
+}
+
+fn visible_group_member_metas<'a>(
+    state: &State,
+    model: &'a Model,
+    name: &str,
+) -> Vec<&'a hl_core::SessionMeta> {
+    group_member_metas(state, model, name)
+        .into_iter()
+        .filter(|session| {
+            !session.archived
+                && project_visible(state, session.project)
+                && !state.snoozed.contains_key(&session.id)
+        })
+        .collect()
 }
 
 pub(crate) fn project_archived(state: &State, project: ProjectId) -> bool {
@@ -213,6 +428,28 @@ fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::Sess
     sessions_in_order_filtered(state, model, true)
 }
 
+fn ordered_grouped_sessions(
+    state: &State,
+    model: &Model,
+    mut keep: impl FnMut(SessionId) -> bool,
+) -> Vec<SessionId> {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    for name in ordered_group_names(state) {
+        for session in pinned_first(state, group_member_metas(state, model, name)) {
+            if session.archived
+                || !project_visible(state, session.project)
+                || !seen.insert(session.id)
+                || !keep(session.id)
+            {
+                continue;
+            }
+            ordered.push(session.id);
+        }
+    }
+    ordered
+}
+
 fn sessions_in_order_filtered(
     state: &State,
     model: &Model,
@@ -222,14 +459,21 @@ fn sessions_in_order_filtered(
         !state.snoozed.contains_key(&session)
             && (!apply_filter || matches_filter(state, model, session))
     };
+    let mut ordered = ordered_grouped_sessions(state, model, &keep);
+    let grouped: HashSet<_> = ordered.iter().copied().collect();
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project) && keep(meta.id))
+            .enumerate()
+            .filter(|(_, meta)| {
+                !meta.archived
+                    && project_visible(state, meta.project)
+                    && !grouped.contains(&meta.id)
+                    && keep(meta.id)
+            })
             .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
-        let mut ordered = Vec::new();
+        sort_sessions_by_activity(&mut sessions);
+        let sessions = pinned_first(state, sessions.into_iter().map(|(_, session)| session));
         for account in model.session_accounts() {
             ordered.extend(
                 sessions
@@ -238,22 +482,24 @@ fn sessions_in_order_filtered(
                     .map(|session| session.id),
             );
         }
-        let grouped: HashSet<_> = ordered.iter().copied().collect();
+        let accounted: HashSet<_> = ordered.iter().copied().collect();
         ordered.extend(
             visible_project_groups(state, model)
                 .into_iter()
                 .flat_map(|(_, sessions)| pinned_first(state, sessions))
                 .map(|session| session.id)
-                .filter(|session| keep(*session) && !grouped.contains(session)),
+                .filter(|session| keep(*session) && !accounted.contains(session)),
         );
         return ordered;
     }
-    visible_project_groups(state, model)
-        .into_iter()
-        .flat_map(|(_, sessions)| pinned_first(state, sessions))
-        .map(|session| session.id)
-        .filter(|session| keep(*session))
-        .collect()
+    ordered.extend(
+        visible_project_groups(state, model)
+            .into_iter()
+            .flat_map(|(_, sessions)| pinned_first(state, sessions))
+            .map(|session| session.id)
+            .filter(|session| keep(*session) && !grouped.contains(session)),
+    );
+    ordered
 }
 
 fn filter_case(value: &str) -> String {
@@ -265,18 +511,32 @@ fn visit_visible_project_groups(
     model: &Model,
     mut visit: impl FnMut(&hl_core::Project, &[usize]),
 ) {
-    if state.pinned_projects.is_empty() {
-        model.visit_session_groups_matching(|id| project_visible(state, id), visit);
+    if state.project_order.is_empty() {
+        if state.pinned_projects.is_empty() {
+            model.visit_session_groups_matching(|id| project_visible(state, id), visit);
+            return;
+        }
+        model.visit_session_groups_matching(
+            |id| project_visible(state, id) && state.pinned_projects.contains(&id),
+            &mut visit,
+        );
+        model.visit_session_groups_matching(
+            |id| project_visible(state, id) && !state.pinned_projects.contains(&id),
+            &mut visit,
+        );
         return;
     }
+    let mut groups = Vec::new();
     model.visit_session_groups_matching(
-        |id| project_visible(state, id) && state.pinned_projects.contains(&id),
-        &mut visit,
+        |id| project_visible(state, id),
+        |project, sessions| groups.push((project.id, sessions.to_vec())),
     );
-    model.visit_session_groups_matching(
-        |id| project_visible(state, id) && !state.pinned_projects.contains(&id),
-        &mut visit,
-    );
+    groups.sort_by_key(|(project, _)| project_order_key(state, *project));
+    for (project, sessions) in groups {
+        if let Some(project) = model.project(project) {
+            visit(project, &sessions);
+        }
+    }
 }
 
 fn filtering_active(state: &State) -> bool {
@@ -296,17 +556,43 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
                     .is_some_and(|project| filter_case(&project.name).contains(&query))
                 || model
                     .account(session.account)
-                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
+                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
+                || session_group(state, session.id)
+                    .is_some_and(|group| filter_case(group).contains(&query)))
             && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
+    let grouped = grouped_session_ids(state);
+    for name in ordered_group_names(state) {
+        let members: Vec<_> = visible_group_member_metas(state, model, name);
+        if members.is_empty() {
+            continue;
+        }
+        let matching: Vec<_> = pinned_first(state, members)
+            .into_iter()
+            .filter(|session| matches(session))
+            .collect();
+        if filtering && matching.is_empty() {
+            continue;
+        }
+        rows.push(Row::Group(group_row_id(name)));
+        if !filtering && state.collapsed_groups.contains(name) {
+            continue;
+        }
+        rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
+    }
     if state.by_account {
         let mut sessions: Vec<_> = model
             .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project))
+            .enumerate()
+            .filter(|(_, meta)| {
+                !meta.archived
+                    && project_visible(state, meta.project)
+                    && !grouped.contains(&meta.id)
+            })
             .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
+        sort_sessions_by_activity(&mut sessions);
+        let sessions = pinned_first(state, sessions.into_iter().map(|(_, session)| session));
         for account in model.session_accounts() {
             let matching: Vec<_> = sessions
                 .iter()
@@ -321,17 +607,22 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         return rows;
     }
     let mut estimated = 0usize;
-    visit_visible_project_groups(state, model, |_, sessions| {
-        estimated += 1 + sessions.len().min(INITIAL_SESSIONS + 1);
-    });
+    model.visit_session_groups_matching(
+        |id| project_visible(state, id),
+        |_, sessions| {
+            estimated += 1 + sessions.len().min(INITIAL_SESSIONS + 1);
+        },
+    );
     rows.reserve(estimated);
     visit_visible_project_groups(state, model, |project, session_indices| {
         if filtering {
             let start = rows.len();
             rows.push(Row::Project(project.id));
-            for &idx in session_indices {
-                let session = model.session_at(idx);
-                if matches(session) {
+            for session in pinned_first(
+                state,
+                session_indices.iter().map(|&idx| model.session_at(idx)),
+            ) {
+                if !grouped.contains(&session.id) && matches(session) {
                     rows.push(Row::Session(session.id));
                 }
             }
@@ -344,7 +635,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         if project_pref_contains(&state.collapsed, project) {
             return;
         }
-        if state.pinned.is_empty() {
+        if state.pinned.is_empty() && state.session_order.is_empty() && grouped.is_empty() {
             let expanded = project_pref_contains(&state.expanded, project);
             if state.snoozed.is_empty() {
                 let show_more = session_indices.len() > INITIAL_SESSIONS && !expanded;
@@ -383,6 +674,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         let mut sessions: Vec<&hl_core::SessionMeta> = session_indices
             .iter()
             .map(|&idx| model.session_at(idx))
+            .filter(|session| !grouped.contains(&session.id))
             .filter(|session| state.snoozed.is_empty() || !state.snoozed.contains_key(&session.id))
             .collect();
         sessions = pinned_first(state, sessions);
@@ -407,6 +699,32 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     rows
 }
 
+fn status_mark_summary(mark: StatusMark) -> Option<(u8, char, Role)> {
+    match mark {
+        StatusMark::Waiting => Some((0, '?', Role::StatusWaiting)),
+        StatusMark::Failed => Some((1, '!', Role::StatusFailed)),
+        StatusMark::Unread => Some((2, '●', Role::StatusUnread)),
+        StatusMark::Running => Some((3, '●', Role::StatusRunning)),
+        StatusMark::Idle => None,
+    }
+}
+
+fn most_urgent_mark<'a>(
+    sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
+    model: &Model,
+) -> Option<(char, Role)> {
+    let mut best: Option<(u8, char, Role)> = None;
+    for session in sessions {
+        let Some(candidate) = status_mark_summary(model.mark(session.id)) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|current| candidate.0 < current.0) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, mark, role)| (mark, role))
+}
+
 fn collapsed_project_mark(
     state: &State,
     model: &Model,
@@ -415,23 +733,20 @@ fn collapsed_project_mark(
     if filtering_active(state) || !project_pref_contains(&state.collapsed, project) {
         return None;
     }
-    let mut best: Option<(u8, char, Role)> = None;
-    for session in model.sessions_of(project.id) {
-        if state.snoozed.contains_key(&session.id) {
-            continue;
-        }
-        let candidate = match model.mark(session.id) {
-            StatusMark::Waiting => (0, '?', Role::StatusWaiting),
-            StatusMark::Failed => (1, '!', Role::StatusFailed),
-            StatusMark::Unread => (2, '●', Role::StatusUnread),
-            StatusMark::Running => (3, '●', Role::StatusRunning),
-            StatusMark::Idle => continue,
-        };
-        if best.as_ref().is_none_or(|current| candidate.0 < current.0) {
-            best = Some(candidate);
-        }
+    let grouped = grouped_session_ids(state);
+    most_urgent_mark(
+        model.sessions_of(project.id).into_iter().filter(|session| {
+            !grouped.contains(&session.id) && !state.snoozed.contains_key(&session.id)
+        }),
+        model,
+    )
+}
+
+fn collapsed_group_mark(state: &State, model: &Model, name: &str) -> Option<(char, Role)> {
+    if filtering_active(state) || !state.collapsed_groups.contains(name) {
+        return None;
     }
-    best.map(|(_, mark, role)| (mark, role))
+    most_urgent_mark(visible_group_member_metas(state, model, name), model)
 }
 
 fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
@@ -509,6 +824,72 @@ pub fn snooze(
         },
     );
     state.shape_revision += 1;
+}
+
+pub fn replace_session_order(state: &mut State, old: SessionId, new: SessionId) -> bool {
+    let mut changed = false;
+    if state.session_order.contains(&old) {
+        for ordered in &mut state.session_order {
+            if *ordered == old {
+                *ordered = new;
+            }
+        }
+        let mut seen = HashSet::new();
+        state.session_order.retain(|session| seen.insert(*session));
+        changed = true;
+    }
+    for members in state.session_groups.values_mut() {
+        if !members.contains(&old) {
+            continue;
+        }
+        for member in &mut *members {
+            if *member == old {
+                *member = new;
+            }
+        }
+        let mut seen = HashSet::new();
+        members.retain(|session| seen.insert(*session));
+        changed = true;
+    }
+    if state.resume_sessions.remove(&old).is_some() {
+        changed = true;
+    }
+    if let Some(resume) = state.split_resume_sessions.remove(&old) {
+        state.split_resume_sessions.insert(new, resume);
+        changed = true;
+    }
+    for resume in state.split_resume_sessions.values_mut() {
+        if *resume == old {
+            *resume = new;
+            changed = true;
+        }
+    }
+    if changed {
+        state.shape_revision += 1;
+    }
+    changed
+}
+
+pub fn remove_session(state: &mut State, session: SessionId) -> bool {
+    let removed = remove_session_from_groups(state, session);
+    let aliases = state.resume_sessions.len();
+    state
+        .resume_sessions
+        .retain(|live, resume| *live != session && *resume != session);
+    let split_aliases = state.split_resume_sessions.len();
+    state
+        .split_resume_sessions
+        .retain(|live, resume| *live != session && *resume != session);
+    let aliases_changed = state.resume_sessions.len() != aliases
+        || state.split_resume_sessions.len() != split_aliases;
+    if removed {
+        state
+            .collapsed_groups
+            .retain(|name| state.session_groups.contains_key(name));
+        prune_session_group_order(state);
+        state.shape_revision += 1;
+    }
+    removed || aliases_changed
 }
 
 pub fn wake(state: &mut State, session: SessionId) -> bool {
@@ -637,6 +1018,30 @@ pub fn commands() -> Vec<CommandSpec> {
             "Sidebar: pin or unpin the selected project",
         ),
         (
+            "sidebar.moveProjectUp",
+            "Sidebar: move the selected project up",
+        ),
+        (
+            "sidebar.moveProjectDown",
+            "Sidebar: move the selected project down",
+        ),
+        (
+            "sidebar.moveSessionUp",
+            "Sidebar: move the selected chat up",
+        ),
+        (
+            "sidebar.moveSessionDown",
+            "Sidebar: move the selected chat down",
+        ),
+        (
+            "sidebar.resetProjectOrder",
+            "Sidebar: restore activity project ordering",
+        ),
+        (
+            "sidebar.resetSessionOrder",
+            "Sidebar: restore activity chat ordering",
+        ),
+        (
             "sidebar.archiveProject",
             "Sidebar: archive or unarchive the selected project",
         ),
@@ -653,6 +1058,19 @@ pub fn commands() -> Vec<CommandSpec> {
             "Sidebar: restore an archived project",
         ),
         ("sidebar.rename", "Sidebar: rename the selected chat"),
+        ("sidebar.addToGroup", "Sidebar: add chat to a group"),
+        (
+            "sidebar.removeFromGroup",
+            "Sidebar: remove chat from its group",
+        ),
+        ("sidebar.moveGroupUp", "Sidebar: move a chat group up"),
+        ("sidebar.moveGroupDown", "Sidebar: move a chat group down"),
+        (
+            "sidebar.resetGroupOrder",
+            "Sidebar: restore alphabetical chat group ordering",
+        ),
+        ("sidebar.renameGroup", "Sidebar: rename a chat group"),
+        ("sidebar.ungroup", "Sidebar: dissolve a chat group"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
             "sidebar.group",
@@ -680,10 +1098,73 @@ pub fn captures_input(state: &State) -> bool {
     state.menu.is_some()
 }
 
+fn normalize_session_groups(
+    groups: &BTreeMap<String, Vec<SessionId>>,
+) -> BTreeMap<String, Vec<SessionId>> {
+    let mut normalized = BTreeMap::new();
+    let mut assigned = HashSet::new();
+    for (raw_name, members) in groups {
+        let Some(name) = normalize_group_name(raw_name) else {
+            continue;
+        };
+        let entry: &mut Vec<SessionId> = normalized.entry(name).or_default();
+        for session in members {
+            if assigned.insert(*session) && !entry.contains(session) {
+                entry.push(*session);
+            }
+        }
+    }
+    normalized.retain(|_, members| !members.is_empty());
+    normalized
+}
+
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned_projects = prefs.pinned_projects.iter().copied().collect();
+    let mut seen_order = HashSet::new();
+    state.project_order = prefs
+        .project_order
+        .iter()
+        .copied()
+        .filter(|project| seen_order.insert(*project))
+        .collect();
+    let mut seen_session_order = HashSet::new();
+    state.session_order = prefs
+        .session_order
+        .iter()
+        .copied()
+        .filter(|session| seen_session_order.insert(*session))
+        .collect();
+    state.session_groups = normalize_session_groups(&prefs.session_groups);
+    for (session, resume) in &prefs.session_split_resume_ids {
+        if session != resume {
+            state
+                .split_resume_sessions
+                .entry(*session)
+                .or_insert(*resume);
+        }
+    }
+    for (session, resume) in &prefs.session_resume_ids {
+        if session != resume && state.split_resume_sessions.get(session) != Some(resume) {
+            state.resume_sessions.entry(*session).or_insert(*resume);
+        }
+    }
+    let mut seen_group_order = HashSet::new();
+    state.session_group_order = prefs
+        .session_group_order
+        .iter()
+        .filter_map(|name| normalize_group_name(name))
+        .filter(|name| {
+            state.session_groups.contains_key(name) && seen_group_order.insert(name.clone())
+        })
+        .collect();
+    state.collapsed_groups = prefs
+        .collapsed_session_groups
+        .iter()
+        .filter_map(|name| normalize_group_name(name))
+        .filter(|name| state.session_groups.contains_key(name))
+        .collect();
     state.archived_projects = prefs.archived_projects.iter().copied().collect();
     state.project_appearances = prefs
         .project_appearances
@@ -709,12 +1190,116 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.shape_revision += 1;
 }
 
+pub fn split_active_session_aliases(state: &mut State, model: &Model) -> bool {
+    let split: Vec<_> = state
+        .resume_sessions
+        .iter()
+        .filter_map(|(live, resume)| {
+            let live_active = model.session(*live).is_some_and(|meta| !meta.archived);
+            let resume_active = model.session(*resume).is_some_and(|meta| !meta.archived);
+            (live_active && resume_active).then_some((*live, *resume))
+        })
+        .collect();
+    if split.is_empty() {
+        return false;
+    }
+    for (live, resume) in split {
+        state.split_resume_sessions.insert(live, resume);
+        state.resume_sessions.remove(&live);
+    }
+    state.shape_revision += 1;
+    true
+}
+
+pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) -> bool {
+    if session == resume {
+        return state.resume_sessions.remove(&session).is_some();
+    }
+    if state.split_resume_sessions.get(&session) == Some(&resume) {
+        let removed = state.resume_sessions.remove(&session).is_some();
+        if removed {
+            state.shape_revision += 1;
+        }
+        return removed;
+    }
+    let previous = state.resume_sessions.insert(session, resume);
+    if previous == Some(resume) {
+        return false;
+    }
+    if let Some(old) = previous {
+        let mut remapped = false;
+        for members in state.session_groups.values_mut() {
+            if !members.contains(&old) {
+                continue;
+            }
+            if members.contains(&resume) {
+                members.retain(|member| *member != old);
+            } else {
+                for member in &mut *members {
+                    if *member == old {
+                        *member = resume;
+                    }
+                }
+            }
+            let mut seen = HashSet::new();
+            members.retain(|member| seen.insert(*member));
+            remapped = true;
+        }
+        if remapped {
+            state.shape_revision += 1;
+        }
+    }
+    true
+}
+
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
     prefs.collapsed_projects.sort_unstable();
     prefs.pinned_projects = state.pinned_projects.iter().copied().collect();
     prefs.pinned_projects.sort_unstable();
+    prefs.project_order = state.project_order.clone();
+    prefs.session_order = state.session_order.clone();
+    let mut assigned = HashSet::new();
+    prefs.session_groups = state
+        .session_groups
+        .iter()
+        .filter_map(|(name, members)| {
+            let members: Vec<_> = members
+                .iter()
+                .map(|session| {
+                    state
+                        .resume_sessions
+                        .get(session)
+                        .copied()
+                        .unwrap_or(*session)
+                })
+                .filter(|session| assigned.insert(*session))
+                .collect();
+            (!members.is_empty()).then(|| (name.clone(), members))
+        })
+        .collect();
+    let grouped_members: HashSet<_> = state.session_groups.values().flatten().copied().collect();
+    prefs.session_resume_ids = state
+        .resume_sessions
+        .iter()
+        .filter(|(session, resume)| {
+            grouped_members.iter().any(|member| {
+                same_aliased_session(state, *member, **session)
+                    || same_aliased_session(state, *member, **resume)
+            })
+        })
+        .map(|(session, resume)| (*session, *resume))
+        .collect();
+    prefs.session_split_resume_ids = state
+        .split_resume_sessions
+        .iter()
+        .filter(|(session, resume)| session != resume)
+        .map(|(session, resume)| (*session, *resume))
+        .collect();
+    prefs.session_group_order = state.session_group_order.clone();
+    prefs.collapsed_session_groups = state.collapsed_groups.iter().cloned().collect();
+    prefs.collapsed_session_groups.sort();
     prefs.archived_projects = state.archived_projects.iter().copied().collect();
     prefs.archived_projects.sort_unstable();
     prefs.project_appearances = state
@@ -739,6 +1324,62 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
         .collect();
     prefs.sidebar_by_account = state.by_account;
     prefs.recent_chat_filters = state.recent_chat_filters.clone();
+}
+
+pub fn set_archive_order(state: &mut State, sessions: Vec<SessionId>) {
+    state.archived_order.clear();
+    let mut known = HashSet::new();
+    for session in sessions {
+        if known.insert(session) {
+            state.archived_order.push(session);
+        }
+    }
+}
+
+pub fn sync_archive_order(state: &mut State, model: &crate::model::Model) {
+    state
+        .archived_order
+        .retain(|session| model.session(*session).is_some_and(|meta| meta.archived));
+    let mut known: HashSet<_> = state.archived_order.iter().copied().collect();
+    let missing: Vec<_> = model
+        .sessions()
+        .filter(|meta| meta.archived && !known.contains(&meta.id))
+        .map(|meta| meta.id)
+        .collect();
+    for session in missing.into_iter().rev() {
+        if known.insert(session) {
+            state.archived_order.push(session);
+        }
+    }
+}
+
+pub fn replace_archived_session(state: &mut State, old: SessionId, new: SessionId) {
+    if let Some(position) = state
+        .archived_order
+        .iter()
+        .position(|session| *session == old)
+    {
+        state.archived_order[position] = new;
+    }
+}
+
+pub fn most_recent_archived(state: &State, model: &crate::model::Model) -> Option<SessionId> {
+    state
+        .archived_order
+        .iter()
+        .rev()
+        .copied()
+        .find(|session| {
+            model
+                .session(*session)
+                .is_some_and(|meta| meta.archived && project_visible(state, meta.project))
+        })
+        .or_else(|| {
+            model
+                .sessions()
+                .find(|meta| meta.archived && project_visible(state, meta.project))
+                .map(|meta| meta.id)
+        })
 }
 
 fn cmd(id: &str, arg: impl ToString) -> Action {
@@ -820,7 +1461,7 @@ fn command_value_project(
         match effective {
             Some(Row::Project(project) | Row::More(project)) => Some(project),
             Some(Row::Session(session)) => session_project(session),
-            Some(Row::Account(_)) | None => None,
+            Some(Row::Account(_) | Row::Group(_)) | None => None,
         }
     });
     explicit
@@ -985,6 +1626,300 @@ fn open_project_color_picker(cx: &UpdateCx, project: ProjectId) -> Vec<Action> {
         },
     })]
 }
+fn project_for_command(
+    command: &Command,
+    rows: &[Row],
+    selected: usize,
+    cx: &UpdateCx,
+) -> Option<ProjectId> {
+    command
+        .arg
+        .as_deref()
+        .and_then(|arg| arg.parse().ok())
+        .or_else(|| match rows.get(selected) {
+            Some(Row::Project(project) | Row::More(project)) => Some(*project),
+            Some(Row::Session(session)) => cx.model.session(*session).map(|meta| meta.project),
+            _ => None,
+        })
+        .or_else(|| {
+            cx.model
+                .active
+                .and_then(|session| cx.model.session(session))
+                .map(|meta| meta.project)
+        })
+        .filter(|project| cx.model.project(*project).is_some())
+}
+
+fn session_for_command(
+    command: &Command,
+    rows: &[Row],
+    selected: usize,
+    cx: &UpdateCx,
+) -> Option<SessionId> {
+    command
+        .arg
+        .as_deref()
+        .and_then(|arg| arg.parse().ok())
+        .or_else(|| match rows.get(selected) {
+            Some(Row::Session(session)) => Some(*session),
+            _ => None,
+        })
+        .or(cx.model.active)
+        .filter(|session| cx.model.session(*session).is_some())
+}
+
+fn selected_project(rows: &[Row], selected: usize, model: &Model) -> Option<ProjectId> {
+    match rows.get(selected) {
+        Some(Row::Project(project) | Row::More(project)) => Some(*project),
+        Some(Row::Session(session)) => model.session(*session).map(|meta| meta.project),
+        _ => None,
+    }
+}
+
+fn move_project_order(
+    state: &mut State,
+    model: &Model,
+    rows: &[Row],
+    project: ProjectId,
+    down: bool,
+) -> Result<(), &'static str> {
+    let display: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Project(project) => Some(*project),
+            _ => None,
+        })
+        .collect();
+    let Some(display_index) = display.iter().position(|id| *id == project) else {
+        return Err("Select a visible project before moving it.");
+    };
+    let neighbor_index = if down {
+        display_index + 1
+    } else {
+        display_index.checked_sub(1).ok_or(if down {
+            "Project is already at the bottom of its section."
+        } else {
+            "Project is already at the top of its section."
+        })?
+    };
+    let Some(neighbor) = display.get(neighbor_index).copied() else {
+        return Err(if down {
+            "Project is already at the bottom of its section."
+        } else {
+            "Project is already at the top of its section."
+        });
+    };
+    if state.pinned_projects.contains(&project) != state.pinned_projects.contains(&neighbor) {
+        return Err("Pinned projects stay above unpinned projects.");
+    }
+    if state.project_order.is_empty() {
+        state.project_order = visible_project_groups(state, model)
+            .into_iter()
+            .map(|(project, _)| project.id)
+            .collect();
+    }
+    for (project, _) in visible_project_groups(state, model) {
+        if !state.project_order.contains(&project.id) {
+            state.project_order.push(project.id);
+        }
+    }
+    let project_position = state
+        .project_order
+        .iter()
+        .position(|id| *id == project)
+        .expect("displayed project is ordered");
+    let neighbor_position = state
+        .project_order
+        .iter()
+        .position(|id| *id == neighbor)
+        .expect("displayed project is ordered");
+    state
+        .project_order
+        .swap(project_position, neighbor_position);
+    state.shape_revision += 1;
+    Ok(())
+}
+
+fn move_group_order(
+    state: &mut State,
+    rows: &[Row],
+    group: u64,
+    down: bool,
+) -> Result<(), &'static str> {
+    let display: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Group(group) => Some(*group),
+            _ => None,
+        })
+        .collect();
+    let Some(display_index) = display.iter().position(|id| *id == group) else {
+        return Err("Select a visible chat group before moving it.");
+    };
+    let neighbor_index = if down {
+        display_index + 1
+    } else {
+        display_index.checked_sub(1).ok_or(if down {
+            "Chat group is already at the bottom."
+        } else {
+            "Chat group is already at the top."
+        })?
+    };
+    let Some(neighbor) = display.get(neighbor_index).copied() else {
+        return Err(if down {
+            "Chat group is already at the bottom."
+        } else {
+            "Chat group is already at the top."
+        });
+    };
+    let Some(name) = group_name(state, group).map(str::to_owned) else {
+        return Err("Select a visible chat group before moving it.");
+    };
+    let Some(neighbor_name) = group_name(state, neighbor).map(str::to_owned) else {
+        return Err("Select a visible chat group before moving it.");
+    };
+    if state.session_group_order.is_empty() {
+        state.session_group_order = ordered_group_names(state)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+    let visible_groups: Vec<_> = ordered_group_names(state)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for visible in visible_groups {
+        if !state.session_group_order.contains(&visible) {
+            state.session_group_order.push(visible);
+        }
+    }
+    let group_position = state
+        .session_group_order
+        .iter()
+        .position(|ordered| *ordered == name)
+        .expect("displayed chat group is ordered");
+    let neighbor_position = state
+        .session_group_order
+        .iter()
+        .position(|ordered| *ordered == neighbor_name)
+        .expect("displayed chat group is ordered");
+    state
+        .session_group_order
+        .swap(group_position, neighbor_position);
+    state.shape_revision += 1;
+    Ok(())
+}
+
+fn move_session_order(
+    state: &mut State,
+    model: &Model,
+    rows: &[Row],
+    session: SessionId,
+    down: bool,
+) -> Result<(), &'static str> {
+    let Some(meta) = model.session(session) else {
+        return Err("Select a visible chat before moving it.");
+    };
+    let display: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Session(session) => Some(*session),
+            _ => None,
+        })
+        .collect();
+    let Some(display_index) = display.iter().position(|id| *id == session) else {
+        return Err("Select a visible chat before moving it.");
+    };
+    let neighbor_index = if down {
+        display_index + 1
+    } else {
+        display_index.checked_sub(1).ok_or(if down {
+            "Chat is already at the bottom of its section."
+        } else {
+            "Chat is already at the top of its section."
+        })?
+    };
+    let Some(neighbor) = display.get(neighbor_index).copied() else {
+        return Err(if down {
+            "Chat is already at the bottom of its section."
+        } else {
+            "Chat is already at the top of its section."
+        });
+    };
+    let Some(neighbor_meta) = model.session(neighbor) else {
+        return Err("Select a visible chat before moving it.");
+    };
+    let group = session_group(state, session).map(str::to_owned);
+    let neighbor_group = session_group(state, neighbor).map(str::to_owned);
+    let same_section = if group.is_some() || neighbor_group.is_some() {
+        group == neighbor_group
+    } else if state.by_account {
+        neighbor_meta.account == meta.account
+    } else {
+        neighbor_meta.project == meta.project
+    };
+    if !same_section {
+        return Err(if down {
+            "Chat is already at the bottom of its section."
+        } else {
+            "Chat is already at the top of its section."
+        });
+    }
+    if state.pinned.contains(&session) != state.pinned.contains(&neighbor) {
+        return Err("Pinned chats stay above unpinned chats.");
+    }
+    if state.session_order.is_empty() {
+        let mut sessions: Vec<_> = model.sessions().enumerate().collect();
+        sort_sessions_by_activity(&mut sessions);
+        state.session_order = pinned_first(state, sessions.into_iter().map(|(_, session)| session))
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+    }
+    let mut section_sessions: Vec<_> = model
+        .sessions()
+        .enumerate()
+        .filter(|(_, row_meta)| {
+            let row_group = session_group(state, row_meta.id).map(str::to_owned);
+            if group.is_some() || row_group.is_some() {
+                row_group == group
+            } else if state.by_account {
+                row_meta.account == meta.account
+            } else {
+                row_meta.project == meta.project
+            }
+        })
+        .collect();
+    sort_sessions_by_activity(&mut section_sessions);
+    for row_session in pinned_first(
+        state,
+        section_sessions.into_iter().map(|(_, session)| session),
+    ) {
+        if !state.session_order.contains(&row_session.id) {
+            state.session_order.push(row_session.id);
+        }
+    }
+    for ordered in [session, neighbor] {
+        if !state.session_order.contains(&ordered) {
+            state.session_order.push(ordered);
+        }
+    }
+    let session_position = state
+        .session_order
+        .iter()
+        .position(|id| *id == session)
+        .expect("displayed chat is ordered");
+    let neighbor_position = state
+        .session_order
+        .iter()
+        .position(|id| *id == neighbor)
+        .expect("displayed chat is ordered");
+    state
+        .session_order
+        .swap(session_position, neighbor_position);
+    state.shape_revision += 1;
+    Ok(())
+}
 
 fn chats(count: usize) -> String {
     if count == 1 {
@@ -1078,6 +2013,7 @@ fn row_command(row: Row) -> Action {
         Row::Account(_) => Action::Command(Command::new("accounts.open")),
         Row::Project(project) => cmd("sidebar.expand", project),
         Row::Session(session) => cmd("session.select", session),
+        Row::Group(group) => cmd("sidebar.toggleGroup", group),
         Row::More(project) => cmd("sidebar.more", project),
     }
 }
@@ -1186,20 +2122,36 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
             ("Mark read/unread", "session.toggleRead"),
+            ("Move chat up", "sidebar.moveSessionUp"),
+            ("Move chat down", "sidebar.moveSessionDown"),
+            ("Reset chat order", "sidebar.resetSessionOrder"),
             ("Rename", "session.rename"),
             ("Move to project", "session.move"),
+            ("Add to group", "sidebar.addToGroup"),
+            ("Remove from group", "sidebar.removeFromGroup"),
             ("Snooze", "session.snooze"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
             ("Copy path", "session.copyPath"),
+            ("Copy open command", "session.copyOpenCommand"),
             ("Fork", "session.fork"),
             ("Open in CLI", "session.openInCli"),
             ("Tag", "session.tag"),
+        ],
+        Row::Group(_) => &[
+            ("Move group up", "sidebar.moveGroupUp"),
+            ("Move group down", "sidebar.moveGroupDown"),
+            ("Reset group order", "sidebar.resetGroupOrder"),
+            ("Rename group", "sidebar.renameGroup"),
+            ("Ungroup chats", "sidebar.ungroup"),
         ],
         Row::Project(_) => &[
             ("Project icon", "sidebar.projectIcon"),
             ("Project color", "sidebar.projectColor"),
             ("Pin or unpin project", "sidebar.pinProject"),
+            ("Move project up", "sidebar.moveProjectUp"),
+            ("Move project down", "sidebar.moveProjectDown"),
+            ("Reset project order", "sidebar.resetProjectOrder"),
             ("Archive project", "sidebar.archiveProject"),
             ("New session", "session.new"),
             ("New worktree", "session.newWorktree"),
@@ -1222,6 +2174,7 @@ fn choose_menu(state: &mut State, menu: Menu) -> Vec<Action> {
     let action = match menu.target {
         Row::Project(project) => cmd(id, project),
         Row::Session(session) => cmd(id, session),
+        Row::Group(group) => cmd(id, group),
         Row::Account(_) | Row::More(_) => return Vec::new(),
     };
     vec![action]
@@ -1288,6 +2241,81 @@ fn remember_filter(state: &mut State, value: &str) -> bool {
     state.recent_chat_filters.insert(0, value.to_owned());
     state.recent_chat_filters.truncate(RECENT_FILTER_LIMIT);
     true
+}
+
+fn remove_session_from_groups(state: &mut State, session: SessionId) -> bool {
+    let mut removed = false;
+    let mut aliases = HashSet::from([session]);
+    if let Some(resume) = state.resume_sessions.get(&session) {
+        aliases.insert(*resume);
+    }
+    for (live, resume) in &state.resume_sessions {
+        if *resume == session {
+            aliases.insert(*live);
+        }
+    }
+    for members in state.session_groups.values_mut() {
+        let before = members.len();
+        members.retain(|member| !aliases.contains(member));
+        removed |= before != members.len();
+    }
+    state
+        .session_groups
+        .retain(|_, members| !members.is_empty());
+    if removed {
+        state
+            .collapsed_groups
+            .retain(|name| state.session_groups.contains_key(name));
+        prune_session_group_order(state);
+    }
+    removed
+}
+
+fn add_session_to_group(state: &mut State, session: SessionId, name: String) {
+    if session_group(state, session) == Some(name.as_str()) {
+        return;
+    }
+    remove_session_from_groups(state, session);
+    state.session_groups.entry(name).or_default().push(session);
+}
+
+fn rename_group(state: &mut State, old: &str, new: String) -> Result<bool, &'static str> {
+    if old == new {
+        return Ok(false);
+    }
+    if state.session_groups.contains_key(&new) {
+        return Err("A chat group with that name already exists.");
+    }
+    let Some(members) = state.session_groups.remove(old) else {
+        return Err("That chat group no longer exists.");
+    };
+    state.session_groups.insert(new.clone(), members);
+    for ordered in &mut state.session_group_order {
+        if ordered == old {
+            *ordered = new.clone();
+        }
+    }
+    if state.collapsed_groups.remove(old) {
+        state.collapsed_groups.insert(new);
+    }
+    Ok(true)
+}
+
+fn group_for_command(
+    command: &Command,
+    rows: &[Row],
+    selected: usize,
+    state: &State,
+) -> Option<u64> {
+    command
+        .arg
+        .as_deref()
+        .and_then(|arg| arg.parse().ok())
+        .or_else(|| match rows.get(selected) {
+            Some(Row::Group(group)) => Some(*group),
+            _ => None,
+        })
+        .filter(|group| group_name(state, *group).is_some())
 }
 
 fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
@@ -1423,6 +2451,176 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return set_project_color(state, cx, project, value);
             }
+            "sidebar.resetProjectOrder" => {
+                if !state.project_order.is_empty() {
+                    state.project_order.clear();
+                    state.shape_revision += 1;
+                }
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(NoticeLevel::Success, "Restored activity project ordering."),
+                ];
+            }
+            "sidebar.resetSessionOrder" => {
+                if !state.session_order.is_empty() {
+                    state.session_order.clear();
+                    state.shape_revision += 1;
+                }
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(NoticeLevel::Success, "Restored activity chat ordering."),
+                ];
+            }
+            "sidebar.toggleGroup" => {
+                if filtering_active(state) {
+                    return Vec::new();
+                }
+                if let Some(group) = group_for_command(&command, &rows, selected, state)
+                    && let Some(name) = group_name(state, group).map(str::to_owned)
+                {
+                    if !state.collapsed_groups.remove(&name) {
+                        state.collapsed_groups.insert(name);
+                    }
+                    state.shape_revision += 1;
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+            }
+            "sidebar.addToGroup" => {
+                if let Some(session) = session_for_command(&command, &rows, selected, cx) {
+                    if state.session_groups.is_empty() {
+                        return vec![Action::OpenPicker(picker::Spec {
+                            title: "New chat group".into(),
+                            kind: picker::Kind::Input {
+                                initial: String::new(),
+                            },
+                            purpose: picker::Purpose::Module {
+                                owner: "sidebar",
+                                tag: format!("group-name:{session}"),
+                            },
+                        })];
+                    }
+                    let mut items: Vec<_> = state
+                        .session_groups
+                        .iter()
+                        .map(|(name, members)| {
+                            picker::Item::new(name.clone(), name).detail(format!(
+                                "{} {}",
+                                members.len(),
+                                if members.len() == 1 { "chat" } else { "chats" }
+                            ))
+                        })
+                        .collect();
+                    items.push(picker::Item::new(NEW_GROUP_PICK, "New group…"));
+                    return vec![Action::OpenPicker(picker::Spec {
+                        title: "Add chat to group".into(),
+                        kind: picker::Kind::Search {
+                            items: items.into_iter().collect(),
+                            initial: String::new(),
+                        },
+                        purpose: picker::Purpose::Module {
+                            owner: "sidebar",
+                            tag: format!("group-pick:{session}"),
+                        },
+                    })];
+                }
+                return vec![notify(
+                    NoticeLevel::Info,
+                    "Select a chat before adding it to a group.",
+                )];
+            }
+            "sidebar.removeFromGroup" => {
+                if let Some(session) = session_for_command(&command, &rows, selected, cx) {
+                    if remove_session_from_groups(state, session) {
+                        state.shape_revision += 1;
+                        return vec![
+                            Action::Effect(Effect::SavePrefs),
+                            notify(NoticeLevel::Success, "Removed chat from its group."),
+                        ];
+                    }
+                    return vec![notify(NoticeLevel::Info, "That chat is not in a group.")];
+                }
+            }
+            "sidebar.moveGroupUp" | "sidebar.moveGroupDown" => {
+                let down = command.id == "sidebar.moveGroupDown";
+                if let Some(group) = group_for_command(&command, &rows, selected, state) {
+                    return match move_group_order(state, &rows, group, down) {
+                        Ok(()) => {
+                            state.cursor = Some(Row::Group(group));
+                            vec![Action::Effect(Effect::SavePrefs)]
+                        }
+                        Err(message) => vec![notify(NoticeLevel::Info, message)],
+                    };
+                }
+            }
+            "sidebar.resetGroupOrder" => {
+                if !state.session_group_order.is_empty() {
+                    state.session_group_order.clear();
+                    state.shape_revision += 1;
+                }
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(
+                        NoticeLevel::Success,
+                        "Restored alphabetical chat group ordering.",
+                    ),
+                ];
+            }
+            "sidebar.renameGroup" => {
+                if let Some(group) = group_for_command(&command, &rows, selected, state)
+                    && let Some(name) = group_name(state, group).map(str::to_owned)
+                {
+                    return vec![Action::OpenPicker(picker::Spec {
+                        title: "Rename chat group".into(),
+                        kind: picker::Kind::Input { initial: name },
+                        purpose: picker::Purpose::Module {
+                            owner: "sidebar",
+                            tag: format!("group-rename:{group}"),
+                        },
+                    })];
+                }
+                return vec![notify(
+                    NoticeLevel::Info,
+                    "Select a chat group before renaming it.",
+                )];
+            }
+            "sidebar.ungroup" => {
+                if let Some(group) = group_for_command(&command, &rows, selected, state)
+                    && let Some(name) = group_name(state, group).map(str::to_owned)
+                {
+                    state.session_groups.remove(&name);
+                    state.collapsed_groups.remove(&name);
+                    prune_session_group_order(state);
+                    state.shape_revision += 1;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notify(NoticeLevel::Success, format!("Ungrouped chats in {name}.")),
+                    ];
+                }
+            }
+            "sidebar.moveProjectUp" | "sidebar.moveProjectDown" => {
+                let down = command.id == "sidebar.moveProjectDown";
+                if let Some(project) = project_for_command(&command, &rows, selected, cx) {
+                    return match move_project_order(state, cx.model, &rows, project, down) {
+                        Ok(()) => {
+                            state.cursor = Some(Row::Project(project));
+                            vec![Action::Effect(Effect::SavePrefs)]
+                        }
+                        Err(message) => vec![notify(NoticeLevel::Info, message)],
+                    };
+                }
+            }
+            "sidebar.moveSessionUp" | "sidebar.moveSessionDown" => {
+                let down = command.id == "sidebar.moveSessionDown";
+                if let Some(session) = session_for_command(&command, &rows, selected, cx) {
+                    return match move_session_order(state, cx.model, &rows, session, down) {
+                        Ok(()) => {
+                            state.cursor = Some(Row::Session(session));
+                            vec![Action::Effect(Effect::SavePrefs)]
+                        }
+                        Err(message) => vec![notify(NoticeLevel::Info, message)],
+                    };
+                }
+            }
             "sidebar.pinProject" => {
                 let project = command
                     .arg
@@ -1534,9 +2732,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
                             Some(Row::Session(session))
                         } else {
-                            cx.model
-                                .session(session)
-                                .map(|meta| Row::Project(meta.project))
+                            cx.model.session(session).map(|meta| {
+                                session_group(state, session).map_or_else(
+                                    || Row::Project(meta.project),
+                                    |name| Row::Group(group_row_id(name)),
+                                )
+                            })
                         };
                     return vec![Action::Effect(Effect::SavePrefs)];
                 }
@@ -1547,7 +2748,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .as_deref()
                     .and_then(|arg| arg.parse().ok())
                     .or_else(|| match rows.get(selected)? {
-                        Row::Account(_) => None,
+                        Row::Account(_) | Row::Group(_) => None,
                         Row::Project(project) | Row::More(project) => Some(*project),
                         Row::Session(session) => {
                             cx.model.session(*session).map(|meta| meta.project)
@@ -1557,13 +2758,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     project.filter(|&id| !state.by_account && cx.model.project(id).is_some())
                 {
                     if command.id == "sidebar.more" {
+                        let more_index = rows.iter().position(|row| *row == Row::More(project));
                         state.expanded.insert(project);
                         state.shape_revision += 1;
                         if state.cursor == Some(Row::More(project))
-                            && let Some(session) =
-                                cx.model.sessions_of(project).get(INITIAL_SESSIONS)
+                            && let Some(index) = more_index
+                            && let Some(Row::Session(session)) =
+                                crate::sidebar::rows(state, cx.model).get(index)
                         {
-                            state.cursor = Some(Row::Session(session.id));
+                            state.cursor = Some(Row::Session(*session));
                         }
                     } else {
                         state.cursor = Some(Row::Project(project));
@@ -1635,6 +2838,86 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Picked { tag, value } => {
+            if let Some(session_text) = tag.strip_prefix("group-pick:") {
+                let Ok(session) = session_text.parse::<SessionId>() else {
+                    return Vec::new();
+                };
+                if value == NEW_GROUP_PICK {
+                    return vec![Action::OpenPicker(picker::Spec {
+                        title: "New chat group".into(),
+                        kind: picker::Kind::Input {
+                            initial: String::new(),
+                        },
+                        purpose: picker::Purpose::Module {
+                            owner: "sidebar",
+                            tag: format!("group-name:{session}"),
+                        },
+                    })];
+                }
+                let Some(name) = normalize_group_name(&value) else {
+                    return vec![notify(NoticeLevel::Warning, "Enter a valid group name.")];
+                };
+                if cx.model.session(session).is_none() {
+                    return vec![notify(NoticeLevel::Info, "That chat no longer exists.")];
+                }
+                add_session_to_group(state, session, name.clone());
+                state.shape_revision += 1;
+                state.cursor = Some(Row::Session(session));
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(NoticeLevel::Success, format!("Added chat to {name}.")),
+                ];
+            }
+            if let Some(session_text) = tag.strip_prefix("group-name:") {
+                let Ok(session) = session_text.parse::<SessionId>() else {
+                    return Vec::new();
+                };
+                let Some(name) = normalize_group_name(&value) else {
+                    return vec![notify(
+                        NoticeLevel::Warning,
+                        "Enter a non-empty group name of at most 60 characters.",
+                    )];
+                };
+                if cx.model.session(session).is_none() {
+                    return vec![notify(NoticeLevel::Info, "That chat no longer exists.")];
+                }
+                add_session_to_group(state, session, name.clone());
+                state.shape_revision += 1;
+                state.cursor = Some(Row::Session(session));
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notify(NoticeLevel::Success, format!("Added chat to {name}.")),
+                ];
+            }
+            if let Some(group_text) = tag.strip_prefix("group-rename:") {
+                let Ok(group) = group_text.parse::<u64>() else {
+                    return Vec::new();
+                };
+                let Some(old) = group_name(state, group).map(str::to_owned) else {
+                    return vec![notify(
+                        NoticeLevel::Info,
+                        "That chat group no longer exists.",
+                    )];
+                };
+                let Some(new) = normalize_group_name(&value) else {
+                    return vec![notify(
+                        NoticeLevel::Warning,
+                        "Enter a non-empty group name of at most 60 characters.",
+                    )];
+                };
+                return match rename_group(state, &old, new.clone()) {
+                    Ok(true) => {
+                        state.shape_revision += 1;
+                        state.cursor = Some(Row::Group(group_row_id(&new)));
+                        vec![
+                            Action::Effect(Effect::SavePrefs),
+                            notify(NoticeLevel::Success, format!("Renamed group to {new}.")),
+                        ]
+                    }
+                    Ok(false) => vec![notify(NoticeLevel::Info, "Group name unchanged.")],
+                    Err(message) => vec![notify(NoticeLevel::Warning, message)],
+                };
+            }
             if tag == "filter-history" {
                 if !value.is_empty() {
                     return set_filter(state, &value);
@@ -1685,12 +2968,43 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Reveal(session) => {
             let row = Row::Session(session);
             state.cursor = rows.contains(&row).then_some(row).or_else(|| {
-                cx.model
-                    .session(session)
-                    .map(|meta| Row::Project(meta.project))
+                session_group(state, session)
+                    .map(|name| Row::Group(group_row_id(name)))
+                    .filter(|row| rows.contains(row))
+                    .or_else(|| {
+                        cx.model
+                            .session(session)
+                            .map(|meta| Row::Project(meta.project))
+                    })
             });
         }
         Msg::Key(key) => match key.code {
+            KeyCode::Up if key.modifiers == KeyModifiers::ALT => match rows.get(selected) {
+                Some(Row::Session(session)) => {
+                    return vec![cmd("sidebar.moveSessionUp", session)];
+                }
+                Some(Row::Group(group)) => {
+                    return vec![cmd("sidebar.moveGroupUp", group)];
+                }
+                _ => {
+                    if let Some(project) = selected_project(&rows, selected, cx.model) {
+                        return vec![cmd("sidebar.moveProjectUp", project)];
+                    }
+                }
+            },
+            KeyCode::Down if key.modifiers == KeyModifiers::ALT => match rows.get(selected) {
+                Some(Row::Session(session)) => {
+                    return vec![cmd("sidebar.moveSessionDown", session)];
+                }
+                Some(Row::Group(group)) => {
+                    return vec![cmd("sidebar.moveGroupDown", group)];
+                }
+                _ => {
+                    if let Some(project) = selected_project(&rows, selected, cx.model) {
+                        return vec![cmd("sidebar.moveProjectDown", project)];
+                    }
+                }
+            },
             KeyCode::Down => {
                 state.cursor = rows
                     .get((selected + 1).min(rows.len().saturating_sub(1)))
@@ -1702,6 +3016,25 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             KeyCode::Esc => return vec![Action::Focus(Focus::Composer)],
             KeyCode::Char('?') => return vec![Action::Command(Command::new("help.open"))],
             KeyCode::Left | KeyCode::Right => {
+                if let Some(Row::Group(group)) = rows.get(selected) {
+                    let collapsed = group_name(state, *group)
+                        .is_some_and(|name| state.collapsed_groups.contains(name));
+                    if collapsed == (key.code == KeyCode::Right) {
+                        return vec![cmd("sidebar.toggleGroup", group)];
+                    }
+                    return Vec::new();
+                }
+                if let Some(Row::Session(session)) = rows.get(selected)
+                    && let Some(name) = session_group(state, *session)
+                {
+                    let group = group_row_id(name);
+                    let collapsed = state.collapsed_groups.contains(name);
+                    state.cursor = Some(Row::Group(group));
+                    if !filtering_active(state) && collapsed == (key.code == KeyCode::Right) {
+                        return vec![cmd("sidebar.toggleGroup", group)];
+                    }
+                    return Vec::new();
+                }
                 let project = match rows.get(selected) {
                     Some(Row::Project(project) | Row::More(project)) => Some(*project),
                     Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
@@ -1954,6 +3287,52 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         width,
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
+                }
+            }
+            Row::Group(group) => {
+                if let Some(name) = group_name(state, group) {
+                    let caret = if !filtering_active(state) && state.collapsed_groups.contains(name)
+                    {
+                        '▸'
+                    } else {
+                        '▾'
+                    };
+                    buf.set_stringn(
+                        area.x,
+                        y,
+                        format!(" {caret}"),
+                        width,
+                        style.fg(theme.color(Role::TextFaint)),
+                    );
+                    buf.set_stringn(area.x + 2, y, "◆", 1, style.fg(theme.color(Role::Accent)));
+                    buf.set_stringn(
+                        area.x + 4,
+                        y,
+                        name,
+                        width.saturating_sub(7),
+                        style.fg(theme.color(Role::SidebarHeading)),
+                    );
+                    let count = visible_group_member_metas(state, cx.model, name).len();
+                    let status = collapsed_group_mark(state, cx.model, name);
+                    if tree.width > 12 {
+                        if let Some((mark, role)) = status {
+                            buf.set_stringn(
+                                plus_column(tree),
+                                y,
+                                mark.to_string(),
+                                1,
+                                style.fg(theme.color(role)),
+                            );
+                        } else {
+                            buf.set_stringn(
+                                plus_column(tree),
+                                y,
+                                count.to_string(),
+                                2,
+                                style.fg(theme.color(Role::TextFaint)),
+                            );
+                        }
+                    }
                 }
             }
             Row::Project(project) => {
@@ -2265,16 +3644,52 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{
-        INITIAL_SESSIONS, Row, collapsed_project_mark, project_icon_valid, rows, sessions_in_order,
-        snooze,
+        INITIAL_SESSIONS, Row, collapsed_group_mark, collapsed_project_mark, move_session_order,
+        project_icon_valid, rows, sessions_in_order, snooze, sort_sessions_by_activity,
     };
     #[cfg(target_os = "macos")]
     use super::{project_pref_contains, remove_project_pref};
-    use crate::app::{Action, Effect, update};
+    use crate::app::{Action, Effect, Focus, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use crate::theme::Role;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    fn visible_row_sessions(state: &crate::app::AppState) -> Vec<hl_core::SessionId> {
+        rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session(session) => Some(*session),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn visible_project_session_titles(
+        state: &crate::app::AppState,
+        project_name: &str,
+    ) -> Vec<String> {
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == project_name)
+            .expect("fixture project")
+            .id;
+        let mut capture = false;
+        rows(&state.sidebar, &state.model)
+            .iter()
+            .filter_map(|row| match row {
+                Row::Project(id) => {
+                    capture = *id == project;
+                    None
+                }
+                Row::Session(session) if capture => {
+                    Some(state.model.session(*session).unwrap().title.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -2614,7 +4029,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..7 {
+        for _ in 0..12 {
             press(&mut state, "down");
         }
         let path = state
@@ -2625,6 +4040,24 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(press(&mut state, "enter"), vec![Effect::CopyText(path)]);
+        let session = state.model.active_session().unwrap().id;
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: session,
+            }),
+        );
+        update(&mut state, mouse(MouseButton::Right, 3));
+        assert!(render(&state).contains("Copy open command"));
+        for _ in 0..13 {
+            press(&mut state, "down");
+        }
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::CopyText(format!("hyperlattice open {session}"))]
+        );
         let screen = render(&state);
         let row = screen
             .lines()
@@ -2794,7 +4227,7 @@ mod tests {
         let expected = match first_visible {
             Row::Project(project) | Row::More(project) => project,
             Row::Session(session) => state.model.session(session).unwrap().project,
-            Row::Account(_) => panic!("first row should identify a project"),
+            Row::Account(_) | Row::Group(_) => panic!("first row should identify a project"),
         };
 
         update(
@@ -2847,6 +4280,1236 @@ mod tests {
         press(&mut state, "enter");
         assert!(!state.prefs().project_appearances.contains_key(&project));
         assert!(render(&state).contains("one or two display columns"));
+    }
+    #[test]
+    fn manual_project_order_is_deduped_and_preserved_for_rediscovered_projects() {
+        let mut state = booted(100, 30);
+        let projects: Vec<_> = state
+            .model
+            .projects()
+            .map(|project| (project.id, project.clone()))
+            .collect();
+        assert!(projects.len() >= 2);
+        let prefs = crate::prefs::Prefs {
+            project_order: vec![projects[0].0, projects[1].0, projects[0].0],
+            ..crate::prefs::Prefs::default()
+        };
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
+        );
+
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::ProjectRemoved(projects[0].0)),
+        );
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
+        );
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::ProjectUpserted(projects[0].1.clone())),
+        );
+        assert_eq!(
+            state.prefs().project_order,
+            vec![projects[0].0, projects[1].0]
+        );
+    }
+
+    #[test]
+    fn manual_project_order_moves_persists_and_resets() {
+        let mut state = booted(100, 30);
+        let project_rows = |state: &crate::app::AppState| {
+            rows(&state.sidebar, &state.model)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Project(project) => Some((
+                        *project,
+                        state.model.project(*project).unwrap().name.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = project_rows(&state);
+        assert!(initial.len() >= 2);
+        let first = initial[0].0;
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveProjectDown",
+                first.to_string(),
+            )),
+        );
+
+        let moved = project_rows(&state);
+        assert_eq!(moved[0].1, initial[1].1);
+        assert_eq!(moved[1].1, initial[0].1);
+        let prefs = state.prefs();
+        let first_position = prefs
+            .project_order
+            .iter()
+            .position(|project| *project == initial[0].0)
+            .unwrap();
+        let second_position = prefs
+            .project_order
+            .iter()
+            .position(|project| *project == initial[1].0)
+            .unwrap();
+        assert!(second_position < first_position);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.resetProjectOrder")),
+        );
+        let reset = project_rows(&state);
+        assert_eq!(
+            reset.iter().map(|(_, name)| name).collect::<Vec<_>>(),
+            initial.iter().map(|(_, name)| name).collect::<Vec<_>>()
+        );
+        assert!(state.prefs().project_order.is_empty());
+    }
+
+    #[test]
+    fn manual_session_order_moves_persists_and_resets() {
+        let mut state = booted(100, 30);
+        let initial = visible_project_session_titles(&state, "website");
+        assert!(initial.len() >= 2);
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[0])
+            .unwrap()
+            .id;
+        let second = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[1])
+            .unwrap()
+            .id;
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                first.to_string(),
+            )),
+        );
+
+        let moved = visible_project_session_titles(&state, "website");
+        assert_eq!(moved[0], initial[1]);
+        assert_eq!(moved[1], initial[0]);
+        let prefs = state.prefs();
+        let first_position = prefs
+            .session_order
+            .iter()
+            .position(|session| *session == first)
+            .unwrap();
+        let second_position = prefs
+            .session_order
+            .iter()
+            .position(|session| *session == second)
+            .unwrap();
+        assert!(second_position < first_position);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.resetSessionOrder")),
+        );
+        assert_eq!(visible_project_session_titles(&state, "website"), initial);
+        assert!(state.prefs().session_order.is_empty());
+    }
+
+    #[test]
+    fn alt_arrows_move_the_selected_session() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        update(&mut state, Action::Focus(Focus::Sidebar));
+        let initial = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[0])
+            .unwrap()
+            .id;
+        state.sidebar.cursor = Some(Row::Session(first));
+        press(&mut state, "alt+down");
+        let moved = visible_project_session_titles(&state, "website");
+        assert_eq!(moved[0], initial[1]);
+        assert_eq!(moved[1], initial[0]);
+        assert_eq!(state.sidebar.cursor, Some(Row::Session(first)));
+        press(&mut state, "alt+up");
+        assert_eq!(visible_project_session_titles(&state, "website"), initial);
+    }
+
+    #[test]
+    fn manual_session_order_applies_within_account_groups() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        assert!(state.prefs().sidebar_by_account);
+        let initial = visible_row_sessions(&state);
+        let pair = initial
+            .windows(2)
+            .find(|pair| {
+                let first = state.model.session(pair[0]).unwrap();
+                let second = state.model.session(pair[1]).unwrap();
+                first.account == second.account
+            })
+            .expect("fixture has adjacent chats in one account")
+            .to_vec();
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                pair[0].to_string(),
+            )),
+        );
+
+        let moved = visible_row_sessions(&state);
+        let first = moved
+            .iter()
+            .position(|session| *session == pair[0])
+            .unwrap();
+        let second = moved
+            .iter()
+            .position(|session| *session == pair[1])
+            .unwrap();
+        assert!(second < first);
+    }
+
+    #[test]
+    fn first_session_move_swaps_adjacent_chats_with_equal_timestamps() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let timestamp = state.model.sessions().next().unwrap().updated_at;
+        for session in state.model.sessions_mut() {
+            if session.project == project {
+                session.updated_at = timestamp;
+            }
+        }
+        state.sidebar.shape_revision += 1;
+        let before = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == before[0])
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                first.to_string(),
+            )),
+        );
+        let after = visible_project_session_titles(&state, "website");
+        assert_eq!(after[0], before[1]);
+        assert_eq!(after[1], before[0]);
+    }
+
+    #[test]
+    fn first_account_move_swaps_adjacent_chats_with_equal_timestamps() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let initial = visible_row_sessions(&state);
+        let pair = initial
+            .windows(2)
+            .find(|pair| {
+                let first = state.model.session(pair[0]).unwrap();
+                let second = state.model.session(pair[1]).unwrap();
+                first.account == second.account
+            })
+            .expect("fixture has adjacent chats in one account")
+            .to_vec();
+        let timestamp = state.model.session(pair[0]).unwrap().updated_at;
+        for session in state.model.sessions_mut() {
+            if pair.contains(&session.id) {
+                session.updated_at = timestamp;
+            }
+        }
+        state.sidebar.shape_revision += 1;
+        let before = visible_row_sessions(&state);
+        let navigation = sessions_in_order(&state.sidebar, &state.model);
+        assert_eq!(
+            before.iter().position(|id| *id == pair[0]),
+            navigation.iter().position(|id| *id == pair[0])
+        );
+        assert_eq!(
+            before.iter().position(|id| *id == pair[1]),
+            navigation.iter().position(|id| *id == pair[1])
+        );
+        let first_position = before.iter().position(|id| *id == pair[0]).unwrap();
+        let second_position = before.iter().position(|id| *id == pair[1]).unwrap();
+        let (moving, other) = if first_position < second_position {
+            (pair[0], pair[1])
+        } else {
+            (pair[1], pair[0])
+        };
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                moving.to_string(),
+            )),
+        );
+        let after = visible_row_sessions(&state);
+        assert!(
+            after.iter().position(|id| *id == other).unwrap()
+                < after.iter().position(|id| *id == moving).unwrap()
+        );
+    }
+
+    #[test]
+    fn first_session_move_ranks_every_existing_session_in_activity_order() {
+        let mut state = booted(100, 30);
+        let initial = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[0])
+            .unwrap()
+            .id;
+        let second = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[1])
+            .unwrap()
+            .id;
+        let filtered_rows = vec![Row::Session(first), Row::Session(second)];
+        move_session_order(
+            &mut state.sidebar,
+            &state.model,
+            &filtered_rows,
+            first,
+            true,
+        )
+        .expect("move succeeds");
+        let ranked: std::collections::HashSet<_> =
+            state.sidebar.session_order.iter().copied().collect();
+        assert!(
+            state
+                .model
+                .sessions()
+                .all(|session| ranked.contains(&session.id)),
+            "first move must not leave existing hidden chats unranked"
+        );
+    }
+
+    #[test]
+    fn account_moves_preserve_activity_order_for_untouched_sessions() {
+        let mut state = booted(100, 30);
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let initial = visible_row_sessions(&state);
+        let pair = initial
+            .windows(2)
+            .find(|pair| {
+                let first = state.model.session(pair[0]).unwrap();
+                let second = state.model.session(pair[1]).unwrap();
+                first.account == second.account
+            })
+            .expect("fixture has adjacent chats in one account")
+            .to_vec();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                pair[0].to_string(),
+            )),
+        );
+        let expected: Vec<_> = state
+            .model
+            .sessions()
+            .filter(|session| !pair.contains(&session.id))
+            .collect();
+        let mut expected: Vec<_> = expected.into_iter().enumerate().collect();
+        expected.sort_by(|(a_index, a), (b_index, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a_index.cmp(b_index))
+        });
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(_, session)| session.id)
+            .collect();
+        let actual: Vec<_> = state
+            .sidebar
+            .session_order
+            .iter()
+            .copied()
+            .filter(|session| !pair.contains(session))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn filtered_move_with_partial_order_preserves_untouched_activity_order() {
+        let mut state = booted(100, 30);
+        let moving = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        let seeded = state
+            .model
+            .sessions()
+            .find(|session| session.title == "landing-copy")
+            .unwrap()
+            .id;
+        let neighbor = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        state.sidebar.session_order = vec![moving, seeded];
+        let filtered_rows = vec![Row::Session(moving), Row::Session(neighbor)];
+        move_session_order(
+            &mut state.sidebar,
+            &state.model,
+            &filtered_rows,
+            moving,
+            true,
+        )
+        .expect("move succeeds");
+
+        let project = state.model.session(moving).unwrap().project;
+        let mut activity: Vec<_> = state
+            .model
+            .sessions()
+            .enumerate()
+            .filter(|(_, session)| session.project == project)
+            .collect();
+        sort_sessions_by_activity(&mut activity);
+        let expected: Vec<_> = activity
+            .into_iter()
+            .map(|(_, session)| session.id)
+            .filter(|session| ![moving, neighbor].contains(session))
+            .collect();
+        let actual: Vec<_> = state
+            .sidebar
+            .session_order
+            .iter()
+            .copied()
+            .filter(|session| ![moving, neighbor].contains(session))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn pinned_sessions_cannot_move_across_the_pinned_boundary() {
+        let mut state = booted(100, 30);
+        let initial = visible_project_session_titles(&state, "website");
+        let first = state
+            .model
+            .sessions()
+            .find(|session| session.title == initial[0])
+            .unwrap()
+            .id;
+        state.sidebar.pinned.insert(first);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveSessionDown",
+                first.to_string(),
+            )),
+        );
+        assert_eq!(visible_project_session_titles(&state, "website"), initial);
+        assert!(state.prefs().session_order.is_empty());
+    }
+
+    #[test]
+    fn chat_groups_render_once_collapse_and_order_cross_project_sessions() {
+        let mut state = booted(100, 30);
+        let fix = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        let deploy = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        assert_ne!(
+            state.model.session(fix).unwrap().project,
+            state.model.session(deploy).unwrap().project
+        );
+        super::add_session_to_group(&mut state.sidebar, fix, "release".to_string());
+        super::add_session_to_group(&mut state.sidebar, deploy, "release".to_string());
+        state.sidebar.shape_revision += 1;
+
+        let group = Row::Group(super::group_row_id("release"));
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible.iter().filter(|row| **row == group).count(), 1);
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| **row == Row::Session(fix))
+                .count(),
+            1
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| **row == Row::Session(deploy))
+                .count(),
+            1
+        );
+        assert_eq!(visible.first(), Some(&group));
+        state.sidebar.by_account = true;
+        state.sidebar.shape_revision += 1;
+        let account_rows = rows(&state.sidebar, &state.model);
+        assert_eq!(account_rows.first(), Some(&group));
+        assert_eq!(
+            account_rows
+                .iter()
+                .filter(|row| **row == Row::Session(fix))
+                .count(),
+            1
+        );
+        state.sidebar.by_account = false;
+        state.sidebar.shape_revision += 1;
+        let ordered = sessions_in_order(&state.sidebar, &state.model);
+        assert_eq!(ordered[0], fix);
+        assert_eq!(ordered[1], deploy);
+
+        state.sidebar.collapsed_groups.insert("release".to_string());
+        state.sidebar.shape_revision += 1;
+        let visible = rows(&state.sidebar, &state.model);
+        assert!(visible.contains(&group));
+        assert!(!visible.contains(&Row::Session(fix)));
+        assert!(!visible.contains(&Row::Session(deploy)));
+
+        let mut prefs = crate::prefs::Prefs::default();
+        crate::sidebar::write_prefs(&state.sidebar, &mut prefs);
+        assert_eq!(
+            prefs.session_groups.get("release"),
+            Some(&vec![fix, deploy])
+        );
+        assert_eq!(prefs.collapsed_session_groups, vec!["release"]);
+    }
+
+    #[test]
+    fn chat_group_picker_workflow_adds_collapses_renames_and_ungroups() {
+        let mut state = booted(120, 30);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.addToGroup", active.to_string())),
+        );
+        assert!(render(&state).contains("New chat group"));
+        type_text(&mut state, "release");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![active])
+        );
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.addToGroup", other.to_string())),
+        );
+        assert!(render(&state).contains("Add chat to group"));
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![active, other])
+        );
+        let screen = render(&state);
+        assert!(screen.contains("release"), "{screen}");
+        assert!(screen.contains("deploy-preview"), "{screen}");
+
+        let group = super::group_row_id("release");
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.toggleGroup", group.to_string())),
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(!render(&state).contains("deploy-preview"));
+        assert_eq!(state.prefs().collapsed_session_groups, vec!["release"]);
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.renameGroup", group.to_string())),
+        );
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "launch");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().session_groups.contains_key("launch"));
+        assert!(!state.prefs().session_groups.contains_key("release"));
+        assert_eq!(state.prefs().collapsed_session_groups, vec!["launch"]);
+
+        let renamed = super::group_row_id("launch");
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "sidebar.toggleGroup",
+                    renamed.to_string()
+                )),
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(render(&state).contains("deploy-preview"));
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.ungroup", renamed.to_string())),
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(state.prefs().session_groups.is_empty());
+    }
+
+    #[test]
+    fn left_arrow_on_a_grouped_chat_collapses_its_group() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.shape_revision += 1;
+        state.sidebar.cursor = Some(Row::Session(session));
+
+        state.focus = crate::app::Focus::Sidebar;
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        let group = super::group_row_id("release");
+        assert_eq!(state.sidebar.cursor, Some(Row::Group(group)));
+        assert_eq!(state.prefs().collapsed_session_groups, vec!["release"]);
+        assert!(state.prefs().collapsed_projects.is_empty());
+    }
+
+    #[test]
+    fn filtered_chat_groups_do_not_toggle_hidden_collapse_state() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.filter = "release".into();
+        let group = super::group_row_id("release");
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.toggleGroup", group.to_string())),
+        );
+
+        assert!(effects.is_empty());
+        assert!(state.sidebar.collapsed_groups.is_empty());
+    }
+
+    #[test]
+    fn chat_group_membership_is_singleton_and_preferences_are_normalized() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        super::add_session_to_group(&mut state.sidebar, sessions[0], "one".to_string());
+        super::add_session_to_group(&mut state.sidebar, sessions[0], "two".to_string());
+        assert!(
+            !super::group_member_metas(&state.sidebar, &state.model, "one")
+                .iter()
+                .any(|session| session.id == sessions[0])
+        );
+        assert!(
+            super::group_member_metas(&state.sidebar, &state.model, "two")
+                .iter()
+                .any(|session| session.id == sessions[0])
+        );
+
+        let prefs = crate::prefs::Prefs {
+            session_groups: std::collections::BTreeMap::from([
+                (
+                    "  release   push  ".to_string(),
+                    vec![sessions[0], sessions[0]],
+                ),
+                ("other".to_string(), vec![sessions[0], sessions[1]]),
+                ("".to_string(), vec![sessions[2]]),
+            ]),
+            session_group_order: vec![
+                " release   push ".into(),
+                "missing".into(),
+                "release push".into(),
+            ],
+            collapsed_session_groups: vec!["release push".into(), "missing".into()],
+            ..crate::prefs::Prefs::default()
+        };
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(state.sidebar.session_group_order, vec!["release push"]);
+        assert_eq!(
+            state.sidebar.session_groups.get("release push"),
+            Some(&vec![sessions[0]])
+        );
+        assert_eq!(
+            state.sidebar.session_groups.get("other"),
+            Some(&vec![sessions[1]])
+        );
+        assert!(!state.sidebar.session_groups.contains_key(""));
+        assert_eq!(
+            state.sidebar.collapsed_groups.iter().collect::<Vec<_>>(),
+            vec!["release push"]
+        );
+        assert!(super::normalize_group_name("bad\u{1b}[31m").is_none());
+    }
+
+    #[test]
+    fn chat_group_preferences_use_bound_resume_session_ids() {
+        let live = hl_core::SessionId::from_u128(0x1111);
+        let resume = hl_core::SessionId::from_u128(0x2222);
+        let mut sidebar = crate::sidebar::State {
+            session_groups: std::collections::BTreeMap::from([("release".to_string(), vec![live])]),
+            ..crate::sidebar::State::default()
+        };
+
+        crate::sidebar::note_session_resume(&mut sidebar, live, resume);
+        let mut prefs = crate::prefs::Prefs::default();
+        crate::sidebar::write_prefs(&sidebar, &mut prefs);
+
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![resume]));
+        assert_eq!(prefs.session_resume_ids.get(&live), Some(&resume));
+    }
+
+    #[test]
+    fn saved_group_aliases_match_live_daemon_sessions() {
+        let mut state = booted(100, 30);
+        let live = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x3333);
+        let prefs = crate::prefs::Prefs {
+            session_groups: std::collections::BTreeMap::from([(
+                "release".to_string(),
+                vec![resume],
+            )]),
+            session_resume_ids: std::collections::BTreeMap::from([(live, resume)]),
+            ..crate::prefs::Prefs::default()
+        };
+
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+
+        assert!(crate::sidebar::session_in_group(&state.sidebar, live));
+        assert_eq!(
+            super::group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            vec![live]
+        );
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[0], Row::Group(super::group_row_id("release")));
+        assert_eq!(visible[1], Row::Session(live));
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| **row == Row::Session(live))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_archived_group_member_yields_to_its_active_handoff_alias() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+
+        assert_eq!(
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            vec![imported]
+        );
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Session(imported)));
+    }
+
+    #[test]
+    fn unarchiving_a_grouped_handoff_source_splits_it_from_the_active_handoff() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original.clone()));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+        original.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+
+        assert!(super::split_active_session_aliases(
+            &mut state.sidebar,
+            &state.model
+        ));
+        assert!(!state.sidebar.resume_sessions.contains_key(&imported));
+        assert_eq!(
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            vec![resume]
+        );
+        assert!(super::session_group(&state.sidebar, imported).is_none());
+        let visible = rows(&state.sidebar, &state.model);
+        for session in [resume, imported] {
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|row| **row == Row::Session(session))
+                    .count(),
+                1
+            );
+        }
+        assert!(!super::remove_session_from_groups(
+            &mut state.sidebar,
+            imported
+        ));
+        assert!(state.sidebar.session_groups.contains_key("release"));
+        assert!(super::remove_session_from_groups(
+            &mut state.sidebar,
+            resume
+        ));
+        assert!(state.sidebar.session_groups.is_empty());
+    }
+
+    #[test]
+    fn split_handoff_aliases_ignore_repeated_bindings_when_saving_groups() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original.clone()));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state
+            .sidebar
+            .session_groups
+            .insert("handoff".to_string(), vec![imported]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+        original.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+
+        assert!(super::split_active_session_aliases(
+            &mut state.sidebar,
+            &state.model
+        ));
+        assert!(!super::note_session_resume(
+            &mut state.sidebar,
+            imported,
+            resume
+        ));
+        let mut prefs = crate::prefs::Prefs::default();
+        super::write_prefs(&state.sidebar, &mut prefs);
+
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![resume]));
+        assert_eq!(prefs.session_groups.get("handoff"), Some(&vec![imported]));
+        assert!(!prefs.session_resume_ids.contains_key(&imported));
+        assert_eq!(prefs.session_split_resume_ids.get(&imported), Some(&resume));
+
+        let mut reloaded = crate::sidebar::State::default();
+        super::apply_prefs(&mut reloaded, &prefs);
+        assert!(!reloaded.resume_sessions.contains_key(&imported));
+        assert_eq!(reloaded.split_resume_sessions.get(&imported), Some(&resume));
+    }
+
+    #[test]
+    fn reloading_preferences_preserves_live_bindings_until_a_chat_is_grouped() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x7777);
+        crate::sidebar::note_session_resume(&mut state.sidebar, session, resume);
+        let prefs = state.prefs();
+        assert!(prefs.session_resume_ids.is_empty());
+
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![resume])
+        );
+        assert_eq!(
+            state.prefs().session_resume_ids.get(&session),
+            Some(&resume)
+        );
+    }
+
+    #[test]
+    fn rebinding_a_grouped_chat_moves_its_saved_membership_to_the_new_resume_id() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let old_resume = hl_core::SessionId::from_u128(0x5555);
+        let new_resume = hl_core::SessionId::from_u128(0x6666);
+        crate::sidebar::note_session_resume(&mut state.sidebar, session, old_resume);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        let prefs = state.prefs();
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(
+            state.sidebar.session_groups.get("release"),
+            Some(&vec![old_resume])
+        );
+
+        assert!(crate::sidebar::note_session_resume(
+            &mut state.sidebar,
+            session,
+            new_resume
+        ));
+
+        assert!(crate::sidebar::session_in_group(&state.sidebar, session));
+        assert_eq!(
+            state.sidebar.session_groups.get("release"),
+            Some(&vec![new_resume])
+        );
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![new_resume])
+        );
+    }
+
+    #[test]
+    fn binding_a_grouped_chat_saves_its_resume_alias() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x4444);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+
+        let effects = update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::SessionBound {
+                session,
+                native_id: "native".into(),
+                resume_session: resume,
+            }),
+        );
+
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(
+            state.prefs().session_resume_ids.get(&session),
+            Some(&resume)
+        );
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![resume])
+        );
+    }
+
+    #[test]
+    fn chats_can_move_within_a_cross_project_group() {
+        let mut state = booted(100, 30);
+        let fix = state
+            .model
+            .sessions()
+            .find(|session| session.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        let deploy = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        super::add_session_to_group(&mut state.sidebar, fix, "release".to_string());
+        super::add_session_to_group(&mut state.sidebar, deploy, "release".to_string());
+        state.sidebar.shape_revision += 1;
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[1], Row::Session(fix));
+        assert_eq!(visible[2], Row::Session(deploy));
+
+        move_session_order(&mut state.sidebar, &state.model, &visible, fix, true).unwrap();
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[1], Row::Session(deploy));
+        assert_eq!(visible[2], Row::Session(fix));
+        assert!(
+            move_session_order(&mut state.sidebar, &state.model, &visible, deploy, false).is_err()
+        );
+    }
+
+    #[test]
+    fn chat_groups_can_be_manually_ordered_and_reset() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(2)
+            .collect();
+        super::add_session_to_group(&mut state.sidebar, sessions[0], "zeta".to_string());
+        super::add_session_to_group(&mut state.sidebar, sessions[1], "alpha".to_string());
+        state.sidebar.shape_revision += 1;
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[0], Row::Group(super::group_row_id("alpha")));
+        assert_eq!(visible[2], Row::Group(super::group_row_id("zeta")));
+
+        super::move_group_order(
+            &mut state.sidebar,
+            &visible,
+            super::group_row_id("alpha"),
+            true,
+        )
+        .unwrap();
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[0], Row::Group(super::group_row_id("zeta")));
+        assert_eq!(visible[2], Row::Group(super::group_row_id("alpha")));
+        assert_eq!(
+            state.sidebar.session_group_order,
+            vec!["zeta".to_string(), "alpha".to_string()]
+        );
+
+        super::rename_group(&mut state.sidebar, "alpha", "beta".to_string()).unwrap();
+        assert_eq!(
+            state.sidebar.session_group_order,
+            vec!["zeta".to_string(), "beta".to_string()]
+        );
+        let mut prefs = crate::prefs::Prefs::default();
+        crate::sidebar::write_prefs(&state.sidebar, &mut prefs);
+        assert_eq!(prefs.session_group_order, vec!["zeta", "beta"]);
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::new("sidebar.resetGroupOrder")),
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(state.sidebar.session_group_order.is_empty());
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(visible[0], Row::Group(super::group_row_id("beta")));
+    }
+
+    #[test]
+    fn readding_a_chat_to_its_group_preserves_group_state() {
+        let state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut sidebar = crate::sidebar::State::default();
+        super::add_session_to_group(&mut sidebar, session, "release".to_string());
+        sidebar.collapsed_groups.insert("release".to_string());
+        sidebar.session_group_order.push("release".to_string());
+
+        super::add_session_to_group(&mut sidebar, session, "release".to_string());
+
+        assert_eq!(sidebar.session_groups.get("release"), Some(&vec![session]));
+        assert!(sidebar.collapsed_groups.contains("release"));
+        assert_eq!(sidebar.session_group_order, vec!["release"]);
+    }
+
+    #[test]
+    fn removing_a_chat_removes_empty_group_state() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.collapsed_groups.insert("release".to_string());
+        assert!(crate::sidebar::remove_session(&mut state.sidebar, session));
+        assert!(state.sidebar.session_groups.is_empty());
+        assert!(state.sidebar.collapsed_groups.is_empty());
+        assert!(!crate::sidebar::remove_session(&mut state.sidebar, session));
+    }
+
+    #[test]
+    fn session_replacement_remaps_manual_order_once() {
+        let state = booted(100, 30);
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        let mut sidebar = crate::sidebar::State {
+            session_order: vec![sessions[0], sessions[2]],
+            session_groups: std::collections::BTreeMap::from([(
+                "release".to_string(),
+                vec![sessions[0]],
+            )]),
+            ..crate::sidebar::State::default()
+        };
+        assert!(crate::sidebar::replace_session_order(
+            &mut sidebar,
+            sessions[0],
+            sessions[1],
+        ));
+        assert_eq!(sidebar.session_order, vec![sessions[1], sessions[2]]);
+        assert_eq!(
+            sidebar.session_groups.get("release"),
+            Some(&vec![sessions[1]])
+        );
+        assert!(!crate::sidebar::replace_session_order(
+            &mut sidebar,
+            sessions[0],
+            sessions[1],
+        ));
+    }
+
+    #[test]
+    fn manual_session_order_is_deduped_when_preferences_load() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        let prefs = crate::prefs::Prefs {
+            session_order: vec![sessions[0], sessions[1], sessions[0]],
+            ..crate::prefs::Prefs::default()
+        };
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        assert_eq!(state.prefs().session_order, vec![sessions[0], sessions[1]]);
+    }
+
+    #[test]
+    fn rejected_project_moves_do_not_freeze_activity_ordering() {
+        let mut state = booted(100, 30);
+        let first = rows(&state.sidebar, &state.model)
+            .iter()
+            .find_map(|row| match row {
+                Row::Project(project) => Some(*project),
+                _ => None,
+            })
+            .unwrap();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveProjectUp",
+                first.to_string(),
+            )),
+        );
+        assert!(state.prefs().project_order.is_empty());
+    }
+
+    #[test]
+    fn alt_arrows_move_the_selected_project() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        update(&mut state, Action::Focus(Focus::Sidebar));
+        let project_names = |state: &crate::app::AppState| {
+            rows(&state.sidebar, &state.model)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Project(project) => {
+                        Some(state.model.project(*project).unwrap().name.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = project_names(&state);
+        state.sidebar.cursor = rows(&state.sidebar, &state.model)
+            .iter()
+            .copied()
+            .find(|row| matches!(row, Row::Project(_)));
+        press(&mut state, "alt+down");
+        let moved = project_names(&state);
+        assert_eq!(moved[0], initial[1]);
+        assert_eq!(moved[1], initial[0]);
+        let first = rows(&state.sidebar, &state.model)
+            .iter()
+            .find_map(|row| match row {
+                Row::Project(project)
+                    if state.model.project(*project).unwrap().name == initial[0] =>
+                {
+                    Some(*project)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state.sidebar.cursor, Some(Row::Project(first)));
+        press(&mut state, "alt+up");
+        assert_eq!(project_names(&state), initial);
+    }
+
+    #[test]
+    fn pinned_projects_cannot_move_across_the_pinned_boundary() {
+        let mut state = booted(100, 30);
+        let project_rows = |state: &crate::app::AppState| {
+            rows(&state.sidebar, &state.model)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Project(project) => Some(*project),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = project_rows(&state);
+        let bottom_pinned = initial[0];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pinProject",
+                bottom_pinned.to_string(),
+            )),
+        );
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.moveProjectDown",
+                bottom_pinned.to_string(),
+            )),
+        );
+        assert_eq!(project_rows(&state)[0], bottom_pinned);
     }
 
     #[test]
@@ -2937,6 +5600,71 @@ mod tests {
         state.sidebar.collapsed.remove(&project);
         assert_eq!(
             collapsed_project_mark(&state.sidebar, &state.model, &record),
+            None
+        );
+    }
+
+    #[test]
+    fn collapsed_groups_show_the_most_urgent_member_status() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(3)
+            .collect();
+        for session in &sessions {
+            super::add_session_to_group(&mut state.sidebar, *session, "release".to_string());
+            state
+                .model
+                .status
+                .insert(*session, hl_core::SessionStatus::Idle);
+            state.model.unread.remove(session);
+        }
+        state.sidebar.collapsed_groups.insert("release".to_string());
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            None
+        );
+
+        state.model.unread.insert(sessions[0]);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('●', Role::StatusUnread))
+        );
+        state
+            .model
+            .status
+            .insert(sessions[1], hl_core::SessionStatus::Failed);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('!', Role::StatusFailed))
+        );
+        state
+            .model
+            .status
+            .insert(sessions[2], hl_core::SessionStatus::WaitingPermission);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('?', Role::StatusWaiting))
+        );
+
+        snooze(&mut state.sidebar, &state.model, sessions[2], None);
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            Some(('!', Role::StatusFailed))
+        );
+        super::wake(&mut state.sidebar, sessions[2]);
+        state.sidebar.filter = "release".into();
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
+            None
+        );
+        state.sidebar.filter.clear();
+        state.sidebar.collapsed_groups.remove("release");
+        assert_eq!(
+            collapsed_group_mark(&state.sidebar, &state.model, "release"),
             None
         );
     }
@@ -3175,6 +5903,84 @@ mod tests {
         );
         press(&mut state, "alt+1");
         assert_eq!(state.model.active, Some(older));
+    }
+
+    #[test]
+    fn hidden_group_members_are_not_counted_or_rendered_as_empty_groups() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(4)
+            .collect();
+        for session in &sessions {
+            super::add_session_to_group(&mut state.sidebar, *session, "release".to_string());
+        }
+        snooze(&mut state.sidebar, &state.model, sessions[2], None);
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == sessions[3])
+            .unwrap()
+            .archived = true;
+
+        assert_eq!(
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release").len(),
+            2
+        );
+        for session in &sessions[..2] {
+            snooze(&mut state.sidebar, &state.model, *session, None);
+        }
+        state.sidebar.shape_revision += 1;
+        assert!(
+            !rows(&state.sidebar, &state.model)
+                .iter()
+                .any(|row| matches!(row, Row::Group(_)))
+        );
+    }
+
+    #[test]
+    fn pinning_a_chat_in_a_collapsed_group_selects_the_group() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.collapsed_groups.insert("release".to_string());
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", session.to_string())),
+        );
+
+        assert_eq!(
+            state.sidebar.cursor,
+            Some(Row::Group(super::group_row_id("release")))
+        );
+    }
+
+    #[test]
+    fn show_more_skips_a_grouped_chat_when_selecting_the_revealed_chat() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let project_sessions: Vec<_> = state.model.sessions_of(project);
+        let grouped = project_sessions[INITIAL_SESSIONS].id;
+        let expected = project_sessions[INITIAL_SESSIONS + 1].id;
+        super::add_session_to_group(&mut state.sidebar, grouped, "release".to_string());
+        state.sidebar.shape_revision += 1;
+        state.sidebar.cursor = Some(Row::More(project));
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.more", project.to_string())),
+        );
+
+        assert_eq!(state.sidebar.cursor, Some(Row::Session(expected)));
     }
 
     #[test]

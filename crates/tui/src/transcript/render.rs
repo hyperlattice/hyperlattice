@@ -127,6 +127,18 @@ fn cached_entry(cost: usize) -> bool {
 }
 
 fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    if let Some(lines) = simple_table_lines(text, width) {
+        let copy: Arc<str> = Arc::from(text);
+        return lines
+            .into_iter()
+            .map(|line| Row {
+                line: Arc::new(Line::styled(line, theme.fg(Role::MessageAssistant))),
+                fold: None,
+                user_marker: false,
+                copy: Some(Arc::clone(&copy)),
+            })
+            .collect();
+    }
     let mut rows = Vec::new();
     for (line, copy) in markdown(state, text, theme, width) {
         let start = rows.len();
@@ -418,12 +430,17 @@ fn markdown_rows(
     let (rows, stable_len, stable_rows) =
         markdown_append_rows(state, text, theme, width, previous, streaming);
     let rows = Arc::new(rows);
+    let source = rows
+        .iter()
+        .find_map(|row| row.copy.clone())
+        .filter(|copy| copy.as_ref() == text)
+        .unwrap_or_else(|| Arc::from(text));
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
             theme: theme.clone(),
             width,
-            source: Arc::from(text),
+            source,
             rows: Arc::clone(&rows),
             stable_len,
             stable_rows,
@@ -1388,10 +1405,49 @@ struct TableState {
     source: std::ops::Range<usize>,
 }
 
-fn clip_cell(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
+const MAX_TABLE_CELL_WIDTH: usize = 32;
+
+fn display_width_capped(text: &str, cap: usize) -> usize {
+    let bytes = text.as_bytes();
+    let prefix = bytes.len().min(cap);
+    if bytes[..prefix]
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        if bytes.len() < cap { prefix } else { cap }
+    } else {
+        text.width().min(cap)
     }
+}
+
+// Table columns are capped before clipping. A long prefix of plain ASCII
+// literal bytes is enough to establish that overflow, so later cell text cannot
+// affect the rendered prefix and only one extra byte is needed to trigger clipping.
+fn push_table_cell_text(cell: &mut String, text: &str) {
+    let prefix = MAX_TABLE_CELL_WIDTH + 1;
+    let visible_ascii_prefix = |cell: &str| {
+        cell.len() >= prefix
+            && cell.as_bytes()[..prefix]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-'))
+    };
+    if visible_ascii_prefix(cell) {
+        return;
+    }
+    cell.push_str(text);
+    if visible_ascii_prefix(cell) {
+        cell.truncate(prefix);
+    }
+}
+
+fn printable_ascii_prefix(text: &str, width: usize) -> bool {
+    text.len() >= width
+        && text.as_bytes()[..width]
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+}
+
+fn clip_unicode_cell(text: &str, width: usize) -> String {
     let mut clipped = String::new();
     let mut used = 0;
     for c in text.chars() {
@@ -1406,17 +1462,68 @@ fn clip_cell(text: &str, width: usize) -> String {
     clipped
 }
 
-fn pad_cell(text: &str, width: usize, alignment: Alignment) -> String {
-    let text = clip_cell(text, width);
-    let padding = width.saturating_sub(text.width());
-    let spaces = |count| " ".repeat(count);
+fn push_clipped_cell(
+    line: &mut String,
+    text: &str,
+    width: usize,
+    printable_ascii: bool,
+    unicode_clipped: Option<&str>,
+) {
+    if printable_ascii {
+        line.push_str(&text[..width - 1]);
+        line.push('…');
+    } else if let Some(clipped) = unicode_clipped {
+        line.push_str(clipped);
+    } else {
+        line.push_str(&clip_unicode_cell(text, width));
+    }
+}
+
+fn push_spaces(line: &mut String, count: usize) {
+    line.extend(std::iter::repeat_n(' ', count));
+}
+
+fn push_padded_cell(line: &mut String, text: &str, width: usize, alignment: Alignment) {
+    let text_width = display_width_capped(text, width + 1);
+    let clipped = text_width > width;
+    let printable_ascii = clipped && printable_ascii_prefix(text, width);
+    let unicode_clipped = (clipped && !printable_ascii).then(|| clip_unicode_cell(text, width));
+    let cell_width = if let Some(clipped) = &unicode_clipped {
+        clipped.width()
+    } else if clipped {
+        width
+    } else {
+        text_width
+    };
+    let padding = width.saturating_sub(cell_width);
+    let push_content = |line: &mut String| {
+        if clipped {
+            push_clipped_cell(
+                line,
+                text,
+                width,
+                printable_ascii,
+                unicode_clipped.as_deref(),
+            );
+        } else {
+            line.push_str(text);
+        }
+    };
     match alignment {
-        Alignment::Right => format!("{}{text}", spaces(padding)),
+        Alignment::Right => {
+            push_spaces(line, padding);
+            push_content(line);
+        }
         Alignment::Center => {
             let left = padding / 2;
-            format!("{}{text}{}", spaces(left), spaces(padding - left))
+            push_spaces(line, left);
+            push_content(line);
+            push_spaces(line, padding - left);
         }
-        Alignment::None | Alignment::Left => format!("{text}{}", spaces(padding)),
+        Alignment::None | Alignment::Left => {
+            push_content(line);
+            push_spaces(line, padding);
+        }
     }
 }
 
@@ -1428,7 +1535,9 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
     let mut widths = vec![1usize; columns];
     for row in rows {
         for (column, cell) in row.iter().enumerate() {
-            widths[column] = widths[column].max(cell.width().min(32)).max(1);
+            widths[column] = widths[column]
+                .max(display_width_capped(cell, MAX_TABLE_CELL_WIDTH))
+                .max(1);
         }
     }
     let overhead = columns * 3 + 1;
@@ -1448,21 +1557,27 @@ fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Op
         return None;
     }
 
+    let width_sum = widths.iter().sum::<usize>();
+    let border_capacity = 3 * width_sum + 9 * columns + 3;
+    // A clipped cell can replace one display column with the three-byte ellipsis.
+    let row_capacity = width_sum + 7 * columns + 3;
     let border = |left: char, middle: char, right: char| {
-        let mut line = String::from(left);
+        let mut line = String::with_capacity(border_capacity);
+        line.push(left);
         for (index, width) in widths.iter().enumerate() {
-            line.push_str(&"─".repeat(width + 2));
+            line.extend(std::iter::repeat_n('─', width + 2));
             line.push(if index + 1 == columns { right } else { middle });
         }
         line
     };
     let row_line = |row: &[String]| {
-        let mut line = String::from("│");
+        let mut line = String::with_capacity(row_capacity);
+        line.push('│');
         for (column, width) in widths.iter().enumerate() {
             let cell = row.get(column).map_or("", String::as_str);
             let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
             line.push(' ');
-            line.push_str(&pad_cell(cell, *width, alignment));
+            push_padded_cell(&mut line, cell, *width, alignment);
             line.push_str(" │");
         }
         line
@@ -1563,6 +1678,207 @@ fn code_title_line(title: &str, theme: &Theme) -> Line<'static> {
         theme.pair(Role::TextMuted, Role::MarkdownCodeBg),
     ))
 }
+fn simple_table_text(text: &str) -> bool {
+    text.bytes().all(|byte| {
+        (byte == b'\n' || byte == b' ' || byte.is_ascii_graphic())
+            && !matches!(
+                byte,
+                b'\\' | b'`' | b'$' | b'&' | b'<' | b'*' | b'_' | b'[' | b']' | b'~'
+            )
+    })
+}
+
+fn simple_table_cell(cell: &str) -> bool {
+    let bytes = cell.as_bytes();
+    let visible_prefix = bytes.len().min(MAX_TABLE_CELL_WIDTH + 1);
+    bytes[..visible_prefix]
+        .iter()
+        .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
+}
+
+fn simple_table_row_cells(line: &str) -> Option<usize> {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return None;
+    }
+    let mut count = 0;
+    for cell in line[1..line.len() - 1].split('|').map(str::trim) {
+        if !simple_table_cell(cell) {
+            return None;
+        }
+        count += 1;
+    }
+    (count != 0).then_some(count)
+}
+
+fn simple_table_alignments(line: &str, columns: usize) -> Option<Vec<Alignment>> {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return None;
+    }
+    let cells: Vec<_> = line[1..line.len() - 1].split('|').map(str::trim).collect();
+    if cells.len() != columns {
+        return None;
+    }
+    cells
+        .into_iter()
+        .map(|cell| {
+            let mut core = cell;
+            let left = core.starts_with(':');
+            if left {
+                core = &core[1..];
+            }
+            let right = core.ends_with(':');
+            if right {
+                core = &core[..core.len() - 1];
+            }
+            if core.len() < 3 || !core.bytes().all(|byte| byte == b'-') {
+                return None;
+            }
+            Some(match (left, right) {
+                (true, true) => Alignment::Center,
+                (true, false) => Alignment::Left,
+                (false, true) => Alignment::Right,
+                (false, false) => Alignment::None,
+            })
+        })
+        .collect()
+}
+
+fn measure_simple_table_row(line: &str, columns: usize, widths: &mut [usize]) -> bool {
+    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
+        return false;
+    }
+    let mut count = 0;
+    for (column, cell) in line[1..line.len() - 1]
+        .split('|')
+        .map(str::trim)
+        .enumerate()
+    {
+        if column >= columns || !simple_table_cell(cell) {
+            return false;
+        }
+        widths[column] = widths[column]
+            .max(cell.len().min(MAX_TABLE_CELL_WIDTH))
+            .max(1);
+        count += 1;
+    }
+    count == columns
+}
+
+fn push_simple_padded_cell(line: &mut String, text: &str, width: usize, alignment: Alignment) {
+    let clipped = text.len() > width;
+    let padding = if clipped { 0 } else { width - text.len() };
+    let push_content = |line: &mut String| {
+        if clipped {
+            line.push_str(&text[..width - 1]);
+            line.push('…');
+        } else {
+            line.push_str(text);
+        }
+    };
+    match alignment {
+        Alignment::Right => {
+            push_spaces(line, padding);
+            push_content(line);
+        }
+        Alignment::Center => {
+            let left = padding / 2;
+            push_spaces(line, left);
+            push_content(line);
+            push_spaces(line, padding - left);
+        }
+        Alignment::None | Alignment::Left => {
+            push_content(line);
+            push_spaces(line, padding);
+        }
+    }
+}
+
+fn write_simple_table_row(
+    line: &mut String,
+    row: &str,
+    widths: &[usize],
+    alignments: &[Alignment],
+) {
+    line.push('│');
+    let cells = row[1..row.len() - 1].split('|').map(str::trim);
+    for ((column, cell), width) in cells.enumerate().zip(widths.iter()) {
+        let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
+        line.push(' ');
+        push_simple_padded_cell(line, cell, *width, alignment);
+        line.push_str(" │");
+    }
+}
+
+// Large machine-generated tables are usually plain pipe tables. Rendering those
+// directly avoids constructing a markdown event stream and an intermediate
+// String for every cell. The input-wide byte gate excludes markdown-significant,
+// non-ASCII, and control bytes because even a clipped tail can change entity
+// widths or row tokenization; anything outside that literal subset uses the full
+// markdown parser below. Once a long literal prefix proves the cell is clipped,
+// its tail cannot affect the rendered prefix and does not need width validation.
+fn simple_table_lines(text: &str, width: u16) -> Option<Vec<String>> {
+    if !simple_table_text(text) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let columns = simple_table_row_cells(lines[0])?;
+    let alignments = simple_table_alignments(lines[1], columns)?;
+    let mut widths = vec![1usize; columns];
+    if !measure_simple_table_row(lines[0], columns, &mut widths)
+        || !lines[2..]
+            .iter()
+            .all(|row| measure_simple_table_row(row, columns, &mut widths))
+    {
+        return None;
+    }
+    let overhead = columns * 3 + 1;
+    let available = usize::from(width).saturating_sub(overhead);
+    if available < columns {
+        return None;
+    }
+    while widths.iter().sum::<usize>() > available {
+        let (_, widest) = widths
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, width)| **width > 1)
+            .max_by_key(|(_, width)| **width)?;
+        *widest -= 1;
+    }
+    if widths.iter().sum::<usize>() > available {
+        return None;
+    }
+
+    let width_sum = widths.iter().sum::<usize>();
+    let border_capacity = 3 * width_sum + 9 * columns + 3;
+    // A clipped cell can replace one display column with the three-byte ellipsis.
+    let row_capacity = width_sum + 7 * columns + 3;
+    let border = |left: char, middle: char, right: char| {
+        let mut line = String::with_capacity(border_capacity);
+        line.push(left);
+        for (index, width) in widths.iter().enumerate() {
+            line.extend(std::iter::repeat_n('─', width + 2));
+            line.push(if index + 1 == columns { right } else { middle });
+        }
+        line
+    };
+
+    let mut output = Vec::with_capacity(lines.len() + 2);
+    output.push(border('┌', '┬', '┐'));
+    let mut header = String::with_capacity(row_capacity);
+    write_simple_table_row(&mut header, lines[0], &widths, &alignments);
+    output.push(header);
+    output.push(border('├', '┼', '┤'));
+    for row in &lines[2..] {
+        let mut line = String::with_capacity(row_capacity);
+        write_simple_table_row(&mut line, row, &widths, &alignments);
+        output.push(line);
+    }
+    output.push(border('└', '┴', '┘'));
+    Some(output)
+}
 
 fn markdown(
     state: &State,
@@ -1571,9 +1887,16 @@ fn markdown(
     width: u16,
 ) -> Vec<(Line<'static>, Option<Arc<str>>)> {
     let original = text;
+    let base = theme.fg(Role::MessageAssistant);
+    if let Some(rows) = simple_table_lines(original, width) {
+        let source: Arc<str> = Arc::from(original);
+        return rows
+            .into_iter()
+            .map(move |row| (Line::styled(row, base), Some(Arc::clone(&source))))
+            .collect();
+    }
     let (text, explicit, delimit_edits) = math::delimit(original);
     let text = text.as_ref();
-    let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
     let mut lines = Vec::new();
     let mut line: Vec<Span<'static>> = Vec::new();
@@ -1672,12 +1995,12 @@ fn markdown(
                     Event::Start(Tag::TableCell) => table.cell = Some(String::new()),
                     Event::Text(text) | Event::Code(text) => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push_str(&text);
+                            push_table_cell_text(cell, &text);
                         }
                     }
                     Event::FootnoteReference(label) => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push_str(&format!("[^{label}]"));
+                            push_table_cell_text(cell, &format!("[^{label}]"));
                         }
                     }
                     Event::InlineMath(source) => {
@@ -1692,9 +2015,9 @@ fn markdown(
                             .then(|| cached_math(state, &source, false))
                             .flatten();
                             if let Some(rows) = rendered {
-                                cell.push_str(&rows.join(" "));
+                                push_table_cell_text(cell, &rows.join(" "));
                             } else {
-                                cell.push_str(source_text);
+                                push_table_cell_text(cell, source_text);
                             }
                         }
                     }
@@ -1703,9 +2026,9 @@ fn markdown(
                             if let Some(rows) = cached_math(state, &source, false)
                                 .or_else(|| cached_math(state, &source, true))
                             {
-                                cell.push_str(&rows.join(" "));
+                                push_table_cell_text(cell, &rows.join(" "));
                             } else {
-                                cell.push_str(&text[range.clone()]);
+                                push_table_cell_text(cell, &text[range.clone()]);
                             }
                         }
                     }
@@ -1716,12 +2039,12 @@ fn markdown(
                             .eq_ignore_ascii_case("br")
                             && let Some(cell) = &mut table.cell
                         {
-                            cell.push(' ');
+                            push_table_cell_text(cell, " ");
                         }
                     }
                     Event::SoftBreak | Event::HardBreak => {
                         if let Some(cell) = &mut table.cell {
-                            cell.push(' ');
+                            push_table_cell_text(cell, " ");
                         }
                     }
                     Event::End(TagEnd::TableCell) => {
@@ -2342,6 +2665,96 @@ mod tests {
         assert!(
             copies.iter().any(|copy| copy.as_deref() == Some(reply)),
             "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn clipped_unicode_table_cells_keep_grid_padding() {
+        let reply = "| Detail |
+|---|
+| 👨‍👩‍👧‍👦xxxxxxxxxxxxxxxxxxxx |";
+        let lines = rendered(reply, 20);
+        let grid: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with('┌') || line.starts_with('│') || line.starts_with('└'))
+            .collect();
+        assert!(grid.len() >= 3, "{lines:?}");
+        assert!(
+            grid.iter().all(|line| line.width() == grid[0].width()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn long_literal_table_cell_tails_do_not_change_clipping() {
+        let cell = format!("{}*é", "x".repeat(33));
+        let reply = format!("| Detail |\n|---|\n| {cell} |");
+        let lines = rendered(&reply, 40);
+        let clipped = format!("{}…", "x".repeat(31));
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
+        );
+        let copies: Vec<_> = markdown(&State::default(), &reply, &Theme::dark(), 80)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies
+                .iter()
+                .any(|copy| copy.as_deref() == Some(reply.as_str())),
+            "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn table_entities_use_decoded_widths() {
+        let cell = format!("{}  &nbsp;", "x".repeat(32));
+        let reply = format!("| Detail | Value |\n|---|---|\n| {cell} | fits |");
+        let lines = rendered(&reply, 80);
+        assert!(lines.iter().any(|line| line.contains("fits")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains('…')), "{lines:?}");
+    }
+
+    #[test]
+    fn bare_carriage_returns_keep_table_rows_separate() {
+        let reply = "| A | B | C |\n|---|---|---|\n| a |\r| b |";
+        let lines = rendered(reply, 80);
+        let rows = lines.iter().filter(|line| line.starts_with('│')).count();
+        assert_eq!(rows, 3, "{lines:?}");
+    }
+
+    #[test]
+    fn long_ascii_table_cells_keep_their_clipping_boundary() {
+        let long = "x".repeat(100);
+        let reply = format!("| Detail |\n|---|\n| {long} |");
+        let lines = rendered(&reply, 40);
+        let clipped = format!("{}…", "x".repeat(31));
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
+        );
+        let copies: Vec<Option<String>> = markdown(&State::default(), &reply, &Theme::dark(), 40)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies
+                .iter()
+                .any(|copy| copy.as_deref() == Some(reply.as_str())),
+            "{copies:?}"
+        );
+
+        let exact = "x".repeat(32);
+        let lines = rendered(&format!("| Detail |\n|---|\n| {exact} |"), 40);
+        assert!(lines.iter().any(|line| line.contains(&exact)), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains('…')), "{lines:?}");
+
+        let spaced = format!("{} y", "x".repeat(31));
+        let lines = rendered(&format!("| Detail |\n|---|\n| {spaced} |"), 40);
+        assert!(
+            lines.iter().any(|line| line.contains(&clipped)),
+            "{lines:?}"
         );
     }
 

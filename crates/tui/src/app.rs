@@ -215,7 +215,7 @@ pub enum Effect {
     ReadPromptStashImages(PromptStashEntry),
     PrunePromptStashImages,
     LoadPromptHistory,
-    AppendPromptHistory(String),
+    AppendPromptHistory(String, bool),
     ClearPromptHistory,
     OpenInEditor(PathBuf),
     LoadTheme(String),
@@ -265,6 +265,21 @@ pub enum Effect {
     PullRequestStatus {
         session: SessionId,
         cwd: PathBuf,
+    },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    PreparePullRequestMerge {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    MergePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        number: u64,
+        head: String,
+        method: String,
     },
     WatchPullRequest {
         session: SessionId,
@@ -335,6 +350,58 @@ macro_rules! active_lookups {
 
 active_lookups!(UpdateCx, ViewCx);
 
+#[derive(Clone, Debug, Default)]
+pub struct OpenCommandContext {
+    pub config_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub engine_server: Option<String>,
+    pub engine_token_unavailable: bool,
+}
+
+impl OpenCommandContext {
+    pub fn command(&self, session: SessionId) -> String {
+        let mut args = vec!["hyperlattice".to_owned()];
+        if let Some(path) = &self.config_dir {
+            args.push("--config-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(path) = &self.data_dir {
+            args.push("--data-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(endpoint) = &self.engine_server {
+            args.push("--engine-server".into());
+            args.push(endpoint.clone());
+        }
+        args.push("open".into());
+        args.push(session.to_string());
+        join_command(&args)
+    }
+}
+
+#[cfg(not(windows))]
+fn join_command(args: &[String]) -> String {
+    shell_words::join(args.iter().map(String::as_str))
+}
+
+#[cfg(windows)]
+fn join_command(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|character| character.is_whitespace() || character == '"')
+            {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct AppOptions {
     pub theme: Theme,
     pub themes: Vec<String>,
@@ -344,6 +411,7 @@ pub struct AppOptions {
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
     pub requested_session: Option<String>,
+    pub open_command: OpenCommandContext,
 }
 
 #[derive(Clone, Debug)]
@@ -384,6 +452,12 @@ struct PendingHandoffArchive {
     project: ProjectId,
     title: String,
     cwd: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionMruCycle {
+    order: Vec<SessionId>,
+    index: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,7 +580,10 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_command: OpenCommandContext,
     open_at_last_layout_pending: bool,
+    session_mru: Vec<SessionId>,
+    mru_cycle: Option<SessionMruCycle>,
 }
 
 macro_rules! cx {
@@ -612,7 +689,10 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_command: options.open_command,
             open_at_last_layout_pending: false,
+            session_mru: Vec::new(),
+            mru_cycle: None,
         };
         state.relayout();
         state
@@ -1198,6 +1278,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "session.info",
             "Session: show session information and statistics",
         ),
+        ("session.nextSidebar", "Session: next in sidebar"),
         ("session.next", "Session: next"),
         ("session.recent", "Session: return to previous"),
         (
@@ -1220,11 +1301,23 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze"),
         ("session.toggleRead", "Session: mark read or unread"),
+        (
+            "session.resumeAtReset",
+            "Session: resume a usage-limited chat at reset",
+        ),
         ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
+        (
+            "session.unarchiveLast",
+            "Session: restore the most recently archived chat",
+        ),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
+        (
+            "session.copyOpenCommand",
+            "Session: copy the command to reopen it",
+        ),
         (
             "session.openInCli",
             "Session: continue in the provider's CLI",
@@ -1245,6 +1338,11 @@ pub fn commands() -> Vec<CommandSpec> {
             "Git: disable auto-merge for the linked pull request",
         ),
         ("git.prStatus", "Git: show the linked pull request status"),
+        (
+            "git.prApproveHead",
+            "Git: approve the current pull request head",
+        ),
+        ("git.prMergePinned", "Git: merge a pinned pull request head"),
         (
             "git.prWatch",
             "Git: watch the linked pull request for changes (on/off)",
@@ -1396,7 +1494,11 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             state.target_pane().and_then(|view| view.session)
         }
     };
+    commit_mru_cycle(state);
     state.model.active = session.filter(|id| state.model.session(*id).is_some());
+    if let Some(session) = state.model.active {
+        record_session_mru(state, session);
+    }
     state.focus_after_permission = None;
     actions.extend([
         Action::Transcript(transcript::Msg::SessionChanged),
@@ -1488,7 +1590,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => {
+            commit_mru_cycle(state);
+            on_paste(state, text)
+        }
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()
@@ -1560,6 +1665,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
             select,
         } => {
+            commit_mru_cycle(state);
             let actions = start_session(state, text, attachments);
             if !select {
                 state.select_created_session = false;
@@ -1572,6 +1678,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
             state.note_queued_prompt_submission(session, id, &text, &attachments);
             effects.push(Effect::Engine(EngineCommand::QueuePrompt {
@@ -1596,6 +1703,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
             let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
                 session,
@@ -1838,6 +1946,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 effects.push(Effect::LoadPromptHistory);
             }
             sidebar::apply_prefs(&mut state.sidebar, &prefs);
+            if sidebar::split_active_session_aliases(&mut state.sidebar, &state.model) {
+                effects.push(Effect::SavePrefs);
+            }
             settings::apply_prefs(&mut state.settings, &prefs);
             composer::apply_prefs(&mut state.composer, &prefs);
             composer::apply_prefs(&mut state.idle_composer, &prefs);
@@ -1998,6 +2109,7 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if let Some(command) = &bound
         && command.id == "app.quit"
     {
+        commit_mru_cycle(state);
         return vec![Action::Command(command.clone())];
     }
     let key = if state.captures_input()
@@ -2008,37 +2120,71 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     } else {
         key
     };
+    let is_modifier = matches!(key.code, KeyCode::Modifier(_));
     if help::captures_input(&state.help) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Help(help::Msg::Key(key))];
     }
     if picker::captures_input(&state.picker) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Picker(picker::Msg::Key(key))];
     }
     if settings::captures_input(&state.settings) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Settings(settings::Msg::Key(key))];
     }
     if dialog::captures_input(&state.dialog) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Dialog(dialog::Msg::Key(key))];
     }
     if inspector::captures_input(&state.inspector) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Inspector(inspector::Msg::Key(key))];
     }
     if palette::captures_input(&state.palette) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Palette(palette::Msg::Key(key))];
     }
     if tree::captures_input(&state.tree) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Tree(tree::Msg::Key(key))];
     }
     if sidebar::captures_input(&state.sidebar) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Sidebar(sidebar::Msg::Key(key))];
     }
     if composer::captures_input(&state.composer) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Composer(composer::Msg::Key(key))];
     }
     if review::captures_input(&state.review) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Review(review::Msg::Key(key))];
     }
     if transcript::captures_input(&state.transcript) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
     if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.focus == Focus::Composer {
@@ -2053,7 +2199,13 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
     }
     if let Some(command) = bound {
+        if !is_mru_cycle_command(&command.id) {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Command(command)];
+    }
+    if !is_modifier {
+        commit_mru_cycle(state);
     }
     vec![match state.focus {
         Focus::Sidebar => Action::Sidebar(sidebar::Msg::Key(key)),
@@ -2064,6 +2216,9 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 }
 
 fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
+    if !matches!(mouse.kind, MouseEventKind::Moved) {
+        commit_mru_cycle(state);
+    }
     if help::captures_input(&state.help) {
         return vec![Action::Help(help::Msg::Mouse(mouse))];
     }
@@ -2531,6 +2686,20 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
         }
+        EngineEvent::SessionBound {
+            session,
+            resume_session,
+            ..
+        } => {
+            let changed =
+                sidebar::note_session_resume(&mut state.sidebar, *session, *resume_session);
+            if changed
+                && (sidebar::session_in_group(&state.sidebar, *session)
+                    || sidebar::session_in_group(&state.sidebar, *resume_session))
+            {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+        }
         EngineEvent::SessionRemoved(session) => {
             state.prompt_submissions.remove(session);
             clear_prompt_queue_state(state, *session);
@@ -2540,7 +2709,8 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
-            if !state.model.session_tags(*session).is_empty()
+            if sidebar::remove_session(&mut state.sidebar, *session)
+                || !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
                 || state.model.manual_unread.contains(session)
             {
@@ -2603,6 +2773,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 })
                 .collect();
             terminal::replace_session(&mut state.terminal, *old, new.id);
+            if sidebar::replace_session_order(&mut state.sidebar, *old, new.id) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+            replace_session_mru(state, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
                 || state.model.manual_unread.contains(old)
@@ -2950,8 +3124,50 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .then(|| (*session, error.clone())),
         _ => None,
     };
+    let split_alias_event = is_snapshot
+        || matches!(
+            &event,
+            EngineEvent::SessionUpserted(meta)
+                if !meta.archived
+                    && state
+                        .model
+                        .session(meta.id)
+                        .is_some_and(|previous| previous.archived)
+        );
+    let archive_replacement = match &event {
+        EngineEvent::SessionReplaced { old, new } => Some((*old, new.id)),
+        _ => None,
+    };
+    let authoritative_archive_order = match &event {
+        EngineEvent::ArchiveOrder { sessions } => Some(sessions.clone()),
+        EngineEvent::Snapshot(snapshot) => Some(snapshot.archive_order.clone()),
+        _ => None,
+    };
+    let archive_order_event = matches!(
+        &event,
+        EngineEvent::Snapshot(_)
+            | EngineEvent::SessionUpserted(_)
+            | EngineEvent::SessionRemoved(_)
+            | EngineEvent::SessionReplaced { .. }
+    );
     if !suppress_prompt_echo {
         state.model.apply(event);
+        if split_alias_event
+            && sidebar::split_active_session_aliases(&mut state.sidebar, &state.model)
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
+        }
+    }
+    if let Some(sessions) = authoritative_archive_order {
+        sidebar::set_archive_order(&mut state.sidebar, sessions);
+    } else if archive_order_event {
+        if let Some((old, new)) = archive_replacement {
+            sidebar::replace_archived_session(&mut state.sidebar, old, new);
+        }
+        sidebar::sync_archive_order(&mut state.sidebar, &state.model);
+    }
+    if check_due {
+        prune_session_mru(state);
     }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
@@ -3209,6 +3425,159 @@ fn trim_prompt_submissions(prompts: &mut Vec<PromptSubmission>) {
         }
     }
 }
+fn is_mru_cycle_command(id: &str) -> bool {
+    matches!(id, "session.next" | "session.prev")
+}
+
+fn record_session_mru(state: &mut AppState, session: SessionId) {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return;
+    }
+    state.session_mru.retain(|id| *id != session);
+    state.session_mru.insert(0, session);
+}
+
+fn commit_mru_cycle(state: &mut AppState) {
+    if state.mru_cycle.take().is_some()
+        && let Some(active) = state.model.active
+    {
+        record_session_mru(state, active);
+    }
+}
+
+fn prune_session_mru(state: &mut AppState) {
+    let is_live = |id: SessionId| state.model.session(id).is_some_and(|meta| !meta.archived);
+    state.session_mru.retain(|id| is_live(*id));
+    if let Some(cycle) = &mut state.mru_cycle {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = is_live(*id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle
+                .index
+                .saturating_sub(removed_before)
+                .min(cycle.order.len());
+        }
+    }
+}
+
+fn replace_session_mru(state: &mut AppState, old: SessionId, new: SessionId) {
+    let replace_vec = |ids: &mut Vec<SessionId>| {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.retain_mut(|id| {
+            if *id == old {
+                *id = new;
+            }
+            seen.insert(*id)
+        });
+    };
+    replace_vec(&mut state.session_mru);
+    if let Some(cycle) = &mut state.mru_cycle {
+        replace_vec(&mut cycle.order);
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle.index.min(cycle.order.len() - 1);
+        }
+    }
+}
+
+fn mru_switch_order(state: &AppState) -> Vec<SessionId> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let mut order = Vec::with_capacity(visible.len());
+    let mut seen = HashSet::with_capacity(visible.len());
+    if let Some(active) = state.model.active
+        && visible_set.contains(&active)
+        && seen.insert(active)
+    {
+        order.push(active);
+    }
+    for &id in &state.session_mru {
+        if visible_set.contains(&id) && seen.insert(id) {
+            order.push(id);
+        }
+    }
+    for &id in visible.iter() {
+        if seen.insert(id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+fn step_mru_session(state: &mut AppState, offset: isize) -> Option<Vec<Action>> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    if visible.is_empty() {
+        state.mru_cycle = None;
+        return None;
+    }
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let (mut order, removed_before, prev_index) = if let Some(mut cycle) = state.mru_cycle.take() {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = visible_set.contains(id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        let existing: HashSet<SessionId> = cycle.order.iter().copied().collect();
+        for &id in visible.iter() {
+            if !existing.contains(&id) {
+                cycle.order.push(id);
+            }
+        }
+        (cycle.order, removed_before, Some(cycle.index))
+    } else {
+        (mru_switch_order(state), 0, None)
+    };
+    if order.is_empty() {
+        return None;
+    }
+    let count = order.len() as isize;
+    let current = state
+        .model
+        .active
+        .and_then(|active| order.iter().position(|id| *id == active));
+    let next = match (current, prev_index) {
+        (Some(index), _) => (index as isize + offset).rem_euclid(count) as usize,
+        (None, Some(index)) => {
+            let base = index.saturating_sub(removed_before);
+            if offset >= 0 {
+                base % order.len()
+            } else {
+                (base as isize - 1).rem_euclid(count) as usize
+            }
+        }
+        (None, None) => {
+            if offset >= 0 {
+                0
+            } else {
+                order.len() - 1
+            }
+        }
+    };
+    let target = order[next];
+    order.shrink_to_fit();
+    state.mru_cycle = Some(SessionMruCycle { order, index: next });
+    Some(select_session_inner(state, target, false, true))
+}
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     select_session_with_read(state, session, true)
@@ -3219,8 +3588,20 @@ fn select_session_with_read(
     session: SessionId,
     mark_read: bool,
 ) -> Vec<Action> {
+    select_session_inner(state, session, true, mark_read)
+}
+fn select_session_inner(
+    state: &mut AppState,
+    session: SessionId,
+    record_mru: bool,
+    mark_read: bool,
+) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
+    }
+    if record_mru {
+        commit_mru_cycle(state);
+        record_session_mru(state, session);
     }
     if let Some(active) = state.model.active {
         state.model.note_session_visit(active);
@@ -3346,6 +3727,9 @@ fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment
 }
 
 fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
+    if !is_mru_cycle_command(&command.id) {
+        commit_mru_cycle(state);
+    }
     if command.id == "session.tree" {
         return vec![Action::Tree(tree::Msg::Command(command))];
     }
@@ -3363,6 +3747,109 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "help" => vec![Action::Help(help::Msg::Command(command))],
         _ => app_command(state, command),
     }
+}
+
+fn looks_like_usage_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("rate limit")
+        || message.contains("usage limit")
+        || message.contains("quota exceeded")
+        || message.contains("insufficient quota")
+        || message.contains("too many requests")
+        || message.contains("429")
+}
+
+fn usage_limit_reset(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    let meta = state.model.session(session)?;
+    let usage = state.model.usage.get(&meta.account)?;
+    usage
+        .windows()
+        .iter()
+        .filter(|window| window.used_pct >= 99.0)
+        .filter_map(|window| window.resets_at)
+        .filter(|reset| *reset > state.model.now)
+        .max()
+}
+
+fn title_session(state: &AppState, session: SessionId) -> String {
+    state
+        .model
+        .session(session)
+        .map_or_else(|| "a chat".to_owned(), |meta| meta.title.clone())
+}
+
+fn scheduled_usage_resume(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    state
+        .model
+        .configs
+        .get(&session)
+        .and_then(|config| config.usage_resume_reset)
+}
+
+fn toggle_resume_at_reset(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    if scheduled_usage_resume(state, session).is_some() {
+        return vec![
+            Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            })),
+            notice(
+                NoticeLevel::Info,
+                format!(
+                    "Cancelled the scheduled reset resume for {}.",
+                    title_session(state, session)
+                ),
+            ),
+        ];
+    }
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Choose an unarchived chat before scheduling a reset resume.",
+        )];
+    }
+    if state.model.status_of(session) != SessionStatus::Failed {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Only a failed chat can be scheduled to resume at reset.",
+        )];
+    }
+    let limited = state
+        .model
+        .transcripts
+        .get(&session)
+        .and_then(|transcript| transcript.last_error())
+        .is_some_and(|error| looks_like_usage_limit(&error.message));
+    if !limited {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "That failure does not look like a usage limit.",
+        )];
+    }
+    let Some(reset) = usage_limit_reset(state, session) else {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "The provider has not reported a future usage reset for this account.",
+        )];
+    };
+    let when = reset.format("%Y-%m-%d %H:%M UTC");
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        })),
+        notice(
+            NoticeLevel::Info,
+            format!(
+                "Will resume {} at {when}. Run /resume-at-reset again to cancel.",
+                title_session(state, session)
+            ),
+        ),
+    ]
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
@@ -4445,19 +4932,6 @@ fn wake_picker(state: &AppState) -> Vec<Action> {
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
-    let step_session = |offset: isize| {
-        let sessions = sessions();
-        let count = sessions.len() as isize;
-        let current = state
-            .model
-            .active
-            .and_then(|active| sessions.iter().position(|id| *id == active));
-        let next = match current {
-            Some(index) => (index as isize + offset).rem_euclid(count.max(1)) as usize,
-            None => 0,
-        };
-        sessions.get(next).copied().map(Action::SelectSession)
-    };
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
@@ -5209,6 +5683,23 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 cwd: meta.cwd.clone(),
             })]
         }),
+        "git.prApproveHead" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Approve the pull request for this branch?".into(),
+                "approve",
+                "Approve pull request",
+                Purpose::ApprovePullRequest {
+                    session: meta.id,
+                    cwd: meta.cwd.clone(),
+                },
+            )]
+        }),
+        "git.prMergePinned" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PreparePullRequestMerge {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
         "git.prWatch" => command_session_meta(state, &command).map(|meta| {
             let enable = match command.arg.as_deref().map(str::trim) {
                 None | Some("") => None,
@@ -5226,7 +5717,6 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 enable,
             })]
         }),
-        "session.next" => step_session(1).map(|action| vec![action]),
         "session.recent" => state
             .model
             .previous_recent_session(|session| {
@@ -5237,6 +5727,23 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })
             })
             .map(|session| vec![Action::SelectSession(session)]),
+        "session.next" => step_mru_session(state, 1),
+        "session.nextSidebar" => {
+            let sessions = sessions();
+            let count = sessions.len() as isize;
+            let current = state
+                .model
+                .active
+                .and_then(|active| sessions.iter().position(|id| *id == active));
+            let next = match current {
+                Some(index) => (index as isize + 1).rem_euclid(count.max(1)) as usize,
+                None => 0,
+            };
+            sessions
+                .get(next)
+                .copied()
+                .map(|session| vec![Action::SelectSession(session)])
+        }
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -5254,7 +5761,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ResumeSession,
             })],
         }),
-        "session.prev" => step_session(-1).map(|action| vec![action]),
+        "session.prev" => step_mru_session(state, -1),
         "session.search" => match command.arg.as_deref().map(str::trim) {
             Some(query) if !query.is_empty() => Some(start_global_search(state, query)),
             _ => Some(vec![Action::OpenPicker(picker::Spec {
@@ -5371,6 +5878,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.resumeAtReset" => target_session(state, &command)
+            .map(|session| toggle_resume_at_reset(state, session)),
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
         "session.toggleRead" => target_session(state, &command).map(|session| {
             if state.model.session(session).is_none() {
@@ -5397,6 +5906,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
+        "session.unarchiveLast" => match sidebar::most_recent_archived(&state.sidebar, &state.model) {
+            Some(session) => Some(vec![engine(EngineCommand::UnarchiveSession { session })]),
+            None => Some(vec![notice(
+                NoticeLevel::Info,
+                "No archived sessions.".to_owned(),
+            )]),
+        },
         "session.unarchive" => match &command.arg {
             Some(arg) => arg.parse::<SessionId>().ok().and_then(|session| {
                 state
@@ -5507,6 +6023,27 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 vec![Action::Effect(Effect::CopyText(
                     meta.cwd.to_string_lossy().into_owned(),
                 ))]
+            }),
+        "session.copyOpenCommand" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|_| session))
+            .map(|session| {
+                if let Some(reopen) = state.model.resume_sessions.get(&session).copied() {
+                    let mut actions = vec![Action::Effect(Effect::CopyText(
+                        state.open_command.command(reopen),
+                    ))];
+                    if state.open_command.engine_token_unavailable {
+                        actions.push(notice(
+                            NoticeLevel::Warning,
+                            "The pasted command needs HYPERLATTICE_ENGINE_TOKEN for this remote daemon.",
+                        ));
+                    }
+                    actions
+                } else {
+                    vec![notice(
+                        NoticeLevel::Warning,
+                        "This chat does not have a reopenable session ID yet.",
+                    )]
+                }
             }),
         "project.add" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Add a project directory".into(),
@@ -6187,6 +6724,23 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 branch,
             }))]
         }
+        Purpose::ApprovePullRequest { session, cwd } if value == "approve" => {
+            vec![Action::Effect(Effect::ApprovePullRequest { session, cwd })]
+        }
+        Purpose::MergePullRequest {
+            session,
+            cwd,
+            number,
+            head,
+        } if value != "cancel" => {
+            vec![Action::Effect(Effect::MergePullRequest {
+                session,
+                cwd,
+                number,
+                head,
+                method: value,
+            })]
+        }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
         }),
@@ -6322,6 +6876,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::GitPrApprove { .. }
         | Purpose::GitPrMergeMethod { .. }
         | Purpose::GitPrAutoMergeDisable { .. }
+        | Purpose::ApprovePullRequest { .. }
+        | Purpose::MergePullRequest { .. }
         | Purpose::SignInValue { .. }
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
@@ -6759,10 +7315,12 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
-    use hl_core::{AgentQuestion, QuestionOption, RequestId};
+    use hl_core::{
+        AgentQuestion, QuestionOption, RequestId, SessionConfig, UsageState, UsageWindow,
+    };
 
     #[test]
-    fn ctrl_tab_returns_to_the_previous_chat() {
+    fn recent_command_returns_to_the_previous_chat() {
         let mut state = booted(100, 30);
         let sessions: Vec<_> = state
             .model
@@ -6778,9 +7336,9 @@ mod tests {
         }
         assert_eq!(state.model.active, Some(*third));
 
-        press(&mut state, "ctrl+tab");
+        update(&mut state, Action::Command(Command::new("session.recent")));
         assert_eq!(state.model.active, Some(*second));
-        press(&mut state, "ctrl+tab");
+        update(&mut state, Action::Command(Command::new("session.recent")));
         assert_eq!(state.model.active, Some(*third));
     }
 
@@ -7711,6 +8269,126 @@ mod tests {
         );
 
         assert!(state.submitted_resolutions.is_empty());
+    }
+
+    #[test]
+    fn usage_limited_chat_schedules_an_engine_resume() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "usage limit reached; try again later".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+
+        type_text(&mut state, "/resume-at-reset");
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+    }
+
+    #[test]
+    fn resume_at_reset_toggles_off_and_rejects_other_failures() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "network offline".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::UsageResume(_),
+                ..
+            })
+        )));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "rate limit exceeded".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionConfig {
+                session,
+                config: SessionConfig {
+                    usage_resume_reset: Some(reset),
+                    ..SessionConfig::default()
+                },
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            }))
+        );
     }
 
     #[test]
@@ -9154,6 +9832,87 @@ mod tests {
     }
 
     #[test]
+    fn copy_open_command_uses_the_bound_resume_id() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().id;
+        let resume = SessionId::from_u128(0xABC);
+        let missing = SessionId::from_u128(0xDEAD);
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    missing.to_string()
+                )),
+            )
+            .is_empty()
+        );
+        let mut unbound = state.model.active_session().unwrap().clone();
+        unbound.id = SessionId::from_u128(0xEEE);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(unbound)),
+        );
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    SessionId::from_u128(0xEEE).to_string()
+                )),
+            )
+            .is_empty()
+        );
+        assert!(render(&state).contains("does not have a reopenable session ID"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+
+        state.open_command.engine_token_unavailable = true;
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+        assert!(render(&state).contains("needs HYPERLATTICE_ENGINE_TOKEN"));
+    }
+
+    #[test]
+    fn open_command_preserves_custom_paths_and_remote_endpoint() {
+        let session = SessionId::from_u128(0xABC);
+        let context = OpenCommandContext {
+            config_dir: Some(PathBuf::from("/tmp/hyper lattice/config")),
+            data_dir: Some(PathBuf::from("/tmp/hyperlattice/data")),
+            engine_server: Some("tcp://builder.example:7331".into()),
+            engine_token_unavailable: false,
+        };
+
+        assert_eq!(
+            context.command(session),
+            format!(
+                "hyperlattice --config-dir '/tmp/hyper lattice/config' --data-dir /tmp/hyperlattice/data --engine-server tcp://builder.example:7331 open {session}"
+            )
+        );
+    }
+
+    #[test]
     fn handoff_command_loads_history_then_prepares_workspace_transfer() {
         let mut state = booted(100, 30);
         let meta = state.model.active_session().unwrap().clone();
@@ -9242,6 +10001,88 @@ mod tests {
             }))
         );
         assert_eq!(state.model.active, Some(SessionId::from_u128(0xF01)));
+    }
+
+    #[test]
+    fn handoff_aliases_survive_import_order_and_split_on_unarchive() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let source_meta = state.model.active_session().unwrap().clone();
+        let mut prefs = state.prefs();
+        prefs.session_groups.insert("release".into(), vec![source]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        let handoff_cwd = PathBuf::from("/tmp/handoff-worktree");
+        update(
+            &mut state,
+            Action::SessionImported {
+                title: source_meta.title.clone(),
+                cwd: handoff_cwd.clone(),
+                events: Vec::new(),
+                provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
+                archive_source: Some(source),
+            },
+        );
+
+        let mut imported = source_meta.clone();
+        imported.id = SessionId::from_u128(0xF01);
+        imported.cwd = handoff_cwd;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(imported.clone())),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut archived_source = state.model.session(source).unwrap().clone();
+        archived_source.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived_source)),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut restored_source = state.model.session(source).unwrap().clone();
+        restored_source.archived = false;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(restored_source)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::session_in_group(&state.sidebar, source));
+        assert!(!sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut prefs = state.prefs();
+        prefs
+            .session_groups
+            .insert("handoff".into(), vec![imported.id]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        let prefs = state.prefs();
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![source]));
+        assert_eq!(
+            prefs.session_groups.get("handoff"),
+            Some(&vec![imported.id])
+        );
+        assert!(!prefs.session_resume_ids.contains_key(&imported.id));
+        assert_eq!(
+            prefs.session_split_resume_ids.get(&imported.id),
+            Some(&source)
+        );
     }
 
     #[test]
@@ -10873,6 +11714,229 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_u_restores_the_most_recently_archived_session_first() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
+        let [first, second] = ids[..2] else {
+            panic!("fixture needs two sessions");
+        };
+        for session in [first, second] {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(meta)),
+            );
+        }
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: second
+            })]
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![second, first],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn snapshot_archive_order_controls_unarchive_last() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
+        let [first, second] = ids[..2] else {
+            panic!("fixture needs two sessions");
+        };
+        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        for meta in &mut snapshot.sessions {
+            if meta.id == first || meta.id == second {
+                meta.archived = true;
+            }
+        }
+        snapshot.archive_order = vec![second, first];
+        update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn unarchive_last_skips_sessions_in_archived_projects() {
+        let mut state = booted(120, 30);
+        let first = state.model.sessions().next().unwrap().id;
+        let first_project = state.model.session(first).unwrap().project;
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.project != first_project)
+            .unwrap()
+            .id;
+        let second_project = state.model.session(second).unwrap().project;
+        for session in [first, second] {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(meta)),
+            );
+        }
+        let mut prefs = state.prefs();
+        prefs.archived_projects.push(second_project);
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn archive_restore_order_moves_rearchived_sessions_to_the_end() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(3).map(|meta| meta.id).collect();
+        let [first, second, third] = ids[..3] else {
+            panic!("fixture needs three sessions");
+        };
+        let set_archived = |state: &mut crate::app::AppState, session, archived| {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = archived;
+            update(state, Action::Engine(EngineEvent::SessionUpserted(meta)));
+        };
+        set_archived(&mut state, first, true);
+        set_archived(&mut state, second, true);
+        set_archived(&mut state, third, true);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: third
+            })]
+        );
+
+        set_archived(&mut state, second, false);
+        set_archived(&mut state, second, true);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: second
+            })]
+        );
+    }
+
+    #[test]
+    fn unarchive_last_preserves_selection_across_multi_engine_and_rescan_updates() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(4).map(|meta| meta.id).collect();
+        let [active, s1, s2, s3] = ids[..4] else {
+            panic!("fixture needs four sessions");
+        };
+        state.model.active = Some(active);
+        let set_archived = |state: &mut crate::app::AppState, session, archived| {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = archived;
+            update(state, Action::Engine(EngineEvent::SessionUpserted(meta)));
+        };
+
+        // Multi-engine sync: s1 unarchived elsewhere while s3 is archived locally.
+        set_archived(&mut state, s1, true);
+        set_archived(&mut state, s2, true);
+        set_archived(&mut state, s1, false);
+        set_archived(&mut state, s3, true);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+
+        // Post-startup rescan arrival in reverse order followed by authoritative ArchiveOrder.
+        set_archived(&mut state, s2, false);
+        set_archived(&mut state, s3, false);
+        set_archived(&mut state, s3, true); // unbound archived first locally
+        set_archived(&mut state, s2, true); // rescanned native arriving out of order
+        set_archived(&mut state, s1, true); // rescanned native arriving out of order
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s1, s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+        set_archived(&mut state, s3, false);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s2
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+    }
+
+    #[test]
+    fn merge_method_selection_carries_the_pinned_pull_request_head() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Merge PR #42 Add watcher using…".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("merge", "Create a merge commit"),
+                    picker::Item::new("squash", "Squash and merge"),
+                    picker::Item::new("rebase", "Rebase and merge"),
+                ]),
+                purpose: Purpose::MergePullRequest {
+                    session,
+                    cwd: cwd.clone(),
+                    number: 42,
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                },
+            }),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::MergePullRequest {
+                session,
+                cwd,
+                number: 42,
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+                method: "squash".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn structured_reviews_render_and_can_be_fixed() {
         let mut state = booted(120, 30);
         let session = state.model.active.unwrap();
@@ -10999,6 +12063,31 @@ mod tests {
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::PullRequestStatus {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Approve the pull request for this branch?"));
+        assert!(press(&mut state, "enter").is_empty());
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        assert!(press(&mut state, "esc").is_empty());
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ApprovePullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        type_text(&mut state, "/pr-merge-pinned");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PreparePullRequestMerge {
                 session: session.id,
                 cwd: session.cwd.clone(),
             }]
@@ -12275,5 +13364,239 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert_eq!(state.model.session_tags(active), &["dev"]);
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_sessions_in_mru_order_and_commits_on_interaction() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            sidebar_order.len() >= 4,
+            "expected at least 4 fixture sessions, got {}",
+            sidebar_order.len()
+        );
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s3));
+        assert_eq!(state.model.active, Some(s3));
+
+        // Repeated Ctrl+Tab walks MRU order [s3, s0, s2, s1, ...] without ping-ponging,
+        // even when background ticks arrive between presses.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        let later = state.model.now + chrono::Duration::seconds(1);
+        update(&mut state, Action::Tick(later));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+
+        // Ctrl+Shift+Tab steps backward within the same MRU cycle.
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Interacting in the landed chat commits it to the front of MRU,
+        // so the next Ctrl+Tab toggles back to the previous chat (s3).
+        type_text(&mut state, "hello");
+        assert!(state.mru_cycle.is_none());
+        assert_eq!(state.session_mru.first().copied(), Some(s0));
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+    }
+
+    #[test]
+    fn mru_updates_from_sidebar_command_and_created_sessions_while_preserving_positional_select() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 3);
+        let (s0, s1, s2) = (sidebar_order[0], sidebar_order[1], sidebar_order[2]);
+
+        // Positional session.select still uses sidebar order (1-based) and updates MRU.
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", "3")),
+        );
+        assert_eq!(state.model.active, Some(s2));
+        assert_eq!(state.session_mru.first().copied(), Some(s2));
+
+        // Sidebar keyboard navigation + Enter selects via sidebar path and updates MRU.
+        if state.layout.sidebar.is_none() {
+            update(&mut state, Action::Command(Command::new("sidebar.toggle")));
+        }
+        update(&mut state, Action::Command(Command::new("focus.sidebar")));
+        assert_eq!(state.focus, Focus::Sidebar);
+        update(&mut state, Action::Sidebar(sidebar::Msg::Reveal(s0)));
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(s0));
+        assert_eq!(state.session_mru[0], s0);
+        assert_eq!(state.session_mru[1], s2);
+
+        // Creating and selecting a new session places it at the front of MRU.
+        let mut created = state.model.session(s1).unwrap().clone();
+        created.id = SessionId::from_u128(4242);
+        created.title = "brand-new-chat".into();
+        state.select_created_session = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created.clone())),
+        );
+        assert_eq!(state.model.active, Some(created.id));
+        assert_eq!(state.session_mru[0], created.id);
+        assert_eq!(state.session_mru[1], s0);
+
+        // Ctrl+Tab immediately returns to s0, then s2.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_prunes_archived_and_removed_sessions_and_remaps_replaced_sessions() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build MRU: [s3, s2, s1, s0]
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Archive s2 -> pruned from MRU; session.next from s3 skips s2 and lands on s1.
+        let mut archived = state.model.session(s2).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        assert!(!state.session_mru.contains(&s2));
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(s1));
+
+        // Replace s0 with a new SessionId mid-cycle -> remapped in MRU and cycle.
+        let mut replaced = state.model.session(s0).unwrap().clone();
+        replaced.id = SessionId::from_u128(7777);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: s0,
+                new: replaced.clone(),
+            }),
+        );
+        assert!(!state.session_mru.contains(&s0));
+        assert!(state.session_mru.contains(&replaced.id));
+
+        // Remove currently active session s1 mid-cycle -> active becomes None,
+        // next session.next still advances cleanly to replaced s0 without panicking.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s1)));
+        assert!(!state.session_mru.contains(&s1));
+        assert_eq!(state.model.active, None);
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(replaced.id));
+    }
+
+    #[test]
+    fn send_and_advance_walks_sidebar_order_instead_of_bouncing_in_mru() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 3);
+        let (s0, s1, s2) = (sidebar_order[0], sidebar_order[1], sidebar_order[2]);
+
+        update(&mut state, Action::SelectSession(s0));
+        type_text(&mut state, "first prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s1));
+
+        type_text(&mut state, "second prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_cycle_wraps_cleanly_when_final_active_entry_is_removed_or_archived() {
+        // Forward wrap after removing the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let mut extra = sidebar_order[4..].to_vec();
+        for id in extra.drain(..) {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build exact MRU order [s3, s2, s1, s0].
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step to the final entry s0 (index 3).
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Removing s0 at the tail must wrap forward to s3 rather than stepping back to s1.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s0)));
+        assert_eq!(state.model.active, None);
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+
+        // Backward step after archiving the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        for &id in &sidebar_order[4..] {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step backward once from s3 to land on final entry s0 (index 3).
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Archiving s0 at the tail must step backward to s1 without skipping it.
+        let mut archived = state.model.session(s0).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s1));
     }
 }

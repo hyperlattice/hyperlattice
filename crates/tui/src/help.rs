@@ -88,11 +88,21 @@ fn lines(keymap: &Keymap, lang: Language) -> Vec<Line> {
         bound("session.new", "Ctrl+N", Key::HelpNewChatInFolder),
         bound("palette.open", "Ctrl+P", Key::HelpFindChatsFoldersCommands),
         bound("sidebar.toggle", "Ctrl+B", Key::HelpToggleChatsList),
-        bound("session.recent", "Ctrl+Tab", Key::HelpReturnPreviousChat),
+        bound("session.next", "Ctrl+Tab", Key::HelpReturnPreviousChat),
+        bound(
+            "session.unarchiveLast",
+            "Ctrl+Shift+U",
+            Key::HelpRestoreArchivedChat,
+        ),
         both(
             ("session.next", "Alt+Right"),
             ("session.prev", "Alt+Left"),
             Key::HelpNextPrevChat,
+        ),
+        both(
+            ("sidebar.moveSessionUp", "Alt+Up"),
+            ("sidebar.moveSessionDown", "Alt+Down"),
+            Key::HelpMoveChatUpDown,
         ),
         literal("Alt+1..9", Key::HelpJumpToChatByNumber),
         bound("session.tree", "Ctrl+Shift+T", Key::HelpConversationTree),

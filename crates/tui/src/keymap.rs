@@ -359,7 +359,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ),
     ("ctrl+n", "terminal.new", None, Some("terminalFocus")),
     ("ctrl+shift+n", "project.add", None, None),
-    ("ctrl+tab", "session.recent", None, None),
+    ("ctrl+tab", "session.next", None, None),
     (
         "alt+n",
         "session.nextAttention",
@@ -600,6 +600,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     (
         "ctrl+shift+a",
         "accounts.switch",
+        None,
+        Some("!terminalFocus"),
+    ),
+    (
+        "ctrl+shift+u",
+        "session.unarchiveLast",
         None,
         Some("!terminalFocus"),
     ),

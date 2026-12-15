@@ -7,7 +7,6 @@ use crate::agent::{
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use hl_core::AgentEvent;
 use hl_core::{
     AccountId, AccountSlot, Capabilities, EngineCommand, EngineEvent, HistoryCursor,
     HistorySearchHit, LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch,
@@ -16,22 +15,28 @@ use hl_core::{
     SlashCommand, Snapshot, TokenSpend, TurnQueueChange, TurnQueueEntry, TurnQueueId,
     TurnQueueKind, UsageState,
 };
+use hl_core::{AgentEvent, ToolContent, ToolStatus};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const HANDOFF_INBOX_INTERVAL: Duration = Duration::from_secs(1);
+const USAGE_RESUME_INTERVAL: Duration = Duration::from_secs(30);
+const USAGE_RESUME_FILE: &str = "usage-resume.json";
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKTREE_SETUP_LOG_BYTES: usize = 1024 * 1024;
+const WORKTREE_SETUP_STOP_GRACE: Duration = Duration::from_millis(200);
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 const DEVIN_SWAP_OWNER: &str = "credentials.hyperlattice-signing-in";
 
@@ -139,16 +144,125 @@ fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
+#[derive(Clone, Debug, Default)]
+struct ArchivedSessions {
+    order: Vec<String>,
+    set: BTreeSet<String>,
+}
+
+impl ArchivedSessions {
+    fn from_ordered(ids: Vec<String>) -> Self {
+        let mut archived = Self::default();
+        for id in ids {
+            archived.insert(id);
+        }
+        archived
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if self.set.insert(id.clone()) {
+            self.order.push(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.set.remove(id) {
+            self.order.retain(|known| known != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+fn read_archived(data: &Path) -> std::io::Result<ArchivedSessions> {
     match std::fs::read_to_string(data.join(ARCHIVED_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Ok(text) => serde_json::from_str::<Vec<String>>(&text)
+            .map(ArchivedSessions::from_ordered)
+            .map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ArchivedSessions::default())
+        }
         Err(error) => Err(error),
     }
 }
 
-fn load_archived(data: &Path) -> BTreeSet<String> {
+fn load_archived(data: &Path) -> ArchivedSessions {
     read_archived(data).unwrap_or_default()
+}
+
+fn lock_usage_resumes(data: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(data)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data.join(".usage-resume.lock"))?;
+    #[cfg(unix)]
+    {
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)?;
+    }
+    #[cfg(not(unix))]
+    {
+        file.lock()?;
+    }
+    Ok(file)
+}
+
+fn read_usage_resumes(data: &Path) -> std::io::Result<Vec<(SessionId, DateTime<Utc>)>> {
+    match std::fs::read_to_string(data.join(USAGE_RESUME_FILE)) {
+        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_usage_resumes(
+    data: &Path,
+    mut resumes: Vec<(SessionId, DateTime<Utc>)>,
+) -> std::io::Result<()> {
+    resumes.sort();
+    let text = serde_json::to_string_pretty(&resumes).map_err(std::io::Error::other)?;
+    write_atomic(&data.join(USAGE_RESUME_FILE), &text)
+}
+
+fn load_usage_resumes(data: &Path) -> Vec<(SessionId, DateTime<Utc>)> {
+    read_usage_resumes(data).unwrap_or_default()
+}
+
+fn update_usage_resumes(
+    data: &Path,
+    remove: &HashSet<SessionId>,
+    upsert: Option<(SessionId, DateTime<Utc>)>,
+) {
+    let result: std::io::Result<()> = (|| {
+        let _lock = lock_usage_resumes(data)?;
+        let mut resumes = read_usage_resumes(data)?;
+        let before = resumes.len();
+        resumes.retain(|(session, _)| {
+            !remove.contains(session)
+                && upsert
+                    .as_ref()
+                    .is_none_or(|(upserted, _)| *session != *upserted)
+        });
+        let has_upsert = upsert.is_some();
+        if let Some(upserted) = upsert {
+            resumes.push(upserted);
+        }
+        if resumes.len() == before && !has_upsert {
+            return Ok(());
+        }
+        write_usage_resumes(data, resumes)
+    })();
+    let _ = result;
 }
 
 pub struct LiveOptions {
@@ -164,11 +278,31 @@ pub fn spawn(options: LiveOptions) -> EngineHandle {
     spawn_with(options, agent::process_connector())
 }
 
+pub fn spawn_headless(options: LiveOptions) -> (EngineHandle, mpsc::UnboundedReceiver<()>) {
+    spawn_inner(options, agent::process_connector(), true)
+}
+
 fn spawn_with(options: LiveOptions, connector: Connector) -> EngineHandle {
+    spawn_inner(options, connector, false).0
+}
+
+fn spawn_inner(
+    options: LiveOptions,
+    connector: Connector,
+    wait_for_worktree_setup: bool,
+) -> (EngineHandle, mpsc::UnboundedReceiver<()>) {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (outbox, events) = mpsc::unbounded_channel();
-    tokio::spawn(run(options, connector, inbox, outbox));
-    EngineHandle { commands, events }
+    let (shutdown_finished, shutdown) = mpsc::unbounded_channel();
+    tokio::spawn(run(
+        options,
+        connector,
+        inbox,
+        outbox,
+        shutdown_finished,
+        wait_for_worktree_setup,
+    ));
+    (EngineHandle { commands, events }, shutdown)
 }
 
 #[derive(Default)]
@@ -224,6 +358,10 @@ enum Job {
     HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
+    SwitchAccountContext {
+        ticket: u64,
+        context: Option<String>,
+    },
     Rescan {
         found: Vec<Found>,
         after: Option<(SessionId, DateTime<Utc>)>,
@@ -234,6 +372,74 @@ enum Job {
         index: Box<history::search::SearchIndex>,
         hits: Vec<HistorySearchHit>,
     },
+    WorktreeSetup {
+        session: SessionId,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Clone)]
+struct WorktreeSetupScript {
+    name: String,
+    command: String,
+    concurrent: bool,
+    timeout: Option<Duration>,
+    project_root: PathBuf,
+}
+
+struct WorktreeSetupState {
+    name: String,
+    concurrent: bool,
+    cancel: tokio::sync::watch::Sender<bool>,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeContextOrigin {
+    MachineHandoff,
+    AccountSwitch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResumeContext {
+    origin: ResumeContextOrigin,
+    transcript: String,
+}
+
+impl ResumeContext {
+    fn machine_handoff(transcript: String) -> Self {
+        Self {
+            origin: ResumeContextOrigin::MachineHandoff,
+            transcript,
+        }
+    }
+
+    fn account_switch(transcript: String) -> Self {
+        Self {
+            origin: ResumeContextOrigin::AccountSwitch,
+            transcript,
+        }
+    }
+}
+
+enum PendingSwitchControl {
+    DispatchOrQueue(TurnQueueId, SessionControl),
+    QueuePrompt(TurnQueueId, SessionControl),
+    Dispatch(SessionControl),
+}
+
+struct PendingSwitchContext {
+    ticket: u64,
+    controls: VecDeque<PendingSwitchControl>,
+}
+
+impl PendingSwitchContext {
+    fn new(ticket: u64) -> Self {
+        Self {
+            ticket,
+            controls: VecDeque::new(),
+        }
+    }
 }
 
 struct PendingRevert {
@@ -279,6 +485,12 @@ struct HistoryLoadOptions {
     before: Option<(u64, usize)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ArchiveOrderEntry {
+    Native(String),
+    Session(SessionId),
+}
+
 struct Live {
     data: PathBuf,
     profiles: Profiles,
@@ -291,10 +503,12 @@ struct Live {
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
-    archived: BTreeSet<String>,
+    archived: ArchivedSessions,
+    archive_order_runtime: Vec<ArchiveOrderEntry>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     active_turns: HashSet<SessionId>,
+    worktree_setups: HashMap<SessionId, WorktreeSetupState>,
     pending_replacements: HashMap<SessionId, (Found, DateTime<Utc>)>,
     turn_queues: HashMap<SessionId, VecDeque<QueuedWork>>,
     history_generation: HashMap<SessionId, u64>,
@@ -305,7 +519,8 @@ struct Live {
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
-    resume_contexts: HashMap<SessionId, String>,
+    resume_contexts: HashMap<SessionId, ResumeContext>,
+    pending_switch_contexts: HashMap<SessionId, PendingSwitchContext>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -317,13 +532,41 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+const HANDOFF_PROMPT_PREFIX: &str = "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n";
+const HANDOFF_PROMPT_MARKER: &str = "\n\n---\n\nUser's first prompt after handoff:\n";
+
 fn prompt_with_handoff_context(context: &str, prompt: String) -> String {
+    format!("{HANDOFF_PROMPT_PREFIX}{context}{HANDOFF_PROMPT_MARKER}{prompt}")
+}
+
+fn unwrap_handoff_prompt(text: &str) -> Option<&str> {
+    text.strip_prefix(HANDOFF_PROMPT_PREFIX)?;
+    text.split_once(HANDOFF_PROMPT_MARKER)
+        .map(|(_, prompt)| prompt)
+}
+
+fn prompt_with_account_switch_context(context: &str, prompt: String) -> String {
     format!(
-        "This chat was handed off from another machine. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's first prompt after handoff:\n{prompt}"
+        "This chat was switched from another account or provider in the same workspace. Use the compact transcript below as prior conversation context; do not repeat it unless asked.\n\n{context}\n\n---\n\nUser's next prompt:\n{prompt}"
     )
 }
 
+fn prompt_with_resume_context(context: &ResumeContext, prompt: String) -> String {
+    match context.origin {
+        ResumeContextOrigin::MachineHandoff => {
+            prompt_with_handoff_context(&context.transcript, prompt)
+        }
+        ResumeContextOrigin::AccountSwitch => {
+            prompt_with_account_switch_context(&context.transcript, prompt)
+        }
+    }
+}
+
 const HANDOFF_CONTEXT_CHARS: usize = 12_000;
+const HANDOFF_HEAD_CHARS: usize = 2_000;
+const HANDOFF_TAIL_CHARS: usize = HANDOFF_CONTEXT_CHARS - 2_500;
+const MAX_HANDOFF_MESSAGE_CHARS: usize = 3_000;
+const MAX_HANDOFF_SIGNAL_CHARS: usize = 300;
 
 fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
@@ -334,69 +577,542 @@ fn tail_chars(text: &str, limit: usize) -> String {
     text.chars().skip(chars.saturating_sub(limit)).collect()
 }
 
+fn is_base64_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+fn sanitize_context_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_HANDOFF_MESSAGE_CHARS * 2));
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"data:") {
+            let scan_end = (i + 128).min(bytes.len());
+            if let Some(rel) = bytes[i..scan_end]
+                .windows(b";base64,".len())
+                .position(|window| window == b";base64,")
+                && !bytes[i..i + rel].iter().any(u8::is_ascii_whitespace)
+            {
+                let payload_start = i + rel + ";base64,".len();
+                let mut payload_end = payload_start;
+                let mut base64_chars = 0usize;
+                while payload_end < bytes.len() && is_base64_char(bytes[payload_end]) {
+                    payload_end += 1;
+                    base64_chars += 1;
+                }
+                loop {
+                    let mut next_line = payload_end;
+                    if bytes.get(next_line) == Some(&b'\r') {
+                        next_line += 1;
+                    }
+                    if bytes.get(next_line) == Some(&b'\n') {
+                        next_line += 1;
+                    } else {
+                        break;
+                    }
+                    let mut line_end = next_line;
+                    while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+                        line_end += 1;
+                    }
+                    let line = &bytes[next_line..line_end];
+                    let is_continuation = !line.is_empty()
+                        && line.iter().all(|&b| is_base64_char(b))
+                        && (line.len() >= 32
+                            || line.ends_with(b"=")
+                            || (line.len() >= 4 && line.iter().any(|&b| matches!(b, b'+' | b'/'))));
+                    if !is_continuation {
+                        break;
+                    }
+                    payload_end = line_end;
+                    base64_chars += line.len();
+                }
+                if base64_chars >= 64 {
+                    out.push_str("[binary attachment omitted]");
+                    i = payload_end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        match ch {
+            '\r' => {
+                if bytes.get(i) != Some(&b'\n') {
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_secret_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_env_key_char(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+    ];
+    matches!(key, "API_KEY" | "APIKEY" | "TOKEN" | "SECRET" | "PASSWORD")
+        || SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
+}
+
+fn looks_like_placeholder(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.starts_with('$')
+        || value.starts_with('<')
+        || value.starts_with('{')
+        || value.starts_with("[REDACTED")
+        || lower.starts_with("your_")
+        || lower.starts_with("example")
+        || lower.starts_with("placeholder")
+        || lower.starts_with("changeme")
+}
+
+fn redact_pem_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(begin_idx) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_idx..];
+        let Some(header_end_rel) = after_begin.find("-----") else {
+            break;
+        };
+        let header_end = begin_idx + header_end_rel;
+        let Some(close_rel) = rest[header_end + 5..].find("-----") else {
+            break;
+        };
+        let header_close = header_end + 5 + close_rel + 5;
+        let header = &rest[begin_idx..header_close];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&rest[..header_close]);
+            rest = &rest[header_close..];
+            continue;
+        }
+        out.push_str(&rest[..begin_idx]);
+        out.push_str("[REDACTED PRIVATE KEY]");
+        if let Some(end_rel) = rest[header_close..].find("-----END ") {
+            let end_start = header_close + end_rel;
+            if let Some(end_close_rel) = rest[end_start + 9..].find("-----") {
+                rest = &rest[end_start + 9 + end_close_rel + 5..];
+                continue;
+            }
+        }
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_secrets(text: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-", 20),
+        ("github_pat_", 16),
+        ("ghp_", 16),
+        ("gho_", 16),
+        ("ghu_", 16),
+        ("ghs_", 16),
+        ("ghr_", 16),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxr-", 16),
+        ("xoxs-", 16),
+        ("glpat-", 16),
+        ("npm_", 16),
+        ("AIza", 30),
+        ("key_cursor_", 12),
+    ];
+
+    let text = redact_pem_blocks(text);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+
+        if !prev_is_word
+            && bytes[i..].len() >= 7
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+        {
+            let mut token_start = i + 7;
+            while token_start < bytes.len() && bytes[token_start] == b' ' {
+                token_start += 1;
+            }
+            let mut token_end = token_start;
+            while token_end < bytes.len() && is_secret_token_char(bytes[token_end]) {
+                token_end += 1;
+            }
+            if token_end.saturating_sub(token_start) >= 20 {
+                out.push_str(&text[i..token_start]);
+                out.push_str("[REDACTED]");
+                i = token_end;
+                continue;
+            }
+        }
+
+        if !prev_is_word && bytes[i..].starts_with(b"AKIA") && bytes[i..].len() >= 20 {
+            let key_end = i + 20;
+            let body_ok = bytes[i + 4..key_end]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            let next_is_word = bytes
+                .get(key_end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if body_ok && !next_is_word {
+                out.push_str("[REDACTED]");
+                i = key_end;
+                continue;
+            }
+        }
+
+        if !prev_is_word {
+            let mut matched = None;
+            for &(prefix, min_rest) in PREFIXES {
+                if bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_secret_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= min_rest {
+                        matched = Some(end);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+
+        let quoted_key = matches!(bytes[i], b'"' | b'\'');
+        if quoted_key || (!prev_is_word && bytes[i].is_ascii_uppercase()) {
+            let (key_start, key_end, after_key) = if quoted_key {
+                let quote = bytes[i];
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&quote) {
+                    (start, end, end + 1)
+                } else {
+                    (start, start, start)
+                }
+            } else {
+                let mut end = i;
+                while end < bytes.len() && is_env_key_char(bytes[end]) {
+                    end += 1;
+                }
+                (i, end, end)
+            };
+            let key = &text[key_start..key_end];
+            let key_matches = key.len() >= 5
+                && if quoted_key {
+                    let normalized = key.to_ascii_uppercase().replace('-', "_");
+                    is_secret_env_key(&normalized)
+                } else {
+                    is_secret_env_key(key)
+                };
+            if key_matches {
+                let mut sep = after_key;
+                while sep < bytes.len() && bytes[sep] == b' ' {
+                    sep += 1;
+                }
+                if bytes.get(sep).is_some_and(|b| matches!(*b, b'=' | b':')) {
+                    let mut val_start = sep + 1;
+                    while val_start < bytes.len() && bytes[val_start] == b' ' {
+                        val_start += 1;
+                    }
+                    let quote = bytes
+                        .get(val_start)
+                        .copied()
+                        .filter(|b| matches!(*b, b'"' | b'\''));
+                    if quote.is_some() {
+                        val_start += 1;
+                    }
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && quote.is_none_or(|q| bytes[val_end] != q)
+                        && !matches!(bytes[val_end], b',' | b';' | b')' | b']' | b'}')
+                    {
+                        val_end += 1;
+                    }
+                    let value = &text[val_start..val_end];
+                    let has_entropy = value.bytes().any(|b| {
+                        b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'.')
+                    });
+                    if value.len() >= 12 && has_entropy && !looks_like_placeholder(value) {
+                        out.push_str(&text[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn bound_entry_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 400 {
+        let mut head = truncate_chars(text, max_chars);
+        head.push_str(" …");
+        return head;
+    }
+    let half = max_chars / 2;
+    let head = truncate_chars(text, half);
+    let tail = tail_chars(text, half);
+    let omitted = total.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}\n[...{omitted} characters omitted...]\n{tail}")
+}
+
+fn prepare_context_field(text: &str, max_chars: usize) -> Option<String> {
+    let cleaned = sanitize_context_text(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = redact_secrets(trimmed);
+    Some(bound_entry_chars(&redacted, max_chars))
+}
+
 fn compact_handoff_context(events: &[AgentEvent]) -> Option<String> {
     let mut text = String::new();
     let mut assistant = String::new();
-    let flush_assistant = |text: &mut String, assistant: &mut String| {
-        let answer = assistant.trim();
-        if !answer.is_empty() {
-            text.push_str("Assistant: ");
-            text.push_str(answer);
-            text.push('\n');
-        }
-        assistant.clear();
-    };
+    let mut last_changed_file: Option<String> = None;
+
+    let flush_assistant =
+        |text: &mut String, assistant: &mut String, last_changed_file: &mut Option<String>| {
+            if let Some(answer) = prepare_context_field(assistant, MAX_HANDOFF_MESSAGE_CHARS) {
+                text.push_str("Assistant: ");
+                text.push_str(&answer);
+                text.push('\n');
+                *last_changed_file = None;
+            }
+            assistant.clear();
+        };
+    let push_changed_file =
+        |text: &mut String, last_changed_file: &mut Option<String>, path: &Path| {
+            if let Some(display) =
+                prepare_context_field(&path.display().to_string(), MAX_HANDOFF_SIGNAL_CHARS)
+                && last_changed_file.as_deref() != Some(display.as_str())
+            {
+                text.push_str("File changed: ");
+                text.push_str(&display);
+                text.push('\n');
+                *last_changed_file = Some(display);
+            }
+        };
+
     for event in events {
         match event {
             AgentEvent::UserMessage(message) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("User: ");
-                text.push_str(message.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(message) = prepare_context_field(message, MAX_HANDOFF_MESSAGE_CHARS) {
+                    text.push_str("User: ");
+                    text.push_str(&message);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {
-                flush_assistant(&mut text, &mut assistant);
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
             }
             AgentEvent::TextDelta(delta) => assistant.push_str(delta),
             AgentEvent::ToolCall(tool) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Tool: ");
-                text.push_str(tool.title.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(title) = prepare_context_field(&tool.title, MAX_HANDOFF_SIGNAL_CHARS) {
+                    if tool.status == ToolStatus::Failed {
+                        text.push_str("Tool (failed): ");
+                    } else {
+                        text.push_str("Tool: ");
+                    }
+                    text.push_str(&title);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
+                for item in &tool.content {
+                    match item {
+                        ToolContent::Diff(diff) => {
+                            push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+                        }
+                        ToolContent::Terminal(terminal)
+                            if terminal.exit_code.is_some_and(|code| code != 0) =>
+                        {
+                            if let Some(cmd) =
+                                prepare_context_field(&terminal.command, MAX_HANDOFF_SIGNAL_CHARS)
+                            {
+                                text.push_str("Shell: ");
+                                text.push_str(&cmd);
+                                if let Some(code) = terminal.exit_code {
+                                    text.push_str(&format!(" (exit {code})"));
+                                }
+                                text.push('\n');
+                                last_changed_file = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            AgentEvent::ShellOutput { command, .. } => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Shell: ");
-                text.push_str(command.trim());
-                text.push('\n');
+            AgentEvent::ToolUpdate(update) => {
+                if update.status == Some(ToolStatus::Failed)
+                    && let Some(title) = update
+                        .title
+                        .as_deref()
+                        .and_then(|t| prepare_context_field(t, MAX_HANDOFF_SIGNAL_CHARS))
+                {
+                    flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                    text.push_str("Tool (failed): ");
+                    text.push_str(&title);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
+                if let Some(content) = &update.content {
+                    for item in content {
+                        if let ToolContent::Diff(diff) = item {
+                            flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                            push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+                        }
+                    }
+                }
+            }
+            AgentEvent::Diff(diff) => {
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                push_changed_file(&mut text, &mut last_changed_file, &diff.path);
+            }
+            AgentEvent::ShellOutput {
+                command, exit_code, ..
+            } => {
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(command) = prepare_context_field(command, MAX_HANDOFF_SIGNAL_CHARS) {
+                    text.push_str("Shell: ");
+                    text.push_str(&command);
+                    if let Some(code) = exit_code.filter(|&code| code != 0) {
+                        text.push_str(&format!(" (exit {code})"));
+                    }
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::Compacted { summary, .. } => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Compacted context: ");
-                text.push_str(summary.trim());
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(summary) = prepare_context_field(summary, MAX_HANDOFF_MESSAGE_CHARS) {
+                    text.push_str("Compacted context: ");
+                    text.push_str(&summary);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             AgentEvent::Error(error) => {
-                flush_assistant(&mut text, &mut assistant);
-                text.push_str("Error: ");
-                text.push_str(&error.message);
-                text.push('\n');
+                flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
+                if let Some(message) =
+                    prepare_context_field(&error.message, MAX_HANDOFF_SIGNAL_CHARS)
+                {
+                    text.push_str("Error: ");
+                    text.push_str(&message);
+                    text.push('\n');
+                    last_changed_file = None;
+                }
             }
             _ => {}
         }
     }
-    flush_assistant(&mut text, &mut assistant);
+    flush_assistant(&mut text, &mut assistant, &mut last_changed_file);
     let text_chars = text.chars().count();
     let compact = if text_chars <= HANDOFF_CONTEXT_CHARS {
         text
     } else {
-        let head = truncate_chars(&text, 2_000);
-        let tail = tail_chars(&text, HANDOFF_CONTEXT_CHARS - 2_500);
+        let head = truncate_chars(&text, HANDOFF_HEAD_CHARS);
+        let tail = tail_chars(&text, HANDOFF_TAIL_CHARS);
         let kept = head.chars().count() + tail.chars().count();
         let omitted = text_chars.saturating_sub(kept);
         format!("{head}\n[...{omitted} characters of earlier transcript omitted...]\n{tail}")
     };
     (!compact.trim().is_empty()).then_some(compact)
+}
+
+fn load_switch_account_context(
+    handoff_transcript: Option<PathBuf>,
+    source: Option<Source>,
+    native_id: Option<String>,
+    stores: Option<Stores>,
+    cutoff: Option<usize>,
+    fallback_context: Option<String>,
+) -> Option<String> {
+    let handoff_events = handoff_transcript
+        .and_then(|transcript| crate::handoff::parse_transcript_events(&transcript).ok());
+    let resolved_source = source.or_else(|| {
+        let native_id = native_id?;
+        let stores = stores?;
+        history::scan(&stores)
+            .into_iter()
+            .find(|found| found.native_id == native_id)
+            .map(|found| found.source)
+    });
+    let source_events = resolved_source.and_then(|source| {
+        history::load_complete(&source, false)
+            .ok()
+            .map(|events| match cutoff {
+                Some(turn) => history::truncate(&events, turn),
+                None => events,
+            })
+    });
+    let events = match (handoff_events, source_events) {
+        (Some(mut handoff), Some(local)) => {
+            handoff.extend(local.into_iter().map(|event| match event {
+                AgentEvent::UserMessage(text) => match unwrap_handoff_prompt(&text) {
+                    Some(prompt) => AgentEvent::UserMessage(prompt.to_string()),
+                    None => AgentEvent::UserMessage(text),
+                },
+                other => other,
+            }));
+            Some(handoff)
+        }
+        (Some(handoff), None) => Some(match cutoff {
+            Some(turn) => history::truncate(&handoff, turn),
+            None => handoff,
+        }),
+        (None, Some(local)) => Some(local),
+        (None, None) => None,
+    };
+    match events {
+        Some(events) => compact_handoff_context(&events),
+        None if cutoff.is_none() => fallback_context,
+        None => None,
+    }
 }
 
 fn atomic_write_path(path: &Path) -> PathBuf {
@@ -590,6 +1306,379 @@ fn read_project_config(path: &Path) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+fn config_bool(table: &toml::Table, snake: &str, camel: &str) -> Option<bool> {
+    table
+        .get(snake)
+        .and_then(toml::Value::as_bool)
+        .or_else(|| table.get(camel).and_then(toml::Value::as_bool))
+}
+
+fn enclosing_git_root(cwd: &Path) -> Option<PathBuf> {
+    let output = crate::process::git_command()
+        .current_dir(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!root.is_empty()).then_some(PathBuf::from(root))
+}
+
+enum WorktreeSetupSelection {
+    Trusted(WorktreeSetupScript),
+    Untrusted { name: String },
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash_trust_part(hash: &mut Sha256, text: &str) {
+    hash.update((text.len() as u64).to_le_bytes());
+    hash.update(text.as_bytes());
+}
+
+fn worktree_setup_trust_key(project_root: &Path, command: &str) -> String {
+    let mut hash = Sha256::new();
+    hash_trust_part(&mut hash, &project_root.to_string_lossy());
+    hash_trust_part(&mut hash, command);
+    hex_digest(&hash.finalize())
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let output = crate::process::git_command()
+        .current_dir(root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
+
+fn worktree_setup_trust_path(project_root: &Path) -> Option<PathBuf> {
+    Some(git_common_dir(project_root)?.join("info/hyperlattice-trusted-worktree-setups"))
+}
+
+fn worktree_setup_is_trusted(script: &WorktreeSetupScript) -> bool {
+    let Some(path) = worktree_setup_trust_path(&script.project_root) else {
+        return false;
+    };
+    let key = worktree_setup_trust_key(&script.project_root, &script.command);
+    std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|trusted| trusted.lines().any(|line| line.trim() == key))
+}
+
+fn find_worktree_setup_script(cwd: &Path) -> Result<Option<WorktreeSetupScript>, String> {
+    let direct = cwd.join(".hyperlattice.toml");
+    let config_root = if direct.is_file() {
+        cwd.to_owned()
+    } else {
+        let Some(root) =
+            enclosing_git_root(cwd).filter(|root| root.join(".hyperlattice.toml").is_file())
+        else {
+            return Ok(None);
+        };
+        root
+    };
+    let config_root = std::fs::canonicalize(&config_root)
+        .map_err(|error| format!("could not resolve {}: {error}", config_root.display()))?;
+    let config_path = config_root.join(".hyperlattice.toml");
+    let text = read_project_config(&config_path).map_err(|error| error.to_string())?;
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|error| format!("{} is invalid TOML: {error}", config_path.display()))?;
+    let Some(scripts) = table.get("scripts").and_then(toml::Value::as_table) else {
+        return Ok(None);
+    };
+    for (name, value) in scripts {
+        let Some(script) = value.as_table() else {
+            continue;
+        };
+        if !config_bool(script, "run_on_worktree_create", "runOnWorktreeCreate").unwrap_or(false) {
+            continue;
+        }
+        let Some(command) = script
+            .get("command")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        else {
+            continue;
+        };
+        let timeout = script
+            .get("timeout_secs")
+            .and_then(toml::Value::as_integer)
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
+        return Ok(Some(WorktreeSetupScript {
+            name: name.clone(),
+            command: command.to_owned(),
+            concurrent: config_bool(script, "async", "async").unwrap_or(true),
+            timeout,
+            project_root: config_root.clone(),
+        }));
+    }
+    Ok(None)
+}
+
+fn worktree_setup_script(cwd: &Path) -> Result<Option<WorktreeSetupSelection>, String> {
+    let Some(script) = find_worktree_setup_script(cwd)? else {
+        return Ok(None);
+    };
+    if worktree_setup_is_trusted(&script) {
+        Ok(Some(WorktreeSetupSelection::Trusted(script)))
+    } else {
+        Ok(Some(WorktreeSetupSelection::Untrusted {
+            name: script.name.clone(),
+        }))
+    }
+}
+
+/// Trust the exact worktree setup command currently configured for this
+/// project on this machine. The trust record lives in Git's local metadata,
+/// not in the repository contents.
+pub fn trust_worktree_setup(cwd: &Path) -> Result<Option<String>, String> {
+    let Some(script) = find_worktree_setup_script(cwd)? else {
+        return Ok(None);
+    };
+    let key = worktree_setup_trust_key(&script.project_root, &script.command);
+    let Some(path) = worktree_setup_trust_path(&script.project_root) else {
+        return Err("could not locate Git local metadata for this project".into());
+    };
+    let already = std::fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|trusted| trusted.lines().any(|line| line.trim() == key));
+    if already {
+        return Ok(Some(key));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    use std::io::Write as _;
+    writeln!(file, "{key}").map_err(|error| error.to_string())?;
+    Ok(Some(key))
+}
+
+fn create_worktree_setup_log(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+type SetupLog = std::sync::Arc<std::sync::Mutex<(std::fs::File, usize, bool)>>;
+
+async fn copy_setup_output<R>(mut reader: R, log: SetupLog)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = [0; 8192];
+    loop {
+        let count = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let Ok(mut guard) = log.lock() else {
+            break;
+        };
+        let (file, seen, truncated) = &mut *guard;
+        use std::io::Write as _;
+        if *seen < MAX_WORKTREE_SETUP_LOG_BYTES {
+            let allowed = (MAX_WORKTREE_SETUP_LOG_BYTES - *seen).min(count);
+            let _ = file.write_all(&buffer[..allowed]);
+            if allowed < count && !*truncated {
+                let _ = file.write_all(b"\n[setup output truncated]\n");
+                *truncated = true;
+            }
+        } else if !*truncated {
+            let _ = file.write_all(b"\n[setup output truncated]\n");
+            *truncated = true;
+        }
+        *seen = seen.saturating_add(count);
+    }
+}
+
+#[cfg(unix)]
+fn signal_setup_process_group(pid: u32, signal: rustix::process::Signal) -> bool {
+    let Some(group) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    rustix::process::kill_process_group(group, signal).is_ok()
+}
+
+struct SetupChildGuard(Option<u32>);
+
+impl SetupChildGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SetupChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            let _ = signal_setup_process_group(pid, rustix::process::Signal::TERM);
+            let _ = signal_setup_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+async fn terminate_worktree_setup_child(child: &mut tokio::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = signal_setup_process_group(pid, rustix::process::Signal::TERM);
+    }
+    #[cfg(unix)]
+    tokio::time::sleep(WORKTREE_SETUP_STOP_GRACE).await;
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // The shell is still unreaped here, so its process-group number cannot
+        // have been recycled while cleanup was waiting.
+        let _ = signal_setup_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn run_worktree_setup_script(
+    script: WorktreeSetupScript,
+    cwd: PathBuf,
+    log_path: PathBuf,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let log = create_worktree_setup_log(&log_path)?;
+    let log = std::sync::Arc::new(std::sync::Mutex::new((log, 0usize, false)));
+    let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+    let shell_args: &[&str] = if cfg!(windows) { &["/C"] } else { &["-c"] };
+    let mut process = crate::process::command(shell);
+    process
+        .args(shell_args)
+        .arg(&script.command)
+        .current_dir(&cwd)
+        .env("HYPERLATTICE_WORKTREE_PATH", &cwd)
+        .env("HYPERLATTICE_PROJECT_ROOT", &script.project_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().map_err(|error| error.to_string())?;
+    let mut guard = SetupChildGuard(child.id());
+    let mut stdout = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(copy_setup_output(stdout, log.clone())));
+    let mut stderr = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(copy_setup_output(stderr, log.clone())));
+
+    enum Wait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+    }
+
+    let wait_or_cancel = async {
+        loop {
+            tokio::select! {
+                status = child.wait() => break Wait::Exited(status),
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        break Wait::Cancelled;
+                    }
+                }
+            }
+        }
+    };
+    let outcome = if let Some(limit) = script.timeout {
+        match tokio::time::timeout(limit, wait_or_cancel).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                terminate_worktree_setup_child(&mut child).await;
+                guard.disarm();
+                for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                }
+                return Err(format!("timed out after {} seconds", limit.as_secs()));
+            }
+        }
+    } else {
+        wait_or_cancel.await
+    };
+    if matches!(outcome, Wait::Cancelled) {
+        terminate_worktree_setup_child(&mut child).await;
+        guard.disarm();
+        for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+        return Err("cancelled".into());
+    }
+    let Wait::Exited(waited) = outcome else {
+        unreachable!()
+    };
+    let status = waited.map_err(|error| error.to_string())?;
+    guard.disarm();
+    for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("exited with {status}"))
+    }
+}
+
 fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
         .map(|entries| {
@@ -664,6 +1753,8 @@ async fn run(
     connector: Connector,
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
+    shutdown_finished: mpsc::UnboundedSender<()>,
+    wait_for_worktree_setup: bool,
 ) {
     let profiles = Profiles::load(options.data.clone(), options.adopt);
     let owners = std::fs::read_to_string(options.data.join(OWNERS_FILE))
@@ -684,15 +1775,28 @@ async fn run(
         capabilities: initial_capabilities,
         sessions: HashMap::new(),
         handoffs: HashMap::new(),
-        configs: HashMap::new(),
         stored_configs: load_session_configs(&options.data),
+        configs: load_usage_resumes(&options.data)
+            .into_iter()
+            .map(|(session, reset)| {
+                (
+                    session,
+                    SessionConfig {
+                        usage_resume_reset: Some(reset),
+                        ..SessionConfig::default()
+                    },
+                )
+            })
+            .collect(),
         goals: HashMap::new(),
         projects: HashMap::new(),
         owners,
         archived: load_archived(&options.data),
+        archive_order_runtime: Vec::new(),
         launches: HashMap::new(),
         agents: HashMap::new(),
         active_turns: HashSet::new(),
+        worktree_setups: HashMap::new(),
         pending_replacements: HashMap::new(),
         turn_queues: HashMap::new(),
         history_generation: HashMap::new(),
@@ -704,6 +1808,7 @@ async fn run(
         reverting: HashMap::new(),
         superseded: HashMap::new(),
         resume_contexts: HashMap::new(),
+        pending_switch_contexts: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
@@ -744,6 +1849,8 @@ async fn run(
         }
     }
     live.import_handoff_inbox();
+    live.resolve_usage_resume_configs();
+    live.rebuild_archive_order();
     let mut sessions: Vec<SessionMeta> = live
         .sessions
         .values()
@@ -769,6 +1876,12 @@ async fn run(
             .map(|(session, queue)| (*session, Live::queue_entries_for(queue)))
             .collect(),
         workspace,
+        configs: live
+            .configs
+            .iter()
+            .map(|(session, config)| (*session, config.clone()))
+            .collect(),
+        archive_order: live.archive_order(),
     }));
     let configured: Vec<(SessionId, SessionConfig)> = live
         .configs
@@ -792,14 +1905,43 @@ async fn run(
         Instant::now() + HANDOFF_INBOX_INTERVAL,
         HANDOFF_INBOX_INTERVAL,
     );
+    let mut shutting_down = false;
+    let mut commands_open = true;
+    let mut usage_resume = interval_at(
+        Instant::now() + USAGE_RESUME_INTERVAL,
+        USAGE_RESUME_INTERVAL,
+    );
     loop {
         tokio::select! {
-            command = commands.recv() => match command {
-                Some(EngineCommand::Shutdown) | None => {
+            command = commands.recv(), if commands_open => match command {
+                Some(EngineCommand::Shutdown) if !shutting_down => {
                     live.close_all_agents();
-                    break;
+                    if live.worktree_setups.is_empty() {
+                        break;
+                    }
+                    if !wait_for_worktree_setup {
+                        live.cancel_all_worktree_setups();
+                    }
+                    shutting_down = true;
                 }
-                Some(command) => live.handle(command),
+                Some(EngineCommand::CancelWorktreeSetup { session }) if shutting_down => {
+                    live.cancel_worktree_setup(session);
+                }
+                Some(command) if !shutting_down => live.handle(command),
+                Some(_) => {}
+                None => {
+                    commands_open = false;
+                    if !shutting_down {
+                        live.close_all_agents();
+                        if live.worktree_setups.is_empty() {
+                            break;
+                        }
+                        if !wait_for_worktree_setup {
+                            live.cancel_all_worktree_setups();
+                        }
+                        shutting_down = true;
+                    }
+                }
             },
             notice = agent_rx.recv() => {
                 if let Some(notice) = notice {
@@ -810,9 +1952,15 @@ async fn run(
                 if let Some(Ok(job)) = result {
                     live.complete(job);
                 }
+                if shutting_down && live.worktree_setups.is_empty() {
+                    break;
+                }
             }
             _ = handoff_inbox.tick() => {
                 live.import_handoff_inbox();
+            }
+            _ = usage_resume.tick() => {
+                live.fire_usage_resumes();
             }
             _ = interval.tick() => {
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
@@ -823,11 +1971,222 @@ async fn run(
             }
         }
     }
+    let _ = shutdown_finished.send(());
 }
 
 impl Live {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn rebuild_archive_order(&mut self) {
+        let mut ordered = Vec::new();
+        let mut seen_native = HashSet::new();
+        let mut seen_sessions = HashSet::new();
+        for native in &self.archived.order {
+            if seen_native.insert(native.as_str()) {
+                ordered.push(ArchiveOrderEntry::Native(native.clone()));
+            }
+        }
+        for entry in self.sessions.values() {
+            if let Some(native) = entry.native.as_deref()
+                && seen_native.contains(native)
+            {
+                seen_sessions.insert(entry.meta.id);
+            }
+        }
+        let mut missing: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|entry| entry.meta.archived && !seen_sessions.contains(&entry.meta.id))
+            .map(|entry| entry.meta.id)
+            .collect();
+        missing.sort_unstable();
+        ordered.extend(missing.into_iter().map(ArchiveOrderEntry::Session));
+        self.archive_order_runtime = ordered;
+    }
+
+    fn refresh_archived_from_disk(&mut self) -> bool {
+        let Ok(_lock) = lock_archived(&self.profiles.data) else {
+            return false;
+        };
+        let Ok(saved) = read_archived(&self.profiles.data) else {
+            return false;
+        };
+        if saved.order != self.archived.order {
+            self.archived = saved;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_native_archived_flags(&mut self, skip: Option<SessionId>) -> bool {
+        let mut changed_ids = Vec::new();
+        for (&id, entry) in &mut self.sessions {
+            if Some(id) == skip || self.handoffs.contains_key(&id) {
+                continue;
+            }
+            let Some(native) = entry.native.as_deref() else {
+                continue;
+            };
+            let should_archive = self.archived.contains(native);
+            if entry.meta.archived != should_archive {
+                entry.meta.archived = should_archive;
+                changed_ids.push(id);
+            }
+        }
+        changed_ids.sort_unstable();
+        let any = !changed_ids.is_empty();
+        for id in changed_ids {
+            if let Some(entry) = self.sessions.get(&id) {
+                self.emit(EngineEvent::SessionUpserted(entry.meta.clone()));
+            }
+        }
+        any
+    }
+
+    fn prune_archive_order_session(&mut self, session: SessionId) {
+        self.archive_order_runtime
+            .retain(|entry| *entry != ArchiveOrderEntry::Session(session));
+    }
+
+    fn reconcile_archive_order(&mut self) {
+        let persisted: Vec<String> = {
+            let mut seen = HashSet::new();
+            self.archived
+                .order
+                .iter()
+                .filter(|native| seen.insert(native.as_str()))
+                .cloned()
+                .collect()
+        };
+        let persisted_set: HashSet<&str> = persisted.iter().map(String::as_str).collect();
+        let native_backed: HashSet<SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| {
+                (entry.native.is_some() && !self.handoffs.contains_key(session)).then_some(*session)
+            })
+            .collect();
+        // The shared file is authoritative for native chats, including native IDs
+        // not yet loaded into `self.sessions` before a post-startup rescan.
+        // Unbound chats have no persistent native key, so keep their runtime
+        // positions while replacing existing native slots in the persisted order.
+        // Persisted entries newly learned from another process are inserted
+        // relative to their nearest persisted neighbor rather than taking an
+        // older entry's slot.
+        let runtime_native: HashSet<String> = self
+            .archive_order_runtime
+            .iter()
+            .filter_map(|entry| match entry {
+                ArchiveOrderEntry::Native(native) if persisted_set.contains(native.as_str()) => {
+                    Some(native.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let replacements: Vec<String> = persisted
+            .iter()
+            .filter(|native| runtime_native.contains(native.as_str()))
+            .cloned()
+            .collect();
+        let mut merged = Vec::new();
+        let mut next_replacement = 0;
+        for entry in self.archive_order_runtime.drain(..) {
+            match entry {
+                ArchiveOrderEntry::Native(native) => {
+                    if persisted_set.contains(native.as_str())
+                        && let Some(ordered) = replacements.get(next_replacement)
+                    {
+                        merged.push(ArchiveOrderEntry::Native(ordered.clone()));
+                        next_replacement += 1;
+                    }
+                }
+                ArchiveOrderEntry::Session(session) => {
+                    if self.sessions.contains_key(&session) && !native_backed.contains(&session) {
+                        merged.push(ArchiveOrderEntry::Session(session));
+                    }
+                }
+            }
+        }
+
+        let mut insertions = Vec::new();
+        let mut pending = Vec::new();
+        for native in &persisted {
+            if runtime_native.contains(native.as_str()) {
+                if !pending.is_empty() {
+                    insertions.push((
+                        Some(ArchiveOrderEntry::Native(native.clone())),
+                        std::mem::take(&mut pending),
+                    ));
+                }
+            } else {
+                pending.push(ArchiveOrderEntry::Native(native.clone()));
+            }
+        }
+        if !pending.is_empty() {
+            insertions.push((None, pending));
+        }
+        for (anchor, entries) in insertions {
+            if let Some(anchor) = anchor
+                && let Some(position) = merged.iter().position(|entry| entry == &anchor)
+            {
+                merged.splice(position..position, entries);
+            } else {
+                merged.extend(entries);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        merged.retain(|entry| seen.insert(entry.clone()));
+        self.archive_order_runtime = merged;
+    }
+
+    fn archive_order(&self) -> Vec<SessionId> {
+        let native_sessions: HashMap<&str, SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(session, entry)| {
+                entry
+                    .meta
+                    .archived
+                    .then(|| entry.native.as_deref().map(|native| (native, *session)))
+                    .flatten()
+            })
+            .collect();
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in &self.archive_order_runtime {
+            let session = match entry {
+                ArchiveOrderEntry::Native(native) => native_sessions.get(native.as_str()).copied(),
+                ArchiveOrderEntry::Session(session) => self
+                    .sessions
+                    .get(session)
+                    .filter(|entry| entry.meta.archived)
+                    .map(|_| *session),
+            };
+            if let Some(session) = session
+                && seen.insert(session)
+            {
+                ordered.push(session);
+            }
+        }
+        let mut missing: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|entry| entry.meta.archived && !seen.contains(&entry.meta.id))
+            .map(|entry| entry.meta.id)
+            .collect();
+        missing.sort_unstable();
+        ordered.extend(missing);
+        ordered
+    }
+
+    fn emit_archive_order(&self) {
+        self.emit(EngineEvent::ArchiveOrder {
+            sessions: self.archive_order(),
+        });
     }
 
     fn queue_entry(work: &QueuedWork) -> TurnQueueEntry {
@@ -1481,9 +2840,9 @@ impl Live {
         (meta, new_project, changed)
     }
 
-    fn upsert(&mut self, found: Found) {
+    fn upsert(&mut self, found: Found) -> bool {
         if self.cleared_native.contains(&found.native_id) {
-            return;
+            return false;
         }
         let native_id = found.native_id.clone();
         let account_slug = found.account.slug.clone();
@@ -1511,6 +2870,7 @@ impl Live {
             }
         }
         self.warm_history_cursor(meta.id);
+        changed && meta.archived
     }
 
     fn update(&mut self, session: SessionId, change: impl FnOnce(&mut SessionMeta)) {
@@ -1530,14 +2890,30 @@ impl Live {
                 None,
             );
         }
-        if let Some(native) = self
+        let native = self
             .sessions
             .get(&session)
-            .and_then(|entry| entry.native.clone())
-        {
+            .and_then(|entry| entry.native.clone());
+        if let Some(native) = native.clone() {
             self.remember_archived(native, archived);
+            self.sync_native_archived_flags(Some(session));
+            self.reconcile_archive_order();
+        }
+        if archived {
+            let target = native
+                .map(ArchiveOrderEntry::Native)
+                .unwrap_or(ArchiveOrderEntry::Session(session));
+            if !self.archive_order_runtime.contains(&target) {
+                self.archive_order_runtime.push(target);
+            }
+        } else {
+            self.archive_order_runtime.retain(|known| match known {
+                ArchiveOrderEntry::Session(id) => *id != session,
+                ArchiveOrderEntry::Native(id) => native.as_deref() != Some(id.as_str()),
+            });
         }
         self.update(session, |meta| meta.archived = archived);
+        self.emit_archive_order();
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
@@ -1561,7 +2937,7 @@ impl Live {
         self.archived = set;
         if !readable
             || changed
-                && serde_json::to_string_pretty(&self.archived).is_ok_and(|text| {
+                && serde_json::to_string_pretty(&self.archived.order).is_ok_and(|text| {
                     write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text).is_err()
                 })
         {
@@ -1595,8 +2971,11 @@ impl Live {
                     .map(|entry| entry.meta.id)
                     .collect();
                 for session in removed {
+                    self.remove_persisted_usage_resume(session);
                     self.close_agent(session);
                     self.sessions.remove(&session);
+                    self.configs.remove(&session);
+                    self.prune_archive_order_session(session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -1624,6 +3003,25 @@ impl Live {
                         .map(|project| project.root.clone()),
                 ) else {
                     return self.notice(NoticeLevel::Warning, "That project or account is gone");
+                };
+                let (setup, setup_warning) = match worktree_setup_script(&root) {
+                    Ok(Some(WorktreeSetupSelection::Trusted(script))) => (Some(script), None),
+                    Ok(Some(WorktreeSetupSelection::Untrusted { name })) => {
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!(
+                                "Worktree setup script \"{name}\" is not trusted on this machine. Run `hyperlattice trust-worktree-setup` from the project root to trust this exact script, then create the worktree again."
+                            ),
+                        );
+                        return;
+                    }
+                    Ok(None) => (None, None),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "Could not read worktree setup configuration: {error}"
+                        )),
+                    ),
                 };
                 let branch = branch
                     .filter(|b| !b.trim().is_empty())
@@ -1661,7 +3059,18 @@ impl Live {
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
                         self.emit_prompt_commands(id);
-                        self.start_agent(id, true);
+                        if let Some(warning) = setup_warning {
+                            self.notice(NoticeLevel::Warning, warning);
+                        }
+                        match setup {
+                            Some(script) => {
+                                if script.concurrent {
+                                    self.start_agent(id, true);
+                                }
+                                self.start_worktree_setup(id, script);
+                            }
+                            None => self.start_agent(id, true),
+                        }
                     }
                     Err(err) => {
                         self.notice(
@@ -1747,13 +3156,27 @@ impl Live {
                 let Some(existing) = self.sessions.get(&session).map(|entry| {
                     (
                         entry.meta.clone(),
-                        entry.native.is_none() && entry.source.is_none(),
+                        entry.account,
+                        entry.source.clone(),
+                        entry.native.clone(),
+                        entry.history_cutoff,
+                        entry.native.is_none()
+                            && entry.source.is_none()
+                            && !self.handoffs.contains_key(&session)
+                            && !self.active_turns.contains(&session),
                     )
                 }) else {
                     return self.notice(NoticeLevel::Warning, "That session no longer exists.");
                 };
                 let name = self.label(account);
-                let (original, is_draft) = existing;
+                let (
+                    original,
+                    parent_account,
+                    parent_source,
+                    parent_native,
+                    parent_cutoff,
+                    is_draft,
+                ) = existing;
                 if original.account == account {
                     return self.notice(NoticeLevel::Info, format!("Already using {name}."));
                 }
@@ -1772,9 +3195,24 @@ impl Live {
                         session,
                         config: default_cfg,
                     });
-                    self.start_agent(session, true);
+                    if !self.worktree_setup_blocks_turns(session) {
+                        self.start_agent(session, true);
+                    }
                     self.notice(NoticeLevel::Success, format!("Switched account to {name}."));
                 } else {
+                    let parent_handoff_transcript = self
+                        .handoffs
+                        .get(&session)
+                        .map(|handoff| handoff.transcript.clone());
+                    let fallback_context = self
+                        .resume_contexts
+                        .get(&session)
+                        .map(|context| context.transcript.clone())
+                        .or_else(|| {
+                            self.handoffs
+                                .get(&session)
+                                .and_then(|handoff| handoff.context.clone())
+                        });
                     let meta = SessionMeta {
                         id: SessionId::random(),
                         account,
@@ -1809,6 +3247,36 @@ impl Live {
                             session: id,
                             goal: Some(goal),
                         });
+                    }
+                    if parent_handoff_transcript.is_some()
+                        || parent_source.is_some()
+                        || parent_native.is_some()
+                    {
+                        let stores = (parent_source.is_none() && parent_native.is_some())
+                            .then(|| self.stores(Some(parent_account)));
+                        self.next_ticket += 1;
+                        let ticket = self.next_ticket;
+                        self.pending_switch_contexts
+                            .insert(id, PendingSwitchContext::new(ticket));
+                        self.tasks.spawn(async move {
+                            let context = tokio::task::spawn_blocking(move || {
+                                load_switch_account_context(
+                                    parent_handoff_transcript,
+                                    parent_source,
+                                    parent_native,
+                                    stores,
+                                    parent_cutoff,
+                                    fallback_context,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            Job::SwitchAccountContext { ticket, context }
+                        });
+                    } else if let Some(context) = fallback_context {
+                        self.resume_contexts
+                            .insert(id, ResumeContext::account_switch(context));
                     }
                     self.notice(
                         NoticeLevel::Success,
@@ -1868,7 +3336,8 @@ impl Live {
                     },
                 );
                 if let Some(context) = imported_context {
-                    self.resume_contexts.insert(id, context);
+                    self.resume_contexts
+                        .insert(id, ResumeContext::machine_handoff(context));
                 }
                 self.emit(EngineEvent::SessionUpserted(meta));
                 self.emit_prompt_commands(id);
@@ -1934,21 +3403,40 @@ impl Live {
                 scope,
             } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
+                self.clear_usage_resume(session);
                 *self.history_generation.entry(session).or_insert(0) += 1;
                 self.close_agent(session);
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.cancel_worktree_setup(session);
                 self.pending_replacements.remove(&session);
+                if let Some(handoff) = self.handoffs.remove(&session) {
+                    let _ = crate::handoff::update_inbox_record(
+                        &self.data.join("handoffs/inbox"),
+                        &handoff.id,
+                        None,
+                        Some(true),
+                    );
+                }
+                self.resume_contexts.remove(&session);
+                self.pending_switch_contexts.remove(&session);
                 self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
                         self.cleared_native.insert(native.clone());
                         let _ = write_atomic(&cleared_native_path(&self.data, &native), &native);
                         if let Some(record) = self.profiles.get(entry.account) {
-                            let key = (record.provider, native);
+                            let key = (record.provider, native.clone());
                             if self.stored_configs.remove(&key).is_some() {
                                 let _ = save_session_configs(&self.data, &self.stored_configs);
+                            }
+                        }
+                        if entry.meta.archived {
+                            for slot in &mut self.archive_order_runtime {
+                                if *slot == ArchiveOrderEntry::Native(native.clone()) {
+                                    *slot = ArchiveOrderEntry::Session(session);
+                                }
                             }
                         }
                     }
@@ -1965,6 +3453,7 @@ impl Live {
                 session,
                 instructions,
             } => {
+                self.clear_usage_resume(session);
                 self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -1976,9 +3465,18 @@ impl Live {
                 text,
                 attachments,
             } => {
-                self.dispatch(session, SessionControl::Steer { text, attachments });
+                self.clear_usage_resume(session);
+                let control = SessionControl::Steer { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::Dispatch(control));
+                } else {
+                    self.dispatch(session, control);
+                }
             }
             EngineCommand::StartReview { session, target } => {
+                self.clear_usage_resume(session);
                 self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -1994,8 +3492,16 @@ impl Live {
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.cancel_worktree_setup(session);
+                self.worktree_setups.remove(&session);
+                let _ = std::fs::remove_file(
+                    self.data
+                        .join("worktree-setup")
+                        .join(format!("{session}.log")),
+                );
                 self.pending_replacements.remove(&session);
                 self.turn_queues.remove(&session);
+                self.remove_persisted_usage_resume(session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     if let Some(handoff) = self.handoffs.remove(&session) {
                         let _ = crate::handoff::update_inbox_record(
@@ -2006,9 +3512,11 @@ impl Live {
                         );
                     }
                     self.configs.remove(&session);
+                    self.prune_archive_order_session(session);
                     self.cursor_warm_pending.remove(&session);
                     self.cursor_warming.remove(&session);
                     self.resume_contexts.remove(&session);
+                    self.pending_switch_contexts.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                     if entry.native.is_some() {
                         self.notice(
@@ -2023,11 +3531,16 @@ impl Live {
                 text,
                 attachments,
             } => {
-                self.dispatch_or_queue(
-                    session,
-                    TurnQueueId::random(),
-                    SessionControl::Prompt { text, attachments },
-                );
+                self.clear_usage_resume(session);
+                let id = TurnQueueId::random();
+                let control = SessionControl::Prompt { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::DispatchOrQueue(id, control));
+                } else {
+                    self.dispatch_or_queue(session, id, control);
+                }
             }
             EngineCommand::QueuePrompt {
                 session,
@@ -2035,11 +3548,19 @@ impl Live {
                 text,
                 attachments,
             } => {
-                if self.active_turns.contains(&session) {
-                    self.enqueue_work(session, id, SessionControl::Prompt { text, attachments });
+                self.clear_usage_resume(session);
+                let control = SessionControl::Prompt { text, attachments };
+                if let Some(pending) = self.pending_switch_contexts.get_mut(&session) {
+                    pending
+                        .controls
+                        .push_back(PendingSwitchControl::QueuePrompt(id, control));
+                } else if self.active_turns.contains(&session)
+                    || self.worktree_setup_blocks_turns(session)
+                {
+                    self.enqueue_work(session, id, control);
                 } else {
                     self.emit_turn_queue_change(session, TurnQueueChange::Settled { id });
-                    self.dispatch(session, SessionControl::Prompt { text, attachments });
+                    self.dispatch(session, control);
                 }
             }
             EngineCommand::RemoveQueuedPrompt { session, id } => {
@@ -2072,6 +3593,9 @@ impl Live {
                 insert,
             } => {
                 self.splice_queued_work_attachments(session, id, text, start, remove, insert);
+            }
+            EngineCommand::CancelWorktreeSetup { session } => {
+                self.cancel_worktree_setup(session);
             }
             EngineCommand::OpenInCli { session } => {
                 self.close_agent(session);
@@ -2232,11 +3756,24 @@ impl Live {
                     SessionSetting::Mode(value) => config.mode = Some(value.clone()),
                     SessionSetting::Permission(value) => config.permission = Some(value.clone()),
                     SessionSetting::Fast(value) => config.fast = *value,
+                    SessionSetting::UsageResume(reset) => config.usage_resume_reset = *reset,
                 }
                 let config = config.clone();
+                let usage_resume = match &setting {
+                    SessionSetting::UsageResume(reset) => Some(*reset),
+                    _ => None,
+                };
                 self.emit(EngineEvent::SessionConfig { session, config });
                 self.persist_session_config(session);
-                self.forward(session, SessionControl::SetSetting(setting));
+                if let Some(reset) = usage_resume {
+                    if let Some(reset) = reset {
+                        self.persist_usage_resume(session, reset, None);
+                    } else {
+                        self.remove_persisted_usage_resume(session);
+                    }
+                } else {
+                    self.forward(session, SessionControl::SetSetting(setting));
+                }
             }
             EngineCommand::SignIn {
                 account,
@@ -2248,6 +3785,7 @@ impl Live {
                 }
             }
             EngineCommand::CancelTurn { session } => {
+                self.clear_usage_resume(session);
                 self.cancel_turn_queue(session);
                 self.forward(session, SessionControl::Cancel);
             }
@@ -2488,7 +4026,8 @@ impl Live {
                 history_cutoff: at_turn,
             },
         );
-        let config = self.configs.get(&session).cloned().unwrap_or_default();
+        let mut config = self.configs.get(&session).cloned().unwrap_or_default();
+        config.usage_resume_reset = None;
         self.configs.insert(id, config.clone());
         self.emit(EngineEvent::SessionUpserted(forked));
         self.emit(EngineEvent::SessionConfig {
@@ -2878,12 +4417,14 @@ impl Live {
             control,
             SessionControl::Prompt { .. } | SessionControl::Steer { .. }
         );
+        let mut handoff_wrapped = false;
         if carries_prompt
             && let Some(context) = self
                 .handoffs
                 .get_mut(&session)
                 .and_then(|handoff| handoff.context.take())
         {
+            handoff_wrapped = true;
             control = match control {
                 SessionControl::Prompt { text, attachments } => SessionControl::Prompt {
                     text: prompt_with_handoff_context(&context, text),
@@ -2903,6 +4444,9 @@ impl Live {
                 | SessionControl::Compact { .. }
                 | SessionControl::Review(_)
         );
+        if starts_turn && self.worktree_setup_blocks_turns(session) {
+            return Err(control);
+        }
         let prompt = match &control {
             SessionControl::Prompt { text, attachments }
             | SessionControl::Steer { text, attachments } => {
@@ -2931,13 +4475,22 @@ impl Live {
         let native_id = entry.native.clone();
         let fork = entry.fork.clone();
         let control = match control {
-            SessionControl::Prompt { text, attachments } => {
+            SessionControl::Prompt { text, attachments } if !handoff_wrapped => {
                 match self.resume_contexts.remove(&session) {
                     Some(context) => SessionControl::Prompt {
-                        text: prompt_with_handoff_context(&context, text),
+                        text: prompt_with_resume_context(&context, text),
                         attachments,
                     },
                     None => SessionControl::Prompt { text, attachments },
+                }
+            }
+            SessionControl::Steer { text, attachments } if !handoff_wrapped => {
+                match self.resume_contexts.remove(&session) {
+                    Some(context) => SessionControl::Steer {
+                        text: prompt_with_resume_context(&context, text),
+                        attachments,
+                    },
+                    None => SessionControl::Steer { text, attachments },
                 }
             }
             control => control,
@@ -2994,17 +4547,194 @@ impl Live {
         self.try_dispatch(session, control).is_ok()
     }
 
-    fn dispatch_or_queue(&mut self, session: SessionId, id: TurnQueueId, control: SessionControl) {
+    fn dispatch_or_queue(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        control: SessionControl,
+    ) -> bool {
         let queueable = matches!(
             control,
             SessionControl::Prompt { .. }
                 | SessionControl::Compact { .. }
                 | SessionControl::Review(_)
         );
-        if queueable && self.active_turns.contains(&session) {
+        if queueable
+            && (self.active_turns.contains(&session) || self.worktree_setup_blocks_turns(session))
+        {
             self.enqueue_work(session, id, control);
+            true
         } else {
-            self.dispatch(session, control);
+            self.dispatch(session, control)
+        }
+    }
+
+    fn usage_resume_storage_id(&self, session: SessionId) -> SessionId {
+        self.sessions
+            .get(&session)
+            .and_then(|entry| {
+                let native = entry.native.as_ref()?;
+                let account = self.profiles.get(entry.account)?;
+                Some(history::session_id(&account.slug, native))
+            })
+            .unwrap_or(session)
+    }
+
+    fn usage_resume_keys(&self, session: SessionId) -> HashSet<SessionId> {
+        let mut keys = HashSet::from([session]);
+        keys.insert(self.usage_resume_storage_id(session));
+        keys
+    }
+
+    fn usage_resume_session(&self, key: SessionId) -> Option<SessionId> {
+        if self.sessions.contains_key(&key) {
+            return Some(key);
+        }
+        self.sessions.iter().find_map(|(session, entry)| {
+            let native = entry.native.as_ref()?;
+            let account = self.profiles.get(entry.account)?;
+            (history::session_id(&account.slug, native) == key).then_some(*session)
+        })
+    }
+
+    fn resolve_usage_resume_configs(&mut self) {
+        let keys: Vec<_> = self
+            .configs
+            .iter()
+            .filter_map(|(session, config)| config.usage_resume_reset.map(|_| *session))
+            .collect();
+        for key in keys {
+            if self.sessions.contains_key(&key) {
+                continue;
+            }
+            let Some(session) = self.usage_resume_session(key) else {
+                continue;
+            };
+            if let Some(mut stored) = self.configs.remove(&key)
+                && let Some(reset) = stored.usage_resume_reset.take()
+            {
+                self.configs
+                    .entry(session)
+                    .or_default()
+                    .usage_resume_reset
+                    .get_or_insert(reset);
+            }
+        }
+    }
+
+    fn persist_usage_resume(
+        &self,
+        session: SessionId,
+        reset: DateTime<Utc>,
+        replaced: Option<SessionId>,
+    ) {
+        let storage = self.usage_resume_storage_id(session);
+        let mut keys = self.usage_resume_keys(session);
+        if let Some(replaced) = replaced {
+            keys.insert(replaced);
+        }
+        update_usage_resumes(&self.data, &keys, Some((storage, reset)));
+    }
+
+    fn remove_persisted_usage_resume(&self, session: SessionId) {
+        let keys = self.usage_resume_keys(session);
+        update_usage_resumes(&self.data, &keys, None);
+    }
+
+    fn clear_usage_resume_in_memory(&mut self, session: SessionId) {
+        let Some(config) = self.configs.get_mut(&session) else {
+            return;
+        };
+        if config.usage_resume_reset.take().is_some() {
+            let config = config.clone();
+            self.emit(EngineEvent::SessionConfig { session, config });
+        }
+    }
+
+    fn clear_usage_resume(&mut self, session: SessionId) {
+        self.clear_usage_resume_in_memory(session);
+        self.remove_persisted_usage_resume(session);
+    }
+
+    fn claim_due_usage_resumes(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> (Vec<(SessionId, SessionId)>, Vec<SessionId>) {
+        let Ok(_lock) = lock_usage_resumes(&self.data) else {
+            return (Vec::new(), Vec::new());
+        };
+        let Ok(records) = read_usage_resumes(&self.data) else {
+            return (Vec::new(), Vec::new());
+        };
+        let record_keys: HashSet<_> = records.iter().map(|(key, _)| *key).collect();
+        let stale: Vec<_> = self
+            .configs
+            .iter()
+            .filter_map(|(session, config)| {
+                config.usage_resume_reset?;
+                let storage = self.usage_resume_storage_id(*session);
+                (!record_keys.contains(&storage) && !record_keys.contains(session))
+                    .then_some(*session)
+            })
+            .collect();
+        let mut remaining = Vec::new();
+        let mut claimed = Vec::new();
+        for (key, reset) in records {
+            if reset <= now
+                && let Some(session) = self.usage_resume_session(key)
+            {
+                claimed.push((key, session));
+            } else {
+                remaining.push((key, reset));
+            }
+        }
+        if remaining.len() != record_keys.len()
+            && write_usage_resumes(&self.data, remaining).is_err()
+        {
+            return (Vec::new(), stale);
+        }
+        (claimed, stale)
+    }
+
+    fn fire_usage_resumes(&mut self) {
+        // Keep archive state consistent with the schedule claim. This is the
+        // only code path that holds both locks, so no reverse ordering exists.
+        let Ok(_archive_lock) = lock_archived(&self.profiles.data) else {
+            return;
+        };
+        let Ok(persisted_archived) = read_archived(&self.profiles.data) else {
+            return;
+        };
+        let (claimed, stale) = self.claim_due_usage_resumes(Utc::now());
+        for session in stale {
+            self.clear_usage_resume_in_memory(session);
+        }
+        for (key, session) in claimed {
+            self.clear_usage_resume_in_memory(key);
+            if key != session {
+                self.clear_usage_resume_in_memory(session);
+            }
+            let archived = self.sessions.get(&session).is_some_and(|entry| {
+                entry.native.as_ref().map_or_else(
+                    || entry.meta.archived,
+                    |native| persisted_archived.contains(native),
+                )
+            });
+            if !archived
+                && self.dispatch_or_queue(
+                    session,
+                    TurnQueueId::random(),
+                    SessionControl::Prompt {
+                        text: "Continue where you left off.".into(),
+                        attachments: Vec::new(),
+                    },
+                )
+            {
+                self.notice(
+                    NoticeLevel::Info,
+                    "Resumed a usage-limited chat after its reset.",
+                );
+            }
         }
     }
 
@@ -3024,6 +4754,59 @@ impl Live {
         {
             let _ = write_atomic(&self.profiles.data.join(OPTIONS_FILE), &text);
         }
+    }
+
+    fn worktree_setup_blocks_turns(&self, session: SessionId) -> bool {
+        self.worktree_setups
+            .get(&session)
+            .is_some_and(|state| !state.concurrent)
+    }
+
+    fn cancel_worktree_setup(&mut self, session: SessionId) {
+        if let Some(state) = self.worktree_setups.get_mut(&session) {
+            state.cancelled = true;
+            let _ = state.cancel.send(true);
+        }
+    }
+
+    fn cancel_all_worktree_setups(&mut self) {
+        let sessions: Vec<SessionId> = self.worktree_setups.keys().copied().collect();
+        for session in sessions {
+            self.cancel_worktree_setup(session);
+        }
+    }
+
+    fn start_worktree_setup(&mut self, session: SessionId, script: WorktreeSetupScript) {
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        self.worktree_setups.insert(
+            session,
+            WorktreeSetupState {
+                name: script.name.clone(),
+                concurrent: script.concurrent,
+                cancel,
+                cancelled: false,
+            },
+        );
+        self.notice(
+            NoticeLevel::Info,
+            format!("Running worktree setup script \"{}\"", script.name),
+        );
+        let log_path = self
+            .data
+            .join("worktree-setup")
+            .join(format!("{session}.log"));
+        let cwd = self
+            .sessions
+            .get(&session)
+            .map(|entry| entry.meta.cwd.clone());
+        let Some(cwd) = cwd else {
+            self.worktree_setups.remove(&session);
+            return;
+        };
+        self.tasks.spawn(async move {
+            let result = run_worktree_setup_script(script, cwd, log_path, cancelled).await;
+            Job::WorktreeSetup { session, result }
+        });
     }
 
     fn start_agent(&mut self, session: SessionId, warm: bool) {
@@ -3110,6 +4893,11 @@ impl Live {
     }
 
     fn notice_bound(&mut self, session: SessionId, native_id: String) {
+        let replaced_resume = self.reverting.get(&session).and_then(|pending| {
+            let entry = self.sessions.get(&session)?;
+            let account = self.profiles.get(entry.account)?;
+            Some(history::session_id(&account.slug, &pending.thread_id))
+        });
         let mut archived = None;
         let mut bound = None;
         if let Some(entry) = self.sessions.get_mut(&session) {
@@ -3130,6 +4918,13 @@ impl Live {
                 }
             }
         }
+        if let Some(reset) = self
+            .configs
+            .get(&session)
+            .and_then(|config| config.usage_resume_reset)
+        {
+            self.persist_usage_resume(session, reset, replaced_resume);
+        }
         if let Some(resume_session) = bound {
             self.emit(EngineEvent::SessionBound {
                 session,
@@ -3141,7 +4936,15 @@ impl Live {
             self.persist_session_config(session);
         }
         if let Some(native) = archived {
+            for slot in &mut self.archive_order_runtime {
+                if *slot == ArchiveOrderEntry::Session(session) {
+                    *slot = ArchiveOrderEntry::Native(native.clone());
+                }
+            }
             self.remember_archived(native, true);
+            self.sync_native_archived_flags(None);
+            self.reconcile_archive_order();
+            self.emit_archive_order();
         }
         if let Some(pending) = self.reverting.remove(&session) {
             if let Some(entry) = self.sessions.get(&session) {
@@ -3217,13 +5020,21 @@ impl Live {
     }
 
     fn restore_session_config(&mut self, session: SessionId) {
-        if self.configs.contains_key(&session) {
+        let current = self.configs.get(&session).cloned().unwrap_or_default();
+        let reset = current.usage_resume_reset;
+        if current
+            != (SessionConfig {
+                usage_resume_reset: reset,
+                ..Default::default()
+            })
+        {
             return;
         }
         let Some(key) = self.session_config_key(session) else {
             return;
         };
-        if let Some(config) = self.stored_configs.get(&key).cloned() {
+        if let Some(mut config) = self.stored_configs.get(&key).cloned() {
+            config.usage_resume_reset = reset;
             self.configs.insert(session, config);
         }
     }
@@ -3239,7 +5050,9 @@ impl Live {
         let Some(key) = self.session_config_key(session) else {
             return;
         };
-        let config = self.configs.get(&session).cloned().unwrap_or_default();
+        let mut config = self.configs.get(&session).cloned().unwrap_or_default();
+        // Resume deadlines have their own storage and cancellation lifecycle.
+        config.usage_resume_reset = None;
         let changed = if config == SessionConfig::default() {
             self.stored_configs.remove(&key).is_some()
         } else if self.stored_configs.get(&key) == Some(&config) {
@@ -3331,6 +5144,7 @@ impl Live {
             .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
         {
             self.sessions.remove(&session);
+            self.prune_archive_order_session(session);
             self.configs.remove(&session);
             self.goals.remove(&session);
             self.steered.remove(&session);
@@ -3550,6 +5364,7 @@ impl Live {
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
+        self.remove_persisted_usage_resume(session);
         self.sessions.remove(&session);
         self.cursor_warm_pending.remove(&session);
         self.cursor_warming.remove(&session);
@@ -3568,7 +5383,11 @@ impl Live {
             self.history_generation.insert(id, generation);
         }
         self.history_tail_fingerprints.remove(&session);
-        if let Some(config) = self.configs.remove(&session) {
+        let mut replacement_config = None;
+        if let Some(mut config) = self.configs.remove(&session) {
+            if config.usage_resume_reset.take().is_some() {
+                replacement_config = Some(config.clone());
+            }
             self.configs.insert(id, config);
         }
         if let Some(goal) = self.goals.remove(&session) {
@@ -3583,10 +5402,37 @@ impl Live {
         if let Some(context) = self.resume_contexts.remove(&session) {
             self.resume_contexts.insert(id, context);
         }
+        if let Some(pending) = self.pending_switch_contexts.remove(&session) {
+            self.pending_switch_contexts.insert(id, pending);
+        }
+        if meta.archived {
+            let replacement = native_id
+                .as_ref()
+                .filter(|native| self.archived.contains(native))
+                .cloned()
+                .map(ArchiveOrderEntry::Native)
+                .unwrap_or(ArchiveOrderEntry::Session(id));
+            if let Some(position) = self
+                .archive_order_runtime
+                .iter()
+                .position(|known| *known == ArchiveOrderEntry::Session(session))
+            {
+                self.archive_order_runtime[position] = replacement;
+            }
+        } else {
+            self.prune_archive_order_session(session);
+        }
         self.emit(EngineEvent::SessionReplaced {
             old: session,
             new: meta,
         });
+        if let Some(config) = replacement_config {
+            self.emit(EngineEvent::SessionConfig {
+                session: id,
+                config,
+            });
+        }
+        self.emit_archive_order();
         if let Some(native_id) = native_id {
             self.emit(EngineEvent::SessionBound {
                 session: id,
@@ -4027,6 +5873,96 @@ impl Live {
                     self.emit(EngineEvent::PromptCommands { session, commands });
                 }
             }
+            Job::WorktreeSetup { session, result } => {
+                let Some(state) = self.worktree_setups.remove(&session) else {
+                    return;
+                };
+                if state.cancelled {
+                    if self.sessions.contains_key(&session) {
+                        self.start_next_queued(session);
+                    }
+                    return;
+                }
+                if !self.sessions.contains_key(&session) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.notice(
+                            NoticeLevel::Success,
+                            format!("Worktree setup script \"{}\" finished", state.name),
+                        );
+                        if !state.concurrent {
+                            self.start_agent(session, true);
+                            self.start_next_queued(session);
+                        }
+                    }
+                    Err(error) => {
+                        self.notice(
+                            if state.concurrent {
+                                NoticeLevel::Warning
+                            } else {
+                                NoticeLevel::Error
+                            },
+                            format!(
+                                "Worktree setup script \"{}\" failed: {error}. Output is in {}",
+                                state.name,
+                                self.data
+                                    .join("worktree-setup")
+                                    .join(format!("{session}.log"))
+                                    .display()
+                            ),
+                        );
+                        if !state.concurrent {
+                            self.emit(EngineEvent::SessionStatus {
+                                session,
+                                status: SessionStatus::Failed,
+                            });
+                            self.cancel_turn_queue(session);
+                        }
+                    }
+                }
+            }
+            Job::SwitchAccountContext { ticket, context } => {
+                let Some(session) = self
+                    .pending_switch_contexts
+                    .iter()
+                    .find_map(|(&session, pending)| (pending.ticket == ticket).then_some(session))
+                else {
+                    return;
+                };
+                let Some(pending) = self.pending_switch_contexts.remove(&session) else {
+                    return;
+                };
+                if !self.sessions.contains_key(&session) {
+                    return;
+                }
+                if let Some(transcript) = context {
+                    self.resume_contexts
+                        .insert(session, ResumeContext::account_switch(transcript));
+                }
+                for work in pending.controls {
+                    match work {
+                        PendingSwitchControl::DispatchOrQueue(id, control) => {
+                            self.dispatch_or_queue(session, id, control);
+                        }
+                        PendingSwitchControl::QueuePrompt(id, control) => {
+                            if self.active_turns.contains(&session) {
+                                self.enqueue_work(session, id, control);
+                            } else {
+                                self.emit_turn_queue_change(
+                                    session,
+                                    TurnQueueChange::Settled { id },
+                                );
+                                self.dispatch(session, control);
+                            }
+                        }
+                        PendingSwitchControl::Dispatch(control) => {
+                            self.dispatch(session, control);
+                        }
+                    }
+                }
+            }
             Job::Search { query, index, hits } => {
                 self.search_index = *index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
@@ -4040,12 +5976,31 @@ impl Live {
                 self.emit(EngineEvent::TokenSpendComplete);
             }
             Job::Rescan { mut found, after } => {
+                let previous_order = self.archive_order();
                 self.cleared_native.extend(load_cleared_native(&self.data));
+                let archived_refreshed = self.refresh_archived_from_disk();
                 if let Some((session, started)) = after {
                     self.resolve(&mut found, session, started);
                 }
+                let mut any_archived_upsert = false;
                 for item in found {
-                    self.upsert(item);
+                    if self.upsert(item) {
+                        any_archived_upsert = true;
+                    }
+                }
+                let flags_changed = if archived_refreshed {
+                    self.sync_native_archived_flags(None)
+                } else {
+                    false
+                };
+                if archived_refreshed || any_archived_upsert || flags_changed {
+                    self.reconcile_archive_order();
+                    let next_order = self.archive_order();
+                    if any_archived_upsert || flags_changed || next_order != previous_order {
+                        self.emit(EngineEvent::ArchiveOrder {
+                            sessions: next_order,
+                        });
+                    }
                 }
             }
             Job::Reading(account, ticket, result) => {
@@ -4581,10 +6536,12 @@ mod tests {
             goals: HashMap::new(),
             projects: HashMap::new(),
             owners: BTreeMap::new(),
-            archived: BTreeSet::new(),
+            archived: ArchivedSessions::default(),
+            archive_order_runtime: Vec::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
             active_turns: HashSet::new(),
+            worktree_setups: HashMap::new(),
             pending_replacements: HashMap::new(),
             turn_queues: HashMap::new(),
             history_generation: HashMap::new(),
@@ -4596,6 +6553,7 @@ mod tests {
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             resume_contexts: HashMap::new(),
+            pending_switch_contexts: HashMap::new(),
             data: data.to_owned(),
             agent_notices,
             connector,
@@ -4831,6 +6789,438 @@ mod tests {
         assert_eq!(queues.len(), 1);
         assert_eq!(queues[0].len(), 1);
         assert_eq!(queues[0][0].id, first);
+    }
+
+    #[test]
+    fn due_usage_resume_queues_the_continuation_once() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 82);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+
+        live.fire_usage_resumes();
+
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        let mut queue_state = Vec::new();
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert!(
+            queues
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off."),
+            "{queues:?}"
+        );
+
+        live.fire_usage_resumes();
+        let queues = queue_events(&mut events, &mut queue_state);
+        assert!(queues.is_empty(), "{queues:?}");
+    }
+
+    #[test]
+    fn usage_resumes_are_persisted_under_the_bound_resume_identity() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account) = insert_test_session(&mut live, 90);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        assert_eq!(load_usage_resumes(data.path()), vec![(session, reset)]);
+
+        live.notice_bound(session, "native-usage-resume".into());
+
+        let account = live.profiles.get(account).unwrap();
+        let stable = history::session_id(&account.slug, "native-usage-resume");
+        assert_ne!(stable, session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+
+        live.sessions.clear();
+        live.configs.clear();
+        let (restored, _) = insert_test_session(&mut live, 91);
+        live.sessions.get_mut(&restored).unwrap().native = Some("native-usage-resume".into());
+        live.configs = load_usage_resumes(data.path())
+            .into_iter()
+            .map(|(session, reset)| {
+                (
+                    session,
+                    SessionConfig {
+                        usage_resume_reset: Some(reset),
+                        ..SessionConfig::default()
+                    },
+                )
+            })
+            .collect();
+        live.resolve_usage_resume_configs();
+        assert_eq!(
+            live.configs
+                .get(&restored)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset)
+        );
+        assert!(!live.configs.contains_key(&stable));
+    }
+
+    #[test]
+    fn claimed_usage_resumes_do_not_fire_in_a_second_engine() {
+        let (data, mut first, mut first_events, _first_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (_second_data, mut second, mut second_events, _second_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        second.data = data.path().to_owned();
+        let (session, _) = insert_test_session(&mut first, 92);
+        insert_test_session(&mut second, 92);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        first.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        second.configs.insert(
+            session,
+            SessionConfig {
+                usage_resume_reset: Some(reset),
+                ..SessionConfig::default()
+            },
+        );
+        first.active_turns.insert(session);
+        second.active_turns.insert(session);
+
+        first.fire_usage_resumes();
+        second.fire_usage_resumes();
+
+        assert!(load_usage_resumes(data.path()).is_empty());
+        let mut first_queue = Vec::new();
+        assert!(
+            queue_events(&mut first_events, &mut first_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+        let mut second_queue = Vec::new();
+        assert!(
+            !queue_events(&mut second_events, &mut second_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+        assert_eq!(
+            second
+                .configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None,
+            "the second engine reconciles its stale in-memory copy"
+        );
+    }
+
+    #[test]
+    fn usage_resumes_use_the_persisted_archive_state_across_engines() {
+        let (data, mut first, _first_events, _first_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (_second_data, mut second, mut second_events, _second_notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        second.data = data.path().to_owned();
+        second.profiles.data = data.path().to_owned();
+        let (session, _) = insert_test_session(&mut first, 94);
+        insert_test_session(&mut second, 94);
+        first.notice_bound(session, "native-usage-archive".into());
+        second.notice_bound(session, "native-usage-archive".into());
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        first.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        first.set_archived(session, true);
+        assert!(!second.sessions[&session].meta.archived);
+        second.active_turns.insert(session);
+
+        second.fire_usage_resumes();
+
+        assert!(load_usage_resumes(data.path()).is_empty());
+        let mut second_queue = Vec::new();
+        assert!(
+            !queue_events(&mut second_events, &mut second_queue)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off."),
+            "the stale in-memory archive flag must not fire the prompt"
+        );
+    }
+
+    #[test]
+    fn rebinding_after_a_rewind_replaces_the_previous_thread_schedule() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, account) = insert_test_session(&mut live, 95);
+        live.notice_bound(session, "native-before-rewind".into());
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        let account = live.profiles.get(account).unwrap();
+        let old = history::session_id(&account.slug, "native-before-rewind");
+        let new = history::session_id(&account.slug, "native-after-rewind");
+        assert_eq!(load_usage_resumes(data.path()), vec![(old, reset)]);
+
+        live.reverting.insert(
+            session,
+            PendingRevert {
+                thread_id: "native-before-rewind".into(),
+                turn: 0,
+            },
+        );
+        live.sessions.get_mut(&session).unwrap().native = None;
+        live.notice_bound(session, "native-after-rewind".into());
+
+        assert_eq!(load_usage_resumes(data.path()), vec![(new, reset)]);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(None),
+        });
+        assert!(load_usage_resumes(data.path()).is_empty());
+    }
+
+    #[test]
+    fn unreadable_archive_state_leaves_usage_resumes_scheduled() {
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 96);
+        live.notice_bound(session, "native-unreadable-archive".into());
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+        let archive = data.path().join(ARCHIVED_FILE);
+        std::fs::write(&archive, "[\"other\"").unwrap();
+
+        live.fire_usage_resumes();
+
+        let stable = live.usage_resume_storage_id(session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+        let mut queue_state = Vec::new();
+        assert!(
+            !queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+
+        std::fs::remove_file(&archive).unwrap();
+        live.fire_usage_resumes();
+        assert!(load_usage_resumes(data.path()).is_empty());
+        assert!(
+            queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_resume_write_failure_keeps_the_due_schedule() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 97);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(data.path().join(".usage-resume.lock"))
+            .unwrap();
+        let resume_path = data.path().join(USAGE_RESUME_FILE);
+        std::fs::set_permissions(&resume_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        live.fire_usage_resumes();
+
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stable = live.usage_resume_storage_id(session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset)
+        );
+        let mut queue_state = Vec::new();
+        assert!(
+            !queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+    }
+
+    #[test]
+    fn unresolvable_usage_resumes_are_not_consumed() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let unknown = SessionId::from_u128(93);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        write_usage_resumes(data.path(), vec![(unknown, reset)]).unwrap();
+
+        live.fire_usage_resumes();
+
+        assert_eq!(load_usage_resumes(data.path()), vec![(unknown, reset)]);
+    }
+
+    #[tokio::test]
+    async fn compact_and_review_commands_cancel_usage_resumes() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 98);
+        for command in [
+            EngineCommand::CompactSession {
+                session,
+                instructions: None,
+            },
+            EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Uncommitted,
+            },
+        ] {
+            let reset = Utc::now() + chrono::Duration::minutes(30);
+            live.handle(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            });
+            live.handle(command);
+            assert_eq!(
+                live.configs
+                    .get(&session)
+                    .and_then(|config| config.usage_resume_reset),
+                None
+            );
+            assert!(load_usage_resumes(data.path()).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_prompts_cancel_usage_resume_and_persistence_follows_the_setting() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 83);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        assert_eq!(
+            load_usage_resumes(data.path()),
+            vec![(session, reset)],
+            "scheduled reset should be durable"
+        );
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "retry now".into(),
+            attachments: Vec::new(),
+        });
+
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert!(load_usage_resumes(data.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_actions_clear_usage_resume_schedules() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (cancelled, _) = insert_test_session(&mut live, 84);
+        let (cleared, _) = insert_test_session(&mut live, 85);
+        let (forked_parent, _) = insert_test_session(&mut live, 86);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        for session in [cancelled, cleared, forked_parent] {
+            live.handle(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            });
+        }
+
+        live.handle(EngineCommand::CancelTurn { session: cancelled });
+        live.handle(EngineCommand::ClearSession { session: cleared });
+        live.fork_session(forked_parent, None, "fork");
+
+        assert_eq!(
+            live.configs
+                .get(&cancelled)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert_eq!(
+            live.configs
+                .get(&cleared)
+                .and_then(|config| config.usage_resume_reset),
+            None
+        );
+        assert_eq!(
+            live.configs
+                .get(&forked_parent)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset),
+            "forking does not cancel the parent's own schedule"
+        );
+        let fork = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.parent == Some(forked_parent))
+            .map(|entry| entry.meta.id)
+            .expect("the fork is created");
+        assert!(
+            live.configs
+                .get(&fork)
+                .and_then(|config| config.usage_resume_reset)
+                .is_none(),
+            "forks do not inherit a pending usage resume"
+        );
+        assert_eq!(
+            load_usage_resumes(data.path()),
+            vec![(forked_parent, reset)]
+        );
+    }
+
+    #[test]
+    fn removing_a_project_prunes_usage_resume_schedules() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 87);
+        let project = live.sessions[&session].meta.project;
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+
+        live.handle(EngineCommand::RemoveProject { project });
+
+        assert!(!live.configs.contains_key(&session));
+        assert!(load_usage_resumes(data.path()).is_empty());
     }
 
     #[tokio::test]
@@ -5354,9 +7744,14 @@ mod tests {
 
     #[tokio::test]
     async fn replacing_a_session_preserves_and_rebroadcasts_its_shared_queue() {
-        let (_data, mut live, mut events, _notices) =
+        let (data, mut live, mut events, _notices) =
             test_live(mock_connector(Vec::new(), |_, _| async move {}));
         let (session, _) = insert_test_session(&mut live, 85);
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
         let queued_id = TurnQueueId::from_u128(8501);
         live.turn_queues.insert(
             session,
@@ -5395,6 +7790,15 @@ mod tests {
 
         assert!(!live.turn_queues.contains_key(&session));
         assert_eq!(live.turn_queues[&replacement].len(), 1);
+        assert!(!live.configs.contains_key(&session));
+        assert_eq!(
+            live.configs
+                .get(&replacement)
+                .and_then(|config| config.usage_resume_reset),
+            None,
+            "replacement clears the pending usage resume"
+        );
+        assert!(load_usage_resumes(data.path()).is_empty());
         assert!(!live.handoffs.contains_key(&session));
         assert_eq!(
             live.handoffs[&replacement].id.as_str(),
@@ -5404,6 +7808,7 @@ mod tests {
         assert_eq!(live.history_generation[&replacement], 8);
         let mut saw_replacement = false;
         let mut saw_bound = false;
+        let mut saw_cleared_config = false;
         let mut rebroadcast = None;
         while let Ok(event) = events.try_recv() {
             match event {
@@ -5417,6 +7822,12 @@ mod tests {
                 } if bound_session == replacement => {
                     saw_bound = native_id == "replacement-native" && resume_session == replacement;
                 }
+                EngineEvent::SessionConfig {
+                    session: configured_session,
+                    config,
+                } if configured_session == replacement => {
+                    saw_cleared_config = config.usage_resume_reset.is_none();
+                }
                 EngineEvent::TurnQueue {
                     session: queued_session,
                     entries,
@@ -5428,6 +7839,7 @@ mod tests {
         }
         assert!(saw_replacement);
         assert!(saw_bound);
+        assert!(saw_cleared_config);
         let entries = rebroadcast.expect("migrated queues are rebroadcast for replay clients");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, queued_id);
@@ -6790,6 +9202,18 @@ mod tests {
         }
     }
 
+    async fn archive_order(engine: &mut EngineHandle, expected_len: usize) -> Vec<SessionId> {
+        loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::ArchiveOrder { sessions }) if sessions.len() == expected_len => {
+                    return sessions;
+                }
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn archived_chats_stay_archived_across_restarts_until_unarchived() {
         let data = tempfile::tempdir().unwrap();
@@ -6886,15 +9310,488 @@ mod tests {
             .send(EngineCommand::ArchiveSession { session: first })
             .unwrap();
         assert!(upserted(&mut one, first).await.archived);
+        assert_eq!(archive_order(&mut one, 1).await, [first]);
         two.commands
             .send(EngineCommand::ArchiveSession { session: second })
             .unwrap();
         assert!(upserted(&mut two, second).await.archived);
+        assert_eq!(archive_order(&mut two, 2).await, [first, second]);
+        two.commands
+            .send(EngineCommand::UnarchiveSession { session: first })
+            .unwrap();
+        assert!(!upserted(&mut two, first).await.archived);
+        assert_eq!(archive_order(&mut two, 1).await, [second]);
+        two.commands
+            .send(EngineCommand::ArchiveSession { session: first })
+            .unwrap();
+        assert!(upserted(&mut two, first).await.archived);
+        assert_eq!(archive_order(&mut two, 2).await, [second, first]);
         drop(one);
         drop(two);
 
         let (_engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| meta.archived));
+        assert_eq!(snapshot.archive_order, [second, first]);
+    }
+
+    #[tokio::test]
+    async fn archive_order_keeps_unbound_chats_in_archive_recency_order() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["native-one", "native-two"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let native_one = history::session_id(&slug, "native-one");
+        let native_two = history::session_id(&slug, "native-two");
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let unbound = loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) => break meta.id,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        };
+        let _ = spawned.try_recv();
+        for session in [native_one, unbound, native_two] {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine, session).await.archived);
+        }
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_one, unbound, native_two]
+        );
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_order_preserves_unbound_positions_when_native_order_changes() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["native-one", "native-two"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let native_one = history::session_id(&slug, "native-one");
+        let native_two = history::session_id(&slug, "native-two");
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let unbound = loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) => break meta.id,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        };
+        let _ = spawned.try_recv();
+        for session in [native_one, unbound, native_two] {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine, session).await.archived);
+        }
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_one, unbound, native_two]
+        );
+
+        let (mut other, _) = snapshot_after_start(data.path()).await;
+        other
+            .commands
+            .send(EngineCommand::UnarchiveSession {
+                session: native_one,
+            })
+            .unwrap();
+        assert!(!upserted(&mut other, native_one).await.archived);
+        assert_eq!(archive_order(&mut other, 1).await, [native_two]);
+        other
+            .commands
+            .send(EngineCommand::ArchiveSession {
+                session: native_one,
+            })
+            .unwrap();
+        assert!(upserted(&mut other, native_one).await.archived);
+        assert_eq!(archive_order(&mut other, 2).await, [native_two, native_one]);
+        other.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(other);
+
+        engine
+            .commands
+            .send(EngineCommand::ArchiveSession {
+                session: native_one,
+            })
+            .unwrap();
+        assert!(upserted(&mut engine, native_one).await.archived);
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_two, unbound, native_one]
+        );
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_order_inserts_newly_seen_native_archives_without_displacing_unbound_chats() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["native-one", "native-two"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let native_one = history::session_id(&slug, "native-one");
+        let native_two = history::session_id(&slug, "native-two");
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let unbound = loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) => break meta.id,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        };
+        let _ = spawned.try_recv();
+        for session in [native_one, unbound] {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine, session).await.archived);
+        }
+        assert_eq!(archive_order(&mut engine, 2).await, [native_one, unbound]);
+
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-two\", \"native-one\"]",
+        )
+        .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::ArchiveSession {
+                session: native_two,
+            })
+            .unwrap();
+        assert!(upserted(&mut engine, native_two).await.archived);
+        assert_eq!(
+            archive_order(&mut engine, 3).await,
+            [native_two, native_one, unbound]
+        );
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_order_does_not_revive_session_unarchived_in_another_engine() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["s1", "s2", "s3"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let s1 = history::session_id(&slug, "s1");
+        let s2 = history::session_id(&slug, "s2");
+        let s3 = history::session_id(&slug, "s3");
+
+        let (mut engine_a, _) = snapshot_after_start(data.path()).await;
+        let (mut engine_b, _) = snapshot_after_start(data.path()).await;
+
+        for session in [s1, s2] {
+            engine_a
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            assert!(upserted(&mut engine_a, session).await.archived);
+        }
+        assert_eq!(archive_order(&mut engine_a, 2).await, [s1, s2]);
+
+        engine_b
+            .commands
+            .send(EngineCommand::UnarchiveSession { session: s1 })
+            .unwrap();
+        assert!(!upserted(&mut engine_b, s1).await.archived);
+        assert_eq!(archive_order(&mut engine_b, 1).await, [s2]);
+
+        engine_a
+            .commands
+            .send(EngineCommand::ArchiveSession { session: s3 })
+            .unwrap();
+        let mut saw_s1_unarchived = false;
+        let mut saw_s3_archived = false;
+        let order = loop {
+            match engine_a.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) if meta.id == s1 => {
+                    assert!(!meta.archived);
+                    saw_s1_unarchived = true;
+                }
+                Some(EngineEvent::SessionUpserted(meta)) if meta.id == s3 => {
+                    assert!(meta.archived);
+                    saw_s3_archived = true;
+                }
+                Some(EngineEvent::ArchiveOrder { sessions }) => break sessions,
+                Some(_) => {}
+                None => panic!("the engine stopped before emitting ArchiveOrder"),
+            }
+        };
+        assert!(saw_s1_unarchived);
+        assert!(saw_s3_archived);
+        assert_eq!(order, [s2, s3]);
+
+        engine_a.commands.send(EngineCommand::Shutdown).unwrap();
+        engine_b.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(engine_a);
+        drop(engine_b);
+
+        let (_restarted, snapshot) = snapshot_after_start(data.path()).await;
+        assert_eq!(snapshot.archive_order, [s2, s3]);
+        assert!(
+            !snapshot
+                .sessions
+                .iter()
+                .find(|meta| meta.id == s1)
+                .unwrap()
+                .archived
+        );
+    }
+
+    #[test]
+    fn post_startup_rescan_reconciles_and_emits_persisted_archive_order() {
+        let (connector, _spawned) = recording_connector();
+        let (data, mut live, mut events, _notices) = test_live(connector);
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-one\", \"native-two\"]",
+        )
+        .unwrap();
+        live.archived = load_archived(data.path());
+        live.rebuild_archive_order();
+
+        let (unbound, account_id) = insert_test_session(&mut live, 9001);
+        live.set_archived(unbound, true);
+        while events.try_recv().is_ok() {}
+
+        let account = live.account_ref(account_id).unwrap();
+        let make_found = |native: &str| history::Found {
+            account: account.clone(),
+            native_id: native.into(),
+            title: native.into(),
+            cwd: PathBuf::from("/code/api"),
+            updated_at: Utc::now(),
+            source: history::Source::Codex(PathBuf::new()),
+        };
+        let found_two = make_found("native-two");
+        let found_one = make_found("native-one");
+        let native_one = found_one.session_id();
+        let native_two = found_two.session_id();
+
+        live.complete(Job::Rescan {
+            found: vec![found_two, found_one],
+            after: None,
+        });
+
+        let mut last_order = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::ArchiveOrder { sessions } = event {
+                last_order = Some(sessions);
+            }
+        }
+        assert_eq!(last_order, Some(vec![native_one, native_two, unbound]));
+
+        // Simulate another engine unarchiving native-one and archiving native-three.
+        std::fs::write(
+            data.path().join(ARCHIVED_FILE),
+            "[\"native-two\", \"native-three\"]",
+        )
+        .unwrap();
+        let found_three = make_found("native-three");
+        let native_three = found_three.session_id();
+        live.complete(Job::Rescan {
+            found: vec![found_three],
+            after: None,
+        });
+
+        let mut saw_one_unarchived = false;
+        let mut last_order = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::SessionUpserted(meta) if meta.id == native_one => {
+                    assert!(!meta.archived);
+                    saw_one_unarchived = true;
+                }
+                EngineEvent::ArchiveOrder { sessions } => last_order = Some(sessions),
+                _ => {}
+            }
+        }
+        assert!(saw_one_unarchived);
+        assert_eq!(last_order, Some(vec![native_two, unbound, native_three]));
+    }
+
+    #[test]
+    fn removing_or_deleting_sessions_prunes_live_archive_order() {
+        let (connector, _spawned) = recording_connector();
+        let (_data, mut live, _events, _notices) = test_live(connector);
+
+        let (deleted, _) = insert_test_session(&mut live, 9101);
+        let (project_session, _) = insert_test_session(&mut live, 9102);
+        let (failed_fork, _) = insert_test_session(&mut live, 9103);
+        let project = ProjectId::from_u128(9104);
+        live.sessions
+            .get_mut(&project_session)
+            .unwrap()
+            .meta
+            .project = project;
+        live.sessions.get_mut(&failed_fork).unwrap().fork = Some(ForkLaunch {
+            thread_id: "parent-native".into(),
+            before_turn_id: None,
+        });
+
+        for session in [deleted, project_session, failed_fork] {
+            live.set_archived(session, true);
+        }
+        assert_eq!(
+            live.archive_order(),
+            vec![deleted, project_session, failed_fork]
+        );
+
+        live.handle(EngineCommand::DeleteSession { session: deleted });
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(deleted))
+        );
+        assert_eq!(live.archive_order(), vec![project_session, failed_fork]);
+
+        live.handle(EngineCommand::RemoveProject { project });
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(project_session))
+        );
+        assert_eq!(live.archive_order(), vec![failed_fork]);
+
+        live.notice_disconnected(failed_fork);
+        assert!(
+            !live
+                .archive_order_runtime
+                .contains(&ArchiveOrderEntry::Session(failed_fork))
+        );
+        assert!(live.archive_order().is_empty());
     }
 
     #[tokio::test]
@@ -7930,5 +10827,1904 @@ command = "isolated-command"
         assert!(entry.meta.worktree);
         assert_eq!(entry.meta.cwd, worktree);
         assert_eq!(entry.meta.branch.as_deref(), Some("feature/test"));
+    }
+
+    #[test]
+    fn worktree_setup_script_reads_hyperlattice_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".hyperlattice.toml"),
+            r#"
+[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+async = false
+timeout_secs = 7
+"#,
+        )
+        .unwrap();
+        let script = find_worktree_setup_script(dir.path()).unwrap().unwrap();
+        assert_eq!(script.name, "setup");
+        assert_eq!(script.command, "echo ready> setup-ran");
+        assert!(!script.concurrent);
+        assert_eq!(script.timeout, Some(Duration::from_secs(7)));
+
+        std::fs::write(
+            dir.path().join(".hyperlattice.toml"),
+            r#"
+[scripts.setup]
+command = "echo ready> setup-ran"
+runOnWorktreeCreate = true
+"#,
+        )
+        .unwrap();
+        let script = find_worktree_setup_script(dir.path()).unwrap().unwrap();
+        assert!(script.concurrent);
+    }
+
+    #[test]
+    fn worktree_setup_script_falls_back_to_the_enclosing_git_root() {
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let nested = repository.path().join("crates/engine");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+
+        let script = find_worktree_setup_script(&nested).unwrap().unwrap();
+        assert_eq!(script.project_root, repository.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_setup_timeout_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "trap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let result = run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: Some(Duration::from_secs(1)),
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+            cancelled,
+        )
+        .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("timed out")),
+            "{result:?}"
+        );
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed-out setup child process survived");
+    }
+
+    #[test]
+    fn worktree_setup_requires_exact_local_trust() {
+        let repository = tempfile::tempdir().unwrap();
+        let output = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Untrusted { .. }))
+        ));
+        let key = trust_worktree_setup(repository.path()).unwrap().unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Trusted(_)))
+        ));
+
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo changed> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Untrusted { .. }))
+        ));
+    }
+
+    #[test]
+    fn worktree_setup_trust_is_stable_for_uncanonical_project_paths() {
+        let repository = tempfile::tempdir().unwrap();
+        let output = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        let nested = repository.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+
+        trust_worktree_setup(&nested.join("..")).unwrap();
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Trusted(_)))
+        ));
+    }
+
+    #[test]
+    fn untrusted_worktree_setup_is_rejected_before_checkout_creation() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            "[scripts.setup]\ncommand = \"echo ready> setup-ran\"\nrun_on_worktree_create = true\nasync = false\n",
+        )
+        .unwrap();
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/untrusted".into()),
+        });
+
+        assert!(live.sessions.is_empty());
+        assert!(
+            !repository
+                .path()
+                .join(".worktrees/feature-untrusted")
+                .exists()
+        );
+        let branches = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["branch", "--list", "feature/untrusted"])
+            .output()
+            .unwrap();
+        assert!(branches.status.success());
+        assert!(branches.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_accepts_worktree_setup_cancellation() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            true,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sleep 30; echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/cancel-drain".into()),
+            })
+            .unwrap();
+        let session = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                    break meta.id;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CancelWorktreeSetup { session })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), shutdown.recv())
+            .await
+            .expect("cancelled setup did not finish shutdown");
+        assert!(
+            !repository
+                .path()
+                .join(".worktrees/feature-cancel-drain/setup-ran")
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_worktree_setup_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "trap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: None,
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+            cancelled,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("child.pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        cancel.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancellation timed out")
+            .unwrap();
+        assert!(matches!(result, Err(ref error) if error == "cancelled"));
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("cancelled setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_worktree_setup_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "sh -c 'echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: None,
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+            cancelled,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("child.pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        task.abort();
+        let _ = task.await;
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("aborted setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_setup_log_is_private_and_capped() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let result = run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "head -c 1100000 /dev/zero | tr '\\0' x".into(),
+                concurrent: false,
+                timeout: Some(Duration::from_secs(5)),
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("logs/setup.log"),
+            cancelled,
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let log = dir.path().join("logs/setup.log");
+        let metadata = std::fs::metadata(&log).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(log.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(metadata.len() < MAX_WORKTREE_SETUP_LOG_BYTES as u64 + 128);
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains("[setup output truncated]")
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_worktree_setup_finishes_before_queued_prompts_start() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            "[scripts.setup]\ncommand = \"echo ready> setup-ran\"\nrun_on_worktree_create = true\nasync = false\n",
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        assert!(!live.agents.contains_key(&session));
+        assert!(live.worktree_setup_blocks_turns(session));
+
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "implement it".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(live.turn_queues[&session].len(), 1);
+        assert!(!live.agents.contains_key(&session));
+
+        let job = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("setup timed out");
+        live.complete(job);
+
+        let worktree = repository.path().join(".worktrees/feature-setup");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("setup-ran"))
+                .unwrap()
+                .trim(),
+            "ready"
+        );
+        assert!(live.agents.contains_key(&session));
+        assert!(!live.turn_queues.contains_key(&session));
+        assert!(live.active_turns.contains(&session));
+        assert!(!live.worktree_setups.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn failing_blocking_worktree_setup_cancels_queued_prompts_for_restore() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "exit 42"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/failing-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "restore me".into(),
+            attachments: Vec::new(),
+        });
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("failing setup timed out");
+        live.complete(job);
+
+        assert!(!live.agents.contains_key(&session));
+        assert!(!live.turn_queues.contains_key(&session));
+        let mut restored = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                EngineEvent::TurnQueueCancelled { session: id, entries }
+                    if id == session
+                        && entries.iter().any(|entry| entry.text.as_ref() == "restore me")
+            ) {
+                restored = true;
+            }
+        }
+        assert!(restored, "queued prompt was not emitted for restoration");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clearing_session_cancels_blocking_setup_before_new_turns() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/clear-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-clear-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+
+        live.handle(EngineCommand::ClearSession { session });
+        assert!(live.worktree_setup_blocks_turns(session));
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "continue".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(live.turn_queues[&session].len(), 1);
+        assert!(!live.agents.contains_key(&session));
+
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("cancelled setup timed out");
+        live.complete(job);
+        assert!(!live.worktree_setups.contains_key(&session));
+        assert!(live.active_turns.contains(&session));
+
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("cleared setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_session_cancels_setup_and_removes_its_log() {
+        let (data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/delete-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-delete-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        let log = data
+            .path()
+            .join("worktree-setup")
+            .join(format!("{session}.log"));
+        assert!(log.exists());
+
+        live.handle(EngineCommand::DeleteSession { session });
+        assert!(!log.exists());
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("deleted setup timed out");
+        live.complete(job);
+
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("deleted setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_shutdown_cancels_worktree_setup_process_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            false,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/shutdown-setup".into()),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    engine.events.recv().await,
+                    Some(EngineEvent::SessionUpserted(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-shutdown-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), shutdown.recv())
+            .await
+            .expect("interactive shutdown did not finish");
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("shutdown left a setup child process alive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_shutdown_waits_for_async_worktree_setup() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            true,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sleep 1; echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/async-setup".into()),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    engine.events.recv().await,
+                    Some(EngineEvent::SessionUpserted(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), shutdown.recv())
+                .await
+                .is_err(),
+            "headless shutdown finished before asynchronous setup"
+        );
+        tokio::time::timeout(Duration::from_secs(4), shutdown.recv())
+            .await
+            .expect("headless shutdown did not wait for asynchronous setup");
+        let worktree = repository.path().join(".worktrees/feature-async-setup");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("setup-ran"))
+                .unwrap()
+                .trim(),
+            "ready"
+        );
+    }
+    #[test]
+    fn compact_handoff_context_bounds_long_unicode_redacts_secrets_and_keeps_signals() {
+        let base64_blob = "A".repeat(120);
+        let mut events = vec![
+            AgentEvent::UserMessage(format!(
+                "Original request: fix UTF-8 🚀 日本語 handling with sk-ant-api03-1234567890abcdefghijklmnop and OPENAI_API_KEY=live_key_9876543210abcd\0\x07\ndata:image/png;base64,{base64_blob}"
+            )),
+            AgentEvent::TextDelta(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig\nUsing ghp_1234567890abcdefghijklmnop"
+                    .into(),
+            ),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ];
+        for i in 0..40 {
+            events.push(AgentEvent::UserMessage(format!(
+                "Middle turn {i}: {}",
+                "é".repeat(400)
+            )));
+            events.push(AgentEvent::TextDelta(format!(
+                "Middle reply {i}: {}",
+                "中".repeat(400)
+            )));
+            events.push(AgentEvent::TurnEnded(hl_core::StopReason::EndTurn));
+        }
+        events.extend([
+            AgentEvent::Compacted {
+                summary: "Decided on atomic writes".into(),
+                before_tokens: None,
+                after_tokens: None,
+            },
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: hl_core::ToolCallId::new("tc-1"),
+                kind: hl_core::ToolKind::Edit,
+                title: "Edit parser".into(),
+                status: ToolStatus::Failed,
+                content: vec![ToolContent::Diff(Box::new(hl_core::FileDiff {
+                    path: PathBuf::from("crates/engine/src/live.rs"),
+                    old_text: None,
+                    new_text: "new".into(),
+                }))],
+            }),
+            AgentEvent::Diff(hl_core::FileDiff {
+                path: PathBuf::from("crates/engine/src/live.rs"),
+                old_text: None,
+                new_text: "newer".into(),
+            }),
+            AgentEvent::ShellOutput {
+                command: "cargo test -p hl-engine".into(),
+                output: "failed".into(),
+                exit_code: Some(101),
+                local_only: false,
+                verification: false,
+            },
+            AgentEvent::Error(hl_core::ProviderError {
+                message: "rate limited".into(),
+                retryable: true,
+            }),
+            AgentEvent::UserMessage("Recent follow-up with café".into()),
+            AgentEvent::TextDelta("Ready to patch the last test.".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+        ]);
+
+        let compact = compact_handoff_context(&events).unwrap();
+        assert!(compact.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
+        assert!(compact.contains("Original request: fix UTF-8 🚀 日本語 handling"));
+        assert!(compact.contains("characters of earlier transcript omitted"));
+        assert!(compact.contains("[binary attachment omitted]"));
+        assert!(!compact.contains('\0'));
+        assert!(!compact.contains('\x07'));
+        assert!(!compact.contains("sk-ant-api03-1234567890abcdefghijklmnop"));
+        assert!(!compact.contains("live_key_9876543210abcd"));
+        assert!(!compact.contains("MIIEowIBAAKCAQEAtest"));
+        assert!(!compact.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(!compact.contains("ghp_1234567890abcdefghijklmnop"));
+        assert!(compact.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(compact.contains("[REDACTED PRIVATE KEY]"));
+        assert!(compact.contains("Bearer [REDACTED]"));
+        assert!(compact.contains("Compacted context: Decided on atomic writes"));
+        assert!(compact.contains("Tool (failed): Edit parser"));
+        assert_eq!(
+            compact
+                .matches("File changed: crates/engine/src/live.rs")
+                .count(),
+            1
+        );
+        assert!(compact.contains("Shell: cargo test -p hl-engine (exit 101)"));
+        assert!(compact.contains("Error: rate limited"));
+        assert!(compact.contains("User: Recent follow-up with café"));
+        assert!(compact.contains("Assistant: Ready to patch the last test."));
+
+        let huge_line = vec![AgentEvent::UserMessage("λ".repeat(15_000))];
+        let bounded = compact_handoff_context(&huge_line).unwrap();
+        assert!(bounded.chars().count() <= MAX_HANDOFF_MESSAGE_CHARS + 128);
+        assert!(bounded.contains("characters omitted"));
+
+        let data_with_unicode_boundary = format!("data:{}ééé", "a".repeat(122));
+        assert_eq!(
+            sanitize_context_text(&data_with_unicode_boundary),
+            data_with_unicode_boundary
+        );
+        let data_space_unicode_boundary = format!("data: {}é tail", "a".repeat(121));
+        assert!(
+            compact_handoff_context(&[AgentEvent::UserMessage(data_space_unicode_boundary)])
+                .unwrap()
+                .contains("é tail")
+        );
+
+        let data_then_instruction =
+            format!("data:image/png;base64,{base64_blob}\nNever touch production");
+        assert_eq!(
+            sanitize_context_text(&data_then_instruction),
+            "[binary attachment omitted]\nNever touch production"
+        );
+
+        let wrapped_data_then_instruction = format!(
+            "data:image/png;base64,{}\n{}\nABCD==\nKeep this instruction",
+            "A".repeat(54),
+            "B".repeat(76),
+        );
+        assert_eq!(
+            sanitize_context_text(&wrapped_data_then_instruction),
+            "[binary attachment omitted]\nKeep this instruction"
+        );
+
+        let quoted_json =
+            r#"{"api_key": "raw_secret_val_987654", "OPENAI_API_KEY": "other_secret_123456"}"#;
+        let redacted_json = redact_secrets(quoted_json);
+        assert!(!redacted_json.contains("raw_secret_val_987654"));
+        assert!(!redacted_json.contains("other_secret_123456"));
+        assert_eq!(
+            redacted_json,
+            r#"{"api_key": "[REDACTED]", "OPENAI_API_KEY": "[REDACTED]"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_non_empty_chat_transfers_bounded_context_once_and_preserves_prompt() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-native-1" }
+                }))
+                .await;
+                for _ in 0..2 {
+                    let request = peer.read().await;
+                    assert_eq!(request["method"], "session/prompt");
+                    let text = request["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    prompt_tx.send(text).unwrap();
+                    peer.send(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }))
+                    .await;
+                }
+            }
+        });
+
+        let (_data, mut live, mut events, mut notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Investigate cache invalidation bug using sk-ant-api03-1234567890abcdefghijklmnop\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Found stale epoch key in history cache.\"}]}}\n"
+            ),
+        )
+        .unwrap();
+
+        let parent = SessionId::from_u128(9101);
+        let project = ProjectId::random();
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project,
+                    title: "Investigate cache invalidation bug".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("codex-native-1".into()),
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+
+        let mut child_meta = None;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::SessionUpserted(meta) = event
+                && meta.parent == Some(parent)
+            {
+                child_meta = Some(meta);
+            }
+        }
+        let child = child_meta.expect("child session created").id;
+        assert!(live.pending_switch_contexts.contains_key(&child));
+
+        // Send first prompt immediately before the async context load finishes.
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "Please write the regression test".into(),
+            attachments: Vec::new(),
+        });
+        assert!(prompt_rx.try_recv().is_err());
+
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let first_provider_prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first_provider_prompt.contains(
+            "This chat was switched from another account or provider in the same workspace."
+        ));
+        assert!(!first_provider_prompt.contains("another machine"));
+        assert!(first_provider_prompt.contains("User: Investigate cache invalidation bug"));
+        assert!(
+            first_provider_prompt.contains("Assistant: Found stale epoch key in history cache.")
+        );
+        assert!(!first_provider_prompt.contains("sk-ant-api03-1234567890abcdefghijklmnop"));
+        assert!(first_provider_prompt.contains("[REDACTED]"));
+        assert!(
+            first_provider_prompt
+                .ends_with("User's next prompt:\nPlease write the regression test")
+        );
+
+        // User-visible echo and title must preserve the user's prompt intact without hidden context.
+        let mut user_echoes = Vec::new();
+        let mut updated_title = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage(text),
+                } if session == child => user_echoes.push(text),
+                EngineEvent::SessionUpserted(meta) if meta.id == child => {
+                    updated_title = Some(meta.title);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(user_echoes, vec!["Please write the regression test"]);
+        assert_eq!(
+            updated_title.as_deref(),
+            Some("Please write the regression test")
+        );
+        assert!(!live.resume_contexts.contains_key(&child));
+
+        // Finish turn 1, then send turn 2 and verify one-shot consumption.
+        while let Ok(Some(notice)) =
+            tokio::time::timeout(Duration::from_secs(5), notices.recv()).await
+        {
+            let ended =
+                matches!(notice, SessionNotice::TurnFinished { session, .. } if session == child);
+            live.handle_notice(notice);
+            if ended {
+                break;
+            }
+        }
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "Now run cargo clippy".into(),
+            attachments: Vec::new(),
+        });
+        let second_provider_prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_provider_prompt, "Now run cargo clippy");
+
+        // Replacing the session after consumption must not resurrect the context.
+        let replacement = Found {
+            account: AccountRef {
+                id: AccountSlot::ClaudeMain.id(),
+                provider: ProviderId::Claude,
+                slug: "claude-main".into(),
+            },
+            native_id: "claude-native-1".into(),
+            title: "Please write the regression test".into(),
+            cwd: dir.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Claude(dir.path().join("claude.jsonl")),
+        };
+        let replacement_id = replacement.session_id();
+        live.resolve(&mut vec![replacement], child, Utc::now());
+        assert!(!live.resume_contexts.contains_key(&replacement_id));
+    }
+
+    #[tokio::test]
+    async fn switching_session_replaced_before_context_load_drains_buffered_prompt() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-replaced-1" }
+                }))
+                .await;
+                let request = peer.read().await;
+                assert_eq!(request["method"], "session/prompt");
+                let prompt = request["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = prompt_tx.send(prompt);
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
+                .await;
+            }
+        });
+        let (_data, mut live, mut events, _notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = dir.path().join("parent-replace.jsonl");
+        std::fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"prior parent request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior parent answer\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let (parent, _) = insert_test_session(&mut live, 9107);
+        live.sessions.get_mut(&parent).unwrap().meta.cwd = dir.path().to_owned();
+        live.sessions.get_mut(&parent).unwrap().native = Some("codex-parent-replace".into());
+        live.sessions.get_mut(&parent).unwrap().source = Some(Source::Codex(rollout));
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.id != parent => Some(meta.id),
+                _ => None,
+            })
+            .expect("child session created");
+        assert!(live.pending_switch_contexts.contains_key(&child));
+
+        // Buffer a prompt while Job::SwitchAccountContext is still in flight.
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "follow up before context finishes".into(),
+            attachments: Vec::new(),
+        });
+
+        // Replace the child session before the background context load completes.
+        let replacement = Found {
+            account: AccountRef {
+                id: AccountSlot::ClaudeMain.id(),
+                provider: ProviderId::Claude,
+                slug: "claude-main".into(),
+            },
+            native_id: "claude-replaced-1".into(),
+            title: "follow up before context finishes".into(),
+            cwd: dir.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Claude(dir.path().join("claude-replaced.jsonl")),
+        };
+        let replacement_id = replacement.session_id();
+        live.resolve(&mut vec![replacement], child, Utc::now());
+        assert!(!live.pending_switch_contexts.contains_key(&child));
+        assert!(live.pending_switch_contexts.contains_key(&replacement_id));
+
+        // Now complete the in-flight SwitchAccountContext job.
+        while let Some(joined) = live.tasks.join_next().await {
+            if let Ok(job) = joined {
+                live.complete(job);
+            }
+        }
+        assert!(live.pending_switch_contexts.is_empty());
+
+        let delivered = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivered.contains("User: prior parent request"));
+        assert!(delivered.contains("Assistant: prior parent answer"));
+        assert!(delivered.ends_with("User's next prompt:\nfollow up before context finishes"));
+    }
+
+    #[tokio::test]
+    async fn switching_empty_draft_and_same_account_keep_lightweight_behavior() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (draft, _) = insert_test_session(&mut live, 9102);
+
+        // Same-account switch is a no-op.
+        live.handle(EngineCommand::SwitchAccount {
+            session: draft,
+            account: AccountSlot::CodexMain.id(),
+        });
+        let mut saw_already_using = false;
+        let mut saw_upsert = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::Notice(notice) if notice.text.contains("Already using") => {
+                    saw_already_using = true;
+                }
+                EngineEvent::SessionUpserted(_) => saw_upsert = true,
+                _ => {}
+            }
+        }
+        assert!(saw_already_using);
+        assert!(!saw_upsert);
+
+        // Empty draft switches in-place without creating a child or loading context.
+        live.handle(EngineCommand::SwitchAccount {
+            session: draft,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        assert_eq!(live.sessions.len(), 1);
+        assert_eq!(live.sessions[&draft].account, AccountSlot::ClaudeMain.id());
+        assert_eq!(live.sessions[&draft].meta.parent, None);
+        assert!(live.resume_contexts.is_empty());
+        assert!(live.pending_switch_contexts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_session_with_missing_history_succeeds_without_context() {
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let prompt_tx = prompt_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await;
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "claude-missing-1" }
+                }))
+                .await;
+                let request = peer.read().await;
+                let text = request["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                prompt_tx.send(text).unwrap();
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
+                .await;
+            }
+        });
+
+        let (_data, mut live, mut events, _notices) = test_live(connector);
+        let dir = tempfile::tempdir().unwrap();
+        let parent = SessionId::from_u128(9103);
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project: ProjectId::random(),
+                    title: "Missing history".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("missing-native".into()),
+                source: Some(Source::Codex(dir.path().join("does-not-exist.jsonl"))),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.parent == Some(parent) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+
+        live.handle(EngineCommand::Prompt {
+            session: child,
+            text: "start fresh".into(),
+            attachments: Vec::new(),
+        });
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+        let received = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, "start fresh");
+    }
+
+    #[tokio::test]
+    async fn switching_session_with_cutoff_truncates_transferred_context() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("cutoff.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"turn zero request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn zero reply\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"reverted turn one request\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reverted turn one reply\"}]}}\n"
+            ),
+        )
+        .unwrap();
+
+        let parent = SessionId::from_u128(9104);
+        live.sessions.insert(
+            parent,
+            Entry {
+                meta: SessionMeta {
+                    id: parent,
+                    account: AccountSlot::CodexMain.id(),
+                    project: ProjectId::random(),
+                    title: "Cutoff chat".into(),
+                    cwd: dir.path().to_owned(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: AccountSlot::CodexMain.id(),
+                native: Some("cutoff-native".into()),
+                source: Some(Source::Codex(transcript)),
+                fork: None,
+                history_cutoff: Some(1),
+            },
+        );
+
+        live.handle(EngineCommand::SwitchAccount {
+            session: parent,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        let child = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) if meta.parent == Some(parent) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+        while let Some(job) = live.tasks.join_next().await {
+            live.complete(job.unwrap());
+        }
+
+        let ctx = live
+            .resume_contexts
+            .get(&child)
+            .expect("child context loaded");
+        assert_eq!(ctx.origin, ResumeContextOrigin::AccountSwitch);
+        assert!(ctx.transcript.contains("turn zero request"));
+        assert!(ctx.transcript.contains("turn zero reply"));
+        assert!(!ctx.transcript.contains("reverted turn one"));
+    }
+
+    #[tokio::test]
+    async fn account_switch_context_consumed_by_steer_and_cleared_on_clear_session() {
+        let (_data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 9105);
+        live.resume_contexts.insert(
+            session,
+            ResumeContext::account_switch("User: earlier task\nAssistant: done\n".into()),
+        );
+        live.handle(EngineCommand::SteerTurn {
+            session,
+            text: "adjust approach".into(),
+            attachments: Vec::new(),
+        });
+        assert!(!live.resume_contexts.contains_key(&session));
+
+        let (cleared, _) = insert_test_session(&mut live, 9106);
+        let inbox = live.data.join("handoffs/inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let transcript = live.data.join("cleared-transcript.jsonl");
+        std::fs::write(&transcript, "{\"role\":\"user\",\"text\":\"stale\"}\n").unwrap();
+        let worktree = live.data.join("cleared-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let record = crate::handoff::HandoffInboxRecord {
+            version: 1,
+            id: "cleared-handoff".into(),
+            received_at: Utc::now(),
+            title: "Cleared".into(),
+            worktree,
+            transcript: transcript.clone(),
+            provider: Some("codex".into()),
+            native_id: None,
+            archived: false,
+            deleted: false,
+        };
+        std::fs::write(
+            inbox.join("cleared-handoff.json"),
+            serde_json::to_string(&record).unwrap(),
+        )
+        .unwrap();
+        live.handoffs.insert(
+            cleared,
+            HandoffState {
+                id: "cleared-handoff".into(),
+                transcript,
+                context: Some("stale handoff context".into()),
+            },
+        );
+        live.resume_contexts
+            .insert(cleared, ResumeContext::account_switch("User: stale".into()));
+        live.pending_switch_contexts
+            .insert(cleared, PendingSwitchContext::new(0));
+        live.handle(EngineCommand::ClearSession { session: cleared });
+        assert!(!live.handoffs.contains_key(&cleared));
+        assert!(!live.resume_contexts.contains_key(&cleared));
+        assert!(!live.pending_switch_contexts.contains_key(&cleared));
+        assert!(
+            crate::handoff::read_inbox_records(&inbox)
+                .iter()
+                .all(|item| item.deleted)
+        );
+        live.handle(EngineCommand::SwitchAccount {
+            session: cleared,
+            account: AccountSlot::ClaudeMain.id(),
+        });
+        assert!(live.resume_contexts.is_empty());
+        assert!(live.pending_switch_contexts.is_empty());
+        live.handle(EngineCommand::DeleteSession { session: cleared });
+        live.import_handoff_inbox();
+        assert!(!live.sessions.contains_key(&cleared));
+    }
+
+    #[tokio::test]
+    async fn import_session_keeps_machine_handoff_wording_distinct_from_account_switch() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        live.handle(EngineCommand::ImportSession {
+            account: AccountSlot::ClaudeMain.id(),
+            project: ProjectId::random(),
+            title: "Imported chat".into(),
+            cwd: PathBuf::from("/tmp/import-test"),
+            events: vec![AgentEvent::UserMessage("from remote host".into())],
+            native_id: None,
+            resume_context: true,
+        });
+        let imported = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                EngineEvent::SessionUpserted(meta) => Some(meta.id),
+                _ => None,
+            })
+            .unwrap();
+        let ctx = live.resume_contexts.get(&imported).unwrap();
+        assert_eq!(ctx.origin, ResumeContextOrigin::MachineHandoff);
+        let wrapped = prompt_with_resume_context(ctx, "continue".into());
+        assert!(wrapped.contains("This chat was handed off from another machine."));
+        assert!(wrapped.ends_with("User's first prompt after handoff:\ncontinue"));
+    }
+
+    #[tokio::test]
+    async fn switching_continued_handoff_and_very_long_chat_preserves_opening_and_recent_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff_transcript = dir.path().join("handoff.jsonl");
+        std::fs::write(
+            &handoff_transcript,
+            concat!(
+                "{\"role\":\"user\",\"text\":\"original handoff request\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"original handoff reply\"}\n"
+            ),
+        )
+        .unwrap();
+        let local_rollout = dir.path().join("continued.jsonl");
+        let wrapped_local_prompt = prompt_with_handoff_context(
+            "User: original handoff request\nAssistant: original handoff reply\n",
+            "new local turn after handoff".into(),
+        );
+        let wrapped_user_line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": wrapped_local_prompt}],
+            }
+        });
+        std::fs::write(
+            &local_rollout,
+            format!(
+                "{wrapped_user_line}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"local follow-up reply\"}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        let combined = load_switch_account_context(
+            Some(handoff_transcript),
+            Some(Source::Codex(local_rollout.clone())),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(combined.matches("original handoff request").count(), 1);
+        assert!(!combined.contains(HANDOFF_PROMPT_PREFIX));
+        assert!(combined.contains("User: original handoff request"));
+        assert!(combined.contains("User: new local turn after handoff"));
+        assert!(combined.contains("Assistant: local follow-up reply"));
+
+        // Rewound handoff sessions must honor history_cutoff on handoff_transcript events
+        // and must not fall back to an untruncated fallback context.
+        let rewound_handoff = dir.path().join("rewound-handoff.jsonl");
+        std::fs::write(
+            &rewound_handoff,
+            concat!(
+                "{\"role\":\"user\",\"text\":\"handoff turn zero\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"handoff reply zero\"}\n",
+                "{\"role\":\"user\",\"text\":\"handoff reverted turn one\"}\n",
+                "{\"role\":\"assistant\",\"text\":\"handoff reverted reply one\"}\n"
+            ),
+        )
+        .unwrap();
+        let truncated_handoff = load_switch_account_context(
+            Some(rewound_handoff.clone()),
+            None,
+            None,
+            None,
+            Some(1),
+            Some("User: untruncated fallback".into()),
+        )
+        .unwrap();
+        assert!(truncated_handoff.contains("handoff turn zero"));
+        assert!(truncated_handoff.contains("handoff reply zero"));
+        assert!(!truncated_handoff.contains("handoff reverted turn one"));
+        assert!(
+            load_switch_account_context(
+                Some(rewound_handoff.clone()),
+                None,
+                None,
+                None,
+                Some(0),
+                Some("User: untruncated fallback".into()),
+            )
+            .is_none()
+        );
+
+        // Rewinding a continued handoff to local turn 0 must keep the imported handoff
+        // transcript while dropping local turns at or after the checkpoint.
+        let rewound_continued = load_switch_account_context(
+            Some(rewound_handoff),
+            Some(Source::Codex(local_rollout)),
+            None,
+            None,
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert!(rewound_continued.contains("handoff turn zero"));
+        assert!(rewound_continued.contains("handoff reverted turn one"));
+        assert!(!rewound_continued.contains("new local turn after handoff"));
+
+        // Chat with > 4000 events must still preserve its opening request in the head.
+        let long_rollout = dir.path().join("very-long.jsonl");
+        let mut lines = String::new();
+        lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"very first opening request\"}]}}\n");
+        for i in 0..2_200 {
+            lines.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"turn {i}\"}}]}}}}\n"
+            ));
+            lines.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"reply {i}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&long_rollout, lines).unwrap();
+        let long_ctx = load_switch_account_context(
+            None,
+            Some(Source::Codex(long_rollout)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(long_ctx.contains("User: very first opening request"));
+        assert!(long_ctx.contains("Assistant: reply 2199"));
+        assert!(long_ctx.chars().count() <= HANDOFF_CONTEXT_CHARS + 128);
     }
 }

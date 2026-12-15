@@ -163,6 +163,16 @@ pub enum Purpose {
         cwd: std::path::PathBuf,
         target: String,
     },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+    },
+    MergePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {
