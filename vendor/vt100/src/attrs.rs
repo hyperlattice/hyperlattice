@@ -192,6 +192,14 @@ impl Attrs {
         hyperlink_uri(u16::from_le_bytes(self.hyperlink))
     }
 
+    pub(crate) fn hyperlink_id(&self) -> [u8; 2] {
+        self.hyperlink
+    }
+
+    pub(crate) fn set_hyperlink_id(&mut self, id: [u8; 2]) {
+        self.hyperlink = id;
+    }
+
     pub(crate) fn reset_preserve_hyperlink(&mut self) {
         let hyperlink = self.hyperlink;
         *self = Self::default();

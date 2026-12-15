@@ -493,6 +493,327 @@ impl Row {
         self.scrollback_run_len -= 1;
     }
 
+    pub(crate) fn shrink_scrollback_run_by(&mut self, count: usize) {
+        let count = u16::try_from(count).unwrap_or(self.scrollback_run_len);
+        self.scrollback_run_len = self.scrollback_run_len.saturating_sub(count);
+    }
+
+    pub(crate) fn encode_scrollback(&self, out: &mut Vec<u8>, prev_cols: &mut u16) {
+        const KIND_FRESH: u8 = 0;
+        const KIND_REPEATED: u8 = 1;
+        const KIND_PLAIN: u8 = 2;
+        const KIND_STYLED: u8 = 3;
+        const KIND_SPANNED: u8 = 4;
+        const KIND_CELLS: u8 = 5;
+        const FLAG_WRAPPED: u8 = 1 << 3;
+        const FLAG_RUN_LEN: u8 = 1 << 4;
+        const FLAG_DIRTY: u8 = 1 << 5;
+        const FLAG_SAME_COLS: u8 = 1 << 6;
+
+        let cols = self.cols();
+        let kind = match &self.storage {
+            RowStorage::Fresh(_) => KIND_FRESH,
+            RowStorage::RepeatedPlain(..) => KIND_REPEATED,
+            RowStorage::Plain(_) => KIND_PLAIN,
+            RowStorage::StyledPlain { .. } => KIND_STYLED,
+            RowStorage::SpannedPlain { .. } => KIND_SPANNED,
+            RowStorage::Cells(_) => KIND_CELLS,
+        };
+        let same_cols = cols == *prev_cols;
+        let has_run_len = self.scrollback_run_len != 1;
+        let dirty_flag = kind == KIND_STYLED && self.dirty;
+        let mut header = kind;
+        if self.wrapped {
+            header |= FLAG_WRAPPED;
+        }
+        if has_run_len {
+            header |= FLAG_RUN_LEN;
+        }
+        if dirty_flag {
+            header |= FLAG_DIRTY;
+        }
+        if same_cols {
+            header |= FLAG_SAME_COLS;
+        }
+        out.push(header);
+        if !same_cols {
+            out.extend_from_slice(&cols.to_le_bytes());
+            *prev_cols = cols;
+        }
+        if has_run_len {
+            out.extend_from_slice(&self.scrollback_run_len.to_le_bytes());
+        }
+        match &self.storage {
+            RowStorage::Fresh(_) => {}
+            RowStorage::RepeatedPlain(byte, _) => {
+                out.push(*byte);
+            }
+            RowStorage::Plain(bytes) => {
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                let trimmed = bytes[..logical_len]
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .map_or(0, |pos| pos + 1);
+                out.extend_from_slice(&u16::try_from(trimmed).unwrap().to_le_bytes());
+                out.extend_from_slice(&bytes[..trimmed]);
+            }
+            RowStorage::StyledPlain { bytes, cells } => {
+                encode_attrs(styled_attrs(cells), out);
+                let logical_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+                out.extend_from_slice(&u16::try_from(logical_len).unwrap().to_le_bytes());
+                out.extend_from_slice(&bytes[..logical_len]);
+            }
+            RowStorage::SpannedPlain {
+                bytes,
+                cells,
+                start,
+                end,
+            } => {
+                encode_attrs(styled_attrs(cells), out);
+                out.extend_from_slice(&start.to_le_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+                let last_nz = bytes
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .map_or(0, |pos| pos + 1);
+                let trimmed = last_nz.max(usize::from(*end)).min(bytes.len());
+                out.extend_from_slice(&u16::try_from(trimmed).unwrap().to_le_bytes());
+                out.extend_from_slice(&bytes[..trimmed]);
+            }
+            RowStorage::Cells(cells) => {
+                let logical_len = if self.dirty {
+                    usize::from(self.fresh_len).min(cells.len())
+                } else {
+                    cells.len()
+                };
+                let trimmed = cells[..logical_len]
+                    .iter()
+                    .rposition(|cell| cell != &EMPTY_CELL)
+                    .map_or(0, |pos| pos + 1);
+                out.extend_from_slice(&u16::try_from(trimmed).unwrap().to_le_bytes());
+                let mut prev_attrs = crate::attrs::Attrs::default();
+                for cell in &cells[..trimmed] {
+                    let bytes = cell.bytes();
+                    let cell_attrs = *cell.attrs();
+                    let attrs_changed = cell_attrs != prev_attrs;
+                    let mut flags = u8::try_from(bytes.len()).unwrap();
+                    if attrs_changed {
+                        flags |= 0x20;
+                    }
+                    if cell.is_wide_continuation() {
+                        flags |= 0x40;
+                    }
+                    if cell.is_wide() {
+                        flags |= 0x80;
+                    }
+                    out.push(flags);
+                    if attrs_changed {
+                        encode_attrs(cell_attrs, out);
+                        prev_attrs = cell_attrs;
+                    }
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_scrollback(
+        data: &[u8],
+        cursor: &mut usize,
+        prev_cols: &mut u16,
+    ) -> Self {
+        const KIND_MASK: u8 = 0b0000_0111;
+        const KIND_FRESH: u8 = 0;
+        const KIND_REPEATED: u8 = 1;
+        const KIND_PLAIN: u8 = 2;
+        const KIND_STYLED: u8 = 3;
+        const KIND_SPANNED: u8 = 4;
+        const KIND_CELLS: u8 = 5;
+        const FLAG_WRAPPED: u8 = 1 << 3;
+        const FLAG_RUN_LEN: u8 = 1 << 4;
+        const FLAG_DIRTY: u8 = 1 << 5;
+        const FLAG_SAME_COLS: u8 = 1 << 6;
+
+        let header = read_u8(data, cursor);
+        let kind = header & KIND_MASK;
+        let wrapped = header & FLAG_WRAPPED != 0;
+        let has_run_len = header & FLAG_RUN_LEN != 0;
+        let dirty_flag = header & FLAG_DIRTY != 0;
+        let same_cols = header & FLAG_SAME_COLS != 0;
+
+        let cols = if same_cols {
+            *prev_cols
+        } else {
+            let c = read_u16(data, cursor);
+            *prev_cols = c;
+            c
+        };
+        let scrollback_run_len = if has_run_len {
+            read_u16(data, cursor)
+        } else {
+            1
+        };
+
+        match kind {
+            KIND_FRESH => Self {
+                storage: RowStorage::Fresh(cols),
+                wrapped,
+                dirty: false,
+                fresh_len: cols,
+                plain: true,
+                scrollback_run_len,
+            },
+            KIND_REPEATED => {
+                let byte = read_u8(data, cursor);
+                Self {
+                    storage: RowStorage::RepeatedPlain(byte, cols),
+                    wrapped,
+                    dirty: false,
+                    fresh_len: cols,
+                    plain: true,
+                    scrollback_run_len,
+                }
+            }
+            KIND_PLAIN => {
+                let trimmed = usize::from(read_u16(data, cursor));
+                let src = read_slice(data, cursor, trimmed);
+                let mut bytes = vec![0u8; usize::from(cols)];
+                bytes[..trimmed].copy_from_slice(src);
+                Self {
+                    storage: RowStorage::Plain(bytes),
+                    wrapped,
+                    dirty: false,
+                    fresh_len: cols,
+                    plain: true,
+                    scrollback_run_len,
+                }
+            }
+            KIND_STYLED => {
+                let attrs = decode_attrs(data, cursor);
+                let logical_len = read_u16(data, cursor);
+                let logical_usize = usize::from(logical_len);
+                let src = read_slice(data, cursor, logical_usize);
+                if let Some(cells) = styled_cells(attrs) {
+                    let mut bytes = vec![0u8; usize::from(cols)];
+                    bytes[..logical_usize].copy_from_slice(src);
+                    Self {
+                        storage: RowStorage::StyledPlain {
+                            bytes: bytes.into_boxed_slice(),
+                            cells,
+                        },
+                        wrapped,
+                        dirty: dirty_flag,
+                        fresh_len: if dirty_flag { logical_len } else { cols },
+                        plain: true,
+                        scrollback_run_len,
+                    }
+                } else {
+                    let mut cells = Vec::with_capacity(usize::from(cols));
+                    for &byte in src {
+                        let mut cell = crate::Cell::new();
+                        if byte == 0 {
+                            cell.clear(attrs);
+                        } else {
+                            cell.set_ascii(byte, attrs);
+                        }
+                        cells.push(cell);
+                    }
+                    cells.resize(usize::from(cols), crate::Cell::new());
+                    Self {
+                        storage: RowStorage::Cells(cells),
+                        wrapped,
+                        dirty: false,
+                        fresh_len: cols,
+                        plain: true,
+                        scrollback_run_len,
+                    }
+                }
+            }
+            KIND_SPANNED => {
+                let attrs = decode_attrs(data, cursor);
+                let start = read_u16(data, cursor);
+                let end = read_u16(data, cursor);
+                let trimmed = usize::from(read_u16(data, cursor));
+                let src = read_slice(data, cursor, trimmed);
+                if let Some(cells) = styled_cells(attrs) {
+                    let mut bytes = vec![0u8; usize::from(cols)];
+                    bytes[..trimmed].copy_from_slice(src);
+                    Self {
+                        storage: RowStorage::SpannedPlain {
+                            bytes: bytes.into_boxed_slice(),
+                            cells,
+                            start,
+                            end,
+                        },
+                        wrapped,
+                        dirty: false,
+                        fresh_len: cols,
+                        plain: true,
+                        scrollback_run_len,
+                    }
+                } else {
+                    let mut cells = Vec::with_capacity(usize::from(cols));
+                    for (idx, &byte) in src.iter().enumerate() {
+                        let col = u16::try_from(idx).unwrap();
+                        let cell_attrs = if col >= start && col < end {
+                            attrs
+                        } else {
+                            crate::attrs::Attrs::default()
+                        };
+                        let mut cell = crate::Cell::new();
+                        if byte == 0 {
+                            cell.clear(cell_attrs);
+                        } else {
+                            cell.set_ascii(byte, cell_attrs);
+                        }
+                        cells.push(cell);
+                    }
+                    cells.resize(usize::from(cols), crate::Cell::new());
+                    Self {
+                        storage: RowStorage::Cells(cells),
+                        wrapped,
+                        dirty: false,
+                        fresh_len: cols,
+                        plain: true,
+                        scrollback_run_len,
+                    }
+                }
+            }
+            KIND_CELLS => {
+                let trimmed = usize::from(read_u16(data, cursor));
+                let mut cells = Vec::with_capacity(usize::from(cols));
+                let mut prev_attrs = crate::attrs::Attrs::default();
+                let mut plain = true;
+                for _ in 0..trimmed {
+                    let flags = read_u8(data, cursor);
+                    let len = usize::from(flags & 0x1f);
+                    let attrs_changed = flags & 0x20 != 0;
+                    let wide_continuation = flags & 0x40 != 0;
+                    let wide = flags & 0x80 != 0;
+                    if attrs_changed {
+                        prev_attrs = decode_attrs(data, cursor);
+                    }
+                    let bytes = read_slice(data, cursor, len);
+                    let cell = crate::Cell::from_parts(prev_attrs, bytes, wide, wide_continuation);
+                    if !cell.is_plain() {
+                        plain = false;
+                    }
+                    cells.push(cell);
+                }
+                cells.resize(usize::from(cols), crate::Cell::new());
+                Self {
+                    storage: RowStorage::Cells(cells),
+                    wrapped,
+                    dirty: false,
+                    fresh_len: cols,
+                    plain,
+                    scrollback_run_len,
+                }
+            }
+            _ => unreachable!("invalid scrollback row kind: {kind}"),
+        }
+    }
+
     pub(crate) fn same_contents(&self, other: &Self) -> bool {
         if self.cols() != other.cols() || self.wrapped != other.wrapped {
             return false;
@@ -932,6 +1253,10 @@ impl Row {
                     let RowStorage::Plain(mut row) = old_storage else {
                         unreachable!()
                     };
+                    if self.dirty {
+                        let fresh_len = usize::from(self.fresh_len).min(row.len());
+                        row[fresh_len..].fill(0);
+                    }
                     row[start..write_end].copy_from_slice(&bytes[..available]);
                     self.storage = RowStorage::SpannedPlain {
                         bytes: row.into_boxed_slice(),
@@ -1882,6 +2207,101 @@ impl Row {
 
         (prev_pos, prev_attrs)
     }
+}
+
+fn read_u8(data: &[u8], cursor: &mut usize) -> u8 {
+    let byte = data[*cursor];
+    *cursor += 1;
+    byte
+}
+
+fn read_u16(data: &[u8], cursor: &mut usize) -> u16 {
+    let val = u16::from_le_bytes([data[*cursor], data[*cursor + 1]]);
+    *cursor += 2;
+    val
+}
+
+fn read_slice<'a>(data: &'a [u8], cursor: &mut usize, len: usize) -> &'a [u8] {
+    let start = *cursor;
+    *cursor += len;
+    &data[start..start + len]
+}
+
+fn encode_attrs(attrs: crate::attrs::Attrs, out: &mut Vec<u8>) {
+    let fg_tag = match attrs.fgcolor {
+        crate::Color::Default => 0u8,
+        crate::Color::Idx(_) => 1u8,
+        crate::Color::Rgb(..) => 2u8,
+    };
+    let bg_tag = match attrs.bgcolor {
+        crate::Color::Default => 0u8,
+        crate::Color::Idx(_) => 1u8,
+        crate::Color::Rgb(..) => 2u8,
+    };
+    let has_mode = attrs.mode != 0;
+    let hyperlink = attrs.hyperlink_id();
+    let has_hyperlink = hyperlink != [0, 0];
+    let mut tag = fg_tag | (bg_tag << 2);
+    if has_mode {
+        tag |= 1 << 4;
+    }
+    if has_hyperlink {
+        tag |= 1 << 5;
+    }
+    out.push(tag);
+    match attrs.fgcolor {
+        crate::Color::Default => {}
+        crate::Color::Idx(i) => out.push(i),
+        crate::Color::Rgb(r, g, b) => out.extend_from_slice(&[r, g, b]),
+    }
+    match attrs.bgcolor {
+        crate::Color::Default => {}
+        crate::Color::Idx(i) => out.push(i),
+        crate::Color::Rgb(r, g, b) => out.extend_from_slice(&[r, g, b]),
+    }
+    if has_mode {
+        out.push(attrs.mode);
+    }
+    if has_hyperlink {
+        out.extend_from_slice(&hyperlink);
+    }
+}
+
+fn decode_attrs(data: &[u8], cursor: &mut usize) -> crate::attrs::Attrs {
+    let tag = read_u8(data, cursor);
+    let fg_tag = tag & 0b11;
+    let bg_tag = (tag >> 2) & 0b11;
+    let has_mode = tag & (1 << 4) != 0;
+    let has_hyperlink = tag & (1 << 5) != 0;
+
+    let fgcolor = match fg_tag {
+        0 => crate::Color::Default,
+        1 => crate::Color::Idx(read_u8(data, cursor)),
+        2 => {
+            let rgb = read_slice(data, cursor, 3);
+            crate::Color::Rgb(rgb[0], rgb[1], rgb[2])
+        }
+        _ => unreachable!(),
+    };
+    let bgcolor = match bg_tag {
+        0 => crate::Color::Default,
+        1 => crate::Color::Idx(read_u8(data, cursor)),
+        2 => {
+            let rgb = read_slice(data, cursor, 3);
+            crate::Color::Rgb(rgb[0], rgb[1], rgb[2])
+        }
+        _ => unreachable!(),
+    };
+    let mode = if has_mode { read_u8(data, cursor) } else { 0 };
+    let mut attrs = crate::attrs::Attrs::default();
+    attrs.fgcolor = fgcolor;
+    attrs.bgcolor = bgcolor;
+    attrs.mode = mode;
+    if has_hyperlink {
+        let id = read_slice(data, cursor, 2);
+        attrs.set_hyperlink_id([id[0], id[1]]);
+    }
+    attrs
 }
 
 #[cfg(test)]
