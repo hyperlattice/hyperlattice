@@ -582,7 +582,7 @@ async fn execute(
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
     if let Some(mut completion) = shutdown_completion.take() {
-        let _ = completion.recv().await;
+        wait_for_shutdown_completion(&engine, session, &mut completion, deadline).await?;
     }
     if !options.json && !ends_with_newline {
         println!();
@@ -593,6 +593,29 @@ async fn execute(
         std::fs::write(path, &*answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+async fn wait_for_shutdown_completion(
+    engine: &EngineHandle,
+    session: SessionId,
+    completion: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let expired = if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        timeout(remaining, completion.recv()).await.is_err()
+    } else {
+        let _ = completion.recv().await;
+        false
+    };
+    if expired {
+        let _ = engine
+            .commands
+            .send(EngineCommand::CancelWorktreeSetup { session });
+        let _ = timeout(Duration::from_secs(2), completion.recv()).await;
+        bail!("headless run timed out");
+    }
+    Ok(())
 }
 
 async fn wait_for_fork(
@@ -872,6 +895,33 @@ mod tests {
             !error.to_string().contains("startup"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_deadline_cancels_worktree_setup_drain() {
+        let (commands, mut commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (_events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let (completion_out, completion) = tokio::sync::mpsc::unbounded_channel();
+        let session = hl_core::SessionId::from_u128(77);
+        let engine = hl_engine::EngineHandle { commands, events };
+        let task = tokio::spawn(async move {
+            let mut completion = completion;
+            super::wait_for_shutdown_completion(
+                &engine,
+                session,
+                &mut completion,
+                Some(tokio::time::Instant::now()),
+            )
+            .await
+        });
+
+        assert!(matches!(
+            commands_inbox.recv().await,
+            Some(hl_core::EngineCommand::CancelWorktreeSetup { session: id }) if id == session
+        ));
+        completion_out.send(()).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 
     #[test]

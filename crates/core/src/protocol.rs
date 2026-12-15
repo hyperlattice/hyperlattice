@@ -266,6 +266,9 @@ pub enum EngineCommand {
         /// Attachments to insert at `start`.
         insert: Vec<Attachment>,
     },
+    CancelWorktreeSetup {
+        session: SessionId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1221,6 +1221,7 @@ impl World {
                     self.start_review(session, target);
                 }
             }
+            EngineCommand::CancelWorktreeSetup { .. } => {}
             EngineCommand::CancelTurn { session } => {
                 if let Some(queue) = self.turn_queues.remove(&session) {
                     let entries = queue.iter().map(Self::queue_entry).collect();

@@ -668,6 +668,8 @@ fn find_worktree_setup_script(cwd: &Path) -> Result<Option<WorktreeSetupScript>,
         };
         root
     };
+    let config_root = std::fs::canonicalize(&config_root)
+        .map_err(|error| format!("could not resolve {}: {error}", config_root.display()))?;
     let config_path = config_root.join(".hyperlattice.toml");
     let text = read_project_config(&config_path).map_err(|error| error.to_string())?;
     let table = text
@@ -1979,6 +1981,26 @@ impl Live {
                 ) else {
                     return self.notice(NoticeLevel::Warning, "That project or account is gone");
                 };
+                let setup = match worktree_setup_script(&root) {
+                    Ok(Some(WorktreeSetupSelection::Trusted(script))) => Some(script),
+                    Ok(Some(WorktreeSetupSelection::Untrusted { name })) => {
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!(
+                                "Worktree setup script \"{name}\" is not trusted on this machine. Run `hyperlattice trust-worktree-setup` from the project root to trust this exact script, then create the worktree again."
+                            ),
+                        );
+                        return;
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        self.notice(
+                            NoticeLevel::Warning,
+                            format!("Could not read worktree setup configuration: {error}"),
+                        );
+                        None
+                    }
+                };
                 let branch = branch
                     .filter(|b| !b.trim().is_empty())
                     .unwrap_or_else(|| format!("hl-{}", Utc::now().format("%m%d-%H%M%S")));
@@ -2012,33 +2034,14 @@ impl Live {
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
                         self.emit_prompt_commands(id);
-                        match worktree_setup_script(&root) {
-                            Ok(Some(WorktreeSetupSelection::Trusted(script))) => {
+                        match setup {
+                            Some(script) => {
                                 if script.concurrent {
                                     self.start_agent(id, true);
                                 }
                                 self.start_worktree_setup(id, script);
                             }
-                            Ok(Some(WorktreeSetupSelection::Untrusted { name })) => {
-                                self.notice(
-                                    NoticeLevel::Error,
-                                    format!(
-                                        "Worktree setup script \"{name}\" is not trusted on this machine. Run `hyperlattice trust-worktree-setup` from the project root to trust this exact script, then create the worktree again."
-                                    ),
-                                );
-                                self.emit(EngineEvent::SessionStatus {
-                                    session: id,
-                                    status: SessionStatus::Failed,
-                                });
-                            }
-                            Ok(None) => self.start_agent(id, true),
-                            Err(error) => {
-                                self.notice(
-                                    NoticeLevel::Warning,
-                                    format!("Could not read worktree setup configuration: {error}"),
-                                );
-                                self.start_agent(id, true);
-                            }
+                            None => self.start_agent(id, true),
                         }
                     }
                     Err(err) => {
@@ -2455,6 +2458,9 @@ impl Live {
                 insert,
             } => {
                 self.splice_queued_work_attachments(session, id, text, start, remove, insert);
+            }
+            EngineCommand::CancelWorktreeSetup { session } => {
+                self.cancel_worktree_setup(session);
             }
             EngineCommand::OpenInCli { session } => {
                 self.close_agent(session);
@@ -8392,6 +8398,92 @@ run_on_worktree_create = true
             worktree_setup_script(repository.path()),
             Ok(Some(WorktreeSetupSelection::Untrusted { .. }))
         ));
+    }
+
+    #[test]
+    fn worktree_setup_trust_is_stable_for_uncanonical_project_paths() {
+        let repository = tempfile::tempdir().unwrap();
+        let output = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        let nested = repository.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+
+        trust_worktree_setup(&nested.join("..")).unwrap();
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Trusted(_)))
+        ));
+    }
+
+    #[test]
+    fn untrusted_worktree_setup_is_rejected_before_checkout_creation() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            "[scripts.setup]\ncommand = \"echo ready> setup-ran\"\nrun_on_worktree_create = true\nasync = false\n",
+        )
+        .unwrap();
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/untrusted".into()),
+        });
+
+        assert!(live.sessions.is_empty());
+        assert!(
+            !repository
+                .path()
+                .join(".worktrees/feature-untrusted")
+                .exists()
+        );
+        let branches = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["branch", "--list", "feature/untrusted"])
+            .output()
+            .unwrap();
+        assert!(branches.status.success());
+        assert!(branches.stdout.is_empty());
     }
 
     #[cfg(unix)]
