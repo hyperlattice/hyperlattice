@@ -2006,6 +2006,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 entries: snapshot.turn_queues.clone(),
             }));
         }
+        EngineEvent::SessionBound { session, .. }
+            if state.model.manual_unread.contains(session) =>
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
+        }
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
             follow_ups.push(Action::Effect(Effect::Launch(launch.clone())));
