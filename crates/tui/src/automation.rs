@@ -7,9 +7,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
+
+static SCHEDULER_STOPPING: AtomicBool = AtomicBool::new(false);
+
+fn scheduler_stopping() -> bool {
+    SCHEDULER_STOPPING.load(Ordering::SeqCst)
+}
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -21,9 +31,17 @@ pub enum AutomationCommand {
         #[arg(
             long,
             value_name = "DURATION",
+            required_unless_present = "after",
+            conflicts_with = "after",
             help = "Run interval such as 30s, 15m, 2h, or 1d"
         )]
-        every: String,
+        every: Option<String>,
+        #[arg(
+            long,
+            value_name = "AUTOMATION",
+            help = "Run after another automation succeeds"
+        )]
+        after: Option<String>,
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -40,6 +58,11 @@ pub enum AutomationCommand {
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
         branch: Option<String>,
+        #[arg(
+            long,
+            help = "Shell command that must exit 0 before each scheduled run"
+        )]
+        gate: Option<String>,
         #[arg(long, help = "Share a named concurrency pool with other automations")]
         pool: Option<String>,
         #[arg(
@@ -103,9 +126,15 @@ pub struct Automation {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
     pub pool: Option<String>,
     #[serde(default)]
     pub pool_limit: Option<u64>,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -122,6 +151,8 @@ pub struct Automation {
     pub last_session: Option<String>,
     #[serde(default)]
     pub last_log: Option<PathBuf>,
+    #[serde(default)]
+    pub last_gate_skipped_at: Option<DateTime<Utc>>,
 }
 
 fn default_permission() -> String {
@@ -183,6 +214,24 @@ fn active_marker(text: &str) -> Option<(u32, bool)> {
     Some((pid, !manual))
 }
 
+fn controlled_marker_pid(text: &str) -> Option<u32> {
+    text.lines().nth(2)?.trim().parse().ok()
+}
+
+fn marker_has_live_process(text: &str) -> bool {
+    let mut lines = text.lines();
+    let Some(owner) = lines.next().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid_alive(owner) {
+        return true;
+    }
+    // Updated markers record the controlled workload on the third line. A
+    // legacy marker stored the workload in the first position instead, which
+    // is already covered by the owner check above.
+    controlled_marker_pid(text).is_some_and(pid_alive)
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
@@ -194,6 +243,7 @@ struct RunOutcome {
     log: PathBuf,
     overlapped: bool,
     deferred: bool,
+    gate_skipped: bool,
 }
 
 #[derive(Serialize)]
@@ -221,6 +271,7 @@ pub async fn run(
             name,
             prompt,
             every,
+            after,
             cwd,
             account,
             model,
@@ -229,6 +280,7 @@ pub async fn run(
             timeout,
             worktree,
             branch,
+            gate,
             pool,
             pool_limit,
             disabled,
@@ -247,6 +299,11 @@ pub async fn run(
             if branch.is_some() && !worktree {
                 bail!("--branch requires --worktree");
             }
+            if let Some(gate) = &gate
+                && gate.trim().is_empty()
+            {
+                bail!("--gate must not be empty");
+            }
             if let Some(pool) = &pool {
                 validate_pool_name(pool)?;
             }
@@ -260,10 +317,15 @@ pub async fn run(
             if !cwd.is_dir() {
                 bail!("{} is not a folder", cwd.display());
             }
-            let every_seconds = parse_duration_seconds(&every)?;
-            if every_seconds == 0 {
-                bail!("--every must be at least one second");
-            }
+            let every_seconds = if let Some(every) = &every {
+                let seconds = parse_duration_seconds(every)?;
+                if seconds == 0 {
+                    bail!("--every must be at least one second");
+                }
+                seconds
+            } else {
+                0
+            };
             let path = automation_store_path(&paths);
             let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
@@ -274,6 +336,9 @@ pub async fn run(
                 .as_deref()
                 .map(|pool| configure_pool_limit(&store, pool, pool_limit))
                 .transpose()?;
+            if let Some(parent) = &after {
+                validate_after_chain(&store, &name, parent)?;
+            }
             store.automations.insert(
                 name.clone(),
                 Automation {
@@ -287,8 +352,11 @@ pub async fn run(
                     timeout_seconds: timeout,
                     worktree,
                     branch,
+                    gate,
                     pool,
                     pool_limit,
+                    after,
+                    created_at: Some(Utc::now()),
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -297,6 +365,7 @@ pub async fn run(
                     last_error: None,
                     last_session: None,
                     last_log: None,
+                    last_gate_skipped_at: None,
                 },
             );
             store.save(&path)?;
@@ -310,20 +379,29 @@ pub async fn run(
                 println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD\tPOOL");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
-                        automation.every_seconds,
+                        automation.after.as_deref().map_or_else(
+                            || format!("{}s", automation.every_seconds),
+                            |parent| format!("after:{parent}"),
+                        ),
                         automation.runs,
                         automation
                             .last_finished_at
                             .map(|time| time.to_rfc3339())
                             .unwrap_or_else(|| "-".into()),
-                        match (automation.last_success, &automation.last_error) {
-                            (Some(true), _) => "ok".into(),
-                            (Some(false), Some(error)) => format!("error: {error}"),
-                            (Some(false), None) => "error".into(),
-                            (None, _) => "never run".into(),
+                        if automation.last_gate_skipped_at.is_some()
+                            && automation.last_success.is_none()
+                        {
+                            "gate skipped".into()
+                        } else {
+                            match (automation.last_success, &automation.last_error) {
+                                (Some(true), _) => "ok".into(),
+                                (Some(false), Some(error)) => format!("error: {error}"),
+                                (Some(false), None) => "error".into(),
+                                (None, _) => "never run".into(),
+                            }
                         },
                         automation.cwd.display(),
                         automation.pool.as_deref().map_or("-".into(), |pool| {
@@ -487,7 +565,25 @@ impl Drop for StoreLock {
     }
 }
 
-struct ActiveRun(PathBuf);
+struct ActiveRun {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+fn active_lock_path(marker: &Path) -> PathBuf {
+    marker.with_extension("lock")
+}
+
+fn open_active_lock(marker: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(marker.parent()?).ok()?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(active_lock_path(marker))
+        .ok()
+}
 
 impl ActiveRun {
     fn acquire(paths: &Paths, name: &str, kind: AutomationRunKind) -> Option<Self> {
@@ -495,20 +591,22 @@ impl ActiveRun {
             .data
             .join("automation-active")
             .join(format!("{name}.pid"));
-        std::fs::create_dir_all(path.parent()?).ok()?;
+        let lock = open_active_lock(&path)?;
+        if lock.try_lock().is_err() {
+            return None;
+        }
         for _ in 0..2 {
             let mut options = std::fs::OpenOptions::new();
             match options.create_new(true).write(true).open(&path) {
                 Ok(mut file) => {
                     use std::io::Write as _;
                     writeln!(file, "{}\n{}", std::process::id(), kind.marker()).ok()?;
-                    return Some(Self(path));
+                    return Some(Self { path, _lock: lock });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let live = std::fs::read_to_string(&path)
                         .ok()
-                        .and_then(|text| active_marker(&text))
-                        .is_some_and(|(pid, _)| pid_alive(pid));
+                        .is_some_and(|text| marker_has_live_process(&text));
                     if live {
                         return None;
                     }
@@ -523,13 +621,18 @@ impl ActiveRun {
 
 impl ActiveRun {
     fn update_pid(&self, pid: u32, kind: AutomationRunKind) {
-        let _ = write_private(&self.0, format!("{pid}\n{}\n", kind.marker()).as_bytes());
+        let _ = write_private(
+            &self.path,
+            format!("{}\n{}\n{pid}\n", std::process::id(), kind.marker()).as_bytes(),
+        );
     }
 }
 
 impl Drop for ActiveRun {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !scheduler_stopping() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -693,6 +796,153 @@ fn write_pool_pid(file: &std::fs::File, pid: u32) {
     }
 }
 
+const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+const GATE_OUTPUT_DRAIN: Duration = Duration::from_millis(200);
+const GATE_STOP_GRACE: Duration = Duration::from_millis(200);
+const GATE_OUTPUT_BYTES: usize = 4096;
+
+type OutputCapture = Arc<Mutex<Vec<u8>>>;
+
+async fn read_capped<R>(mut reader: R, capture: OutputCapture)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = [0_u8; 2048];
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        if let Ok(mut output) = capture.lock() {
+            let remaining = GATE_OUTPUT_BYTES.saturating_sub(output.len());
+            output.extend_from_slice(&buffer[..read.min(remaining)]);
+        }
+    }
+}
+
+fn spawn_capped_reader<R>(reader: R) -> (OutputCapture, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let capture = OutputCapture::default();
+    let task = tokio::spawn(read_capped(reader, capture.clone()));
+    (capture, task)
+}
+
+fn captured_output(capture: Option<&OutputCapture>) -> Vec<u8> {
+    capture
+        .and_then(|capture| capture.lock().ok().map(|output| output.clone()))
+        .unwrap_or_default()
+}
+
+async fn finish_output_reader(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task.take() else {
+        return;
+    };
+    if tokio::time::timeout(GATE_OUTPUT_DRAIN, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
+async fn run_gate(gate: &str, cwd: &Path, active: Option<&ActiveRun>) -> (bool, String, String) {
+    let mut command = gate_command(gate);
+    command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                false,
+                format!("gate could not start: {error}"),
+                String::new(),
+            );
+        }
+    };
+    if let (Some(active), Some(pid)) = (active, child.id()) {
+        active.update_pid(pid, AutomationRunKind::Scheduled);
+    }
+    let (stdout_capture, mut stdout_task) = child
+        .stdout
+        .take()
+        .map(spawn_capped_reader)
+        .map(|(capture, task)| (Some(capture), Some(task)))
+        .unwrap_or((None, None));
+    let (stderr_capture, mut stderr_task) = child
+        .stderr
+        .take()
+        .map(spawn_capped_reader)
+        .map(|(capture, task)| (Some(capture), Some(task)))
+        .unwrap_or((None, None));
+    let mut timed_out = false;
+    let status = match tokio::time::timeout(GATE_TIMEOUT, child.wait()).await {
+        Ok(status) => status.ok(),
+        Err(_) => {
+            timed_out = true;
+            let pid = child.id();
+            if let Some(pid) = pid {
+                let _ = stop_process_tree(pid);
+                tokio::time::sleep(GATE_STOP_GRACE).await;
+                // Keep the shell unreaped until its group has been signaled so
+                // the operating system cannot recycle its PID during cleanup.
+                let _ = kill_process_tree(pid);
+            }
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+    };
+    finish_output_reader(&mut stdout_task).await;
+    finish_output_reader(&mut stderr_task).await;
+    let stdout = captured_output(stdout_capture.as_ref());
+    let stderr = captured_output(stderr_capture.as_ref());
+    let mut output = String::new();
+    if !stdout.is_empty() {
+        output.push_str("[stdout]\n");
+        output.push_str(&String::from_utf8_lossy(&stdout));
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        output.push_str("[stderr]\n");
+        output.push_str(&String::from_utf8_lossy(&stderr));
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    let passed = !timed_out && status.is_some_and(|status| status.success());
+    let reason = if timed_out {
+        format!("gate timed out after {} seconds", GATE_TIMEOUT.as_secs())
+    } else if let Some(status) = status {
+        format!("gate exited with {status}")
+    } else {
+        "gate status could not be read".into()
+    };
+    (passed, reason, output)
+}
+
+fn gate_command(gate: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/d", "/s", "/c", gate]);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", gate]);
+        command
+    }
+}
+
 fn permission_name(permission: Permission) -> &'static str {
     match permission {
         Permission::Auto => "auto",
@@ -796,6 +1046,12 @@ fn read_pid(paths: &Paths) -> Option<u32> {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((_, state)) = stat.rsplit_once(") ")
+            && state.starts_with('Z')
+        {
+            return false;
+        }
         std::process::Command::new("kill")
             .arg("-0")
             .arg(pid.to_string())
@@ -820,7 +1076,7 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-fn stop_process_tree(pid: u32) -> bool {
+fn signal_process_tree(pid: u32, force: bool) -> bool {
     #[cfg(unix)]
     {
         let Some(pid) = i32::try_from(pid)
@@ -829,13 +1085,19 @@ fn stop_process_tree(pid: u32) -> bool {
         else {
             return false;
         };
-        if rustix::process::kill_process_group(pid, rustix::process::Signal::TERM).is_ok() {
+        let signal = if force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        if rustix::process::kill_process_group(pid, signal).is_ok() {
             return true;
         }
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
+        rustix::process::kill_process(pid, signal).is_ok()
     }
     #[cfg(windows)]
     {
+        let _ = force;
         std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(std::process::Stdio::null())
@@ -846,22 +1108,197 @@ fn stop_process_tree(pid: u32) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = pid;
+        let _ = (pid, force);
         false
     }
 }
 
-fn stop_active_runs(paths: &Paths) {
+fn stop_process_tree(pid: u32) -> bool {
+    signal_process_tree(pid, false)
+}
+
+fn kill_process_tree(pid: u32) -> bool {
+    signal_process_tree(pid, true)
+}
+
+fn signal_active_runs(paths: &Paths, force: bool) {
     let active = paths.data.join("automation-active");
     let Ok(entries) = std::fs::read_dir(active) else {
         return;
     };
     for entry in entries.flatten() {
-        let active = std::fs::read_to_string(entry.path())
+        let active = std::fs::read_to_string(entry.path()).ok();
+        let controlled = active
+            .as_deref()
+            .and_then(|text| active_marker(text).zip(controlled_marker_pid(text)));
+        if let Some(((_, true), pid)) = controlled {
+            let _ = signal_process_tree(pid, force);
+        }
+    }
+}
+
+fn stop_active_runs(paths: &Paths) {
+    signal_active_runs(paths, false);
+}
+
+fn kill_active_runs(paths: &Paths) {
+    signal_active_runs(paths, true);
+}
+
+fn clear_scheduled_active_runs(paths: &Paths) {
+    let active = paths.data.join("automation-active");
+    let Ok(entries) = std::fs::read_dir(active) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let scheduled = std::fs::read_to_string(entry.path())
             .ok()
-            .and_then(|text| active_marker(&text));
-        if let Some((pid, true)) = active {
-            let _ = stop_process_tree(pid);
+            .and_then(|text| active_marker(&text))
+            .is_some_and(|(_, scheduled)| scheduled);
+        if scheduled {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct LegacyActiveRun {
+    path: PathBuf,
+    pid: u32,
+    content: String,
+    members: Vec<(u32, u64)>,
+}
+
+#[cfg(unix)]
+fn unix_process_stat(pid: u32) -> Option<(u32, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse().ok()?;
+    let group = fields.get(2)?.parse().ok()?;
+    let started = fields.get(19)?.parse().ok()?;
+    Some((ppid, group, started))
+}
+
+#[cfg(unix)]
+fn unix_process_group_members(group: u32) -> Vec<(u32, u64)> {
+    let mut members = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return members;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((_, process_group, started)) = unix_process_stat(pid)
+            && process_group == group
+        {
+            members.push((pid, started));
+        }
+    }
+    members
+}
+
+#[cfg(unix)]
+fn signal_process_group_only(pid: u32, force: bool) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    let signal = if force {
+        rustix::process::Signal::KILL
+    } else {
+        rustix::process::Signal::TERM
+    };
+    rustix::process::kill_process_group(pid, signal).is_ok()
+}
+
+fn capture_legacy_active_runs(paths: &Paths, scheduler: u32) -> Vec<LegacyActiveRun> {
+    #[cfg(unix)]
+    {
+        let active = paths.data.join("automation-active");
+        let Ok(entries) = std::fs::read_dir(active) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Some((pid, true)) = active_marker(&content) else {
+                continue;
+            };
+            // Legacy schedulers overwrote the owner line with the controlled
+            // child. New markers carry the child on a third line. The parent
+            // check also avoids treating a replacement scheduler's newly
+            // created two-line marker as legacy work.
+            if controlled_marker_pid(&content).is_some() {
+                continue;
+            }
+            let Some((parent, group, _)) = unix_process_stat(pid) else {
+                continue;
+            };
+            if parent != scheduler || group != pid {
+                continue;
+            }
+            let members = unix_process_group_members(pid);
+            if members.is_empty() {
+                continue;
+            }
+            runs.push(LegacyActiveRun {
+                path: entry.path(),
+                pid,
+                content,
+                members,
+            });
+        }
+        runs
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, scheduler);
+        Vec::new()
+    }
+}
+
+fn cleanup_legacy_active_runs(runs: Vec<LegacyActiveRun>) {
+    for run in runs {
+        let lock_guard = match open_active_lock(&run.path) {
+            Some(lock) if lock.try_lock().is_ok() => Some(lock),
+            _ => None,
+        };
+        #[cfg(unix)]
+        {
+            let members_still_running = || {
+                let members = unix_process_group_members(run.pid);
+                run.members.iter().any(|member| members.contains(member))
+            };
+            if members_still_running() {
+                let _ = signal_process_group_only(run.pid, false);
+                std::thread::sleep(Duration::from_millis(300));
+                if members_still_running() {
+                    let _ = signal_process_group_only(run.pid, true);
+                }
+                for _ in 0..40 {
+                    if !members_still_running() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if members_still_running() {
+                continue;
+            }
+        }
+        if lock_guard.is_some()
+            && std::fs::read_to_string(&run.path).ok().as_deref() == Some(run.content.as_str())
+        {
+            let _ = std::fs::remove_file(&run.path);
         }
     }
 }
@@ -870,15 +1307,23 @@ fn stop_daemon(paths: &Paths) -> Result<()> {
     let Some(pid) = read_pid(paths) else {
         bail!("automation scheduler is not running");
     };
-    stop_active_runs(paths);
+    let legacy_runs = capture_legacy_active_runs(paths, pid);
     let stopped = stop_process_tree(pid);
-    if stopped {
-        let _ = std::fs::remove_file(pid_path(paths));
-        println!("stopped automation scheduler pid {pid}");
-        Ok(())
-    } else {
+    if !stopped {
         bail!("could not stop automation scheduler pid {pid}");
     }
+    for _ in 0..50 {
+        if !pid_alive(pid) {
+            cleanup_legacy_active_runs(legacy_runs);
+            if read_pid(paths) == Some(pid) {
+                let _ = std::fs::remove_file(pid_path(paths));
+            }
+            println!("stopped automation scheduler pid {pid}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("automation scheduler pid {pid} did not exit after SIGTERM")
 }
 
 fn print_status(paths: &Paths, json: bool) -> Result<()> {
@@ -912,6 +1357,47 @@ fn print_status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).expect("install SIGINT handling");
+    let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handling");
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    async {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn stop_tasks_and_runs(paths: &Paths, tasks: &mut JoinSet<RunOutcome>) {
+    SCHEDULER_STOPPING.store(true, Ordering::SeqCst);
+    stop_active_runs(paths);
+    let stop_grace = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while !tasks.is_empty() && tokio::time::Instant::now() < stop_grace {
+        match tokio::time::timeout(Duration::from_millis(100), tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => stop_active_runs(paths),
+        }
+    }
+    if !tasks.is_empty() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    stop_active_runs(paths);
+    kill_active_runs(paths);
+    clear_scheduled_active_runs(paths);
+    let _ = std::fs::remove_file(pid_path(paths));
+}
+
 async fn daemon(
     paths: &Paths,
     engine: &str,
@@ -924,10 +1410,13 @@ async fn daemon(
     {
         bail!("automation scheduler is already running with pid {pid}");
     }
+    SCHEDULER_STOPPING.store(false, Ordering::SeqCst);
     std::fs::write(pid_path(paths), format!("{}\n", std::process::id()))?;
     std::fs::create_dir_all(automation_log_dir(paths))?;
     let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
     let mut active = HashSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         while let Some(joined) = tasks.try_join_next() {
             match joined {
@@ -949,7 +1438,13 @@ async fn daemon(
             Ok(store) => store,
             Err(error) => {
                 eprintln!("could not load automations: {error}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                    _ = &mut shutdown => {
+                        stop_tasks_and_runs(paths, &mut tasks).await;
+                        return Ok(());
+                    },
+                }
                 continue;
             }
         };
@@ -957,13 +1452,12 @@ async fn daemon(
             .automations
             .iter()
             .filter(|(name, automation)| {
-                automation.enabled && !active.contains(*name) && due(automation, now)
+                automation.enabled && !active.contains(*name) && due(&store, automation, now)
             })
             .collect();
         due_automations.sort_by(|(first_name, first), (second_name, second)| {
-            first
-                .last_started_at
-                .cmp(&second.last_started_at)
+            last_pool_attempt(first)
+                .cmp(&last_pool_attempt(second))
                 .then_with(|| first_name.cmp(second_name))
         });
         for (name, automation) in due_automations {
@@ -990,11 +1484,75 @@ async fn daemon(
                 .await
             });
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            _ = &mut shutdown => {
+                stop_tasks_and_runs(paths, &mut tasks).await;
+                return Ok(());
+            },
+        }
     }
 }
 
-fn due(automation: &Automation, now: DateTime<Utc>) -> bool {
+fn last_pool_attempt(automation: &Automation) -> Option<DateTime<Utc>> {
+    automation
+        .last_started_at
+        .iter()
+        .chain(automation.last_gate_skipped_at.iter())
+        .max()
+        .cloned()
+}
+
+fn validate_after_chain(store: &AutomationStore, name: &str, parent: &str) -> Result<()> {
+    if !store.automations.contains_key(parent) {
+        bail!("automation not found: {parent}");
+    }
+    let mut current = Some(parent.to_owned());
+    let mut seen = HashSet::new();
+    while let Some(step) = current {
+        if step == name {
+            bail!("--after would create an automation cycle");
+        }
+        if !seen.insert(step.clone()) {
+            break;
+        }
+        current = store
+            .automations
+            .get(&step)
+            .and_then(|automation| automation.after.clone());
+    }
+    Ok(())
+}
+
+fn due(store: &AutomationStore, automation: &Automation, now: DateTime<Utc>) -> bool {
+    if let Some(parent) = &automation.after {
+        let Some(parent) = store.automations.get(parent) else {
+            return false;
+        };
+        if parent.last_success != Some(true) {
+            return false;
+        }
+        let Some(finished) = parent.last_finished_at else {
+            return false;
+        };
+        if automation
+            .created_at
+            .is_some_and(|created| finished <= created)
+        {
+            return false;
+        }
+        let last_attempt = automation
+            .last_started_at
+            .iter()
+            .chain(automation.last_gate_skipped_at.iter())
+            .max();
+        return last_attempt.is_none_or(|attempt| finished > *attempt);
+    }
+    if let Some(skipped) = automation.last_gate_skipped_at
+        && (now - skipped).num_seconds() < automation.every_seconds as i64
+    {
+        return false;
+    }
     let Some(last) = automation.last_started_at else {
         return true;
     };
@@ -1048,6 +1606,7 @@ async fn execute_automation(
             log,
             overlapped: true,
             deferred: false,
+            gate_skipped: false,
         };
     }
     let mut pool_slot = None;
@@ -1074,10 +1633,59 @@ async fn execute_automation(
                 log,
                 overlapped: false,
                 deferred: true,
+                gate_skipped: false,
+            };
+        }
+    }
+    if kind == AutomationRunKind::Scheduled
+        && let Some(gate) = &automation.gate
+    {
+        let (passed, reason, output) = run_gate(gate, &automation.cwd, active.as_ref()).await;
+        if !passed {
+            let log = log_dir.join(format!(
+                "{}-{}-gate-skipped.log",
+                name,
+                started_at.format("%Y%m%dT%H%M%SZ")
+            ));
+            let mut contents = output;
+            contents.push_str("[gate]\n");
+            contents.push_str(&reason);
+            contents.push('\n');
+            let _ = write_private(&log, contents.as_bytes());
+            return RunOutcome {
+                name,
+                started_at,
+                finished_at: Utc::now(),
+                success: false,
+                error: Some(reason),
+                session: None,
+                log,
+                overlapped: false,
+                deferred: false,
+                gate_skipped: true,
             };
         }
     }
     started_at = Utc::now();
+    if kind == AutomationRunKind::Scheduled && scheduler_stopping() {
+        let log = log_dir.join(format!(
+            "{}-{}-stopped.jsonl",
+            name,
+            started_at.format("%Y%m%dT%H%M%SZ")
+        ));
+        return RunOutcome {
+            name,
+            started_at,
+            finished_at: Utc::now(),
+            success: false,
+            error: Some("automation scheduler is stopping".into()),
+            session: None,
+            log,
+            overlapped: false,
+            deferred: false,
+            gate_skipped: false,
+        };
+    }
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
@@ -1214,6 +1822,7 @@ async fn execute_automation(
         log,
         overlapped: false,
         deferred: false,
+        gate_skipped: false,
     }
 }
 
@@ -1243,12 +1852,21 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
     let Some(automation) = store.automations.get_mut(&outcome.name) else {
         return Ok(());
     };
-    automation.runs += 1;
-    automation.last_started_at = Some(outcome.started_at);
-    automation.last_finished_at = Some(outcome.finished_at);
-    automation.last_success = Some(outcome.success);
-    automation.last_error = outcome.error.clone();
-    automation.last_session = outcome.session.clone();
+    if outcome.gate_skipped {
+        automation.last_gate_skipped_at = Some(outcome.finished_at);
+        automation.last_finished_at = Some(outcome.finished_at);
+        automation.last_success = None;
+        automation.last_error = outcome.error.clone();
+        automation.last_session = None;
+    } else {
+        automation.runs += 1;
+        automation.last_started_at = Some(outcome.started_at);
+        automation.last_finished_at = Some(outcome.finished_at);
+        automation.last_success = Some(outcome.success);
+        automation.last_error = outcome.error.clone();
+        automation.last_session = outcome.session.clone();
+        automation.last_gate_skipped_at = None;
+    }
     automation.last_log = Some(outcome.log.clone());
     store.save(path)
 }
@@ -1256,6 +1874,35 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_automation(after: Option<&str>) -> Automation {
+        Automation {
+            prompt: "check the repository".into(),
+            every_seconds: if after.is_some() { 0 } else { 3_600 },
+            cwd: PathBuf::from("/tmp"),
+            account: None,
+            model: None,
+            effort: None,
+            permission: "auto".into(),
+            timeout_seconds: None,
+            worktree: false,
+            branch: None,
+            gate: None,
+            pool: None,
+            pool_limit: None,
+            after: after.map(str::to_owned),
+            created_at: Some(Utc::now()),
+            enabled: true,
+            runs: 0,
+            last_started_at: None,
+            last_finished_at: None,
+            last_success: None,
+            last_error: None,
+            last_session: None,
+            last_log: None,
+            last_gate_skipped_at: None,
+        }
+    }
 
     #[test]
     fn durations_parse_suffixed_and_bare_seconds() {
@@ -1285,8 +1932,11 @@ mod tests {
                 timeout_seconds: Some(60),
                 worktree: true,
                 branch: Some("automation".into()),
+                gate: Some("test -f ready".into()),
                 pool: Some("builders".into()),
                 pool_limit: Some(2),
+                after: Some("prepare".into()),
+                created_at: Some(Utc::now()),
                 enabled: true,
                 runs: 0,
                 last_started_at: None,
@@ -1295,6 +1945,7 @@ mod tests {
                 last_error: None,
                 last_session: None,
                 last_log: None,
+                last_gate_skipped_at: None,
             },
         );
         store.save(&path).unwrap();
@@ -1306,7 +1957,34 @@ mod tests {
             Some("builders")
         );
         assert_eq!(loaded.automations["nightly"].pool_limit, Some(2));
+        assert_eq!(
+            loaded.automations["nightly"].gate.as_deref(),
+            Some("test -f ready")
+        );
     }
+    #[test]
+    fn chained_due_ignores_parent_success_before_the_child_existed() {
+        let created = Utc::now();
+        let before = created - chrono::Duration::seconds(1);
+        let later = created + chrono::Duration::seconds(1);
+        let mut parent = test_automation(None);
+        parent.last_success = Some(true);
+        parent.last_finished_at = Some(before);
+        let mut child = test_automation(Some("parent"));
+        child.created_at = Some(created);
+        let mut store = AutomationStore::default();
+        store.automations.insert("parent".into(), parent.clone());
+        store.automations.insert("child".into(), child.clone());
+        assert!(!due(&store, &child, Utc::now()));
+
+        parent.last_finished_at = Some(later);
+        store.automations.insert("parent".into(), parent);
+        assert!(due(&store, &child, Utc::now()));
+
+        child.last_started_at = Some(later + chrono::Duration::seconds(1));
+        assert!(!due(&store, &child, Utc::now()));
+    }
+
     #[test]
     fn unreadable_automation_store_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
@@ -1350,6 +2028,23 @@ mod tests {
         assert_eq!(active_marker("123\nmanual\n"), Some((123, false)));
         assert_eq!(active_marker("123\nscheduled\n"), Some((123, true)));
         assert_eq!(active_marker("123\n"), Some((123, true)));
+        assert_eq!(controlled_marker_pid("123\nscheduled\n456\n"), Some(456));
+        assert_eq!(controlled_marker_pid("123\nscheduled\n"), None);
+    }
+
+    #[test]
+    fn active_runs_remain_exclusive_while_their_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        let first = ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).unwrap();
+        let marker = paths.data.join("automation-active/nightly.pid");
+        std::fs::write(&marker, "999999999\nmanual\n").unwrap();
+        assert!(ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).is_none());
+        drop(first);
+        assert!(ActiveRun::acquire(&paths, "nightly", AutomationRunKind::Manual).is_some());
     }
 
     #[test]
