@@ -192,6 +192,8 @@ struct AsciiText {
     compressed_end: [u8; 2],
     compressed_end_len: usize,
     compressed_bytes_present: [u64; 4],
+    // Includes up to two boundary bytes, so absence is exact but presence is conservative.
+    tail_byte_filter: [u64; 4],
     bloom: [u64; BLOOM_WORDS],
 }
 
@@ -249,13 +251,20 @@ impl AsciiText {
             let mut added = Vec::with_capacity(2 + self.original_tail.len());
             added.extend_from_slice(&self.compressed_end[..self.compressed_end_len]);
             added.extend_from_slice(self.original_tail.as_bytes());
-            bloom_insert_bytes(&mut self.bloom, &added);
+            let added_bytes = bloom_insert_bytes(&mut self.bloom, &added);
+            self.tail_byte_filter = [0; 4];
+            for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
+                *target |= source;
+            }
         } else {
             let mut added = Vec::with_capacity(prior_end_len + text.len() + suffix.len());
             added.extend_from_slice(&prior_end[..prior_end_len]);
             added.extend_from_slice(text.as_bytes());
             added.extend_from_slice(suffix.as_bytes());
-            bloom_insert_bytes(&mut self.bloom, &added);
+            let added_bytes = bloom_insert_bytes(&mut self.bloom, &added);
+            for (target, source) in self.tail_byte_filter.iter_mut().zip(added_bytes) {
+                *target |= source;
+            }
         }
     }
 
@@ -311,6 +320,7 @@ impl AsciiText {
     fn compact(&mut self) {
         if !self.original_tail.is_empty() {
             let tail = std::mem::take(&mut self.original_tail);
+            self.tail_byte_filter = [0; 4];
             self.push_block(&tail);
         }
     }
@@ -450,10 +460,7 @@ impl AsciiText {
             .unwrap_or_default();
         let rarest = rarest.to_ascii_lowercase();
         if !byte_maybe(&self.compressed_bytes_present, rarest)
-            && !self
-                .original_tail
-                .bytes()
-                .any(|byte| byte.to_ascii_lowercase() == rarest)
+            && !byte_maybe(&self.tail_byte_filter, rarest)
         {
             return false;
         }
@@ -2894,6 +2901,19 @@ mod tests {
         text.append_raw("ztail");
         assert!(text.document_can_match(b"z"));
         assert!(!text.document_can_match(b"q"));
+    }
+
+    #[test]
+    fn compressed_tail_byte_filter_tracks_remainders() {
+        let mut text = AsciiText::default();
+        let mut original = "x".repeat(COMPRESSED_BLOCK_SIZE);
+        original.push('z');
+        text.append_raw(&original);
+        assert!(byte_maybe(&text.tail_byte_filter, b'z'));
+        assert!(!byte_maybe(&text.tail_byte_filter, b'q'));
+        text.compact();
+        assert!(!byte_maybe(&text.tail_byte_filter, b'z'));
+        assert!(text.document_can_match(b"z"));
     }
 
     #[test]
