@@ -332,7 +332,7 @@ fn keybinding_char_matches(c: char, token: &str) -> bool {
     if c.is_ascii() {
         text.eq_ignore_ascii_case(token)
     } else {
-        fold_search_text(text) == token
+        c.to_lowercase().eq(token.chars()) || fold_search_text(text) == token
     }
 }
 
@@ -364,18 +364,28 @@ fn keybinding_key_name_matches(code: KeyCode, token: &str) -> bool {
     }
 }
 
-fn keybinding_key_has_token(key: KeyCombo, token: &str) -> bool {
-    for (modifier, name) in [
+fn keybinding_modifier_has_token(key: KeyCombo, token: &str) -> bool {
+    [
         (KeyModifiers::CONTROL, "ctrl"),
         (KeyModifiers::ALT, "alt"),
         (KeyModifiers::SHIFT, "shift"),
         (KeyModifiers::SUPER, "super"),
-    ] {
-        if token == name && key.modifiers.contains(modifier) {
-            return true;
+    ]
+    .into_iter()
+    .any(|(modifier, name)| token == name && key.modifiers.contains(modifier))
+}
+
+fn keybinding_key_has_token(key: KeyCombo, token: &str) -> bool {
+    keybinding_modifier_has_token(key, token) || keybinding_key_name_matches(key.code, token)
+}
+
+fn keybinding_key_has_literal_token(key: KeyCombo, token: &str) -> bool {
+    keybinding_modifier_has_token(key, token)
+        || match key.code {
+            KeyCode::Char(' ') => token == "space",
+            KeyCode::Char(c) => c.to_lowercase().eq(token.chars()),
+            other => keybinding_key_name_matches(other, token),
         }
-    }
-    keybinding_key_name_matches(key.code, token)
 }
 
 fn push_keybinding_query_token(tokens: &mut Vec<String>, token: &str) {
@@ -431,7 +441,10 @@ fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
 }
 
 fn keybinding_shortcut_exactly_matches(key: KeyCombo, tokens: &[String]) -> bool {
-    keybinding_key_part_count(key) == tokens.len() && keybinding_shortcut_matches(key, tokens)
+    keybinding_key_part_count(key) == tokens.len()
+        && tokens
+            .iter()
+            .all(|token| keybinding_key_has_literal_token(key, token))
 }
 
 fn keybinding_rows(
@@ -483,7 +496,8 @@ fn keybinding_rows(
     );
     let query = fold_search_text(filter.trim());
     if !query.is_empty() {
-        let shortcut_tokens = keybinding_query_tokens(&query);
+        let shortcut_query = filter.trim().to_lowercase();
+        let shortcut_tokens = keybinding_query_tokens(&shortcut_query);
         rows.retain(|row| {
             let key = row.key.map_or_else(String::new, |key| key.to_string());
             let arg = row.command.arg.as_deref().unwrap_or_default();
@@ -912,16 +926,27 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command.id, "palette.open");
 
-        let accented = vec![Binding {
-            key: KeyCombo::parse("ctrl+é").unwrap(),
-            command: Command::new("test.accented"),
-            when: None,
-        }];
-        for query in ["é ctrl", "e ctrl"] {
+        let accented = vec![
+            Binding {
+                key: KeyCombo::parse("ctrl+é").unwrap(),
+                command: Command::new("test.accented"),
+                when: None,
+            },
+            Binding {
+                key: KeyCombo::parse("ctrl+e").unwrap(),
+                command: Command::new("test.literal"),
+                when: None,
+            },
+        ];
+        for query in ["é ctrl", "É CTRL"] {
             let rows = keybinding_rows(&accented, &[], query);
             assert_eq!(rows.len(), 1, "{query}");
             assert_eq!(rows[0].command.id, "test.accented");
         }
+        let rows = keybinding_rows(&accented, &[], "e ctrl");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].command.id, "test.literal");
+        assert_eq!(rows[1].command.id, "test.accented");
 
         for (key, query) in [("ctrl+enter", "ctrl return"), ("ctrl+delete", "ctrl del")] {
             let aliases = vec![Binding {
