@@ -83,9 +83,11 @@ pub fn prepare_for_removal(target: &Path) -> Result<bool, String> {
         );
     }
 
+    // The clean+published check above makes forced deinitialization safe; Git
+    // also reports a false local-modification error for some sparse gitlinks.
     let deinit = git_command()
         .current_dir(target)
-        .args(["submodule", "deinit", "--all"])
+        .args(["submodule", "deinit", "--force", "--all"])
         .output()
         .map_err(|error| format!("could not deinitialize worktree submodules: {error}"))?;
     if !deinit.status.success() {
@@ -2590,5 +2592,18 @@ mod checkout_option_tests {
         let error = prepare_for_removal(&unpublished).unwrap_err();
         assert!(error.contains("not known to be reachable"), "{error}");
         assert!(unpublished.join("inner/.git").exists());
+
+        std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsparse_patterns_path = \"sparse.txt\"\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        commit(&root, "sparse recursive submodules");
+        let sparse = temp.path().join("worktrees/sparse");
+        create(&root, "submodules/sparse", &sparse).unwrap();
+        assert!(sparse.join("inner/INNER.md").is_file());
+        assert!(prepare_for_removal(&sparse).unwrap());
+        assert!(!sparse.join("inner/INNER.md").exists());
     }
 }
