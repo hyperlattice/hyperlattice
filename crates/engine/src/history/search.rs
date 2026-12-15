@@ -346,8 +346,16 @@ impl AsciiText {
             self.blocks.push(block);
         }
         self.len += source_compressed_len;
-        self.compressed_end = source.compressed_end;
-        self.compressed_end_len = source.compressed_end_len;
+        if source.compressed_end_len == 1 && self.compressed_end_len > 0 {
+            self.compressed_end = [
+                self.compressed_end[self.compressed_end_len - 1],
+                source.compressed_end[0],
+            ];
+            self.compressed_end_len = 2;
+        } else {
+            self.compressed_end = source.compressed_end;
+            self.compressed_end_len = source.compressed_end_len;
+        }
         self.append_raw(&source.original_tail);
     }
 
@@ -2683,6 +2691,21 @@ mod tests {
         source.append_raw("q");
         source.compact();
         source.append_raw(&"r".repeat(COMPRESSED_BLOCK_SIZE));
+        target.append_compressed(source);
+
+        let finder = Finder::new(b"aqr");
+        assert_eq!(target.find_needle("aqr", &finder, 3), Some((1, 4)));
+    }
+
+    #[test]
+    fn append_compressed_preserves_boundary_context_before_a_source_tail() {
+        let mut target = AsciiText::default();
+        target.append_raw("za");
+        target.compact();
+        let mut source = AsciiText::default();
+        source.append_raw("q");
+        source.compact();
+        source.append_raw("r");
         target.append_compressed(source);
 
         let finder = Finder::new(b"aqr");
