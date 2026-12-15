@@ -64,6 +64,7 @@ pub struct State {
     session_group_order: Vec<String>,
     collapsed_groups: HashSet<String>,
     resume_sessions: HashMap<SessionId, SessionId>,
+    split_resume_sessions: HashMap<SessionId, SessionId>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
@@ -94,6 +95,7 @@ impl Default for State {
             session_group_order: Vec::new(),
             collapsed_groups: HashSet::new(),
             resume_sessions: HashMap::new(),
+            split_resume_sessions: HashMap::new(),
             tag_filter: None,
             menu: None,
             usage_offset: 0,
@@ -825,6 +827,16 @@ pub fn replace_session_order(state: &mut State, old: SessionId, new: SessionId) 
     if state.resume_sessions.remove(&old).is_some() {
         changed = true;
     }
+    if let Some(resume) = state.split_resume_sessions.remove(&old) {
+        state.split_resume_sessions.insert(new, resume);
+        changed = true;
+    }
+    for resume in state.split_resume_sessions.values_mut() {
+        if *resume == old {
+            *resume = new;
+            changed = true;
+        }
+    }
     if changed {
         state.shape_revision += 1;
     }
@@ -837,7 +849,12 @@ pub fn remove_session(state: &mut State, session: SessionId) -> bool {
     state
         .resume_sessions
         .retain(|live, resume| *live != session && *resume != session);
-    let aliases_changed = state.resume_sessions.len() != aliases;
+    let split_aliases = state.split_resume_sessions.len();
+    state
+        .split_resume_sessions
+        .retain(|live, resume| *live != session && *resume != session);
+    let aliases_changed = state.resume_sessions.len() != aliases
+        || state.split_resume_sessions.len() != split_aliases;
     if removed {
         state
             .collapsed_groups
@@ -1085,8 +1102,16 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
         .filter(|session| seen_session_order.insert(*session))
         .collect();
     state.session_groups = normalize_session_groups(&prefs.session_groups);
-    for (session, resume) in &prefs.session_resume_ids {
+    for (session, resume) in &prefs.session_split_resume_ids {
         if session != resume {
+            state
+                .split_resume_sessions
+                .entry(*session)
+                .or_insert(*resume);
+        }
+    }
+    for (session, resume) in &prefs.session_resume_ids {
+        if session != resume && state.split_resume_sessions.get(session) != Some(resume) {
             state.resume_sessions.entry(*session).or_insert(*resume);
         }
     }
@@ -1132,13 +1157,14 @@ pub fn split_active_session_aliases(state: &mut State, model: &Model) -> bool {
         .filter_map(|(live, resume)| {
             let live_active = model.session(*live).is_some_and(|meta| !meta.archived);
             let resume_active = model.session(*resume).is_some_and(|meta| !meta.archived);
-            (live_active && resume_active).then_some(*live)
+            (live_active && resume_active).then_some((*live, *resume))
         })
         .collect();
     if split.is_empty() {
         return false;
     }
-    for live in split {
+    for (live, resume) in split {
+        state.split_resume_sessions.insert(live, resume);
         state.resume_sessions.remove(&live);
     }
     state.shape_revision += 1;
@@ -1148,6 +1174,13 @@ pub fn split_active_session_aliases(state: &mut State, model: &Model) -> bool {
 pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) -> bool {
     if session == resume {
         return state.resume_sessions.remove(&session).is_some();
+    }
+    if state.split_resume_sessions.get(&session) == Some(&resume) {
+        let removed = state.resume_sessions.remove(&session).is_some();
+        if removed {
+            state.shape_revision += 1;
+        }
+        return removed;
     }
     let previous = state.resume_sessions.insert(session, resume);
     if previous == Some(resume) {
@@ -1216,6 +1249,12 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
                     || same_aliased_session(state, *member, **resume)
             })
         })
+        .map(|(session, resume)| (*session, *resume))
+        .collect();
+    prefs.session_split_resume_ids = state
+        .split_resume_sessions
+        .iter()
+        .filter(|(session, resume)| session != resume)
         .map(|(session, resume)| (*session, *resume))
         .collect();
     prefs.session_group_order = state.session_group_order.clone();
@@ -4458,6 +4497,61 @@ mod tests {
             resume
         ));
         assert!(state.sidebar.session_groups.is_empty());
+    }
+
+    #[test]
+    fn split_handoff_aliases_ignore_repeated_bindings_when_saving_groups() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original.clone()));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state
+            .sidebar
+            .session_groups
+            .insert("handoff".to_string(), vec![imported]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+        original.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+
+        assert!(super::split_active_session_aliases(
+            &mut state.sidebar,
+            &state.model
+        ));
+        assert!(!super::note_session_resume(
+            &mut state.sidebar,
+            imported,
+            resume
+        ));
+        let mut prefs = crate::prefs::Prefs::default();
+        super::write_prefs(&state.sidebar, &mut prefs);
+
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![resume]));
+        assert_eq!(prefs.session_groups.get("handoff"), Some(&vec![imported]));
+        assert!(!prefs.session_resume_ids.contains_key(&imported));
+        assert_eq!(prefs.session_split_resume_ids.get(&imported), Some(&resume));
+
+        let mut reloaded = crate::sidebar::State::default();
+        super::apply_prefs(&mut reloaded, &prefs);
+        assert!(!reloaded.resume_sessions.contains_key(&imported));
+        assert_eq!(reloaded.split_resume_sessions.get(&imported), Some(&resume));
     }
 
     #[test]

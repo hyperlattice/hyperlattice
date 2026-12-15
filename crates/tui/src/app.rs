@@ -7406,6 +7406,31 @@ mod tests {
         assert!(effects.contains(&Effect::SavePrefs));
         assert!(sidebar::session_in_group(&state.sidebar, source));
         assert!(!sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut prefs = state.prefs();
+        prefs
+            .session_groups
+            .insert("handoff".into(), vec![imported.id]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        let prefs = state.prefs();
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![source]));
+        assert_eq!(
+            prefs.session_groups.get("handoff"),
+            Some(&vec![imported.id])
+        );
+        assert!(!prefs.session_resume_ids.contains_key(&imported.id));
+        assert_eq!(
+            prefs.session_split_resume_ids.get(&imported.id),
+            Some(&source)
+        );
     }
 
     #[test]

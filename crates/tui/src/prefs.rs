@@ -102,6 +102,7 @@ pub struct Prefs {
     pub session_order: Vec<SessionId>,
     pub session_groups: BTreeMap<String, Vec<SessionId>>,
     pub session_resume_ids: BTreeMap<SessionId, SessionId>,
+    pub session_split_resume_ids: BTreeMap<SessionId, SessionId>,
     pub session_group_order: Vec<String>,
     pub collapsed_session_groups: Vec<String>,
     pub archived_projects: Vec<ProjectId>,
@@ -145,6 +146,7 @@ impl Default for Prefs {
             session_order: Vec::new(),
             session_groups: BTreeMap::new(),
             session_resume_ids: BTreeMap::new(),
+            session_split_resume_ids: BTreeMap::new(),
             session_group_order: Vec::new(),
             collapsed_session_groups: Vec::new(),
             archived_projects: Vec::new(),
@@ -238,6 +240,10 @@ mod tests {
             session_resume_ids: BTreeMap::from([(
                 SessionId::from_u128(10),
                 SessionId::from_u128(11),
+            )]),
+            session_split_resume_ids: BTreeMap::from([(
+                SessionId::from_u128(12),
+                SessionId::from_u128(13),
             )]),
             session_group_order: vec!["migration push".into()],
             collapsed_session_groups: vec!["migration push".into()],
