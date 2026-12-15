@@ -203,6 +203,12 @@ struct StatusJson<'a> {
     path: &'a Path,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DaemonCapabilities {
+    pid: u32,
+    gates: bool,
+}
+
 pub async fn run(
     paths: Paths,
     command: AutomationCommand,
@@ -257,6 +263,9 @@ pub async fn run(
                 Some(gate) => Some(gate.trim().to_owned()),
                 None => None,
             };
+            if gate.is_some() && !running_scheduler_supports_gates(&paths) {
+                bail!("restart the automation scheduler before adding a gated automation");
+            }
             let path = automation_store_path(&paths);
             let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
@@ -410,6 +419,20 @@ fn automation_store_path(paths: &Paths) -> PathBuf {
 
 fn pid_path(paths: &Paths) -> PathBuf {
     paths.data.join("automation-daemon.pid")
+}
+
+fn daemon_capabilities_path(paths: &Paths) -> PathBuf {
+    paths.data.join("automation-daemon.json")
+}
+
+fn running_scheduler_supports_gates(paths: &Paths) -> bool {
+    let Some(pid) = read_pid(paths).filter(|pid| pid_alive(*pid)) else {
+        return true;
+    };
+    std::fs::read_to_string(daemon_capabilities_path(paths))
+        .ok()
+        .and_then(|text| serde_json::from_str::<DaemonCapabilities>(&text).ok())
+        .is_some_and(|capabilities| capabilities.pid == pid && capabilities.gates)
 }
 
 fn daemon_log_path(paths: &Paths) -> PathBuf {
@@ -761,6 +784,11 @@ async fn daemon(
         bail!("automation scheduler is already running with pid {pid}");
     }
     std::fs::write(pid_path(paths), format!("{}\n", std::process::id()))?;
+    let capabilities = serde_json::to_string(&DaemonCapabilities {
+        pid: std::process::id(),
+        gates: true,
+    })?;
+    write_private(&daemon_capabilities_path(paths), capabilities.as_bytes())?;
     std::fs::create_dir_all(automation_log_dir(paths))?;
     let mut tasks: JoinSet<RunOutcome> = JoinSet::new();
     let mut active = HashSet::new();
@@ -843,14 +871,20 @@ async fn check_gate(
     cwd: &Path,
     active: Option<(&ActiveRun, AutomationRunKind)>,
 ) -> GateResult {
-    let mut command = if cfg!(windows) {
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.args(["/d", "/s", "/c", script]);
-        command
-    } else {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", script]);
-        command
+    let mut command = {
+        #[cfg(windows)]
+        {
+            let mut command = tokio::process::Command::new("cmd.exe");
+            command.args(["/d", "/s", "/c"]);
+            command.raw_arg(format!("\"{script}\""));
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
     };
     command
         .current_dir(cwd)
@@ -1375,6 +1409,56 @@ mod tests {
         assert!(outcome.skipped);
         assert!(gate_pid.is_some());
         assert!(gate_pid_live);
+    }
+
+    #[tokio::test]
+    async fn gated_automations_require_a_gate_aware_running_scheduler() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let cwd = temp.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(pid_path(&paths), format!("{}\n", std::process::id())).unwrap();
+
+        let command = || AutomationCommand::Add {
+            name: "gated".into(),
+            prompt: "check the repository".into(),
+            every: "60s".into(),
+            cwd: Some(cwd.clone()),
+            account: None,
+            model: None,
+            effort: None,
+            permission: Permission::Auto,
+            timeout: None,
+            worktree: false,
+            branch: None,
+            gate: Some(Box::new("exit 0".into())),
+            disabled: false,
+        };
+        let result = run(paths.clone(), command(), "fake", false, false).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("restart the automation scheduler")
+        );
+
+        let capabilities = serde_json::to_string(&DaemonCapabilities {
+            pid: std::process::id(),
+            gates: true,
+        })
+        .unwrap();
+        std::fs::write(daemon_capabilities_path(&paths), capabilities).unwrap();
+        run(paths.clone(), command(), "fake", false, false)
+            .await
+            .unwrap();
+        let store = AutomationStore::load(&automation_store_path(&paths)).unwrap();
+        assert_eq!(store.automations["gated"].gate.as_deref(), Some("exit 0"));
     }
 
     #[tokio::test]
