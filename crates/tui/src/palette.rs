@@ -1141,14 +1141,15 @@ mod tests {
         let sessions: Vec<_> = state
             .model
             .sessions()
-            .take(3)
+            .take(4)
             .map(|session| session.id)
             .collect();
-        for (session, title) in
-            sessions
-                .into_iter()
-                .zip(["quick zero xenon", "x zero quick", "qüzero xenon"])
-        {
+        for (session, title) in sessions.into_iter().zip([
+            "quick zero xenon",
+            "x zero quick",
+            "qüzero xenon",
+            "Fix Login Retries",
+        ]) {
             let mut renamed = state.model.session(session).unwrap().clone();
             renamed.title = title.into();
             state
@@ -1182,7 +1183,7 @@ mod tests {
         }
         let registry = Registry::builtin();
         for query in [
-            "qzx xen", "QZX Xen", "fxlgn", "rfctr db", "zzq", "qx 9", "prstw 12",
+            "qzx xen", "QZX Xen", "fxlgn", "rfctr db", "zzq", "qx 9", "prstw 12", "flr",
         ] {
             let palette = State {
                 query: query.into(),
