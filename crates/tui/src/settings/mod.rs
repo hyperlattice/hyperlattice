@@ -336,20 +336,45 @@ fn keybinding_key_parts(key: KeyCombo) -> Vec<String> {
     parts
 }
 
+fn push_keybinding_query_token(tokens: &mut Vec<String>, token: &str) {
+    let token = match token {
+        "control" => "ctrl",
+        "option" => "alt",
+        "cmd" | "command" | "meta" | "win" => "super",
+        "escape" => "esc",
+        other => other,
+    };
+    if !tokens.iter().any(|existing| existing == token) {
+        tokens.push(token.into());
+    }
+}
+
 fn keybinding_query_tokens(query: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = query
-        .split(|c: char| c == '+' || c.is_whitespace())
-        .filter(|token| !token.is_empty())
-        .map(|token| match token {
-            "control" => "ctrl".into(),
-            "option" => "alt".into(),
-            "cmd" | "command" | "meta" | "win" => "super".into(),
-            "escape" => "esc".into(),
-            _ => token.into(),
-        })
-        .collect();
-    if query == "+" || query.ends_with('+') {
-        tokens.push("+".into());
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut tokens = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if *word == "+" {
+            if index == 0 || index + 1 == words.len() {
+                push_keybinding_query_token(&mut tokens, "+");
+            }
+            continue;
+        }
+        let mut rest = *word;
+        let leading_plus_key = rest.starts_with("++");
+        if leading_plus_key {
+            push_keybinding_query_token(&mut tokens, "+");
+            rest = &rest[1..];
+        }
+        let trailing_plus_key = rest.ends_with("++");
+        if trailing_plus_key {
+            rest = &rest[..rest.len() - 1];
+        }
+        for token in rest.split('+').filter(|token| !token.is_empty()) {
+            push_keybinding_query_token(&mut tokens, token);
+        }
+        if trailing_plus_key {
+            push_keybinding_query_token(&mut tokens, "+");
+        }
     }
     tokens
 }
@@ -802,9 +827,18 @@ mod tests {
             command: Command::new("test.plus"),
             when: None,
         }];
-        let rows = keybinding_rows(&plus, &[], "ctrl++");
+        for query in ["ctrl++", "ctrl +", "+ ctrl", "++ctrl"] {
+            let rows = keybinding_rows(&plus, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.plus");
+        }
+
+        let rows = keybinding_rows(&bindings, &specs, "control+");
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].command.id, "test.plus");
+        assert_eq!(rows[0].command.id, "palette.open");
+        let rows = keybinding_rows(&bindings, &specs, "ctrl + k");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command.id, "palette.open");
     }
 
     #[test]
