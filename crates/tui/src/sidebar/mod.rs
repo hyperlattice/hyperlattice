@@ -1069,12 +1069,11 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
         .filter(|session| seen_session_order.insert(*session))
         .collect();
     state.session_groups = normalize_session_groups(&prefs.session_groups);
-    state.resume_sessions = prefs
-        .session_resume_ids
-        .iter()
-        .filter(|(session, resume)| session != resume)
-        .map(|(session, resume)| (*session, *resume))
-        .collect();
+    for (session, resume) in &prefs.session_resume_ids {
+        if session != resume {
+            state.resume_sessions.entry(*session).or_insert(*resume);
+        }
+    }
     let mut seen_group_order = HashSet::new();
     state.session_group_order = prefs
         .session_group_order
@@ -4325,6 +4324,28 @@ mod tests {
                 .filter(|row| **row == Row::Session(live))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn reloading_preferences_preserves_live_bindings_until_a_chat_is_grouped() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let resume = hl_core::SessionId::from_u128(0x7777);
+        crate::sidebar::note_session_resume(&mut state.sidebar, session, resume);
+        let prefs = state.prefs();
+        assert!(prefs.session_resume_ids.is_empty());
+
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+
+        assert_eq!(
+            state.prefs().session_groups.get("release"),
+            Some(&vec![resume])
+        );
+        assert_eq!(
+            state.prefs().session_resume_ids.get(&session),
+            Some(&resume)
         );
     }
 
