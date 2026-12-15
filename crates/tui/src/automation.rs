@@ -133,6 +133,8 @@ pub struct Automation {
     pub pool_limit: Option<u64>,
     #[serde(default)]
     pub after: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -354,6 +356,7 @@ pub async fn run(
                     pool,
                     pool_limit,
                     after,
+                    created_at: Some(Utc::now()),
                     enabled: !disabled,
                     runs: 0,
                     last_started_at: None,
@@ -376,7 +379,7 @@ pub async fn run(
                 println!("NAME\tENABLED\tEVERY\tRUNS\tLAST\tSTATUS\tCWD\tPOOL");
                 for (name, automation) in &store.automations {
                     println!(
-                        "{}\t{}\t{}s\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         name,
                         automation.enabled,
                         automation.after.as_deref().map_or_else(
@@ -1532,6 +1535,12 @@ fn due(store: &AutomationStore, automation: &Automation, now: DateTime<Utc>) -> 
         let Some(finished) = parent.last_finished_at else {
             return false;
         };
+        if automation
+            .created_at
+            .is_some_and(|created| finished <= created)
+        {
+            return false;
+        }
         let last_attempt = automation
             .last_started_at
             .iter()
@@ -1866,6 +1875,35 @@ fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn test_automation(after: Option<&str>) -> Automation {
+        Automation {
+            prompt: "check the repository".into(),
+            every_seconds: if after.is_some() { 0 } else { 3_600 },
+            cwd: PathBuf::from("/tmp"),
+            account: None,
+            model: None,
+            effort: None,
+            permission: "auto".into(),
+            timeout_seconds: None,
+            worktree: false,
+            branch: None,
+            gate: None,
+            pool: None,
+            pool_limit: None,
+            after: after.map(str::to_owned),
+            created_at: Some(Utc::now()),
+            enabled: true,
+            runs: 0,
+            last_started_at: None,
+            last_finished_at: None,
+            last_success: None,
+            last_error: None,
+            last_session: None,
+            last_log: None,
+            last_gate_skipped_at: None,
+        }
+    }
+
     #[test]
     fn durations_parse_suffixed_and_bare_seconds() {
         assert_eq!(parse_duration_seconds("500ms").unwrap(), 1);
@@ -1898,6 +1936,7 @@ mod tests {
                 pool: Some("builders".into()),
                 pool_limit: Some(2),
                 after: Some("prepare".into()),
+                created_at: Some(Utc::now()),
                 enabled: true,
                 runs: 0,
                 last_started_at: None,
@@ -1923,6 +1962,29 @@ mod tests {
             Some("test -f ready")
         );
     }
+    #[test]
+    fn chained_due_ignores_parent_success_before_the_child_existed() {
+        let created = Utc::now();
+        let before = created - chrono::Duration::seconds(1);
+        let later = created + chrono::Duration::seconds(1);
+        let mut parent = test_automation(None);
+        parent.last_success = Some(true);
+        parent.last_finished_at = Some(before);
+        let mut child = test_automation(Some("parent"));
+        child.created_at = Some(created);
+        let mut store = AutomationStore::default();
+        store.automations.insert("parent".into(), parent.clone());
+        store.automations.insert("child".into(), child.clone());
+        assert!(!due(&store, &child, Utc::now()));
+
+        parent.last_finished_at = Some(later);
+        store.automations.insert("parent".into(), parent);
+        assert!(due(&store, &child, Utc::now()));
+
+        child.last_started_at = Some(later + chrono::Duration::seconds(1));
+        assert!(!due(&store, &child, Utc::now()));
+    }
+
     #[test]
     fn unreadable_automation_store_is_an_error() {
         let temp = tempfile::tempdir().unwrap();

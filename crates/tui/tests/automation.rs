@@ -890,7 +890,10 @@ fn chained_automations_are_stored_and_cycles_are_rejected() {
     let output = run(dir.path(), &["ls"]);
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("after:first"), "{stdout}");
+    assert!(stdout.contains("\tafter:first\t"), "{stdout}");
+    assert!(stdout.contains("\t3600s\t"), "{stdout}");
+    assert!(!stdout.contains("after:firsts"), "{stdout}");
+    assert!(!stdout.contains("3600ss"), "{stdout}");
 
     let output = run(
         dir.path(),
