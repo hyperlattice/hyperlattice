@@ -493,7 +493,12 @@ impl AsciiText {
         }
     }
 
+    #[cfg(test)]
     fn document_can_match(&self, needle: &[u8]) -> bool {
+        self.document_can_match_with_cache(needle, &mut AsciiScanCache::default())
+    }
+
+    fn document_can_match_with_cache(&self, needle: &[u8], cache: &mut AsciiScanCache) -> bool {
         if needle.is_empty() {
             return true;
         }
@@ -515,10 +520,10 @@ impl AsciiText {
                 .windows(3)
                 .all(|window| bloom_maybe(&self.bloom, trigram_key(window))),
             _ => {
-                let tail_bloom = self.tail_bloom();
+                let tail_bloom = cache.tail_bloom(self);
                 needle.windows(3).all(|window| {
                     let key = trigram_key(window);
-                    bloom_maybe(&self.bloom, key) || bloom_maybe(&tail_bloom, key)
+                    bloom_maybe(&self.bloom, key) || bloom_maybe(tail_bloom, key)
                 })
             }
         }
@@ -550,7 +555,7 @@ impl AsciiText {
             return None;
         }
         let needle_bytes = needle.as_bytes();
-        if !self.document_can_match(needle_bytes) {
+        if !self.document_can_match_with_cache(needle_bytes, cache) {
             return None;
         }
         let mut needed = vec![false; self.blocks.len()];
@@ -911,9 +916,20 @@ struct AsciiScanCache {
     decoder_position: usize,
     decoder_compressed_position: usize,
     decoder_active: bool,
+    tail_bloom_owner: Option<usize>,
+    tail_bloom: [u64; BLOOM_WORDS],
 }
 
 impl AsciiScanCache {
+    fn tail_bloom(&mut self, text: &AsciiText) -> &[u64; BLOOM_WORDS] {
+        let owner = text as *const AsciiText as usize;
+        if self.tail_bloom_owner != Some(owner) {
+            self.tail_bloom = text.tail_bloom();
+            self.tail_bloom_owner = Some(owner);
+        }
+        &self.tail_bloom
+    }
+
     fn matches(&self, owner: usize, block_index: usize) -> bool {
         self.owner == Some(owner) && self.block_index == block_index && !self.bytes.is_empty()
     }
@@ -1215,13 +1231,13 @@ impl Text {
         self.compress_ascii();
     }
 
-    fn can_contain(&self, needle: &str) -> bool {
+    fn can_contain(&self, needle: &str, cache: &mut AsciiScanCache) -> bool {
         if self.len() == 0 {
             return false;
         }
-        self.compressed
-            .as_ref()
-            .is_none_or(|compressed| compressed.document_can_match(needle.as_bytes()))
+        self.compressed.as_ref().is_none_or(|compressed| {
+            compressed.document_can_match_with_cache(needle.as_bytes(), cache)
+        })
     }
 
     fn len(&self) -> usize {
@@ -1826,8 +1842,8 @@ impl Matcher {
         for (requirement, title_hit) in self.requirements.iter().zip(&title_hits) {
             if !title_hit
                 && let CompiledRequirement::Term { term, .. } = requirement
-                && !doc.committed.can_contain(term)
-                && !doc.pending.can_contain(term)
+                && !doc.committed.can_contain(term, &mut scan_cache)
+                && !doc.pending.can_contain(term, &mut scan_cache)
             {
                 return None;
             }
@@ -2961,6 +2977,40 @@ mod tests {
         assert!(!text.original_tail.is_empty());
         assert!(text.document_can_match(b"abcx"));
         assert!(!text.document_can_match(b"abcxyzw"));
+    }
+
+    #[test]
+    fn compressed_tail_trigram_gate_is_reused_across_candidates() {
+        let mut text = AsciiText::default();
+        text.append_raw(&"abcx y z w ".repeat(3000));
+        assert!(!text.original_tail.is_empty());
+        let finder = Finder::new(b"abc");
+        let mut cache = AsciiScanCache::default();
+        assert_eq!(
+            text.find_needle_from_with_cache(
+                "abc",
+                &finder,
+                AsciiNeedle::new("abc"),
+                3,
+                0,
+                &mut cache,
+            ),
+            Some((0, 3))
+        );
+        assert!(cache.tail_bloom_owner.is_some());
+        cache.tail_bloom = [0; BLOOM_WORDS];
+        assert!(
+            text.find_needle_from_with_cache(
+                "abc",
+                &finder,
+                AsciiNeedle::new("abc"),
+                3,
+                1,
+                &mut cache,
+            )
+            .is_some()
+        );
+        assert_eq!(cache.tail_bloom, [0; BLOOM_WORDS]);
     }
 
     #[test]
