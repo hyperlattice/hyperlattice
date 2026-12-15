@@ -692,7 +692,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             let other_index = question.options.len();
             let option_height =
                 |option: &hl_core::QuestionOption| 1 + usize::from(!option.description.is_empty());
-            let capacity = usize::from(content_bottom.saturating_sub(y).saturating_sub(1)).max(1);
+            let available = usize::from(content_bottom.saturating_sub(y));
+            let reserve_other =
+                usize::from(available > 1 || q.cursor == other_index || q.typing_other);
+            let capacity = available.saturating_sub(reserve_other);
             let anchor = q.cursor.min(question.options.len().saturating_sub(1));
             let mut start = 0;
             while start < anchor {
@@ -1397,6 +1400,66 @@ mod tests {
 
         let screen = render(&state);
         assert!(screen.contains("Exponential"), "{screen}");
+    }
+
+    #[test]
+    fn short_terminals_keep_the_attachment_prompt_visible() {
+        let mut state = booted(100, 6);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-short-attachment"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "ctrl+o");
+
+        let screen = render(&state);
+        assert!(screen.contains("Attach file path:"), "{screen}");
+    }
+
+    #[test]
+    fn short_terminals_can_show_the_other_row_when_it_is_active() {
+        let mut state = booted(100, 6);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-short-other"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![QuestionOption {
+                            label: "Exponential".into(),
+                            description: "Doubles each wait".into(),
+                        }],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "down");
+
+        let screen = render(&state);
+        assert!(screen.contains("2. Other"), "{screen}");
     }
 
     #[test]
