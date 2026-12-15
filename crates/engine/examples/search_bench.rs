@@ -3,6 +3,7 @@ use hl_core::AccountSlot;
 use hl_engine::history::search::SearchIndex;
 use hl_engine::history::{AccountRef, Found, Source};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -71,6 +72,25 @@ fn write_fixture(
     fixture_found(root, sessions)
 }
 
+fn append_fixture(root: &Path, sessions: usize, events: usize, event_bytes: usize) {
+    for session in 0..sessions {
+        let path = root.join(format!("session-{session:04}.jsonl"));
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        for event in 0..events {
+            let filler =
+                format!("incremental session{session:04} append{event:04} parser retry backoff ");
+            let mut body = String::new();
+            while body.len() + 1 < event_bytes {
+                body.push_str(&filler);
+            }
+            body.truncate(event_bytes.saturating_sub(1));
+            body.push(' ');
+            file.write_all(codex_line("assistant", &body).as_bytes())
+                .unwrap();
+        }
+    }
+}
+
 fn digest_hits(hits: &[hl_core::HistorySearchHit], snippets: bool) -> String {
     let mut digest = Sha256::new();
     for hit in hits {
@@ -97,6 +117,7 @@ fn main() {
     let mut query = "alpha".to_string();
     let mut fixture_root = None::<PathBuf>;
     let mut write_fixture_only = false;
+    let mut append_events = 0_usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -108,6 +129,7 @@ fn main() {
             "--query" => query = args.next().unwrap(),
             "--fixture-root" => fixture_root = Some(PathBuf::from(args.next().unwrap())),
             "--write-fixture-only" => write_fixture_only = true,
+            "--append-events" => append_events = args.next().unwrap().parse().unwrap(),
             _ => panic!("unknown argument {arg}"),
         }
     }
@@ -131,6 +153,13 @@ fn main() {
     };
     let mut index = SearchIndex::new();
     index.refresh(&found);
+    let mut append_refresh_ms = 0.0;
+    if append_events > 0 {
+        append_fixture(root, sessions, append_events, event_bytes);
+        let start = Instant::now();
+        index.refresh(&found);
+        append_refresh_ms = start.elapsed().as_secs_f64() * 1000.0;
+    }
     let mut times = Vec::new();
     let mut identity = String::new();
     let mut snippet_identity = String::new();
@@ -147,7 +176,7 @@ fn main() {
     let median = times[times.len() / 2];
     let spread = times[times.len() - 1] - times[0];
     println!(
-        "query={query:?} hits={count} hit_hash={identity} snippet_hash={snippet_identity} median_ms={median:.3} min_ms={:.3} max_ms={:.3} spread_ms={spread:.3}",
+        "query={query:?} hits={count} hit_hash={identity} snippet_hash={snippet_identity} median_ms={median:.3} min_ms={:.3} max_ms={:.3} spread_ms={spread:.3} append_refresh_ms={append_refresh_ms:.3}",
         times[0],
         times[times.len() - 1]
     );
