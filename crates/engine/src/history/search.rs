@@ -69,6 +69,38 @@ const FILE_COMPRESSION_THRESHOLD: u64 = 128 * 1024;
 const BLOOM_WORDS: usize = 32;
 const BLOOM_BITS: usize = BLOOM_WORDS * 64;
 
+const fn ascii_lowercase_table() -> [u8; 256] {
+    let mut table = [0_u8; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = if index >= b'A' as usize && index <= b'Z' as usize {
+            index as u8 + 32
+        } else {
+            index as u8
+        };
+        index += 1;
+    }
+    table
+}
+
+const fn ascii_presence_table() -> [u128; 256] {
+    let mut table = [0_u128; 256];
+    let mut index = 0;
+    while index < 256 {
+        let lower = if index >= b'A' as usize && index <= b'Z' as usize {
+            index + 32
+        } else {
+            index
+        };
+        table[index] = if lower < 128 { 1_u128 << lower } else { 0 };
+        index += 1;
+    }
+    table
+}
+
+static ASCII_LOWER: [u8; 256] = ascii_lowercase_table();
+static ASCII_PRESENT_BIT: [u128; 256] = ascii_presence_table();
+
 fn trigram_key(bytes: &[u8]) -> u32 {
     u32::from(bytes[0].to_ascii_lowercase()) << 16
         | u32::from(bytes[1].to_ascii_lowercase()) << 8
@@ -128,8 +160,8 @@ fn bloom_insert_trigrams<const SEEN_ENTRIES: usize>(
     let mut seen = [u32::MAX; SEEN_ENTRIES];
     let mut trigram = 0_u32;
     for (index, raw) in bytes.iter().enumerate() {
-        let byte = raw.to_ascii_lowercase();
-        *present |= 1_u128 << byte;
+        let byte = ASCII_LOWER[usize::from(*raw)];
+        *present |= ASCII_PRESENT_BIT[usize::from(*raw)];
         trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
         if index < 2 {
             continue;
@@ -148,7 +180,7 @@ fn ascii_bytes_present(parts: [&[u8]; 3]) -> [u64; 4] {
     let mut present = 0_u128;
     for part in parts {
         for raw in part {
-            present |= 1_u128 << raw.to_ascii_lowercase();
+            present |= ASCII_PRESENT_BIT[usize::from(*raw)];
         }
     }
     [present as u64, (present >> 64) as u64, 0, 0]
