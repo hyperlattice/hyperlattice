@@ -63,6 +63,7 @@ pub struct State {
     session_groups: BTreeMap<String, Vec<SessionId>>,
     session_group_order: Vec<String>,
     collapsed_groups: HashSet<String>,
+    resume_sessions: HashMap<SessionId, SessionId>,
     tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
@@ -92,6 +93,7 @@ impl Default for State {
             session_groups: BTreeMap::new(),
             session_group_order: Vec::new(),
             collapsed_groups: HashSet::new(),
+            resume_sessions: HashMap::new(),
             tag_filter: None,
             menu: None,
             usage_offset: 0,
@@ -1041,6 +1043,14 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.shape_revision += 1;
 }
 
+pub fn note_session_resume(state: &mut State, session: SessionId, resume: SessionId) {
+    if session == resume {
+        state.resume_sessions.remove(&session);
+    } else {
+        state.resume_sessions.insert(session, resume);
+    }
+}
+
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
@@ -1049,7 +1059,25 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.pinned_projects.sort_unstable();
     prefs.project_order = state.project_order.clone();
     prefs.session_order = state.session_order.clone();
-    prefs.session_groups = state.session_groups.clone();
+    let mut assigned = HashSet::new();
+    prefs.session_groups = state
+        .session_groups
+        .iter()
+        .filter_map(|(name, members)| {
+            let members: Vec<_> = members
+                .iter()
+                .map(|session| {
+                    state
+                        .resume_sessions
+                        .get(session)
+                        .copied()
+                        .unwrap_or(*session)
+                })
+                .filter(|session| assigned.insert(*session))
+                .collect();
+            (!members.is_empty()).then(|| (name.clone(), members))
+        })
+        .collect();
     prefs.session_group_order = state.session_group_order.clone();
     prefs.collapsed_session_groups = state.collapsed_groups.iter().cloned().collect();
     prefs.collapsed_session_groups.sort();
@@ -4063,6 +4091,22 @@ mod tests {
             vec!["release push"]
         );
         assert!(super::normalize_group_name("bad\u{1b}[31m").is_none());
+    }
+
+    #[test]
+    fn chat_group_preferences_use_bound_resume_session_ids() {
+        let live = hl_core::SessionId::from_u128(0x1111);
+        let resume = hl_core::SessionId::from_u128(0x2222);
+        let mut sidebar = crate::sidebar::State {
+            session_groups: std::collections::BTreeMap::from([("release".to_string(), vec![live])]),
+            ..crate::sidebar::State::default()
+        };
+
+        crate::sidebar::note_session_resume(&mut sidebar, live, resume);
+        let mut prefs = crate::prefs::Prefs::default();
+        crate::sidebar::write_prefs(&sidebar, &mut prefs);
+
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![resume]));
     }
 
     #[test]

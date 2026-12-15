@@ -2055,6 +2055,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
         }
+        EngineEvent::SessionBound {
+            session,
+            resume_session,
+            ..
+        } => {
+            sidebar::note_session_resume(&mut state.sidebar, *session, *resume_session);
+        }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
