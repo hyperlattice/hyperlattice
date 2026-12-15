@@ -206,6 +206,20 @@ fn controlled_marker_pid(text: &str) -> Option<u32> {
     text.lines().nth(2)?.trim().parse().ok()
 }
 
+fn marker_has_live_process(text: &str) -> bool {
+    let mut lines = text.lines();
+    let Some(owner) = lines.next().and_then(|pid| pid.trim().parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid_alive(owner) {
+        return true;
+    }
+    // Updated markers record the controlled workload on the third line. A
+    // legacy marker stored the workload in the first position instead, which
+    // is already covered by the owner check above.
+    controlled_marker_pid(text).is_some_and(pid_alive)
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
@@ -545,8 +559,7 @@ impl ActiveRun {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let live = std::fs::read_to_string(&path)
                         .ok()
-                        .and_then(|text| active_marker(&text))
-                        .is_some_and(|(pid, _)| pid_alive(pid));
+                        .is_some_and(|text| marker_has_live_process(&text));
                     if live {
                         return None;
                     }
@@ -738,6 +751,7 @@ fn write_pool_pid(file: &std::fs::File, pid: u32) {
 
 const GATE_TIMEOUT: Duration = Duration::from_secs(60);
 const GATE_OUTPUT_DRAIN: Duration = Duration::from_millis(200);
+const GATE_STOP_GRACE: Duration = Duration::from_millis(200);
 const GATE_OUTPUT_BYTES: usize = 4096;
 
 type OutputCapture = Arc<Mutex<Vec<u8>>>;
@@ -828,11 +842,12 @@ async fn run_gate(gate: &str, cwd: &Path, active: Option<&ActiveRun>) -> (bool, 
             let pid = child.id();
             if let Some(pid) = pid {
                 let _ = stop_process_tree(pid);
-            }
-            let _ = child.kill().await;
-            if let Some(pid) = pid {
+                tokio::time::sleep(GATE_STOP_GRACE).await;
+                // Keep the shell unreaped until its group has been signaled so
+                // the operating system cannot recycle its PID during cleanup.
                 let _ = kill_process_tree(pid);
             }
+            let _ = child.kill().await;
             child.wait().await.ok()
         }
     };
@@ -1099,16 +1114,146 @@ fn clear_scheduled_active_runs(paths: &Paths) {
     }
 }
 
+struct LegacyActiveRun {
+    path: PathBuf,
+    pid: u32,
+    content: String,
+    members: Vec<(u32, u64)>,
+}
+
+#[cfg(unix)]
+fn unix_process_stat(pid: u32) -> Option<(u32, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse().ok()?;
+    let group = fields.get(2)?.parse().ok()?;
+    let started = fields.get(19)?.parse().ok()?;
+    Some((ppid, group, started))
+}
+
+#[cfg(unix)]
+fn unix_process_group_members(group: u32) -> Vec<(u32, u64)> {
+    let mut members = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return members;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((_, process_group, started)) = unix_process_stat(pid)
+            && process_group == group
+        {
+            members.push((pid, started));
+        }
+    }
+    members
+}
+
+#[cfg(unix)]
+fn signal_process_group_only(pid: u32, force: bool) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    let signal = if force {
+        rustix::process::Signal::KILL
+    } else {
+        rustix::process::Signal::TERM
+    };
+    rustix::process::kill_process_group(pid, signal).is_ok()
+}
+
+fn capture_legacy_active_runs(paths: &Paths, scheduler: u32) -> Vec<LegacyActiveRun> {
+    #[cfg(unix)]
+    {
+        let active = paths.data.join("automation-active");
+        let Ok(entries) = std::fs::read_dir(active) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Some((pid, true)) = active_marker(&content) else {
+                continue;
+            };
+            // Legacy schedulers overwrote the owner line with the controlled
+            // child. New markers carry the child on a third line. The parent
+            // check also avoids treating a replacement scheduler's newly
+            // created two-line marker as legacy work.
+            if controlled_marker_pid(&content).is_some() {
+                continue;
+            }
+            let Some((parent, group, _)) = unix_process_stat(pid) else {
+                continue;
+            };
+            if parent != scheduler || group != pid {
+                continue;
+            }
+            let members = unix_process_group_members(pid);
+            if members.is_empty() {
+                continue;
+            }
+            runs.push(LegacyActiveRun {
+                path: entry.path(),
+                pid,
+                content,
+                members,
+            });
+        }
+        runs
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, scheduler);
+        Vec::new()
+    }
+}
+
+fn cleanup_legacy_active_runs(runs: Vec<LegacyActiveRun>) {
+    for run in runs {
+        if std::fs::read_to_string(&run.path).ok().as_deref() != Some(run.content.as_str()) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let members = unix_process_group_members(run.pid);
+            let verified = run.members.iter().any(|member| members.contains(member));
+            if verified {
+                let _ = signal_process_group_only(run.pid, false);
+                std::thread::sleep(Duration::from_millis(300));
+                let members = unix_process_group_members(run.pid);
+                let verified = run.members.iter().any(|member| members.contains(member));
+                if verified {
+                    let _ = signal_process_group_only(run.pid, true);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&run.path);
+    }
+}
+
 fn stop_daemon(paths: &Paths) -> Result<()> {
     let Some(pid) = read_pid(paths) else {
         bail!("automation scheduler is not running");
     };
+    let legacy_runs = capture_legacy_active_runs(paths, pid);
     let stopped = stop_process_tree(pid);
     if !stopped {
         bail!("could not stop automation scheduler pid {pid}");
     }
     for _ in 0..50 {
         if !pid_alive(pid) {
+            cleanup_legacy_active_runs(legacy_runs);
             if read_pid(paths) == Some(pid) {
                 let _ = std::fs::remove_file(pid_path(paths));
             }

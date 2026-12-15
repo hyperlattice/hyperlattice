@@ -715,3 +715,127 @@ fn interrupting_a_foreground_scheduler_stops_running_gate_processes() {
         "the foreground gate process tree to stop",
     );
 }
+
+#[test]
+fn a_live_workload_blocks_reacquisition_after_its_owner_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        dir.path(),
+        &[
+            "add",
+            "guarded",
+            "summarize the repository",
+            "--every",
+            "1h",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut dead_owner = Command::new("true").spawn().unwrap();
+    dead_owner.wait().unwrap();
+    let mut workload = Command::new("sleep").arg("30").spawn().unwrap();
+    let active_dir = dir.path().join("data/automation-active");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::write(
+        active_dir.join("guarded.pid"),
+        format!("{}\nscheduled\n{}\n", dead_owner.id(), workload.id()),
+    )
+    .unwrap();
+
+    let output = run(dir.path(), &["run", "guarded"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("automation is already running"),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = workload.kill();
+    let _ = workload.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_a_legacy_scheduler_cleans_only_its_legacy_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data/automation-active")).unwrap();
+    let mut replacement = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut replacement_job = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid_file = dir.path().join("data/automation-daemon.pid");
+    let child_file = dir.path().join("legacy-child.pid");
+    let legacy_marker = dir.path().join("data/automation-active/legacy.pid");
+    let script = r#"setsid sh -c 'while :; do sleep 1; done' &
+child=$!
+printf '%s\n' "$child" > "$3"
+printf '%s\nscheduled\n' "$child" > "$4"
+trap 'printf "%s\n" "$1" > "$2"; exit 0' TERM
+while :; do sleep 1; done
+"#;
+    let mut old_daemon = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(replacement.id().to_string())
+        .arg(&pid_file)
+        .arg(&child_file)
+        .arg(&legacy_marker)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_file, format!("{}\n", old_daemon.id())).unwrap();
+    std::fs::write(
+        dir.path().join("data/automation-active/replacement.pid"),
+        format!(
+            "{}\nscheduled\n{}\n",
+            replacement.id(),
+            replacement_job.id()
+        ),
+    )
+    .unwrap();
+    wait_for(
+        || child_file.exists() && legacy_marker.exists(),
+        Duration::from_secs(5),
+        "the legacy child marker to be written",
+    );
+    let legacy_child: u32 = std::fs::read_to_string(&child_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_alive(legacy_child));
+
+    let output = run(dir.path(), &["stop"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for(
+        || !process_alive(legacy_child),
+        Duration::from_secs(3),
+        "the legacy child to stop",
+    );
+    assert!(
+        !legacy_marker.exists(),
+        "the legacy active marker was left behind"
+    );
+    assert!(
+        process_alive(replacement_job.id()),
+        "stop swept the replacement scheduler's active job"
+    );
+
+    let _ = old_daemon.kill();
+    let _ = replacement.kill();
+    let _ = replacement_job.kill();
+    let _ = old_daemon.wait();
+    let _ = replacement.wait();
+    let _ = replacement_job.wait();
+}
