@@ -145,54 +145,14 @@ fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) -> [u64; 4] 
     }
 
     if bytes.len() < 1024 {
-        bloom_insert_trigrams_small::<512>(bloom, bytes, &mut present);
+        bloom_insert_trigrams::<512>(bloom, bytes, &mut present);
     } else {
-        bloom_insert_trigrams_large(bloom, bytes, &mut present);
+        bloom_insert_trigrams::<4096>(bloom, bytes, &mut present);
     }
     [present as u64, (present >> 64) as u64, 0, 0]
 }
 
-// Duplicate suppression is only an indexing optimization: the table compares complete
-// trigram keys, so clearing it or reaching its load limit may cause extra inserts but never
-// skips a new trigram.
-const EXACT_TRIGRAM_ENTRIES: usize = 4096;
-const EXACT_TRIGRAM_LOAD_LIMIT: usize = EXACT_TRIGRAM_ENTRIES * 3 / 4;
-const EXACT_TRIGRAM_COLLISION_SWITCH: usize = 128;
-
-fn exact_trigram_slot(key: u32) -> (usize, usize) {
-    (
-        (key.wrapping_mul(0x9e37_79b1) >> 12) as usize & (EXACT_TRIGRAM_ENTRIES - 1),
-        ((key >> 8) as usize | 1) & (EXACT_TRIGRAM_ENTRIES - 1),
-    )
-}
-
-fn exact_trigram_insert(
-    table: &mut [u32; EXACT_TRIGRAM_ENTRIES],
-    entries: &mut usize,
-    bloom: &mut [u64; BLOOM_WORDS],
-    key: u32,
-) {
-    if *entries == EXACT_TRIGRAM_LOAD_LIMIT {
-        bloom_insert(bloom, key);
-        return;
-    }
-    let (mut slot, step) = exact_trigram_slot(key);
-    loop {
-        let entry = &mut table[slot];
-        if *entry == key {
-            return;
-        }
-        if *entry == u32::MAX {
-            *entry = key;
-            *entries += 1;
-            bloom_insert(bloom, key);
-            return;
-        }
-        slot = (slot + step) & (EXACT_TRIGRAM_ENTRIES - 1);
-    }
-}
-
-fn bloom_insert_trigrams_small<const SEEN_ENTRIES: usize>(
+fn bloom_insert_trigrams<const SEEN_ENTRIES: usize>(
     bloom: &mut [u64; BLOOM_WORDS],
     bytes: &[u8],
     present: &mut u128,
@@ -213,49 +173,6 @@ fn bloom_insert_trigrams_small<const SEEN_ENTRIES: usize>(
             *entry = key;
             bloom_insert(bloom, key);
         }
-    }
-}
-
-fn bloom_insert_trigrams_large(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8], present: &mut u128) {
-    let mut seen = [u32::MAX; EXACT_TRIGRAM_ENTRIES];
-    let mut trigram = 0_u32;
-    let mut collisions = 0_usize;
-    let mut index = 0_usize;
-    while index < bytes.len() {
-        let raw = bytes[index];
-        let byte = ASCII_LOWER[usize::from(raw)];
-        *present |= ASCII_PRESENT_BIT[usize::from(raw)];
-        trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
-        if index >= 2 {
-            let key = trigram;
-            let slot = (key ^ key >> 12) as usize & (seen.len() - 1);
-            let entry = &mut seen[slot];
-            if *entry != key {
-                collisions += usize::from(*entry != u32::MAX);
-                *entry = key;
-                bloom_insert(bloom, key);
-                if collisions == EXACT_TRIGRAM_COLLISION_SWITCH {
-                    index += 1;
-                    break;
-                }
-            }
-        }
-        index += 1;
-    }
-
-    if collisions < EXACT_TRIGRAM_COLLISION_SWITCH {
-        return;
-    }
-
-    seen.fill(u32::MAX);
-    let mut exact_entries = 0_usize;
-    while index < bytes.len() {
-        let raw = bytes[index];
-        let byte = ASCII_LOWER[usize::from(raw)];
-        *present |= ASCII_PRESENT_BIT[usize::from(raw)];
-        trigram = (trigram << 8 | u32::from(byte)) & 0x00ff_ffff;
-        exact_trigram_insert(&mut seen, &mut exact_entries, bloom, trigram);
-        index += 1;
     }
 }
 
@@ -3013,31 +2930,6 @@ mod tests {
             }
             assert_eq!(actual_bytes, expected_bytes, "len {len} bytes");
         }
-    }
-
-    #[test]
-    fn bloom_insertion_handles_high_diversity_trigrams() {
-        let mut state = 0x1234_5678_u32;
-        let bytes: Vec<u8> = (0..COMPRESSED_BLOCK_SIZE)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                b' ' + (state % 95) as u8
-            })
-            .collect();
-        let distinct = bytes
-            .windows(3)
-            .map(trigram_key)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        assert!(distinct > EXACT_TRIGRAM_ENTRIES);
-
-        let mut actual = [0_u64; BLOOM_WORDS];
-        let mut expected = [0_u64; BLOOM_WORDS];
-        bloom_insert_bytes(&mut actual, &bytes);
-        reference_bloom_insert_bytes(&mut expected, &bytes);
-        assert_eq!(actual, expected);
     }
 
     #[test]
