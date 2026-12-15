@@ -238,13 +238,15 @@ def generate(root, sessions, turns, output_bytes):
             output_bytes,
         )
         write_claude(claude_project / f"session-{index:05}.jsonl", index, turns, output_bytes)
-    (root / "accounts/codex-main/session_index.jsonl").write_text(
+    session_index = root / "accounts/codex-main/session_index.jsonl"
+    session_index.write_text(
         "".join(
             js({"id": f"session-{index}", "thread_name": f"Retry backoff session {index}"})
             + "\n"
             for index in range(sessions)
         )
     )
+    os.utime(session_index, (1767225600, 1767225600))
     for index in range(sessions):
         stamp = 1767225600 + index
         os.utime(
@@ -252,6 +254,105 @@ def generate(root, sessions, turns, output_bytes):
             (stamp, stamp),
         )
         os.utime(claude_project / f"session-{index:05}.jsonl", (stamp, stamp))
+
+
+def truncate_final_newlines(home):
+    originals = []
+    for path in sorted(home.rglob("*.jsonl")):
+        stat = path.stat()
+        with path.open("r+b") as handle:
+            handle.seek(-1, 2)
+            final_byte = handle.read(1)
+            originals.append((path, stat.st_size, stat.st_mtime_ns, final_byte))
+            if final_byte == b"\n":
+                handle.truncate(stat.st_size - 1)
+        stamp = 1767225600 + 2500 + len(originals)
+        os.utime(path, (stamp, stamp))
+    return originals
+
+
+def append_benchmark_turn(home, sessions, leading_newline=False):
+    originals = []
+    codex_day = home / "accounts/codex-main/sessions/2026/01/01"
+    claude_project = home / "accounts/claude-main/projects/project"
+    for index in range(sessions):
+        codex = codex_day / f"rollout-2026-01-01T00-00-00-{index:05}.jsonl"
+        claude = claude_project / f"session-{index:05}.jsonl"
+        for path in (codex, claude):
+            stat = path.stat()
+            originals.append((path, stat.st_size, stat.st_mtime_ns))
+        ts = "2026-01-01T02:00:00Z"
+        with codex.open("a") as handle:
+            if leading_newline:
+                handle.write("\n")
+            handle.write(line({
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Please close out the release checklist"}],
+                },
+            }))
+            handle.write(line({
+                "type": "response_item",
+                "timestamp": ts,
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Release checklist closed without parser changes."}],
+                },
+            }))
+        with claude.open("a") as handle:
+            if leading_newline:
+                handle.write("\n")
+            handle.write(line({
+                "type": "user",
+                "timestamp": ts,
+                "cwd": "/code/project",
+                "isSidechain": False,
+                "isMeta": False,
+                "message": {"role": "user", "content": "Please close out the release checklist"},
+            }))
+            handle.write(line({
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {
+                    "id": f"append-{index}",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                    "content": [{"type": "text", "text": "Release checklist closed without tokenizer changes."}],
+                },
+            }))
+        stamp = 1767225600 + index + 5000
+        os.utime(codex, (stamp, stamp))
+        os.utime(claude, (stamp, stamp))
+    return originals
+
+
+def restore_appended_files(originals):
+    for path, size, mtime_ns in originals:
+        with path.open("r+b") as handle:
+            handle.truncate(size)
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def restore_truncated_files(originals):
+    for path, size, mtime_ns, final_byte in originals:
+        with path.open("r+b") as handle:
+            handle.truncate(size)
+            if final_byte:
+                handle.seek(size - 1)
+                handle.write(final_byte)
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def fixture_state(root):
+    return [
+        (str(path.relative_to(root)), path.stat().st_size, path.stat().st_mtime_ns)
+        for path in sorted(item for item in root.rglob("*") if item.is_file())
+        if not any(part in DERIVED for part in path.parts)
+    ]
 
 
 def fixture_manifest(root):
@@ -335,7 +436,8 @@ def run(binary, home, args):
     }
 
 
-def sequence(binary, home, export_dir):
+def sequence(binary, home, export_dir, sessions):
+    initial_state = fixture_state(home)
     rows = []
 
     def add(label, args, export=False):
@@ -366,6 +468,32 @@ def sequence(binary, home, export_dir):
     add("search-repeat", ["sessions", "--json", "--search", "tokenizer", "--jobs", "8"])
 
     clear_derived(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"search append prime failed with exit {prime['exit']}")
+    appended = append_benchmark_turn(home, sessions)
+    add("search-appended-repeat", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_appended_files(appended)
+
+    clear_derived(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"search novel append prime failed with exit {prime['exit']}")
+    appended = append_benchmark_turn(home, sessions)
+    add("search-appended-novel", ["sessions", "--json", "--search", "tokenizer", "--jobs", "8"])
+    add("search-appended-cross-query", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_appended_files(appended)
+
+    clear_derived(home)
+    truncated = truncate_final_newlines(home)
+    prime = run(binary, home, ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    if prime["exit"] != 0:
+        raise RuntimeError(f"unterminated append prime failed with exit {prime['exit']}")
+    append_benchmark_turn(home, sessions, leading_newline=True)
+    add("search-unterminated-append", ["sessions", "--json", "--search", "parser", "--jobs", "8"])
+    restore_truncated_files(truncated)
+
+    clear_derived(home)
     add("search-cold-miss", ["sessions", "--json", "--search", "zz-no-such-token", "--jobs", "8"])
 
     clear_derived(home)
@@ -385,6 +513,8 @@ def sequence(binary, home, export_dir):
     add("export-jsonl-cold", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
     shutil.rmtree(export_dir, ignore_errors=True)
     add("export-jsonl-warm", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
+    if fixture_state(home) != initial_state:
+        raise RuntimeError("fixture files or timestamps were not restored after the benchmark sequence")
     return rows
 
 
@@ -433,7 +563,7 @@ def main():
     for round_index in range(args.rounds):
         order = list(binaries) if round_index % 2 == 0 else list(reversed(binaries))
         for name in order:
-            rows = sequence(binaries[name], homes[name], args.work / f"{name}-exports")
+            rows = sequence(binaries[name], homes[name], args.work / f"{name}-exports", args.sessions)
             for row in rows:
                 row["round"] = round_index
             measurements[name].extend(rows)
