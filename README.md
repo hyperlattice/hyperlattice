@@ -101,7 +101,9 @@ submodules = "top-level"
 sparse_patterns_path = ".hyperlattice-sparse-checkout"
 ```
 
-Sparse patterns are read from the commit used to create the worktree and require Git 2.35 or newer. Full and sparse checkouts use Git's parallel checkout workers by default (`checkout.workers=0` with a parallelism threshold of 250 files); repository or user Git configuration for `checkout.workers` and `checkout.thresholdForParallelism` is honored. Submodule checkout is opt-in because creating a worktree is synchronous; use `"none"` for the fastest setup, `"top-level"` to omit nested submodules, or `"recursive"` when nested submodule contents are required.
+Sparse patterns are read from the commit used to create the worktree and require Git 2.35 or newer. Full and sparse checkouts use Git's parallel checkout workers by default (`checkout.workers=0` with a parallelism threshold of 250 files); repository or user Git configuration for `checkout.workers` and `checkout.thresholdForParallelism` is honored. Submodule checkout is opt-in because creating a worktree is synchronous; use `"none"` for the fastest setup, `"top-level"` to omit nested submodules, or `"recursive"` when nested submodule contents are required. In a sparse checkout, only submodules whose path or directory contents are included by the patterns are initialized.
+
+Portable handoff restoration intentionally uses a complete checkout without initializing submodules. A handoff must be able to apply transferred edits to any tracked file, and bundled `.gitmodules` network locations are not contacted implicitly.
 
 ## Distributed engine daemon
 

@@ -41,6 +41,62 @@ impl Default for CheckoutPlan {
     }
 }
 
+/// Deinitialize clean submodules before removing a worktree. Returns whether
+/// submodule metadata is present, meaning the caller must use Git's forced
+/// worktree removal after this safety-checked deinitialization.
+pub fn prepare_for_removal(target: &Path) -> Result<bool, String> {
+    if !git_blob_exists(target, "HEAD:.gitmodules") {
+        return Ok(false);
+    }
+    let status = git_command()
+        .current_dir(target)
+        .args(["submodule", "status", "--recursive"])
+        .output()
+        .map_err(|error| format!("could not inspect worktree submodules: {error}"))?;
+    if !status.status.success() {
+        return Err(format!(
+            "could not inspect worktree submodules: {}",
+            command_error(&status)
+        ));
+    }
+    let initialized = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .any(|line| !line.starts_with('-'));
+    if !initialized {
+        return Ok(false);
+    }
+
+    let safe = git_command()
+        .current_dir(target)
+        .args([
+            "submodule",
+            "foreach",
+            "--recursive",
+            "test -z \"$(git status --porcelain)\" && test -n \"$(git for-each-ref --format='%(refname)' --contains HEAD refs/remotes refs/tags)\"",
+        ])
+        .output()
+        .map_err(|error| format!("could not inspect worktree submodule contents: {error}"))?;
+    if !safe.status.success() {
+        return Err(
+            "Initialized submodules contain local work or commits that are not known to be reachable from a remote ref; clean or publish them before removing the worktree."
+                .to_owned(),
+        );
+    }
+
+    let deinit = git_command()
+        .current_dir(target)
+        .args(["submodule", "deinit", "--all"])
+        .output()
+        .map_err(|error| format!("could not deinitialize worktree submodules: {error}"))?;
+    if !deinit.status.success() {
+        return Err(format!(
+            "could not deinitialize worktree submodules: {}",
+            command_error(&deinit)
+        ));
+    }
+    Ok(true)
+}
+
 pub fn create(root: &Path, branch: &str, target: &Path) -> Result<CreatedWorktree, String> {
     create_at_commit(root, branch, target, "HEAD")
 }
@@ -54,8 +110,12 @@ pub fn create_at_commit(
     create_at_commit_impl(root, branch, target, commit, false)
 }
 
-/// Create a worktree and synchronously snapshot its clean checkout into the
-/// macOS clonefile cache before the caller applies any handoff state.
+/// Create a complete handoff worktree and synchronously snapshot its clean
+/// checkout into the macOS clonefile cache before the caller applies any
+/// handoff state. Handoffs do not honor committed sparse-checkout or submodule
+/// settings: the destination must contain every tracked file needed to apply
+/// the transferred edits, and submodule network locations are not trusted
+/// implicitly.
 pub fn create_at_commit_and_snapshot_cache(
     root: &Path,
     branch: &str,
@@ -70,7 +130,7 @@ fn create_at_commit_impl(
     branch: &str,
     target: &Path,
     commit: &str,
-    _snapshot_cache: bool,
+    handoff_restore: bool,
 ) -> Result<CreatedWorktree, String> {
     let resolved;
     let target = if target.is_absolute() {
@@ -81,7 +141,13 @@ fn create_at_commit_impl(
         &resolved
     };
     let (checkout_plan, parallel_config) = std::thread::scope(|scope| {
-        let planned = scope.spawn(|| checkout_plan(root, commit));
+        let planned = scope.spawn(|| {
+            if handoff_restore {
+                Ok(CheckoutPlan::default())
+            } else {
+                checkout_plan(root, commit)
+            }
+        });
         let parallel_config = checkout_parallel_config(root);
         let checkout_plan = planned
             .join()
@@ -108,7 +174,7 @@ fn create_at_commit_impl(
                 &plan.checkout_threshold,
             );
             if created.is_ok() {
-                if _snapshot_cache {
+                if handoff_restore {
                     snapshot_clean_checkout(root, &context, target);
                 } else {
                     schedule_cache_build(root, &context);
@@ -150,7 +216,11 @@ fn finish_created(
         rollback_worktree(root, branch, target);
         return Err(format!("could not apply the sparse checkout: {error}"));
     }
-    warnings.extend(initialize_submodules(target, plan.submodules));
+    warnings.extend(initialize_submodules(
+        target,
+        plan.submodules,
+        plan.sparse_patterns.is_some(),
+    ));
     Ok(CreatedWorktree { warnings })
 }
 
@@ -311,15 +381,34 @@ fn apply_sparse_checkout(
     )
 }
 
-fn initialize_submodules(target: &Path, mode: SubmoduleMode) -> Vec<String> {
+fn initialize_submodules(target: &Path, mode: SubmoduleMode, sparse: bool) -> Vec<String> {
     if mode == SubmoduleMode::None || !git_blob_exists(target, "HEAD:.gitmodules") {
         return Vec::new();
     }
-    let mut args = vec!["submodule", "update", "--init"];
+    let included = if sparse {
+        match included_gitlinks(target) {
+            Ok(paths) if paths.is_empty() => return Vec::new(),
+            Ok(paths) => Some(paths),
+            Err(error) => return vec![error],
+        }
+    } else {
+        None
+    };
+    let mut command = git_command();
+    command
+        .current_dir(target)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["submodule", "update", "--init"]);
     if mode == SubmoduleMode::Recursive {
-        args.push("--recursive");
+        command.arg("--recursive");
     }
-    match git_command().current_dir(target).args(args).output() {
+    if let Some(paths) = included {
+        command.arg("--");
+        for path in paths {
+            command.arg(path);
+        }
+    }
+    match command.output() {
         Ok(output) if output.status.success() => Vec::new(),
         Ok(output) => vec![format!(
             "Submodules could not be fully checked out: {}",
@@ -327,6 +416,98 @@ fn initialize_submodules(target: &Path, mode: SubmoduleMode) -> Vec<String> {
         )],
         Err(error) => vec![format!("could not initialize submodules: {error}")],
     }
+}
+
+fn included_gitlinks(target: &Path) -> Result<Vec<String>, String> {
+    let stages = git_command()
+        .current_dir(target)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .map_err(|error| format!("could not inspect sparse worktree submodules: {error}"))?;
+    if !stages.status.success() {
+        return Err(format!(
+            "could not inspect sparse worktree submodules: {}",
+            command_error(&stages)
+        ));
+    }
+    let mut gitlinks = std::collections::HashSet::new();
+    for entry in stages
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        if entry.starts_with(b"160000 ") {
+            gitlinks.insert(entry[tab + 1..].to_vec());
+        }
+    }
+    if gitlinks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut gitlinks: Vec<Vec<u8>> = gitlinks.into_iter().collect();
+    gitlinks.sort();
+
+    let mut probes = Vec::new();
+    for path in &gitlinks {
+        probes.extend_from_slice(path);
+        probes.push(0);
+        probes.extend_from_slice(path);
+        probes.extend_from_slice(b"/\0");
+    }
+    if let Some(output) =
+        run_git_output_with_input(target, &["sparse-checkout", "check-rules", "-z"], &probes)
+    {
+        let mut matched = std::collections::HashSet::new();
+        for entry in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            matched.insert(entry.to_vec());
+        }
+        let mut included = Vec::new();
+        for path in gitlinks {
+            let mut directory = path.clone();
+            directory.push(b'/');
+            if matched.contains(&path) || matched.contains(&directory) {
+                included.push(String::from_utf8(path).map_err(|_| {
+                    "non-UTF-8 submodule paths are not supported in sparse worktrees".to_owned()
+                })?);
+            }
+        }
+        return Ok(included);
+    }
+
+    let typed = git_command()
+        .current_dir(target)
+        .args(["ls-files", "-t", "-z"])
+        .output()
+        .map_err(|error| format!("could not inspect sparse-checkout paths: {error}"))?;
+    if !typed.status.success() {
+        return Err(format!(
+            "could not inspect sparse-checkout paths: {}",
+            command_error(&typed)
+        ));
+    }
+    let mut included = Vec::new();
+    for entry in typed
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.len() < 3 || entry[0] == b'S' || entry[1] != b' ' {
+            continue;
+        }
+        let path = &entry[2..];
+        if gitlinks.iter().any(|gitlink| gitlink == path) {
+            included.push(String::from_utf8(path.to_vec()).map_err(|_| {
+                "non-UTF-8 submodule paths are not supported in sparse worktrees".to_owned()
+            })?);
+        }
+    }
+    Ok(included)
 }
 
 fn git_blob_exists(root: &Path, object: &str) -> bool {
@@ -348,6 +529,27 @@ fn run_git(target: &Path, args: &[&str]) -> Result<(), String> {
     } else {
         Err(command_error(&output))
     }
+}
+
+fn run_git_output_with_input(
+    target: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Option<std::process::Output> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = git_command()
+        .current_dir(target)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(input).ok()?;
+    let output = child.wait_with_output().ok()?;
+    output.status.success().then_some(output)
 }
 
 fn run_git_with_input(target: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
@@ -2058,7 +2260,7 @@ printf ran > hook-ran.txt
 
 #[cfg(test)]
 mod checkout_option_tests {
-    use super::{checkout_parallel_config, create};
+    use super::{checkout_parallel_config, create, prepare_for_removal};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -2247,23 +2449,30 @@ mod checkout_option_tests {
         );
         commit(&inner, "nested submodule");
 
+        let vendor = temp.join("vendor-source");
+        init_file_repository(&vendor);
+        std::fs::write(vendor.join("VENDOR.md"), "vendor\n").unwrap();
+        commit(&vendor, "vendor contents");
+
         std::fs::create_dir_all(root).unwrap();
         git(root, &["init", "-q"]);
         std::fs::write(root.join("README.md"), "outer\n").unwrap();
         commit(root, "outer contents");
-        git(
-            root,
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                &daemon.url("inner-source"),
-                "inner",
-            ],
-        );
-        commit(root, "inner submodule");
+        for (repository, path) in [("inner-source", "inner"), ("vendor-source", "vendor/sdk")] {
+            git(
+                root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &daemon.url(repository),
+                    path,
+                ],
+            );
+        }
+        commit(root, "submodules");
     }
 
     #[test]
@@ -2287,6 +2496,7 @@ mod checkout_option_tests {
         assert!(created.warnings.is_empty(), "{:?}", created.warnings);
         assert!(recursive.join("inner/INNER.md").is_file());
         assert!(recursive.join("inner/nested/NESTED.md").is_file());
+        assert!(recursive.join("vendor/sdk/VENDOR.md").is_file());
 
         std::fs::write(
             root.join(".hyperlattice.toml"),
@@ -2299,6 +2509,7 @@ mod checkout_option_tests {
         assert!(created.warnings.is_empty(), "{:?}", created.warnings);
         assert!(top_level.join("inner/INNER.md").is_file());
         assert!(!top_level.join("inner/nested/NESTED.md").exists());
+        assert!(top_level.join("vendor/sdk/VENDOR.md").is_file());
 
         std::fs::write(
             root.join(".hyperlattice.toml"),
@@ -2310,6 +2521,7 @@ mod checkout_option_tests {
         let created = create(&root, "submodules/none", &none).unwrap();
         assert!(created.warnings.is_empty(), "{:?}", created.warnings);
         assert!(!none.join("inner/INNER.md").exists());
+        assert!(!none.join("vendor/sdk/VENDOR.md").exists());
 
         std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
         std::fs::write(
@@ -2324,5 +2536,59 @@ mod checkout_option_tests {
         assert!(!sparse.join(".gitmodules").exists());
         assert!(sparse.join("inner/INNER.md").is_file());
         assert!(sparse.join("inner/nested/NESTED.md").is_file());
+        assert!(!sparse.join("vendor/sdk/VENDOR.md").exists());
+    }
+
+    #[test]
+    fn prepare_for_removal_deinitializes_only_clean_published_submodules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let Some(daemon) = GitDaemon::start(temp.path()) else {
+            eprintln!("git daemon is unavailable; skipping submodule removal test");
+            return;
+        };
+        init_nested_submodule_fixture(&root, temp.path(), &daemon);
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        commit(&root, "recursive submodules");
+
+        let clean = temp.path().join("worktrees/clean");
+        create(&root, "submodules/clean", &clean).unwrap();
+        assert!(clean.join("inner/INNER.md").is_file());
+        assert!(prepare_for_removal(&clean).unwrap());
+        assert!(!clean.join("inner/INNER.md").exists());
+
+        let dirty = temp.path().join("worktrees/dirty");
+        create(&root, "submodules/dirty", &dirty).unwrap();
+        std::fs::write(dirty.join("inner/INNER.md"), "dirty\n").unwrap();
+        let error = prepare_for_removal(&dirty).unwrap_err();
+        assert!(error.contains("local work"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dirty.join("inner/INNER.md")).unwrap(),
+            "dirty\n"
+        );
+
+        let unpublished = temp.path().join("worktrees/unpublished");
+        create(&root, "submodules/unpublished", &unpublished).unwrap();
+        std::fs::write(unpublished.join("inner/local.txt"), "local\n").unwrap();
+        git(&unpublished.join("inner"), &["add", "local.txt"]);
+        git(
+            &unpublished.join("inner"),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "local submodule commit",
+            ],
+        );
+        let error = prepare_for_removal(&unpublished).unwrap_err();
+        assert!(error.contains("not known to be reachable"), "{error}");
+        assert!(unpublished.join("inner/.git").exists());
     }
 }

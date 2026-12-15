@@ -2908,6 +2908,59 @@ mod tests {
     }
 
     #[test]
+    fn handoff_restore_uses_a_full_checkout_for_sparse_source_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/catalog.txt"), "before\n").unwrap();
+        std::fs::write(root.join("sparse.txt"), "/*\n!/assets/\n").unwrap();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsparse_patterns_path = \"sparse.txt\"\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        run(
+            &root,
+            &[
+                "add",
+                "assets/catalog.txt",
+                "sparse.txt",
+                ".hyperlattice.toml",
+            ],
+        );
+        commit(&root, "committed sparse checkout settings");
+        std::fs::write(root.join("assets/catalog.txt"), "before\nchanged\n").unwrap();
+
+        let package = temp.path().join("sparse.hlhandoff");
+        create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let target = temp.path().join("restored-sparse");
+        restore(
+            &package,
+            &RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: temp.path().join("sparse-cache"),
+                transcript_dir: temp.path().join("transcripts"),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("assets/catalog.txt")).unwrap(),
+            "before\nchanged\n"
+        );
+    }
+
+    #[test]
     fn handoff_restores_binary_writes_additions_and_deletions() {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path());
