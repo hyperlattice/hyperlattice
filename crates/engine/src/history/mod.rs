@@ -352,7 +352,7 @@ impl HeaderScanCache {
         path: &Path,
         fingerprint: FileFingerprint,
     ) -> Option<(String, PathBuf, Option<String>)> {
-        let key = format!("codex:{}", path.display());
+        let key = format!("codex-v2:{}", path.display());
         match self.get(&key, fingerprint) {
             Some(CachedHeader::Codex { id, cwd, title }) => Some((id, cwd, title)),
             _ => None,
@@ -368,7 +368,7 @@ impl HeaderScanCache {
         title: Option<&str>,
     ) {
         self.insert(
-            format!("codex:{}", path.display()),
+            format!("codex-v2:{}", path.display()),
             fingerprint,
             CachedHeader::Codex {
                 id: id.to_owned(),
@@ -435,6 +435,7 @@ fn prune_scan_cache(cache_dir: &Path) {
 
 fn scan_key(stores: &Stores) -> String {
     let mut hash = Sha256::new();
+    hash.update("scan-v2\n");
     let mut files = Vec::new();
     for (account, home) in &stores.codex {
         hash.update(format!("codex:{}:{}\n", account.id, home.display()));

@@ -40,6 +40,63 @@ fn sessions_lists_imported_chats_as_json_lines() {
 }
 
 #[test]
+fn live_sessions_title_codex_imports_after_shell_and_image_preambles() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir
+        .path()
+        .join("data/accounts/codex-main/sessions/2026/11/29");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(
+        day.join("rollout-2026-11-29T10-00-00-shell.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"shell","cwd":"/code/api"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_shell_command>\n<command>\ncat notes.md\n</command>\n<result>\nExit code: 0\nOutput:\n</user_shell_command> ends the envelope\n</result>\n</user_shell_command>"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the failing login test"}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        day.join("rollout-2026-11-29T10-01-00-image.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"image","cwd":"/code/api"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/shot.png\">"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"Why is this button red?"}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("live")
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("sessions")
+        .arg("--json")
+        .arg("--account")
+        .arg("codex-main")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let titles: Vec<&str> = rows
+        .iter()
+        .map(|row| row["title"].as_str().unwrap())
+        .collect();
+    assert!(titles.contains(&"Fix the failing login test"), "{titles:?}");
+    assert!(titles.contains(&"Why is this button red?"), "{titles:?}");
+}
+
+#[test]
 fn sessions_human_output_is_tab_separated_and_copyable() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &[]);
