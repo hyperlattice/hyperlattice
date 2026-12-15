@@ -11,7 +11,9 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_FAILURES: u32 = 8;
-const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,updatedAt";
+const BASE_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt";
+const AUTO_MERGE_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,updatedAt";
+const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest,isInMergeQueue,updatedAt";
 pub(crate) const ACTION_APPROVE: &str = "pull-request-action:approve";
 pub(crate) const ACTION_MERGE: &str = "pull-request-action:merge";
 pub(crate) const ACTION_AUTO_MERGE: &str = "pull-request-action:auto-merge";
@@ -129,6 +131,7 @@ pub(crate) struct PullRequest {
     pub merge_state: Option<String>,
     pub review: Option<String>,
     pub auto_merge_method: Option<String>,
+    pub in_merge_queue: bool,
     pub checks: Checks,
     pub updated: Option<DateTime<Utc>>,
 }
@@ -191,11 +194,30 @@ impl PullRequest {
                 .map(str::trim)
                 .filter(|method| !method.is_empty())
                 .map(|method| method.to_ascii_uppercase()),
+            in_merge_queue: value
+                .get("isInMergeQueue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             checks,
             updated: text("updatedAt")
                 .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
                 .map(|at| at.with_timezone(&Utc)),
         })
+    }
+
+    fn action_target(&self) -> String {
+        if self.url.is_empty() {
+            self.number.to_string()
+        } else {
+            self.url.clone()
+        }
+    }
+
+    fn auto_merge_would_be_immediate(&self) -> bool {
+        matches!(
+            self.merge_state.as_deref(),
+            Some("CLEAN" | "HAS_HOOKS" | "UNSTABLE")
+        )
     }
 
     fn finished(&self) -> bool {
@@ -339,25 +361,22 @@ impl Client {
             Ok(output) => return Lookup::Unavailable(Problem::Failed(first_line(&output.stderr))),
             Err(problem) => return Lookup::Unavailable(problem),
         }
-        let mut command = hl_engine::process::command(&self.gh);
-        command
-            .current_dir(cwd)
-            .args(["pr", "view", "--json", FIELDS])
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let output = match tokio::time::timeout(self.timeout, command.output()).await {
-            Err(_) => return Lookup::Unavailable(Problem::TimedOut),
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Lookup::Unavailable(Problem::GhMissing);
-            }
-            Ok(Err(error)) => {
-                return Lookup::Unavailable(Problem::Failed(format!("Could not run gh: {error}")));
-            }
-            Ok(Ok(output)) => output,
+        let mut fields = FIELDS;
+        let mut output = match self.view(cwd, fields).await {
+            Ok(output) => output,
+            Err(problem) => return Lookup::Unavailable(problem),
         };
+        while !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let Some(retry_fields) = fallback_fields(fields, &stderr) else {
+                break;
+            };
+            fields = retry_fields;
+            output = match self.view(cwd, fields).await {
+                Ok(output) => output,
+                Err(problem) => return Lookup::Unavailable(problem),
+            };
+        }
         if output.status.success() {
             return match PullRequest::parse(&String::from_utf8_lossy(&output.stdout)) {
                 Ok(pull_request) => Lookup::Found(pull_request),
@@ -365,6 +384,26 @@ impl Client {
             };
         }
         classify_failure(branch, &String::from_utf8_lossy(&output.stderr))
+    }
+
+    async fn view(&self, cwd: &Path, fields: &str) -> Result<std::process::Output, Problem> {
+        let mut command = hl_engine::process::command(&self.gh);
+        command
+            .current_dir(cwd)
+            .args(["pr", "view", "--json", fields])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(self.timeout, command.output()).await {
+            Err(_) => Err(Problem::TimedOut),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(Problem::GhMissing)
+            }
+            Ok(Err(error)) => Err(Problem::Failed(format!("Could not run gh: {error}"))),
+            Ok(Ok(output)) => Ok(output),
+        }
     }
 
     async fn current_branch(&self, cwd: &Path) -> Result<String, Problem> {
@@ -404,6 +443,16 @@ impl Client {
             Ok(Err(error)) => Err(Problem::Failed(format!("Could not run git: {error}"))),
             Ok(Ok(output)) => Ok(output),
         }
+    }
+}
+
+fn fallback_fields(fields: &str, stderr: &str) -> Option<&'static str> {
+    if fields == FIELDS && stderr.contains("Unknown JSON field: \"isInMergeQueue\"") {
+        Some(AUTO_MERGE_FIELDS)
+    } else if fields != BASE_FIELDS && stderr.contains("Unknown JSON field: \"autoMergeRequest\"") {
+        Some(BASE_FIELDS)
+    } else {
+        None
     }
 }
 
@@ -466,17 +515,27 @@ pub(crate) fn status_view(
     };
     let row = |label: &str, value: String| {
         let text = format!("{label}: {value}");
-        Item::new(text.clone(), text)
+        Item::new(text.clone(), text).detail("Enter copies")
     };
     let mut items = vec![
-        Item::new(pull_request.heading(), pull_request.heading()),
+        Item::new(pull_request.heading(), pull_request.heading()).detail("Enter copies"),
         Item::new(pull_request.url.clone(), pull_request.url.clone()).detail("Enter copies"),
         row("State", pull_request.state_label()),
         row("Mergeability", pull_request.mergeable_label()),
         row("Review", pull_request.review_label()),
         row("Checks", pull_request.checks.summary()),
     ];
-    if let Some(method) = &pull_request.auto_merge_method {
+    if pull_request.in_merge_queue {
+        let detail = pull_request
+            .auto_merge_method
+            .as_ref()
+            .map(|method| format!(" ({})", method.to_ascii_lowercase().replace('_', " ")))
+            .unwrap_or_default();
+        items.push(row(
+            "Auto-merge",
+            format!("queued in the merge queue{detail}"),
+        ));
+    } else if let Some(method) = &pull_request.auto_merge_method {
         items.push(row(
             "Auto-merge",
             format!(
@@ -506,26 +565,33 @@ pub(crate) fn status_view(
                     .detail("Enter asks for confirmation"),
             );
         }
-        if pull_request.auto_merge_method.is_some() {
-            items.push(
-                Item::new(ACTION_DISABLE_AUTO_MERGE, "Disable auto-merge")
-                    .detail("Enter asks for confirmation"),
-            );
-        } else if !pull_request.draft {
-            items.push(
-                Item::new(ACTION_MERGE, "Merge this pull request")
-                    .detail("Enter chooses a merge method"),
-            );
-            items.push(
-                Item::new(ACTION_AUTO_MERGE, "Merge when checks pass")
-                    .detail("Enter chooses a merge method"),
-            );
+        if !pull_request.in_merge_queue {
+            if pull_request.auto_merge_method.is_some() {
+                items.push(
+                    Item::new(ACTION_DISABLE_AUTO_MERGE, "Disable auto-merge")
+                        .detail("Enter asks for confirmation"),
+                );
+            } else if !pull_request.draft {
+                items.push(
+                    Item::new(ACTION_MERGE, "Merge this pull request")
+                        .detail("Enter chooses a merge method"),
+                );
+                if !pull_request.auto_merge_would_be_immediate() {
+                    items.push(
+                        Item::new(ACTION_AUTO_MERGE, "Enable auto-merge")
+                            .detail("Enter chooses a merge method"),
+                    );
+                }
+            }
         }
     }
     Ok(Spec {
         title: format!("Pull request #{}", pull_request.number),
         kind: Kind::List(items),
-        purpose: Purpose::PullRequestStatus { cwd },
+        purpose: Purpose::PullRequestStatus {
+            cwd,
+            target: pull_request.action_target(),
+        },
     })
 }
 
@@ -961,7 +1027,8 @@ mod tests {
         assert_eq!(
             spec.purpose,
             Purpose::PullRequestStatus {
-                cwd: std::path::PathBuf::from("/tmp/repo")
+                cwd: std::path::PathBuf::from("/tmp/repo"),
+                target: "https://github.com/acme/widgets/pull/42".into()
             }
         );
         let Kind::List(items) = spec.kind else {
@@ -981,7 +1048,7 @@ mod tests {
                 "Watch: on (/pr-watch off stops)",
                 "Approve this pull request",
                 "Merge this pull request",
-                "Merge when checks pass",
+                "Enable auto-merge",
             ]
         );
         assert_eq!(items[1].value, "https://github.com/acme/widgets/pull/42");
@@ -1029,6 +1096,55 @@ mod tests {
                 .iter()
                 .any(|item| item.value == ACTION_MERGE || item.value == ACTION_AUTO_MERGE)
         );
+
+        for state in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+            let json = pr_json("OPEN", "APPROVED", PENDING).replace("BLOCKED", state);
+            let immediate = status_view(
+                Lookup::Found(PullRequest::parse(&json).unwrap()),
+                true,
+                std::path::PathBuf::from("/tmp/repo"),
+            )
+            .unwrap();
+            let Kind::List(immediate_items) = immediate.kind else {
+                panic!("expected a list");
+            };
+            assert!(
+                immediate_items
+                    .iter()
+                    .any(|item| item.value == ACTION_MERGE),
+                "{state} should still allow an explicit immediate merge"
+            );
+            assert!(
+                !immediate_items
+                    .iter()
+                    .any(|item| item.value == ACTION_AUTO_MERGE),
+                "{state} would ignore --auto and merge immediately"
+            );
+        }
+
+        let queued_json = pr_json("OPEN", "APPROVED", PASSED).replace(
+            "\"autoMergeRequest\":null",
+            "\"autoMergeRequest\":null,\"isInMergeQueue\":true",
+        );
+        let queued = status_view(
+            Lookup::Found(PullRequest::parse(&queued_json).unwrap()),
+            true,
+            std::path::PathBuf::from("/tmp/repo"),
+        )
+        .unwrap();
+        let Kind::List(queued_items) = queued.kind else {
+            panic!("expected a list");
+        };
+        let queued_labels: Vec<_> = queued_items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert!(queued_labels.contains(&"Auto-merge: queued in the merge queue"));
+        assert!(!queued_items.iter().any(|item| {
+            item.value == ACTION_MERGE
+                || item.value == ACTION_AUTO_MERGE
+                || item.value == ACTION_DISABLE_AUTO_MERGE
+        }));
 
         let closed = status_view(
             found("CLOSED", "APPROVED", PASSED),
@@ -1343,6 +1459,16 @@ n=$(cat "$state/count" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$state/count"
 if [ -f "$state/sleep" ]; then sleep 5; fi
+if [ -f "$state/reject-auto" ]; then
+  case "$*" in
+    *autoMergeRequest*) echo 'Unknown JSON field: "autoMergeRequest"' >&2; exit 1;;
+  esac
+fi
+if [ -f "$state/reject-queue" ]; then
+  case "$*" in
+    *isInMergeQueue*) echo 'Unknown JSON field: "isInMergeQueue"' >&2; exit 1;;
+  esac
+fi
 reply="$state/reply-$n"
 if [ ! -e "$reply.out" ] && [ ! -e "$reply.err" ]; then reply="$state/reply"; fi
 if [ -e "$reply.err" ]; then cat "$reply.err" >&2; exit 1; fi
@@ -1396,6 +1522,49 @@ cat "$reply.out"
             assert_eq!(pull_request.number, 42);
             assert_eq!(pull_request.review_label(), "approved");
             assert_eq!(fixture.calls(), [format!("pr view --json {FIELDS}")]);
+        }
+
+        #[tokio::test]
+        async fn lookup_retries_without_extended_fields_for_older_gh() {
+            let fixture = Fixture::new(true);
+            std::fs::write(fixture.dir.path().join("reject-auto"), "").unwrap();
+            fixture.reply(None, Ok(&pr_json("OPEN", "APPROVED", PASSED)));
+            let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
+                panic!("expected a pull request");
+            };
+            assert_eq!(pull_request.number, 42);
+            assert_eq!(pull_request.auto_merge_method, None);
+            assert!(!pull_request.in_merge_queue);
+            assert_eq!(
+                fixture.calls(),
+                [
+                    format!("pr view --json {FIELDS}"),
+                    format!("pr view --json {BASE_FIELDS}")
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn lookup_preserves_auto_merge_when_only_queue_fields_are_unsupported() {
+            let fixture = Fixture::new(true);
+            std::fs::write(fixture.dir.path().join("reject-queue"), "").unwrap();
+            let json = pr_json("OPEN", "APPROVED", PASSED).replace(
+                "\"autoMergeRequest\":null",
+                "\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}",
+            );
+            fixture.reply(None, Ok(&json));
+            let Lookup::Found(pull_request) = fixture.client().lookup(&fixture.repo).await else {
+                panic!("expected a pull request");
+            };
+            assert_eq!(pull_request.auto_merge_method.as_deref(), Some("SQUASH"));
+            assert!(!pull_request.in_merge_queue);
+            assert_eq!(
+                fixture.calls(),
+                [
+                    format!("pr view --json {FIELDS}"),
+                    format!("pr view --json {AUTO_MERGE_FIELDS}")
+                ]
+            );
         }
 
         #[tokio::test]

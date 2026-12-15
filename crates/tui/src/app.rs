@@ -177,14 +177,17 @@ pub enum GitAction {
     },
     ApprovePr {
         cwd: PathBuf,
+        target: Option<String>,
     },
     MergePr {
         cwd: PathBuf,
         method: String,
         auto: bool,
+        target: Option<String>,
     },
     DisableAutoMergePr {
         cwd: PathBuf,
+        target: Option<String>,
     },
     FinishWorktree {
         session: SessionId,
@@ -1020,7 +1023,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.prMerge", "Git: merge the linked pull request"),
         (
             "git.prAutoMerge",
-            "Git: merge the linked pull request when checks pass",
+            "Git: enable auto-merge for the linked pull request",
         ),
         (
             "git.prAutoMergeDisable",
@@ -3256,10 +3259,10 @@ fn compare_created(state: &mut AppState, session: SessionId, account: AccountId)
     actions
 }
 
-fn pr_merge_method_picker(cwd: PathBuf, auto: bool) -> picker::Spec {
+fn pr_merge_method_picker(cwd: PathBuf, auto: bool, target: Option<String>) -> picker::Spec {
     picker::Spec {
         title: if auto {
-            "Merge the linked pull request when checks pass".into()
+            "Enable auto-merge for the linked pull request".into()
         } else {
             "Merge the linked pull request".into()
         },
@@ -3269,27 +3272,41 @@ fn pr_merge_method_picker(cwd: PathBuf, auto: bool) -> picker::Spec {
             picker::Item::new("squash", "Squash and merge"),
             picker::Item::new("rebase", "Rebase and merge"),
         ]),
-        purpose: Purpose::GitPrMergeMethod { cwd, auto },
+        purpose: Purpose::GitPrMergeMethod { cwd, auto, target },
     }
 }
 
-fn pull_request_status_choice(cwd: PathBuf, value: String) -> Vec<Action> {
+fn pull_request_status_choice(cwd: PathBuf, target: String, value: String) -> Vec<Action> {
     match value.as_str() {
         pull_request::ACTION_APPROVE => vec![confirm(
             "Approve the linked pull request?".into(),
             "approve",
             "Approve the pull request",
-            Purpose::GitPrApprove { cwd },
+            Purpose::GitPrApprove {
+                cwd,
+                target: Some(target.clone()),
+            },
         )],
-        pull_request::ACTION_MERGE => vec![Action::OpenPicker(pr_merge_method_picker(cwd, false))],
+        pull_request::ACTION_MERGE => vec![Action::OpenPicker(pr_merge_method_picker(
+            cwd.clone(),
+            false,
+            Some(target.clone()),
+        ))],
         pull_request::ACTION_AUTO_MERGE => {
-            vec![Action::OpenPicker(pr_merge_method_picker(cwd, true))]
+            vec![Action::OpenPicker(pr_merge_method_picker(
+                cwd.clone(),
+                true,
+                Some(target.clone()),
+            ))]
         }
         pull_request::ACTION_DISABLE_AUTO_MERGE => vec![confirm(
             "Disable auto-merge for the linked pull request?".into(),
             "disable-auto-merge",
             "Disable auto-merge",
-            Purpose::GitPrAutoMergeDisable { cwd },
+            Purpose::GitPrAutoMergeDisable {
+                cwd,
+                target: Some(target),
+            },
         )],
         _ => vec![
             Action::Effect(Effect::CopyText(value)),
@@ -4626,20 +4643,15 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 "Approve the pull request",
                 Purpose::GitPrApprove {
                     cwd: meta.cwd.clone(),
+                    target: None,
                 },
             )]
         }),
         "git.prMerge" => command_session_meta(state, &command).map(|meta| {
-            vec![Action::OpenPicker(pr_merge_method_picker(
-                meta.cwd.clone(),
-                false,
-            ))]
+            vec![Action::OpenPicker(pr_merge_method_picker(meta.cwd.clone(), false, None))]
         }),
         "git.prAutoMerge" => command_session_meta(state, &command).map(|meta| {
-            vec![Action::OpenPicker(pr_merge_method_picker(
-                meta.cwd.clone(),
-                true,
-            ))]
+            vec![Action::OpenPicker(pr_merge_method_picker(meta.cwd.clone(), true, None))]
         }),
         "git.prAutoMergeDisable" => command_session_meta(state, &command).map(|meta| {
             vec![confirm(
@@ -4648,6 +4660,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 "Disable auto-merge",
                 Purpose::GitPrAutoMergeDisable {
                     cwd: meta.cwd.clone(),
+                    target: None,
                 },
             )]
         }),
@@ -5446,24 +5459,31 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
-        Purpose::GitPrApprove { cwd } if value == "approve" => {
-            vec![Action::Effect(Effect::Git(GitAction::ApprovePr { cwd }))]
+        Purpose::GitPrApprove { cwd, target } if value == "approve" => {
+            vec![Action::Effect(Effect::Git(GitAction::ApprovePr {
+                cwd,
+                target,
+            }))]
         }
-        Purpose::GitPrMergeMethod { cwd, auto }
+        Purpose::GitPrMergeMethod { cwd, auto, target }
             if matches!(value.as_str(), "merge" | "squash" | "rebase") =>
         {
             vec![Action::Effect(Effect::Git(GitAction::MergePr {
                 cwd,
                 method: value,
                 auto,
+                target,
             }))]
         }
-        Purpose::GitPrAutoMergeDisable { cwd } if value == "disable-auto-merge" => {
+        Purpose::GitPrAutoMergeDisable { cwd, target } if value == "disable-auto-merge" => {
             vec![Action::Effect(Effect::Git(GitAction::DisableAutoMergePr {
                 cwd,
+                target,
             }))]
         }
-        Purpose::PullRequestStatus { cwd } => pull_request_status_choice(cwd, value),
+        Purpose::PullRequestStatus { cwd, target } => {
+            pull_request_status_choice(cwd, target, value)
+        }
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
@@ -9232,6 +9252,7 @@ mod tests {
             press(&mut state, "enter"),
             vec![Effect::Git(GitAction::ApprovePr {
                 cwd: session.cwd.clone(),
+                target: None,
             })]
         );
 
@@ -9245,12 +9266,13 @@ mod tests {
                 cwd: session.cwd.clone(),
                 method: "merge".into(),
                 auto: false,
+                target: None,
             })]
         );
 
         type_text(&mut state, "/pr-auto-merge");
         press(&mut state, "enter");
-        assert!(render(&state).contains("Merge the linked pull request when checks pass"));
+        assert!(render(&state).contains("Enable auto-merge for the linked pull request"));
         press(&mut state, "down");
         press(&mut state, "down");
         assert_eq!(
@@ -9259,6 +9281,7 @@ mod tests {
                 cwd: session.cwd.clone(),
                 method: "squash".into(),
                 auto: true,
+                target: None,
             })]
         );
 
@@ -9270,6 +9293,7 @@ mod tests {
             press(&mut state, "enter"),
             vec![Effect::Git(GitAction::DisableAutoMergePr {
                 cwd: session.cwd.clone(),
+                target: None,
             })]
         );
 
@@ -9308,6 +9332,63 @@ mod tests {
                 cwd: session.cwd.clone(),
             })]
         );
+    }
+
+    #[test]
+    fn pull_request_status_actions_keep_the_displayed_pull_request_target() {
+        let cwd = PathBuf::from("/tmp/repo");
+        let target = "https://github.com/acme/widgets/pull/42".to_owned();
+        let actions = pull_request_status_choice(
+            cwd.clone(),
+            target.clone(),
+            pull_request::ACTION_APPROVE.into(),
+        );
+        let [Action::OpenPicker(spec)] = actions.as_slice() else {
+            panic!("expected an approval confirmation");
+        };
+        assert_eq!(
+            spec.purpose,
+            Purpose::GitPrApprove {
+                cwd: cwd.clone(),
+                target: Some(target.clone()),
+            }
+        );
+        let mut state = booted(100, 30);
+        let effects = on_picked(&mut state, spec.purpose.clone(), "approve".into());
+        assert!(effects.iter().any(|action| matches!(
+            action,
+            Action::Effect(Effect::Git(GitAction::ApprovePr {
+                target: Some(action_target),
+                ..
+            })) if action_target == &target
+        )));
+
+        let actions = pull_request_status_choice(
+            cwd.clone(),
+            target.clone(),
+            pull_request::ACTION_AUTO_MERGE.into(),
+        );
+        let [Action::OpenPicker(spec)] = actions.as_slice() else {
+            panic!("expected a merge-method picker");
+        };
+        assert_eq!(
+            spec.purpose,
+            Purpose::GitPrMergeMethod {
+                cwd,
+                auto: true,
+                target: Some(target.clone()),
+            }
+        );
+        let effects = on_picked(&mut state, spec.purpose.clone(), "squash".into());
+        assert!(effects.iter().any(|action| matches!(
+            action,
+            Action::Effect(Effect::Git(GitAction::MergePr {
+                method,
+                auto: true,
+                target: Some(action_target),
+                ..
+            })) if method == "squash" && action_target == &target
+        )));
     }
 
     #[test]

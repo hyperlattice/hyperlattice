@@ -3331,7 +3331,14 @@ fn run_pull_request_action(
     success: &str,
     actions: &ActionSender,
 ) {
-    let mut command = std::process::Command::new(gh);
+    if !cwd.is_dir() {
+        let _ = actions.send(Action::Notify(Notice {
+            level: NoticeLevel::Warning,
+            text: format!("Working directory does not exist: {}", cwd.display()),
+        }));
+        return;
+    }
+    let mut command = hl_engine::process::blocking_command(gh);
     command
         .current_dir(cwd)
         .arg("pr")
@@ -3342,9 +3349,16 @@ fn run_pull_request_action(
         .stdin(std::process::Stdio::null());
     match command.output() {
         Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let text = stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or(success)
+                .to_owned();
             let _ = actions.send(Action::Notify(Notice {
                 level: NoticeLevel::Success,
-                text: success.into(),
+                text,
             }));
         }
         Ok(output) => {
@@ -3569,37 +3583,50 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
             }
             let _ = actions.send(Action::WorktreeFinished { session });
         }
-        GitAction::ApprovePr { cwd } => {
+        GitAction::ApprovePr { cwd, target } => {
             let gh = executable("gh");
-            run_pull_request_action(
-                &gh,
-                &cwd,
-                &["review", "--approve"],
-                "Pull request approved.",
-                actions,
-            );
+            let mut args = vec!["review"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push("--approve");
+            run_pull_request_action(&gh, &cwd, &args, "Pull request approved.", actions);
         }
-        GitAction::MergePr { cwd, method, auto } => {
+        GitAction::MergePr {
+            cwd,
+            method,
+            auto,
+            target,
+        } => {
             let gh = executable("gh");
             let method = format!("--{method}");
-            let mut args = vec!["merge", method.as_str()];
+            let mut args = vec!["merge"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push(method.as_str());
             if auto {
                 args.push("--auto");
             }
             let success = if auto {
-                "Pull request will merge when its requirements pass."
+                "Pull request merge action completed."
             } else {
-                "Pull request merged."
+                "Pull request merge command completed."
             };
             run_pull_request_action(&gh, &cwd, &args, success, actions);
         }
-        GitAction::DisableAutoMergePr { cwd } => {
+        GitAction::DisableAutoMergePr { cwd, target } => {
             let gh = executable("gh");
+            let mut args = vec!["merge"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push("--disable-auto");
             run_pull_request_action(
                 &gh,
                 &cwd,
-                &["merge", "--disable-auto"],
-                "Pull request auto-merge disabled.",
+                &args,
+                "Auto-merge disable requested; a pull request already in the merge queue must be removed there.",
                 actions,
             );
         }
@@ -5050,7 +5077,7 @@ mod tests {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\n[ \"$GH_PROMPT_DISABLED\" = 1 ] || exit 9\nprintf '%s\\n' \"$@\" > {}\n",
+                "#!/bin/sh\n[ \"$GH_PROMPT_DISABLED\" = 1 ] || exit 9\nprintf '%s\\n' \"$@\" > {}\nif [ \"$2\" = merge ]; then echo 'Pull request #42 will be added to the merge queue'; fi\n",
                 args_file.display()
             ),
         )
@@ -5083,21 +5110,29 @@ mod tests {
         run_pull_request_action(
             &gh,
             dir.path(),
-            &["merge", &method],
-            "Pull request merged.",
+            &["merge", "https://github.com/acme/widgets/pull/42", &method],
+            "Pull request merge command completed.",
             &actions,
         );
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
-            "pr\nmerge\n--squash\n"
+            "pr\nmerge\nhttps://github.com/acme/widgets/pull/42\n--squash\n"
         );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text,
+            }) if text == "Pull request #42 will be added to the merge queue"
+        ));
 
         std::fs::remove_file(&args_file).unwrap();
         run_pull_request_action(
             &gh,
             dir.path(),
             &["merge", &method, "--auto"],
-            "Pull request will merge when its requirements pass.",
+            "Pull request merge request completed.",
             &actions,
         );
         assert_eq!(
@@ -5117,6 +5152,28 @@ mod tests {
             std::fs::read_to_string(&args_file).unwrap(),
             "pr\nmerge\n--disable-auto\n"
         );
+    }
+
+    #[test]
+    fn pull_request_actions_report_a_missing_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pull_request_action(
+            Path::new("gh"),
+            &missing,
+            &["review", "--approve"],
+            "Pull request approved.",
+            &actions,
+        );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text,
+            }) if text.contains("Working directory does not exist")
+        ));
     }
 
     #[cfg(unix)]

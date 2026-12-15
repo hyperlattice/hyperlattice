@@ -147,16 +147,20 @@ pub enum Purpose {
     },
     GitPrApprove {
         cwd: std::path::PathBuf,
+        target: Option<String>,
     },
     GitPrMergeMethod {
         cwd: std::path::PathBuf,
         auto: bool,
+        target: Option<String>,
     },
     GitPrAutoMergeDisable {
         cwd: std::path::PathBuf,
+        target: Option<String>,
     },
     PullRequestStatus {
         cwd: std::path::PathBuf,
+        target: String,
     },
     AddProject,
     RemoveProject(ProjectId),
