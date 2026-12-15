@@ -795,38 +795,22 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::Japanese => "Enter/Ctrl+S 確定  ·  Esc 戻る",
         },
         Key::DialogQuestionMultiHint => match lang {
-            Language::English => {
-                "Space toggle  ·  Ctrl+S confirm  ·  Ctrl+O attach  ·  Ctrl+X remove  ·  Esc"
-            }
-            Language::Spanish => {
-                "Espacio marcar  ·  Ctrl+S confirmar  ·  Ctrl+O adjuntar  ·  Ctrl+X quitar  ·  Esc"
-            }
-            Language::French => {
-                "Espace cocher  ·  Ctrl+S valider  ·  Ctrl+O joindre  ·  Ctrl+X retirer  ·  Échap"
-            }
-            Language::German => {
-                "Leertaste wählen  ·  Ctrl+S ok  ·  Ctrl+O anhängen  ·  Ctrl+X entfernen  ·  Esc"
-            }
-            Language::Japanese => {
-                "Space 切替  ·  Ctrl+S 確定  ·  Ctrl+O 添付  ·  Ctrl+X 削除  ·  Esc"
-            }
+            Language::English => "Space toggle  ·  Ctrl+S send  ·  Ctrl+O/+X files  ·  Esc",
+            Language::Spanish => "Espacio marcar  ·  Ctrl+S enviar  ·  Ctrl+O/+X adjuntos  ·  Esc",
+            Language::French => "Espace cocher  ·  Ctrl+S envoyer  ·  Ctrl+O/+X fichiers  ·  Échap",
+            Language::German => "Leertaste wählen  ·  Ctrl+S senden  ·  Ctrl+O/+X Dateien  ·  Esc",
+            Language::Japanese => "Space 切替  ·  Ctrl+S 送信  ·  Ctrl+O/+X 添付  ·  Esc",
         },
         Key::DialogQuestionSingleHint => match lang {
-            Language::English => {
-                "1-9/Enter select  ·  Ctrl+O attach  ·  Ctrl+X remove  ·  Ctrl+S send  ·  Esc"
-            }
+            Language::English => "1-9/Enter select  ·  Ctrl+O/+X files  ·  Ctrl+S send  ·  Esc",
             Language::Spanish => {
-                "1-9/Enter elegir  ·  Ctrl+O adjuntar  ·  Ctrl+X quitar  ·  Ctrl+S enviar  ·  Esc"
+                "1-9/Enter elegir  ·  Ctrl+O/+X adjuntos  ·  Ctrl+S enviar  ·  Esc"
             }
             Language::French => {
-                "1-9/Entrée choisir  ·  Ctrl+O joindre  ·  Ctrl+X retirer  ·  Ctrl+S envoyer  ·  Échap"
+                "1-9/Entrée choisir  ·  Ctrl+O/+X fichiers  ·  Ctrl+S envoyer  ·  Échap"
             }
-            Language::German => {
-                "1-9/Enter wählen  ·  Ctrl+O anhängen  ·  Ctrl+X entfernen  ·  Ctrl+S senden  ·  Esc"
-            }
-            Language::Japanese => {
-                "1-9/Enter 選択  ·  Ctrl+O 添付  ·  Ctrl+X 削除  ·  Ctrl+S 送信  ·  Esc"
-            }
+            Language::German => "1-9/Enter wählen  ·  Ctrl+O/+X Dateien  ·  Ctrl+S senden  ·  Esc",
+            Language::Japanese => "1-9/Enter 選択  ·  Ctrl+O/+X 添付  ·  Ctrl+S 送信  ·  Esc",
         },
         Key::DialogAttachFilePrompt => match lang {
             Language::English => "Attach file path",
@@ -891,6 +875,7 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
 mod tests {
     use super::{Key, Language, t};
     use std::collections::HashSet;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn five_distinct_languages_round_trip() {
@@ -901,6 +886,19 @@ mod tests {
             assert_eq!(Language::from_code(lang.code()), Some(lang));
             assert_eq!(Language::from_code(lang.english_name()), Some(lang));
             assert_eq!(Language::from_code(lang.native_name()), Some(lang));
+        }
+    }
+
+    #[test]
+    fn question_hints_fit_the_dialog_panel() {
+        for lang in Language::ALL {
+            for key in [Key::DialogQuestionMultiHint, Key::DialogQuestionSingleHint] {
+                assert!(
+                    UnicodeWidthStr::width(t(lang, key)) <= 74,
+                    "{lang:?} {key:?} is too wide: {}",
+                    t(lang, key)
+                );
+            }
         }
     }
 

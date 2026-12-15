@@ -336,9 +336,15 @@ fn update_question_key(
                 dialog.selected[dialog.step].insert(other_index);
             }
         }
-        let has_answer = !dialog.selected[dialog.step].is_empty()
-            || !dialog.custom[dialog.step].trim().is_empty()
-            || !dialog.attachments[dialog.step].is_empty();
+        if !dialog.custom[dialog.step].trim().is_empty()
+            && dialog.cursor == other_index
+            && !dialog.selected[dialog.step].contains(&other_index)
+        {
+            dialog.selected[dialog.step].clear();
+            dialog.selected[dialog.step].insert(other_index);
+        }
+        let has_answer =
+            !dialog.selected[dialog.step].is_empty() || !dialog.attachments[dialog.step].is_empty();
         if !has_answer && dialog.cursor != other_index {
             dialog.selected[dialog.step].insert(dialog.cursor);
         }
@@ -686,7 +692,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             let other_index = question.options.len();
             let option_height =
                 |option: &hl_core::QuestionOption| 1 + usize::from(!option.description.is_empty());
-            let capacity = usize::from(content_bottom.saturating_sub(y));
+            let capacity = usize::from(content_bottom.saturating_sub(y).saturating_sub(1));
             let anchor = q.cursor.min(question.options.len().saturating_sub(1));
             let mut start = 0;
             while start < anchor {
@@ -1319,6 +1325,52 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_s_uses_the_highlighted_option_after_leaving_other() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q-uncommitted-custom"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Exponential".into(),
+                                description: String::new(),
+                            },
+                            QuestionOption {
+                                label: "Linear".into(),
+                                description: String::new(),
+                            },
+                        ],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        type_text(&mut state, "custom draft");
+        press(&mut state, "esc");
+        press(&mut state, "up");
+        assert_eq!(
+            press(&mut state, "ctrl+s"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q-uncommitted-custom"),
+                answers: vec![("Retry".into(), "Linear".into())].into(),
+            })]
+        );
+    }
+
+    #[test]
     fn long_option_lists_keep_attachment_entry_visible() {
         let mut state = booted(100, 30);
         let session = state.model.active.unwrap();
@@ -1347,6 +1399,11 @@ mod tests {
 
         press(&mut state, "ctrl+o");
         assert!(render(&state).contains("Attach file path:"));
+        press(&mut state, "esc");
+        for _ in 0..9 {
+            press(&mut state, "down");
+        }
+        assert!(render(&state).contains("10. Other"));
     }
 
     #[test]
