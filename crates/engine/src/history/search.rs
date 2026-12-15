@@ -2888,6 +2888,15 @@ mod tests {
     }
 
     #[test]
+    fn compressed_document_byte_gate_checks_the_uncompressed_tail() {
+        let mut text = AsciiText::default();
+        text.append_raw(&"x".repeat(COMPRESSED_BLOCK_SIZE));
+        text.append_raw("ztail");
+        assert!(text.document_can_match(b"z"));
+        assert!(!text.document_can_match(b"q"));
+    }
+
+    #[test]
     fn compressed_cached_chunks_preserve_boundary_matches() {
         let mut text = AsciiText::default();
         let mut original = String::from("alpha");
