@@ -316,19 +316,31 @@ fn model_session_for_group<'a>(
     model: &'a Model,
     session: SessionId,
 ) -> Option<&'a hl_core::SessionMeta> {
-    if let Some(meta) = model.session(session) {
-        return Some(meta);
+    let mut fallback = None;
+    let mut active = None;
+    let mut consider = |meta: Option<&'a hl_core::SessionMeta>| {
+        let Some(meta) = meta else { return };
+        if fallback.is_none() {
+            fallback = Some(meta);
+        }
+        if !meta.archived {
+            match active {
+                None => active = Some(meta),
+                Some(current) if meta.updated_at > current.updated_at => active = Some(meta),
+                _ => {}
+            }
+        }
+    };
+    consider(model.session(session));
+    if let Some(resume) = state.resume_sessions.get(&session) {
+        consider(model.session(*resume));
     }
-    if let Some(resume) = state.resume_sessions.get(&session)
-        && let Some(meta) = model.session(*resume)
-    {
-        return Some(meta);
+    for (live, resume) in &state.resume_sessions {
+        if *resume == session {
+            consider(model.session(*live));
+        }
     }
-    state
-        .resume_sessions
-        .iter()
-        .find(|(_, resume)| **resume == session)
-        .and_then(|(live, _)| model.session(*live))
+    active.or(fallback)
 }
 
 fn group_member_metas<'a>(
@@ -4325,6 +4337,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_archived_group_member_yields_to_its_active_handoff_alias() {
+        let mut state = booted(100, 30);
+        let source = state.model.sessions().next().unwrap().clone();
+        let resume = hl_core::SessionId::from_u128(0x8888);
+        let imported = hl_core::SessionId::from_u128(0x9999);
+        let mut original = source.clone();
+        original.id = resume;
+        original.archived = true;
+        let mut handoff = source;
+        handoff.id = imported;
+        handoff.title = "imported handoff".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(original));
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(handoff));
+        state
+            .sidebar
+            .session_groups
+            .insert("release".to_string(), vec![resume]);
+        state.sidebar.resume_sessions.insert(imported, resume);
+
+        assert_eq!(
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release")
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            vec![imported]
+        );
+        assert!(rows(&state.sidebar, &state.model).contains(&Row::Session(imported)));
     }
 
     #[test]
