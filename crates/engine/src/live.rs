@@ -231,7 +231,7 @@ enum Job {
     Spend(Vec<(AccountId, TokenSpend)>),
     Search {
         query: String,
-        index: history::search::SearchIndex,
+        index: Box<history::search::SearchIndex>,
         hits: Vec<HistorySearchHit>,
     },
 }
@@ -3460,7 +3460,11 @@ impl Live {
             .await;
             let (index, hits) =
                 result.unwrap_or_else(|_| (history::search::SearchIndex::new(), Vec::new()));
-            Job::Search { query, index, hits }
+            Job::Search {
+                query,
+                index: Box::new(index),
+                hits,
+            }
         });
     }
 
@@ -4022,7 +4026,7 @@ impl Live {
                 }
             }
             Job::Search { query, index, hits } => {
-                self.search_index = index;
+                self.search_index = *index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
             }
             Job::Spend(readings) => {
