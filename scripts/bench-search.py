@@ -24,6 +24,7 @@ SCENARIOS = {
     "stress-varied-common-miss": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha missing", "--varied"],
     "stress-large-hit": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha omega"],
     "stress-large-miss": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha zzzmissing"],
+    "stress-tail-missing-trigram": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "filleril", "--append-events", "1"],
 }
 
 def prepare_fixture(binary, scenario, root):

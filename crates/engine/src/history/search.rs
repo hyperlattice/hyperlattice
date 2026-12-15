@@ -472,6 +472,30 @@ impl AsciiText {
         }
     }
 
+    fn tail_has_trigram(&self, key: u32) -> bool {
+        let tail = self.original_tail.as_bytes();
+        if tail.windows(3).any(|window| trigram_key(window) == key) {
+            return true;
+        }
+        if self.compressed_end_len == 0 || tail.is_empty() {
+            return false;
+        }
+        let mut boundary = [0_u8; 4];
+        let mut len = 0;
+        for byte in self
+            .compressed_end
+            .iter()
+            .take(self.compressed_end_len)
+            .chain(tail.iter().take(2))
+        {
+            boundary[len] = *byte;
+            len += 1;
+        }
+        boundary[..len]
+            .windows(3)
+            .any(|window| trigram_key(window) == key)
+    }
+
     fn document_can_match(&self, needle: &[u8]) -> bool {
         if needle.is_empty() {
             return true;
@@ -490,12 +514,15 @@ impl AsciiText {
         match needle.len() {
             1 => true,
             2 => true,
-            _ => {
-                !self.original_tail.is_empty()
-                    || needle
-                        .windows(3)
-                        .all(|window| bloom_maybe(&self.bloom, trigram_key(window)))
-            }
+            _ => needle.windows(3).all(|window| {
+                let key = trigram_key(window);
+                bloom_maybe(&self.bloom, key)
+                    || (!self.original_tail.is_empty()
+                        && window
+                            .iter()
+                            .all(|byte| byte_maybe(&self.tail_byte_filter, *byte))
+                        && self.tail_has_trigram(key))
+            }),
         }
     }
 
@@ -2927,6 +2954,26 @@ mod tests {
         text.append_raw("ztail");
         assert!(text.document_can_match(b"z"));
         assert!(!text.document_can_match(b"q"));
+    }
+
+    #[test]
+    fn compressed_document_trigram_gate_checks_the_uncompressed_tail() {
+        let mut text = AsciiText::default();
+        text.append_raw(&"abcx y z w ".repeat(3000));
+        assert!(!text.original_tail.is_empty());
+        assert!(text.document_can_match(b"abcx"));
+        assert!(!text.document_can_match(b"abcxyzw"));
+    }
+
+    #[test]
+    fn compressed_document_trigram_gate_checks_the_tail_boundary() {
+        let mut text = AsciiText::default();
+        let mut block = "x".repeat(COMPRESSED_BLOCK_SIZE - 2);
+        block.push_str("ab");
+        text.append_raw(&block);
+        text.append_raw("cdef");
+        assert!(!text.original_tail.is_empty());
+        assert!(text.document_can_match(b"abc"));
     }
 
     #[test]
