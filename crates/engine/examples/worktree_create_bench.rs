@@ -49,14 +49,16 @@ fn main() {
             let target_text = target.to_string_lossy().into_owned();
             let output = baseline_git(&root, &["worktree", "add", "-b", &branch, &target_text]);
             match output {
-                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) if output.status.success() => Ok(worktree::CreatedWorktree {
+                    warnings: Vec::new(),
+                }),
                 Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
                 Err(error) => Err(error.to_string()),
             }
         };
         let create_ms = started.elapsed().as_secs_f64() * 1000.0;
         match created {
-            Ok(()) => {
+            Ok(_) => {
                 let status_started = Instant::now();
                 let clean = clean(&target);
                 let status_ms = status_started.elapsed().as_secs_f64() * 1000.0;

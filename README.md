@@ -89,6 +89,20 @@ hyperlattice orchestrate spawn build \
   --prompt "Build the workspace"
 ```
 
+## Worktree checkouts
+
+Repositories can commit checkout defaults in `.hyperlattice.toml`:
+
+```toml
+[worktree]
+# "none" (default), "top-level", or "recursive".
+submodules = "top-level"
+# Optional repository-relative file containing non-cone git sparse-checkout patterns.
+sparse_patterns_path = ".hyperlattice-sparse-checkout"
+```
+
+Sparse patterns are read from the commit used to create the worktree and require Git 2.35 or newer. Full and sparse checkouts use Git's parallel checkout workers by default (`checkout.workers=0` with a parallelism threshold of 250 files); repository or user Git configuration for `checkout.workers` and `checkout.thresholdForParallelism` is honored. Submodule checkout is opt-in because creating a worktree is synchronous; use `"none"` for the fastest setup, `"top-level"` to omit nested submodules, or `"recursive"` when nested submodule contents are required.
+
 ## Distributed engine daemon
 
 Run the engine as a daemon to keep chats going across clients and machines. Clients reconnect without losing events, and `/handoff <node>` moves an idle chat to another node. When several clients share a session, permission and question prompts are resolved atomically: the first valid answer wins and every client converges on that decision.

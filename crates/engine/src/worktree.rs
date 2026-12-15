@@ -7,7 +7,41 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-pub fn create(root: &Path, branch: &str, target: &Path) -> Result<(), String> {
+#[derive(Debug)]
+pub struct CreatedWorktree {
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmoduleMode {
+    Recursive,
+    TopLevel,
+    None,
+}
+
+struct CheckoutPlan {
+    sparse_patterns: Option<Vec<u8>>,
+    submodules: SubmoduleMode,
+    checkout_workers: String,
+    checkout_threshold: String,
+    warnings: Vec<String>,
+}
+
+impl Default for CheckoutPlan {
+    fn default() -> Self {
+        Self {
+            sparse_patterns: None,
+            // Worktree creation is synchronous in the engine, so network submodule
+            // clones stay opt-in rather than blocking every project by default.
+            submodules: SubmoduleMode::None,
+            checkout_workers: "0".to_owned(),
+            checkout_threshold: "250".to_owned(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+pub fn create(root: &Path, branch: &str, target: &Path) -> Result<CreatedWorktree, String> {
     create_at_commit(root, branch, target, "HEAD")
 }
 
@@ -16,7 +50,7 @@ pub fn create_at_commit(
     branch: &str,
     target: &Path,
     commit: &str,
-) -> Result<(), String> {
+) -> Result<CreatedWorktree, String> {
     create_at_commit_impl(root, branch, target, commit, false)
 }
 
@@ -27,7 +61,7 @@ pub fn create_at_commit_and_snapshot_cache(
     branch: &str,
     target: &Path,
     commit: &str,
-) -> Result<(), String> {
+) -> Result<CreatedWorktree, String> {
     create_at_commit_impl(root, branch, target, commit, true)
 }
 
@@ -37,7 +71,7 @@ fn create_at_commit_impl(
     target: &Path,
     commit: &str,
     _snapshot_cache: bool,
-) -> Result<(), String> {
+) -> Result<CreatedWorktree, String> {
     let resolved;
     let target = if target.is_absolute() {
         target
@@ -46,13 +80,33 @@ fn create_at_commit_impl(
             .map_err(|error| format!("could not resolve the worktree target: {error}"))?;
         &resolved
     };
+    let (checkout_plan, parallel_config) = std::thread::scope(|scope| {
+        let planned = scope.spawn(|| checkout_plan(root, commit));
+        let parallel_config = checkout_parallel_config(root);
+        let checkout_plan = planned
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (checkout_plan, parallel_config)
+    });
+    let mut plan = checkout_plan?;
+    (plan.checkout_workers, plan.checkout_threshold) = parallel_config;
+    let sparse = plan.sparse_patterns.is_some();
     #[cfg(target_os = "macos")]
     {
-        if let Some(context) = cache_context(root, commit) {
+        if !sparse && let Some(context) = cache_context(root, commit) {
             if let Some(cache) = lookup_cache(root, &context) {
-                return create_cached(root, branch, target, commit, &context, &cache);
+                let created = create_cached(root, branch, target, commit, &context, &cache);
+                return finish_created(created, plan, root, branch, target);
             }
-            let created = create_direct(root, branch, target, commit);
+            let created = create_direct(
+                root,
+                branch,
+                target,
+                commit,
+                false,
+                &plan.checkout_workers,
+                &plan.checkout_threshold,
+            );
             if created.is_ok() {
                 if _snapshot_cache {
                     snapshot_clean_checkout(root, &context, target);
@@ -60,17 +114,170 @@ fn create_at_commit_impl(
                     schedule_cache_build(root, &context);
                 }
             }
-            return created;
+            return finish_created(created, plan, root, branch, target);
         }
     }
 
-    create_direct(root, branch, target, commit)
+    let created = create_direct(
+        root,
+        branch,
+        target,
+        commit,
+        sparse,
+        &plan.checkout_workers,
+        &plan.checkout_threshold,
+    );
+    finish_created(created, plan, root, branch, target)
 }
 
-fn create_direct(root: &Path, branch: &str, target: &Path, commit: &str) -> Result<(), String> {
+fn finish_created(
+    created: Result<(), String>,
+    plan: CheckoutPlan,
+    root: &Path,
+    branch: &str,
+    target: &Path,
+) -> Result<CreatedWorktree, String> {
+    created?;
+    let mut warnings = plan.warnings;
+    if let Some(patterns) = &plan.sparse_patterns
+        && let Err(error) = apply_sparse_checkout(
+            target,
+            patterns,
+            &plan.checkout_workers,
+            &plan.checkout_threshold,
+        )
+    {
+        rollback_worktree(root, branch, target);
+        return Err(format!("could not apply the sparse checkout: {error}"));
+    }
+    warnings.extend(initialize_submodules(target, plan.submodules));
+    Ok(CreatedWorktree { warnings })
+}
+
+fn checkout_plan(root: &Path, commit: &str) -> Result<CheckoutPlan, String> {
+    let Some(config) = read_git_blob(root, commit, ".hyperlattice.toml")? else {
+        return Ok(CheckoutPlan::default());
+    };
+    let mut plan = CheckoutPlan::default();
+    let Ok(text) = String::from_utf8(config) else {
+        plan.warnings
+            .push(".hyperlattice.toml is not UTF-8; using the default worktree checkout".into());
+        return Ok(plan);
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        plan.warnings
+            .push(".hyperlattice.toml is invalid; using the default worktree checkout".into());
+        return Ok(plan);
+    };
+    let Some(worktree) = table.get("worktree").and_then(|value| value.as_table()) else {
+        return Ok(plan);
+    };
+    if let Some(value) = worktree.get("submodules") {
+        match value.as_str() {
+            Some("recursive") => plan.submodules = SubmoduleMode::Recursive,
+            Some("top-level") => plan.submodules = SubmoduleMode::TopLevel,
+            Some("none") => plan.submodules = SubmoduleMode::None,
+            _ => push_warning(
+                &mut plan,
+                "unknown worktree submodule mode in .hyperlattice.toml; leaving submodules uninitialized",
+            ),
+        }
+    }
+    if let Some(value) = worktree.get("sparse_patterns_path") {
+        match value.as_str() {
+            Some(path) => {
+                let path = path.trim_start_matches("./");
+                if path.is_empty()
+                    || path.starts_with('/')
+                    || path.split('/').any(|part| part == "..")
+                {
+                    return Err(format!(
+                        ".hyperlattice.toml names an invalid sparse-checkout pattern path: {path}"
+                    ));
+                }
+                let patterns = read_git_blob(root, commit, path)?.ok_or_else(|| {
+                    format!(
+                        ".hyperlattice.toml names the sparse-checkout pattern file \"{path}\", which is not a file in {commit}"
+                    )
+                })?;
+                plan.sparse_patterns = Some(patterns);
+            }
+            None => push_warning(
+                &mut plan,
+                "worktree sparse_patterns_path in .hyperlattice.toml is not a string; using a full checkout",
+            ),
+        }
+    }
+    Ok(plan)
+}
+
+fn push_warning(plan: &mut CheckoutPlan, text: &str) {
+    plan.warnings.push(text.to_owned());
+}
+
+fn read_git_blob(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let object = format!("{commit}:{path}");
     let output = git_command()
         .current_dir(root)
-        .args(["worktree", "add", "-b", branch])
+        .args(["cat-file", "blob", &object])
+        .output()
+        .map_err(|error| format!("could not read {path} from {commit}: {error}"))?;
+    if output.status.success() {
+        Ok(Some(output.stdout))
+    } else {
+        Ok(None)
+    }
+}
+
+fn checkout_parallel_config(root: &Path) -> (String, String) {
+    let mut workers = "0".to_owned();
+    let mut threshold = "250".to_owned();
+    if let Some(output) = git_command()
+        .current_dir(root)
+        .args(["config", "--get-regexp", "^checkout[.]"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(value) = line
+                .strip_prefix("checkout.workers ")
+                .filter(|value| !value.is_empty())
+            {
+                workers = value.to_owned();
+            } else if let Some(value) = line
+                .strip_prefix("checkout.thresholdforparallelism ")
+                .filter(|value| !value.is_empty())
+            {
+                threshold = value.to_owned();
+            }
+        }
+    }
+    (workers, threshold)
+}
+
+fn create_direct(
+    root: &Path,
+    branch: &str,
+    target: &Path,
+    commit: &str,
+    no_checkout: bool,
+    workers: &str,
+    threshold: &str,
+) -> Result<(), String> {
+    let mut command = git_command();
+    command
+        .current_dir(root)
+        .arg("-c")
+        .arg(format!("checkout.workers={workers}"))
+        .arg("-c")
+        .arg(format!("checkout.thresholdForParallelism={threshold}"))
+        .args(["worktree", "add"]);
+    if no_checkout {
+        command.arg("--no-checkout");
+    }
+    let output = command
+        .args(["-b", branch])
         .arg(target)
         .arg(commit)
         .output();
@@ -79,6 +286,108 @@ fn create_direct(root: &Path, branch: &str, target: &Path, commit: &str) -> Resu
         Ok(output) => Err(command_error(&output)),
         Err(error) => Err(format!("could not run git worktree: {error}")),
     }
+}
+
+fn apply_sparse_checkout(
+    target: &Path,
+    patterns: &[u8],
+    workers: &str,
+    threshold: &str,
+) -> Result<(), String> {
+    run_git_with_input(
+        target,
+        &["sparse-checkout", "set", "--no-cone", "--stdin"],
+        patterns,
+    )?;
+    run_git(
+        target,
+        &[
+            "-c",
+            &format!("checkout.workers={workers}"),
+            "-c",
+            &format!("checkout.thresholdForParallelism={threshold}"),
+            "checkout",
+        ],
+    )
+}
+
+fn initialize_submodules(target: &Path, mode: SubmoduleMode) -> Vec<String> {
+    if mode == SubmoduleMode::None || !git_blob_exists(target, "HEAD:.gitmodules") {
+        return Vec::new();
+    }
+    let mut args = vec!["submodule", "update", "--init"];
+    if mode == SubmoduleMode::Recursive {
+        args.push("--recursive");
+    }
+    match git_command().current_dir(target).args(args).output() {
+        Ok(output) if output.status.success() => Vec::new(),
+        Ok(output) => vec![format!(
+            "Submodules could not be fully checked out: {}",
+            command_error(&output)
+        )],
+        Err(error) => vec![format!("could not initialize submodules: {error}")],
+    }
+}
+
+fn git_blob_exists(root: &Path, object: &str) -> bool {
+    git_command()
+        .current_dir(root)
+        .args(["cat-file", "-e", object])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn run_git(target: &Path, args: &[&str]) -> Result<(), String> {
+    let output = git_command()
+        .current_dir(target)
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not run git {}: {error}", args[0]))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+fn run_git_with_input(target: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = git_command()
+        .current_dir(target)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not run git {}: {error}", args[0]))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "could not open git stdin".to_owned())?
+        .write_all(input)
+        .map_err(|error| format!("could not write to git {}: {error}", args[0]))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("could not wait for git {}: {error}", args[0]))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+fn rollback_worktree(root: &Path, branch: &str, target: &Path) {
+    let _ = git_command()
+        .current_dir(root)
+        .args(["worktree", "remove", "--force"])
+        .arg(target)
+        .output();
+    let _ = git_command()
+        .current_dir(root)
+        .args(["branch", "-D", branch])
+        .output();
 }
 
 fn command_error(output: &std::process::Output) -> String {
@@ -946,19 +1255,6 @@ fn prune_caches(parent: &Path, current: &str) {
 }
 
 #[cfg(target_os = "macos")]
-fn rollback_worktree(root: &Path, branch: &str, target: &Path) {
-    let _ = git_command()
-        .current_dir(root)
-        .args(["worktree", "remove", "--force"])
-        .arg(target)
-        .output();
-    let _ = git_command()
-        .current_dir(root)
-        .args(["branch", "-D", branch])
-        .output();
-}
-
-#[cfg(target_os = "macos")]
 fn cache_entry_directory(cache: &CacheEntry) -> Option<PathBuf> {
     cache.files.parent().map(Path::to_owned)
 }
@@ -995,7 +1291,8 @@ fn recover_cached_creation(
     context: &CacheContext,
 ) -> Result<(), String> {
     rollback_worktree(root, branch, target);
-    let created = create_direct(root, branch, target, commit);
+    let (workers, threshold) = checkout_parallel_config(root);
+    let created = create_direct(root, branch, target, commit, false, &workers, &threshold);
     if created.is_ok() {
         schedule_cache_build(root, context);
     }
@@ -1756,5 +2053,276 @@ printf ran > hook-ran.txt
             .unwrap();
         let common = String::from_utf8_lossy(&common.stdout).trim().to_owned();
         assert!(PathBuf::from(common).join("hl-checkout-cache-v2").is_dir());
+    }
+}
+
+#[cfg(test)]
+mod checkout_option_tests {
+    use super::{checkout_parallel_config, create};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn commit(root: &Path, message: &str) {
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
+    fn init_file_repository(root: &Path) {
+        std::fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("file.txt"), "contents\n").unwrap();
+        commit(root, "initial");
+    }
+
+    #[test]
+    fn checkout_parallelism_defaults_to_workers_with_a_small_checkout_threshold() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_file_repository(&root);
+        assert_eq!(checkout_parallel_config(&root), ("0".into(), "250".into()));
+        git(&root, &["config", "checkout.workers", "7"]);
+        git(
+            &root,
+            &["config", "checkout.thresholdForParallelism", "500"],
+        );
+        assert_eq!(checkout_parallel_config(&root), ("7".into(), "500".into()));
+    }
+
+    #[test]
+    fn sparse_patterns_limit_the_new_worktree_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(root.join("assets/drop.bin"), "large\n").unwrap();
+        std::fs::write(root.join("sparse.txt"), "/*\n!/assets/\n").unwrap();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsparse_patterns_path = \"sparse.txt\"\n",
+        )
+        .unwrap();
+        commit(&root, "sparse checkout config");
+
+        let target = root.join(".worktrees/sparse");
+        let created = create(&root, "sparse/test", &target).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        assert!(target.join("src/keep.rs").is_file());
+        assert!(!target.join("assets/drop.bin").exists());
+        let output = Command::new("git")
+            .current_dir(&target)
+            .args(["sparse-checkout", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "/*\n!/assets/\n");
+        let output = Command::new("git")
+            .current_dir(&target)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    #[test]
+    fn missing_sparse_pattern_file_creates_no_worktree_or_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        init_file_repository(&root);
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsparse_patterns_path = \"missing.txt\"\n",
+        )
+        .unwrap();
+        commit(&root, "missing sparse config");
+
+        let target = root.join(".worktrees/missing");
+        let error = create(&root, "sparse/missing", &target).unwrap_err();
+        assert!(error.contains("missing.txt"), "{error}");
+        assert!(!target.exists());
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["branch", "--list", "sparse/missing"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    struct GitDaemon {
+        child: Child,
+        port: u16,
+    }
+
+    impl GitDaemon {
+        fn start(base: &Path) -> Option<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = listener.local_addr().ok()?.port();
+            drop(listener);
+            let child = Command::new("git")
+                .args([
+                    "daemon",
+                    "--export-all",
+                    "--reuseaddr",
+                    "--listen=127.0.0.1",
+                    &format!("--port={port}"),
+                    &format!("--base-path={}", base.display()),
+                ])
+                .arg(base)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let daemon = Self { child, port };
+            let address = format!("127.0.0.1:{port}").parse().ok()?;
+            for _ in 0..100 {
+                if TcpStream::connect_timeout(&address, Duration::from_millis(20)).is_ok() {
+                    return Some(daemon);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(daemon);
+            None
+        }
+
+        fn url(&self, repository: &str) -> String {
+            format!("git://127.0.0.1:{}/{repository}", self.port)
+        }
+    }
+
+    impl Drop for GitDaemon {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn init_nested_submodule_fixture(root: &Path, temp: &Path, daemon: &GitDaemon) {
+        let nested = temp.join("nested-source");
+        init_file_repository(&nested);
+        std::fs::write(nested.join("NESTED.md"), "nested\n").unwrap();
+        commit(&nested, "nested contents");
+
+        let inner = temp.join("inner-source");
+        init_file_repository(&inner);
+        std::fs::write(inner.join("INNER.md"), "inner\n").unwrap();
+        commit(&inner, "inner contents");
+        git(
+            &inner,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &daemon.url("nested-source"),
+                "nested",
+            ],
+        );
+        commit(&inner, "nested submodule");
+
+        std::fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("README.md"), "outer\n").unwrap();
+        commit(root, "outer contents");
+        git(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &daemon.url("inner-source"),
+                "inner",
+            ],
+        );
+        commit(root, "inner submodule");
+    }
+
+    #[test]
+    fn worktree_submodule_modes_control_checkout_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let Some(daemon) = GitDaemon::start(temp.path()) else {
+            eprintln!("git daemon is unavailable; skipping submodule integration test");
+            return;
+        };
+        init_nested_submodule_fixture(&root, temp.path(), &daemon);
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        commit(&root, "recursive submodules");
+
+        let recursive = temp.path().join("worktrees/recursive");
+        let created = create(&root, "submodules/recursive", &recursive).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        assert!(recursive.join("inner/INNER.md").is_file());
+        assert!(recursive.join("inner/nested/NESTED.md").is_file());
+
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"top-level\"\n",
+        )
+        .unwrap();
+        commit(&root, "top-level submodules");
+        let top_level = temp.path().join("worktrees/top-level");
+        let created = create(&root, "submodules/top-level", &top_level).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        assert!(top_level.join("inner/INNER.md").is_file());
+        assert!(!top_level.join("inner/nested/NESTED.md").exists());
+
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"none\"\n",
+        )
+        .unwrap();
+        commit(&root, "no submodules");
+        let none = temp.path().join("worktrees/none");
+        let created = create(&root, "submodules/none", &none).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        assert!(!none.join("inner/INNER.md").exists());
+
+        std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"recursive\"\nsparse_patterns_path = \"sparse.txt\"\n",
+        )
+        .unwrap();
+        commit(&root, "sparse recursive submodules");
+        let sparse = temp.path().join("worktrees/sparse-recursive");
+        let created = create(&root, "submodules/sparse-recursive", &sparse).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        assert!(!sparse.join(".gitmodules").exists());
+        assert!(sparse.join("inner/INNER.md").is_file());
+        assert!(sparse.join("inner/nested/NESTED.md").is_file());
     }
 }

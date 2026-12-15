@@ -2461,13 +2461,14 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         std::fs::create_dir_all(parent).map_err(err)?;
     }
     let branch = choose_branch(&manifest);
-    crate::worktree::create_at_commit_and_snapshot_cache(
+    let created = crate::worktree::create_at_commit_and_snapshot_cache(
         &repository,
         &branch,
         &options.target,
         &manifest.workspace.head,
     )?;
     let mut warnings = manifest.warnings.clone();
+    warnings.extend(created.warnings);
     let transcript_section = section_info(&sections, SECTION_TRANSCRIPT);
     let transcript_output = transcript_section.as_ref().map(|_| {
         options
