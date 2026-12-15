@@ -2199,13 +2199,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     project.filter(|&id| !state.by_account && cx.model.project(id).is_some())
                 {
                     if command.id == "sidebar.more" {
+                        let more_index = rows.iter().position(|row| *row == Row::More(project));
                         state.expanded.insert(project);
                         state.shape_revision += 1;
                         if state.cursor == Some(Row::More(project))
-                            && let Some(session) =
-                                cx.model.sessions_of(project).get(INITIAL_SESSIONS)
+                            && let Some(index) = more_index
+                            && let Some(Row::Session(session)) =
+                                crate::sidebar::rows(state, cx.model).get(index)
                         {
-                            state.cursor = Some(Row::Session(session.id));
+                            state.cursor = Some(Row::Session(*session));
                         }
                     } else {
                         state.cursor = Some(Row::Project(project));
@@ -4742,6 +4744,30 @@ mod tests {
         );
         press(&mut state, "alt+1");
         assert_eq!(state.model.active, Some(older));
+    }
+
+    #[test]
+    fn show_more_skips_a_grouped_chat_when_selecting_the_revealed_chat() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let project_sessions: Vec<_> = state.model.sessions_of(project);
+        let grouped = project_sessions[INITIAL_SESSIONS].id;
+        let expected = project_sessions[INITIAL_SESSIONS + 1].id;
+        super::add_session_to_group(&mut state.sidebar, grouped, "release".to_string());
+        state.sidebar.shape_revision += 1;
+        state.sidebar.cursor = Some(Row::More(project));
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.more", project.to_string())),
+        );
+
+        assert_eq!(state.sidebar.cursor, Some(Row::Session(expected)));
     }
 
     #[test]
