@@ -341,11 +341,18 @@ fn fold_latin_char(c: char) -> Option<&'static str> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchDecomposition {
+    Canonical,
+    Compatibility,
+}
+
 fn push_folded_search_char(
     out: &mut String,
     folding_latin: &mut bool,
     c: char,
     fold_punctuation: bool,
+    decomposition: SearchDecomposition,
 ) {
     if fold_punctuation && matches!(c, '\u{2018}' | '\u{2019}' | '\u{2032}') {
         *folding_latin = false;
@@ -373,14 +380,29 @@ fn push_folded_search_char(
         out.push_str(folded);
         return;
     }
-    for part in c.nfd() {
-        if !is_latin_combining_mark(part) {
-            out.push(part);
+    match decomposition {
+        SearchDecomposition::Canonical => {
+            for part in c.nfd() {
+                if !is_latin_combining_mark(part) {
+                    out.push(part);
+                }
+            }
+        }
+        SearchDecomposition::Compatibility => {
+            for part in c.nfkd() {
+                if !is_latin_combining_mark(part) {
+                    out.push(part);
+                }
+            }
         }
     }
 }
 
-fn fold_search_text_impl(text: &str, fold_punctuation: bool) -> String {
+fn fold_search_text_impl(
+    text: &str,
+    fold_punctuation: bool,
+    decomposition: SearchDecomposition,
+) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
@@ -403,10 +425,22 @@ fn fold_search_text_impl(text: &str, fold_punctuation: bool) -> String {
         }
         let next = text[index + c.len_utf8()..].chars().next();
         if matches!(c, 'Σ' | 'σ') && !next.is_some_and(char::is_alphabetic) {
-            push_folded_search_char(&mut out, &mut folding_latin, 'ς', fold_punctuation);
+            push_folded_search_char(
+                &mut out,
+                &mut folding_latin,
+                'ς',
+                fold_punctuation,
+                decomposition,
+            );
         } else {
             for lower in c.to_lowercase() {
-                push_folded_search_char(&mut out, &mut folding_latin, lower, fold_punctuation);
+                push_folded_search_char(
+                    &mut out,
+                    &mut folding_latin,
+                    lower,
+                    fold_punctuation,
+                    decomposition,
+                );
             }
         }
         ascii_start = index + c.len_utf8();
@@ -421,12 +455,12 @@ fn fold_search_text_impl(text: &str, fold_punctuation: bool) -> String {
 
 /// Lowercases text and folds Latin diacritics while leaving other scripts intact.
 pub fn fold_search_text(text: &str) -> String {
-    fold_search_text_impl(text, true)
+    fold_search_text_impl(text, true, SearchDecomposition::Compatibility)
 }
 
 /// Folds search text like [`fold_search_text`] without equating distinct quotation marks.
 pub fn fold_search_text_preserving_punctuation(text: &str) -> String {
-    fold_search_text_impl(text, false)
+    fold_search_text_impl(text, false, SearchDecomposition::Canonical)
 }
 
 /// Finds folded query text and returns the matching byte range in the original text.
@@ -455,7 +489,13 @@ pub fn original_span_for_folded_match(
         scratch.clear();
         let segment_start = folded_pos;
         for lower in c.to_lowercase() {
-            push_folded_search_char(&mut scratch, &mut folding_latin, lower, true);
+            push_folded_search_char(
+                &mut scratch,
+                &mut folding_latin,
+                lower,
+                true,
+                SearchDecomposition::Compatibility,
+            );
         }
         folded_pos += scratch.len();
         if original_start.is_none() && folded_at < folded_pos {
@@ -592,6 +632,8 @@ mod tests {
             fold_search_text("Æsop œuvre Søren ß Łódź"),
             "aesop oeuvre soren ss lodz"
         );
+        assert_eq!(fold_search_text("ǅak"), "dzak");
+        assert_eq!(fold_search_text("x\u{1d62}"), "xi");
     }
 
     #[test]
@@ -612,6 +654,10 @@ mod tests {
             fold_search_text_preserving_punctuation("Ada’s “Mac”"),
             "ada’s “mac”"
         );
+        assert_eq!(
+            fold_search_text_preserving_punctuation("x\u{1d62}"),
+            "x\u{1d62}"
+        );
     }
 
     #[test]
@@ -622,6 +668,5 @@ mod tests {
         );
         assert_eq!(fold_search_text("ΟΣ"), "ος");
         assert_eq!(fold_search_text("ΟΣΑ"), "οσα");
-        assert_eq!(fold_search_text("x\u{1d62}"), "x\u{1d62}");
     }
 }
