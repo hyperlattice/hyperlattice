@@ -1150,10 +1150,11 @@ async fn run(
         HANDOFF_INBOX_INTERVAL,
     );
     let mut shutting_down = false;
+    let mut commands_open = true;
     loop {
         tokio::select! {
-            command = commands.recv(), if !shutting_down => match command {
-                Some(EngineCommand::Shutdown) | None => {
+            command = commands.recv(), if commands_open => match command {
+                Some(EngineCommand::Shutdown) if !shutting_down => {
                     live.close_all_agents();
                     if live.worktree_setups.is_empty() {
                         break;
@@ -1163,7 +1164,24 @@ async fn run(
                     }
                     shutting_down = true;
                 }
-                Some(command) => live.handle(command),
+                Some(EngineCommand::CancelWorktreeSetup { session }) if shutting_down => {
+                    live.cancel_worktree_setup(session);
+                }
+                Some(command) if !shutting_down => live.handle(command),
+                Some(_) => {}
+                None => {
+                    commands_open = false;
+                    if !shutting_down {
+                        live.close_all_agents();
+                        if live.worktree_setups.is_empty() {
+                            break;
+                        }
+                        if !wait_for_worktree_setup {
+                            live.cancel_all_worktree_setups();
+                        }
+                        shutting_down = true;
+                    }
+                }
             },
             notice = agent_rx.recv() => {
                 if let Some(notice) = notice {
@@ -1981,8 +1999,8 @@ impl Live {
                 ) else {
                     return self.notice(NoticeLevel::Warning, "That project or account is gone");
                 };
-                let setup = match worktree_setup_script(&root) {
-                    Ok(Some(WorktreeSetupSelection::Trusted(script))) => Some(script),
+                let (setup, setup_warning) = match worktree_setup_script(&root) {
+                    Ok(Some(WorktreeSetupSelection::Trusted(script))) => (Some(script), None),
                     Ok(Some(WorktreeSetupSelection::Untrusted { name })) => {
                         self.notice(
                             NoticeLevel::Error,
@@ -1992,14 +2010,13 @@ impl Live {
                         );
                         return;
                     }
-                    Ok(None) => None,
-                    Err(error) => {
-                        self.notice(
-                            NoticeLevel::Warning,
-                            format!("Could not read worktree setup configuration: {error}"),
-                        );
-                        None
-                    }
+                    Ok(None) => (None, None),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "Could not read worktree setup configuration: {error}"
+                        )),
+                    ),
                 };
                 let branch = branch
                     .filter(|b| !b.trim().is_empty())
@@ -2034,6 +2051,9 @@ impl Live {
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
                         self.emit_prompt_commands(id);
+                        if let Some(warning) = setup_warning {
+                            self.notice(NoticeLevel::Warning, warning);
+                        }
                         match setup {
                             Some(script) => {
                                 if script.concurrent {
@@ -8484,6 +8504,94 @@ run_on_worktree_create = true
             .unwrap();
         assert!(branches.status.success());
         assert!(branches.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_accepts_worktree_setup_cancellation() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            true,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sleep 30; echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/cancel-drain".into()),
+            })
+            .unwrap();
+        let session = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                    break meta.id;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CancelWorktreeSetup { session })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), shutdown.recv())
+            .await
+            .expect("cancelled setup did not finish shutdown");
+        assert!(
+            !repository
+                .path()
+                .join(".worktrees/feature-cancel-drain/setup-ran")
+                .exists()
+        );
     }
 
     #[cfg(unix)]
