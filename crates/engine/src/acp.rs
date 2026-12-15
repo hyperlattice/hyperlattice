@@ -231,6 +231,8 @@ struct AcpClient {
     tool_details: HashMap<String, (ToolKind, String)>,
     advertised_modes: HashSet<String>,
     advertised_models: HashSet<String>,
+    default_model: Option<String>,
+    default_effort: Option<String>,
     model_config_id: Option<String>,
     mode_config_id: Option<String>,
     effort_config_id: Option<String>,
@@ -271,6 +273,8 @@ async fn connect_and_initialize(
         tool_details: HashMap::new(),
         advertised_modes: HashSet::new(),
         advertised_models: HashSet::new(),
+        default_model: None,
+        default_effort: None,
         model_config_id: None,
         mode_config_id: None,
         effort_config_id: None,
@@ -883,7 +887,35 @@ impl AcpClient {
                     .await
                 }
             }
-            SessionSetting::ClearModel | SessionSetting::ClearEffort => Ok(()),
+            SessionSetting::ClearModel => {
+                let Some(model) = self.default_model.clone() else {
+                    return Ok(());
+                };
+                if let Some(config_id) = self.model_config_id.clone() {
+                    self.set_config_option(&config_id, &model).await
+                } else {
+                    let id = self.next_id();
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": self.acp_session_id,
+                            "modelId": model
+                        }
+                    }))
+                    .await
+                }
+            }
+            SessionSetting::ClearEffort => {
+                let Some(effort) = self.default_effort.clone() else {
+                    return Ok(());
+                };
+                match self.effort_config_id.clone() {
+                    Some(config_id) => self.set_config_option(&config_id, &effort).await,
+                    None => Ok(()),
+                }
+            }
             SessionSetting::Effort(effort) => match self.effort_config_id.clone() {
                 Some(config_id) => self.set_config_option(&config_id, effort).await,
                 None => Ok(()),
@@ -1377,6 +1409,9 @@ impl AcpClient {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            if self.default_model.is_none() {
+                self.default_model = Some(current_model.to_owned());
+            }
             let _ = self.notices.send(SessionNotice::ModelChanged {
                 session: self.session,
                 model: current_model.to_owned(),
@@ -1436,6 +1471,9 @@ impl AcpClient {
             if category == Some("thought_level") || id == "effort" {
                 self.effort_config_id = Some(id.to_owned());
                 if let Some(current) = current {
+                    if self.default_effort.is_none() {
+                        self.default_effort = Some(current.to_owned());
+                    }
                     let _ = self.notices.send(SessionNotice::EffortChanged {
                         session: self.session,
                         effort: current.to_owned(),
@@ -1455,6 +1493,9 @@ impl AcpClient {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    if self.default_model.is_none() {
+                        self.default_model = Some(current.to_owned());
+                    }
                     let _ = self.notices.send(SessionNotice::ModelChanged {
                         session: self.session,
                         model: current.to_owned(),
@@ -2588,7 +2629,7 @@ mod tests {
                     }
                 }))
                 .await;
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let _ = seen_tx.send(peer.read().await);
                 }
                 let _ = peer.lines.next_line().await;
@@ -2623,6 +2664,21 @@ mod tests {
             .send(SessionControl::SetSetting(SessionSetting::Fast(true)))
             .unwrap();
         for (config, value) in [("effort", "max"), ("fast", "on")] {
+            let sent = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent["method"], "session/set_config_option");
+            assert_eq!(sent["params"]["configId"], config);
+            assert_eq!(sent["params"]["value"], value);
+        }
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::ClearEffort))
+            .unwrap();
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::ClearModel))
+            .unwrap();
+        for (config, value) in [("effort", "xhigh"), ("model", "opus")] {
             let sent = tokio::time::timeout(Duration::from_secs(5), seen.recv())
                 .await
                 .unwrap()
