@@ -162,10 +162,7 @@ struct Quote {
 }
 
 fn fold_patch_search(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == 'ς' { 'σ' } else { c })
-        .collect()
+    hl_core::fold_search_text_preserving_punctuation(text).replace('ς', "σ")
 }
 
 impl PatchView {
@@ -1683,6 +1680,27 @@ diff --git a/src/main.rs b/src/main.rs
         press(&mut app, "enter");
         assert_eq!(review_search(&app), None);
         assert!(patch_view(&app).search_matches.is_empty());
+    }
+
+    #[test]
+    fn diff_search_folds_precomposed_and_decomposed_accents() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1 +1,3 @@
++// Save the café menu
++// Cre\u{301}er
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "cafe");
+        press(&mut app, "enter");
+        assert_eq!(patch_view(&app).search_matches.len(), 1);
+
+        press(&mut app, "/");
+        press(&mut app, "ctrl+u");
+        type_text(&mut app, "creer");
+        press(&mut app, "enter");
+        assert_eq!(patch_view(&app).search_matches.len(), 1);
     }
 
     #[test]

@@ -341,13 +341,18 @@ fn fold_latin_char(c: char) -> Option<&'static str> {
     })
 }
 
-fn push_folded_search_char(out: &mut String, folding_latin: &mut bool, c: char) {
-    if matches!(c, '\u{2018}' | '\u{2019}' | '\u{2032}') {
+fn push_folded_search_char(
+    out: &mut String,
+    folding_latin: &mut bool,
+    c: char,
+    fold_punctuation: bool,
+) {
+    if fold_punctuation && matches!(c, '\u{2018}' | '\u{2019}' | '\u{2032}') {
         *folding_latin = false;
         out.push('\'');
         return;
     }
-    if matches!(c, '\u{201c}' | '\u{201d}' | '\u{2033}') {
+    if fold_punctuation && matches!(c, '\u{201c}' | '\u{201d}' | '\u{2033}') {
         *folding_latin = false;
         out.push('"');
         return;
@@ -375,8 +380,7 @@ fn push_folded_search_char(out: &mut String, folding_latin: &mut bool, c: char) 
     }
 }
 
-/// Lowercases text and folds Latin diacritics while leaving other scripts intact.
-pub fn fold_search_text(text: &str) -> String {
+fn fold_search_text_impl(text: &str, fold_punctuation: bool) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
@@ -399,10 +403,10 @@ pub fn fold_search_text(text: &str) -> String {
         }
         let next = text[index + c.len_utf8()..].chars().next();
         if matches!(c, 'Σ' | 'σ') && !next.is_some_and(char::is_alphabetic) {
-            push_folded_search_char(&mut out, &mut folding_latin, 'ς');
+            push_folded_search_char(&mut out, &mut folding_latin, 'ς', fold_punctuation);
         } else {
             for lower in c.to_lowercase() {
-                push_folded_search_char(&mut out, &mut folding_latin, lower);
+                push_folded_search_char(&mut out, &mut folding_latin, lower, fold_punctuation);
             }
         }
         ascii_start = index + c.len_utf8();
@@ -413,6 +417,16 @@ pub fn fold_search_text(text: &str) -> String {
         out[start..].make_ascii_lowercase();
     }
     out
+}
+
+/// Lowercases text and folds Latin diacritics while leaving other scripts intact.
+pub fn fold_search_text(text: &str) -> String {
+    fold_search_text_impl(text, true)
+}
+
+/// Folds search text like [`fold_search_text`] without equating distinct quotation marks.
+pub fn fold_search_text_preserving_punctuation(text: &str) -> String {
+    fold_search_text_impl(text, false)
 }
 
 /// Finds folded query text and returns the matching byte range in the original text.
@@ -441,7 +455,7 @@ pub fn original_span_for_folded_match(
         scratch.clear();
         let segment_start = folded_pos;
         for lower in c.to_lowercase() {
-            push_folded_search_char(&mut scratch, &mut folding_latin, lower);
+            push_folded_search_char(&mut scratch, &mut folding_latin, lower, true);
         }
         folded_pos += scratch.len();
         if original_start.is_none() && folded_at < folded_pos {
@@ -577,6 +591,26 @@ mod tests {
         assert_eq!(
             fold_search_text("Æsop œuvre Søren ß Łódź"),
             "aesop oeuvre soren ss lodz"
+        );
+    }
+
+    #[test]
+    fn punctuation_preserving_search_folding_still_folds_latin_accents() {
+        assert_eq!(
+            fold_search_text_preserving_punctuation("Créer une discussion"),
+            "creer une discussion"
+        );
+        assert_eq!(
+            fold_search_text_preserving_punctuation("Cre\u{301}er"),
+            "creer"
+        );
+        assert_eq!(
+            fold_search_text_preserving_punctuation("l’atelier"),
+            "l’atelier"
+        );
+        assert_eq!(
+            fold_search_text_preserving_punctuation("Ada’s “Mac”"),
+            "ada’s “mac”"
         );
     }
 
