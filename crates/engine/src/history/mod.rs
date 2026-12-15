@@ -2026,6 +2026,9 @@ fn count_search_cache_entries(
     header: &SearchCacheHeader,
     needle: &[u8],
 ) -> Option<usize> {
+    if file.metadata().ok()?.len() < header.tail_offset {
+        return None;
+    }
     if search_filter_rules_out(&header.filter, needle) {
         return Some(0);
     }
@@ -5094,6 +5097,33 @@ mod tests {
 
         let mut cursor = std::io::Cursor::new(&bytes[..1024]);
         assert_eq!(stream_contains(&mut cursor, bytes.len(), needle), None);
+    }
+
+    #[test]
+    fn truncated_search_cache_entries_are_rejected_before_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("search.cache");
+        let needle = b"needle";
+        let entry_len = needle.len() + 128;
+        let header = SearchCacheHeader {
+            len: 123,
+            modified_secs: 456,
+            modified_nanos: 789,
+            stable: true,
+            open_turn: false,
+            parsed_offset: 123,
+            events: 1,
+            head_hash: 11,
+            boundary_hash: 13,
+            tail_offset: SEARCH_CACHE_HEADER as u64 + 4 + entry_len as u64,
+            filter: [0xff; SEARCH_FILTER_BYTES],
+        };
+        let mut bytes = encode_search_header(&header);
+        bytes.extend_from_slice(&(entry_len as u32).to_le_bytes());
+        bytes.extend_from_slice(needle);
+        std::fs::write(&cache, bytes).unwrap();
+        let mut file = std::fs::File::open(&cache).unwrap();
+        assert_eq!(count_search_cache_entries(&mut file, &header, needle), None);
     }
 
     #[test]
