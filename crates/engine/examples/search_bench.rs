@@ -91,9 +91,16 @@ fn write_fixture(
     fixture_found(root, sessions)
 }
 
-fn append_fixture(root: &Path, sessions: usize, events: usize, event_bytes: usize) {
+fn append_fixture(
+    root: &Path,
+    sessions: usize,
+    events: usize,
+    event_bytes: usize,
+) -> Vec<(PathBuf, u64)> {
+    let mut original_lengths = Vec::new();
     for session in 0..sessions {
         let path = root.join(format!("session-{session:04}.jsonl"));
+        original_lengths.push((path.clone(), std::fs::metadata(&path).unwrap().len()));
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         for event in 0..events {
             let filler =
@@ -107,6 +114,18 @@ fn append_fixture(root: &Path, sessions: usize, events: usize, event_bytes: usiz
             file.write_all(codex_line("assistant", &body).as_bytes())
                 .unwrap();
         }
+    }
+    original_lengths
+}
+
+fn restore_fixture(original_lengths: &[(PathBuf, u64)]) {
+    for (path, len) in original_lengths {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(*len)
+            .unwrap();
     }
 }
 
@@ -194,12 +213,15 @@ fn main() {
     let mut index = SearchIndex::new();
     index.refresh(&found);
     let mut append_refresh_ms = 0.0;
-    if append_events > 0 {
-        append_fixture(root, sessions, append_events, event_bytes);
+    let appended_files = if append_events > 0 {
+        let files = append_fixture(root, sessions, append_events, event_bytes);
         let start = Instant::now();
         index.refresh(&found);
         append_refresh_ms = start.elapsed().as_secs_f64() * 1000.0;
-    }
+        files
+    } else {
+        Vec::new()
+    };
     let warmup = index.search(&query, 500);
     drop(warmup);
     let mut times = Vec::new();
@@ -214,6 +236,7 @@ fn main() {
         identity = digest_hits(&hits, false);
         snippet_identity = digest_hits(&hits, true);
     }
+    restore_fixture(&appended_files);
     times.sort_by(|a, b| a.total_cmp(b));
     let median = if times.len() % 2 == 0 {
         (times[times.len() / 2 - 1] + times[times.len() / 2]) / 2.0
