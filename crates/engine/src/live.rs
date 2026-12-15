@@ -1977,6 +1977,7 @@ impl Live {
                 session,
                 instructions,
             } => {
+                self.clear_usage_resume(session);
                 self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -1992,6 +1993,7 @@ impl Live {
                 self.dispatch(session, SessionControl::Steer { text, attachments });
             }
             EngineCommand::StartReview { session, target } => {
+                self.clear_usage_resume(session);
                 self.dispatch_or_queue(
                     session,
                     TurnQueueId::random(),
@@ -3161,8 +3163,10 @@ impl Live {
                 remaining.push((key, reset));
             }
         }
-        if remaining.len() != record_keys.len() {
-            let _ = write_usage_resumes(&self.data, remaining);
+        if remaining.len() != record_keys.len()
+            && write_usage_resumes(&self.data, remaining).is_err()
+        {
+            return (Vec::new(), stale);
         }
         (claimed, stale)
     }
@@ -5117,6 +5121,50 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn usage_resume_write_failure_keeps_the_due_schedule() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 97);
+        let reset = Utc::now() - chrono::Duration::seconds(1);
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        });
+        live.active_turns.insert(session);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(data.path().join(".usage-resume.lock"))
+            .unwrap();
+        let resume_path = data.path().join(USAGE_RESUME_FILE);
+        std::fs::set_permissions(&resume_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        live.fire_usage_resumes();
+
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stable = live.usage_resume_storage_id(session);
+        assert_eq!(load_usage_resumes(data.path()), vec![(stable, reset)]);
+        assert_eq!(
+            live.configs
+                .get(&session)
+                .and_then(|config| config.usage_resume_reset),
+            Some(reset)
+        );
+        let mut queue_state = Vec::new();
+        assert!(
+            !queue_events(&mut events, &mut queue_state)
+                .iter()
+                .flatten()
+                .any(|entry| entry.text.as_ref() == "Continue where you left off.")
+        );
+    }
+
     #[test]
     fn unresolvable_usage_resumes_are_not_consumed() {
         let (data, mut live, _events, _notices) =
@@ -5128,6 +5176,37 @@ mod tests {
         live.fire_usage_resumes();
 
         assert_eq!(load_usage_resumes(data.path()), vec![(unknown, reset)]);
+    }
+
+    #[tokio::test]
+    async fn compact_and_review_commands_cancel_usage_resumes() {
+        let (data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let (session, _) = insert_test_session(&mut live, 98);
+        for command in [
+            EngineCommand::CompactSession {
+                session,
+                instructions: None,
+            },
+            EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Uncommitted,
+            },
+        ] {
+            let reset = Utc::now() + chrono::Duration::minutes(30);
+            live.handle(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            });
+            live.handle(command);
+            assert_eq!(
+                live.configs
+                    .get(&session)
+                    .and_then(|config| config.usage_resume_reset),
+                None
+            );
+            assert!(load_usage_resumes(data.path()).is_empty());
+        }
     }
 
     #[tokio::test]
