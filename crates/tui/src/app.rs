@@ -508,6 +508,7 @@ impl AppState {
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
+        model.apply_unread_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let status_title = options.prefs.status_title;
         let mut state = Self {
@@ -594,6 +595,7 @@ impl AppState {
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
         self.model.write_note_prefs(&mut prefs);
+        self.model.write_unread_prefs(&mut prefs);
         prefs
     }
 
@@ -991,6 +993,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze"),
+        ("session.toggleRead", "Session: mark read or unread"),
         ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
@@ -1166,7 +1169,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         Action::Tree(tree::Msg::SessionChanged),
     ]);
     if let Some(session) = state.model.active {
-        state.model.unread.remove(&session);
+        if state.model.mark_session_read(session) {
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
         actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
         if !state.model.transcripts.contains_key(&session) {
             if !state.model.forward_syncing(session) {
@@ -2687,7 +2692,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.note_session_visit(session);
-    state.model.unread.remove(&session);
+    state.model.mark_session_read(session);
     state.chat_open = true;
     state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
@@ -4725,6 +4730,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }),
         },
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
+        "session.toggleRead" => target_session(state, &command).map(|session| {
+            if state.model.session(session).is_none() {
+                return vec![notice(NoticeLevel::Info, "That chat no longer exists.")];
+            }
+            let unread = state.model.toggle_session_read(session);
+            vec![
+                Action::Effect(Effect::SavePrefs),
+                notice(
+                    NoticeLevel::Success,
+                    if unread { "Marked chat unread." } else { "Marked chat read." },
+                ),
+            ]
+        }),
         "session.wake" => match &command.arg {
             Some(arg) => Some(match arg.parse::<SessionId>() {
                 Ok(session) => wake_session(state, session),
@@ -7898,6 +7916,62 @@ mod tests {
             },
         );
         assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
+    fn toggle_read_marks_a_chat_unread_and_persists_it() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.read_state_unread(session));
+        assert!(state.model.manual_unread.contains(&session));
+        assert!(!state.model.unread.contains(&session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.read_state_unread(session));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn manual_unread_survives_background_output_and_clears_on_revisit() {
+        let mut state = booted(100, 30);
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.toggleRead",
+                background.to_string(),
+            )),
+        );
+        assert!(state.model.read_state_unread(background));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(state.model.unread.contains(&background));
+        assert!(state.model.manual_unread.contains(&background));
+
+        update(&mut state, Action::SelectSession(background));
+        assert!(!state.model.read_state_unread(background));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
     }
 
     #[test]

@@ -204,6 +204,7 @@ pub struct Model {
     pub status: StatusMap,
     pub turn_queues: HashMap<SessionId, Vec<hl_core::TurnQueueEntry>>,
     pub unread: HashSet<SessionId>,
+    pub manual_unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
     pub acknowledged_failures: HashSet<SessionId>,
     pub usage: HashMap<AccountId, UsageState>,
@@ -504,6 +505,7 @@ impl Model {
             status: StatusMap::default(),
             turn_queues: HashMap::new(),
             unread: HashSet::new(),
+            manual_unread: HashSet::new(),
             attention_pending: HashSet::new(),
             acknowledged_failures: HashSet::new(),
             usage: HashMap::new(),
@@ -734,6 +736,9 @@ impl Model {
                 if self.unread.remove(&old) {
                     self.unread.insert(id);
                 }
+                if self.manual_unread.remove(&old) {
+                    self.manual_unread.insert(id);
+                }
                 if self.attention_pending.remove(&old) {
                     self.attention_pending.insert(id);
                 }
@@ -797,6 +802,7 @@ impl Model {
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
                 self.unread.remove(&session);
+                self.manual_unread.remove(&session);
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History {
@@ -1236,6 +1242,7 @@ impl Model {
         let known: HashSet<SessionId> = self.sessions.iter().map(|session| session.id).collect();
         self.status.retain(|session, _| known.contains(session));
         self.unread.retain(|session| known.contains(session));
+        self.manual_unread.retain(|session| known.contains(session));
         self.attention_pending
             .retain(|session| known.contains(session));
         self.acknowledged_failures
@@ -1586,12 +1593,41 @@ impl Model {
         )
     }
 
+    pub fn read_state_unread(&self, session: SessionId) -> bool {
+        self.unread.contains(&session) || self.manual_unread.contains(&session)
+    }
+
+    pub fn mark_session_read(&mut self, session: SessionId) -> bool {
+        self.unread.remove(&session);
+        self.manual_unread.remove(&session)
+    }
+
+    pub fn toggle_session_read(&mut self, session: SessionId) -> bool {
+        if self.read_state_unread(session) {
+            self.unread.remove(&session);
+            self.manual_unread.remove(&session);
+            false
+        } else {
+            self.manual_unread.insert(session);
+            true
+        }
+    }
+
+    pub fn apply_unread_prefs(&mut self, prefs: &crate::prefs::Prefs) {
+        self.manual_unread = prefs.manual_unread_sessions.iter().copied().collect();
+    }
+
+    pub fn write_unread_prefs(&self, prefs: &mut crate::prefs::Prefs) {
+        prefs.manual_unread_sessions = self.manual_unread.iter().copied().collect();
+        prefs.manual_unread_sessions.sort_unstable();
+    }
+
     pub fn mark(&self, session: SessionId) -> StatusMark {
         match self.status_of(session) {
             SessionStatus::WaitingPermission => StatusMark::Waiting,
             SessionStatus::Failed => StatusMark::Failed,
             SessionStatus::Running => StatusMark::Running,
-            SessionStatus::Idle if self.unread.contains(&session) => StatusMark::Unread,
+            SessionStatus::Idle if self.read_state_unread(session) => StatusMark::Unread,
             SessionStatus::Idle => StatusMark::Idle,
         }
     }
@@ -1607,7 +1643,7 @@ impl Model {
         {
             return Some(Attention::Failed);
         }
-        if self.status_of(session) == SessionStatus::Idle && self.unread.contains(&session) {
+        if self.status_of(session) == SessionStatus::Idle && self.read_state_unread(session) {
             return Some(Attention::Unread);
         }
         None
@@ -1631,10 +1667,17 @@ impl Model {
             .filter(|&&session| counts(session))
             .count();
         count += self
+            .manual_unread
+            .iter()
+            .filter(|session| !self.unread.contains(*session))
+            .filter(|session| !self.status.is_attentional(session))
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
             .attention_pending
             .iter()
-            .filter(|session| {
-                !self.unread.contains(*session) && !self.status.is_attentional(session)
+            .filter(|&&session| {
+                !self.read_state_unread(session) && !self.status.is_attentional(&session)
             })
             .filter(|&&session| counts(session))
             .count();
