@@ -2572,12 +2572,65 @@ pub(super) fn strip_light_outputs(line: &[u8]) -> Option<Vec<u8>> {
     Some(stripped)
 }
 
+struct PositionedReader {
+    file: std::fs::File,
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+    offset: u64,
+}
+
+impl PositionedReader {
+    fn with_capacity(capacity: usize, file: std::fs::File, offset: u64) -> Self {
+        Self {
+            file,
+            buffer: vec![0; capacity.max(1)],
+            start: 0,
+            end: 0,
+            offset,
+        }
+    }
+
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.start == self.end {
+            let count = read_at(&self.file, &mut self.buffer, self.offset)?;
+            self.start = 0;
+            self.end = count;
+            self.offset += count as u64;
+        }
+        Ok(&self.buffer[self.start..self.end])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.start = (self.start + amount).min(self.end);
+    }
+
+    fn get_ref(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+
+    file.read_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+
+    file.seek_read(buffer, offset)
+}
+
 fn scan_file_lines(
     file: std::fs::File,
     mut visit: impl FnMut(&[u8]) -> bool,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = PositionedReader::with_capacity(64 * 1024, file, 0);
     let mut committed = 0u64;
+    let mut line_buffer = Vec::new();
     loop {
         let line_start = committed;
         let mut scanned = 0usize;
@@ -2590,8 +2643,8 @@ fn scan_file_lines(
                 if buffer.is_empty() {
                     if scanned != 0 {
                         if scanned <= MAX_HISTORY_LINE_BYTES {
-                            let line = read_exact_at(reader.get_ref(), line_start, scanned)?;
-                            if !visit(&line) {
+                            read_line_at(reader.get_ref(), line_start, scanned, &mut line_buffer)?;
+                            if !visit(&line_buffer[..scanned]) {
                                 return Ok(());
                             }
                         }
@@ -2607,8 +2660,8 @@ fn scan_file_lines(
                     } else {
                         let total = scanned + consume;
                         if total <= MAX_HISTORY_LINE_BYTES {
-                            let line = read_exact_at(reader.get_ref(), line_start, total)?;
-                            if !visit(&line) {
+                            read_line_at(reader.get_ref(), line_start, total, &mut line_buffer)?;
+                            if !visit(&line_buffer[..total]) {
                                 return Ok(());
                             }
                         }
@@ -2648,8 +2701,9 @@ fn lines_transformed<T: DeserializeOwned>(
     transform: impl Fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<impl Iterator<Item = T>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = PositionedReader::with_capacity(64 * 1024, file, 0);
     let mut committed = 0u64;
+    let mut line_buffer = Vec::new();
     let mut finished_file = false;
     Ok(std::iter::from_fn(move || {
         if finished_file {
@@ -2678,10 +2732,17 @@ fn lines_transformed<T: DeserializeOwned>(
                     if buffer.is_empty() {
                         if scanned != 0 {
                             if scanned <= MAX_HISTORY_LINE_BYTES {
-                                match read_exact_at(reader.get_ref(), line_start, scanned) {
-                                    Ok(line) => parsed = parse(&line),
-                                    Err(_) => return None,
+                                if read_line_at(
+                                    reader.get_ref(),
+                                    line_start,
+                                    scanned,
+                                    &mut line_buffer,
+                                )
+                                .is_err()
+                                {
+                                    return None;
                                 }
+                                parsed = parse(&line_buffer[..scanned]);
                             }
                             committed += scanned as u64;
                         }
@@ -2694,10 +2755,17 @@ fn lines_transformed<T: DeserializeOwned>(
                         } else {
                             let total = scanned + consume;
                             if total <= MAX_HISTORY_LINE_BYTES {
-                                match read_exact_at(reader.get_ref(), line_start, total) {
-                                    Ok(line) => parsed = parse(&line),
-                                    Err(_) => return None,
+                                if read_line_at(
+                                    reader.get_ref(),
+                                    line_start,
+                                    total,
+                                    &mut line_buffer,
+                                )
+                                .is_err()
+                                {
+                                    return None;
                                 }
+                                parsed = parse(&line_buffer[..total]);
                             }
                         }
                         committed += scanned as u64 + consume as u64;
@@ -2726,23 +2794,22 @@ fn lines_transformed<T: DeserializeOwned>(
     }))
 }
 
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
-
-    let mut bytes = vec![0; len];
-    file.read_exact_at(&mut bytes, start)?;
-    Ok(bytes)
+fn read_line_at(
+    file: &std::fs::File,
+    start: u64,
+    len: usize,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if buffer.len() < len {
+        buffer.resize(len, 0);
+    }
+    read_exact_at_into(file, start, &mut buffer[..len])
 }
 
-#[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    use std::os::windows::fs::FileExt;
-
-    let mut bytes = vec![0; len];
+fn read_exact_at_into(file: &std::fs::File, start: u64, bytes: &mut [u8]) -> std::io::Result<()> {
     let mut read = 0;
     while read < bytes.len() {
-        let count = file.seek_read(&mut bytes[read..], start + read as u64)?;
+        let count = read_at(file, &mut bytes[read..], start + read as u64)?;
         if count == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -2751,6 +2818,12 @@ fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Resul
         }
         read += count;
     }
+    Ok(())
+}
+
+fn read_exact_at(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    read_exact_at_into(file, start, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -2762,15 +2835,13 @@ fn records_since<T: DeserializeOwned>(
     transform: impl Fn(&[u8]) -> Option<Vec<u8>>,
     mut emit: impl FnMut(T) -> bool,
 ) -> Result<(u64, bool), String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     let remaining = length.saturating_sub(start);
     let capacity = usize::try_from(remaining.clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
-    let mut reader = BufReader::with_capacity(capacity, file);
+    let mut reader = PositionedReader::with_capacity(capacity, file, start);
     let mut committed = start;
+    let mut line_buffer = Vec::new();
     let mut completed = true;
     let parse = |line: &[u8]| {
         if line.len() > MAX_HISTORY_LINE_BYTES {
@@ -2794,9 +2865,9 @@ fn records_since<T: DeserializeOwned>(
                 if buffer.is_empty() {
                     if scanned != 0 && include_unterminated_eof {
                         if scanned <= MAX_HISTORY_LINE_BYTES {
-                            let line = read_exact_at(reader.get_ref(), line_start, scanned)
+                            read_line_at(reader.get_ref(), line_start, scanned, &mut line_buffer)
                                 .map_err(|error| format!("{}: {error}", path.display()))?;
-                            parsed = parse(&line);
+                            parsed = parse(&line_buffer[..scanned]);
                         }
                         committed += scanned as u64;
                     }
@@ -2809,9 +2880,9 @@ fn records_since<T: DeserializeOwned>(
                     } else {
                         let total = scanned + consume;
                         if total <= MAX_HISTORY_LINE_BYTES {
-                            let line = read_exact_at(reader.get_ref(), line_start, total)
+                            read_line_at(reader.get_ref(), line_start, total, &mut line_buffer)
                                 .map_err(|error| format!("{}: {error}", path.display()))?;
-                            parsed = parse(&line);
+                            parsed = parse(&line_buffer[..total]);
                         }
                     }
                 } else {
@@ -3069,7 +3140,11 @@ fn tail_values<T: DeserializeOwned>(
             }
         }
     }
-    if position == 0 && line_end > 0 && line_end <= MAX_HISTORY_LINE_BYTES as u64 {
+    if position == 0
+        && line_end > 0
+        && line_end <= MAX_HISTORY_LINE_BYTES as u64
+        && records.len() < LOAD_TAIL_RECORDS
+    {
         let len =
             usize::try_from(line_end).map_err(|error| format!("{}: {error}", path.display()))?;
         let line =
@@ -3628,6 +3703,32 @@ mod tests {
         let mut entries = lines::<Value>(file.path(), &["\"response_item\""]).unwrap();
         assert!(entries.next().is_some());
         assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn multichunk_history_lines_are_read_once_in_order() {
+        let padding = "x".repeat(64 * 1024 + 137);
+        let first = format!("{{\"response_item\":{{\"padding\":\"{padding}\"}}}}");
+        let second = r#"{"response_item":{"token":"after"}}"#;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{first}\n{second}\n")).unwrap();
+
+        let mut scanned = Vec::new();
+        scan_file_lines(std::fs::File::open(file.path()).unwrap(), |line| {
+            scanned.push(line.to_vec());
+            true
+        })
+        .unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0], format!("{first}\n").as_bytes());
+        assert_eq!(scanned[1], format!("{second}\n").as_bytes());
+
+        let entries: Vec<Value> = lines(file.path(), &["\"response_item\""])
+            .unwrap()
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["response_item"]["padding"], padding);
+        assert_eq!(entries[1]["response_item"]["token"], "after");
     }
 
     #[test]
@@ -4313,6 +4414,22 @@ mod tests {
                 |event| matches!(event, AgentEvent::UserMessage(text) if text == "question 0")
             )
         );
+    }
+
+    #[test]
+    fn backward_tail_loads_never_exceed_the_record_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        let record = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"filler"}]}}"#,
+            "\n"
+        );
+        std::fs::write(&transcript, record.repeat(LOAD_TAIL_RECORDS * 2)).unwrap();
+        assert!(std::fs::metadata(&transcript).unwrap().len() > TAIL_CHUNK as u64);
+        let records: Vec<Value> = tail_values(&transcript, &["\"response_item\""], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(records.len(), LOAD_TAIL_RECORDS);
     }
 
     #[test]

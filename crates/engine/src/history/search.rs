@@ -7,7 +7,6 @@ use hl_core::{
 use memchr::memmem::Finder;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::sync::LazyLock;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -374,7 +373,7 @@ fn read_history(
     prefix: Option<(u64, u128)>,
     stats: &mut RefreshStats,
 ) -> Option<Doc> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let mut buffer = vec![0; 64 * 1024];
     let mut digest = Xxh3::new();
     let mut position = 0;
@@ -384,7 +383,7 @@ fn read_history(
         }
         while position < offset {
             let count = (offset - position).min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..count]).ok()?;
+            super::read_exact_at_into(&file, position, &mut buffer[..count]).ok()?;
             digest.update(&buffer[..count]);
             position += count as u64;
             stats.bytes_read += count as u64;
@@ -394,13 +393,14 @@ fn read_history(
         }
     }
     let mut doc = empty_doc(found, Revision::Missing);
+    let mut line_buffer = Vec::new();
     let mut offset = position;
     let mut committed_digest = digest.clone();
     let mut line_start = position;
     while position < fingerprint.len {
         let count = (fingerprint.len - position).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..count];
-        file.read_exact(chunk).ok()?;
+        super::read_exact_at_into(&file, position, chunk).ok()?;
         stats.bytes_read += count as u64;
         let chunk_start = position;
         let mut start = 0;
@@ -412,9 +412,9 @@ fn read_history(
             } else {
                 let len = usize::try_from(line_end - line_start).ok()?;
                 if len <= MAX_HISTORY_LINE_BYTES {
-                    let line = super::read_exact_at(&file, line_start, len).ok()?;
+                    super::read_line_at(&file, line_start, len, &mut line_buffer).ok()?;
                     stats.bytes_read += len as u64;
-                    index_line(&found.source, &line, &mut doc.committed);
+                    index_line(&found.source, &line_buffer[..len], &mut doc.committed);
                 }
             }
             line_start = line_end + 1;
@@ -432,9 +432,9 @@ fn read_history(
     let pending_len = fingerprint.len.saturating_sub(line_start);
     if pending_len > 0 && pending_len <= MAX_HISTORY_LINE_BYTES as u64 {
         let len = usize::try_from(pending_len).ok()?;
-        let line = super::read_exact_at(&file, line_start, len).ok()?;
+        super::read_line_at(&file, line_start, len, &mut line_buffer).ok()?;
         stats.bytes_read += len as u64;
-        index_line(&found.source, &line, &mut doc.pending);
+        index_line(&found.source, &line_buffer[..len], &mut doc.pending);
     }
     doc.revision = Revision::File {
         fingerprint,
