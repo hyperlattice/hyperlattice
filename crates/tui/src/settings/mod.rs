@@ -1080,7 +1080,8 @@ mod tests {
         press(&mut state, "alt+3");
         press(&mut state, "ctrl+u");
         let screen = render(&state);
-        assert!(screen.contains("All     2.5M last 5h  ·  63M last 7 days"));
+        assert!(screen.contains("All       2.5M last 5h  ·  63M last 7 days"));
+        assert!(screen.contains("Reasoning 398K last 5h  ·  9.5M last 7 days"));
         assert!(screen.contains("Claude main  Max") && screen.contains("updated just now"));
         let row = |label: &str| {
             screen
@@ -1090,9 +1091,10 @@ mod tests {
         };
         assert!(row("resets in 2h 10m").contains("5h") && row("resets in 2h 10m").contains("62%"));
         assert!(row("resets in 4d 1h").contains("Week") && row("resets in 4d 1h").contains("21%"));
-        assert!(screen.contains("Tokens  1.8M last 5h  ·  21M last 7 days"));
+        assert!(screen.contains("Tokens    1.8M last 5h  ·  21M last 7 days"));
+        assert!(screen.contains("Reasoning 310K last 5h  ·  3.9M last 7 days"));
         assert!(screen.contains("stale · read 25m ago"));
-        assert!(screen.contains("Tokens  not reported"));
+        assert!(screen.contains("Tokens    not reported"));
         assert_eq!(
             press(&mut state, "r"),
             vec![Effect::Engine(EngineCommand::RefreshUsage {

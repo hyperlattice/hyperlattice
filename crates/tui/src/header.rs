@@ -409,7 +409,8 @@ mod tests {
         update(&mut state, click(meter, 0));
         let screen = render(&state);
         assert!(screen.contains("╭ Accounts & usage"));
-        assert!(screen.contains("Tokens  612K last 5h  ·  39M last 7 days"));
+        assert!(screen.contains("Tokens    612K last 5h  ·  39M last 7 days"));
+        assert!(screen.contains("Reasoning 88K last 5h  ·  5.2M last 7 days"));
         update(&mut state, click(0, 29));
         assert!(!render(&state).contains("╭ Accounts & usage"));
     }

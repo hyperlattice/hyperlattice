@@ -206,11 +206,18 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
     pub context_window: u64,
     pub cost_usd: Option<f64>,
 }
 
 impl TokenUsage {
+    pub fn other_output_tokens(&self) -> u64 {
+        self.output_tokens
+            .saturating_sub(self.reasoning_tokens.unwrap_or(0).min(self.output_tokens))
+    }
+
     pub fn context_used(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)

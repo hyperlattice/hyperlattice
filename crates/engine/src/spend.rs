@@ -11,6 +11,37 @@ const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
 const READ_BUFFER: usize = 64 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
+const LEDGER_VERSION: u32 = 4;
+
+fn allocate_weighted(amount: u64, weights: &[(i64, u64)]) -> Vec<(i64, u64)> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    let total: u128 = weights.iter().map(|(_, weight)| u128::from(*weight)).sum();
+    if total == 0 || u128::from(amount) > total {
+        return Vec::new();
+    }
+    let mut shares = Vec::with_capacity(weights.len());
+    let mut allocated = 0_u64;
+    let mut fractions = Vec::with_capacity(weights.len());
+    for &(at, weight) in weights {
+        let exact = u128::from(amount) * u128::from(weight);
+        let share = (exact / total) as u64;
+        allocated += share;
+        fractions.push(exact % total);
+        shares.push((at, weight, share));
+    }
+    let remainder = amount - allocated;
+    let mut order: Vec<usize> = (0..shares.len()).collect();
+    order.sort_by(|left, right| fractions[*right].cmp(&fractions[*left]));
+    for index in order.into_iter().take(remainder as usize) {
+        shares[index].2 += 1;
+    }
+    shares
+        .into_iter()
+        .filter_map(|(at, _, share)| (share > 0).then_some((at, share)))
+        .collect()
+}
 
 #[derive(serde::Deserialize)]
 struct SpendLine {
@@ -36,6 +67,7 @@ struct CodexInfo {
 #[derive(serde::Deserialize)]
 struct CodexTokens {
     total_tokens: Option<u64>,
+    reasoning_output_tokens: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -50,6 +82,7 @@ struct ClaudeUsage {
     output_tokens: Option<Value>,
     cache_creation_input_tokens: Option<Value>,
     cache_read_input_tokens: Option<Value>,
+    output_tokens_details: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,11 +104,43 @@ impl Format {
 struct Tally {
     offset: u64,
     running_total: u64,
-    last_message: Option<(String, u64)>,
+    #[serde(default)]
+    running_reasoning_total: u64,
+    #[serde(default)]
+    reasoning_gap: Vec<(i64, u64)>,
+    last_message: Option<(String, u64, u64)>,
     spent: Vec<(i64, u64)>,
+    #[serde(default)]
+    reasoning_spent: Vec<(i64, u64)>,
 }
 
 impl Tally {
+    fn push_reasoning(&mut self, at: i64, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        if let Some((last_at, last_tokens)) = self.reasoning_spent.last_mut()
+            && *last_at == at
+        {
+            *last_tokens += tokens;
+        } else {
+            self.reasoning_spent.push((at, tokens));
+        }
+    }
+
+    fn push_reasoning_gap(&mut self, at: i64, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        if let Some((last_at, last_tokens)) = self.reasoning_gap.last_mut()
+            && *last_at == at
+        {
+            *last_tokens = last_tokens.saturating_add(tokens);
+        } else {
+            self.reasoning_gap.push((at, tokens));
+        }
+    }
+
     fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) -> bool {
         if listed == Some(self.offset) {
             return false;
@@ -126,19 +191,41 @@ impl Tally {
                 if payload.kind.as_deref() != Some("token_count") {
                     return;
                 }
-                let Some(total) = payload
-                    .info
-                    .and_then(|info| info.total_token_usage)
-                    .and_then(|usage| usage.total_tokens)
-                else {
+                let Some(usage) = payload.info.and_then(|info| info.total_token_usage) else {
                     return;
                 };
-                let spent = if total >= self.running_total {
-                    total - self.running_total
-                } else {
+                let Some(total) = usage.total_tokens else {
+                    return;
+                };
+                let reset = total < self.running_total;
+                let spent = if reset {
                     total
+                } else {
+                    total - self.running_total
                 };
                 self.running_total = total;
+                if reset {
+                    self.running_reasoning_total = 0;
+                    self.reasoning_gap.clear();
+                }
+                if let Some(reasoning_total) = usage.reasoning_output_tokens {
+                    let reasoning = if reasoning_total < self.running_reasoning_total {
+                        reasoning_total
+                    } else {
+                        reasoning_total - self.running_reasoning_total
+                    };
+                    self.running_reasoning_total = reasoning_total;
+                    let mut weights = std::mem::take(&mut self.reasoning_gap);
+                    weights.push((at, spent));
+                    let gap_total = weights
+                        .iter()
+                        .fold(0_u64, |total, (_, weight)| total.saturating_add(*weight));
+                    for (at, tokens) in allocate_weighted(reasoning.min(gap_total), &weights) {
+                        self.push_reasoning(at, tokens);
+                    }
+                } else if spent > 0 {
+                    self.push_reasoning_gap(at, spent);
+                }
                 spent
             }
             Format::Claude => {
@@ -160,23 +247,39 @@ impl Tally {
                 .iter()
                 .filter_map(|value| value.as_ref().and_then(Value::as_u64))
                 .sum();
+                let output = usage
+                    .output_tokens
+                    .as_ref()
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let reasoning = usage
+                    .output_tokens_details
+                    .as_ref()
+                    .and_then(|details| details.get("thinking_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(output);
                 let id = message
                     .id
                     .as_ref()
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                match &mut self.last_message {
-                    Some((last, counted)) if !id.is_empty() && last == &id => {
+                let (tokens, reasoning) = match &mut self.last_message {
+                    Some((last, counted, counted_reasoning)) if !id.is_empty() && last == &id => {
                         let extra = tokens.saturating_sub(*counted);
+                        let extra_reasoning = reasoning.saturating_sub(*counted_reasoning);
                         *counted = (*counted).max(tokens);
-                        extra
+                        *counted_reasoning = (*counted_reasoning).max(reasoning);
+                        (extra, extra_reasoning)
                     }
                     last => {
-                        *last = Some((id, tokens));
-                        tokens
+                        *last = Some((id, tokens, reasoning));
+                        (tokens, reasoning)
                     }
-                }
+                };
+                self.push_reasoning(at, reasoning);
+                tokens
             }
         };
         if tokens > 0 {
@@ -230,7 +333,7 @@ impl Ledger {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<SavedLedger>(&text).ok())
-            .filter(|saved| saved.version == 1)
+            .filter(|saved| saved.version == LEDGER_VERSION)
             .map(|saved| Self { files: saved.files })
             .unwrap_or_default()
     }
@@ -243,7 +346,7 @@ impl Ledger {
             return;
         }
         let saved = SavedLedgerRef {
-            version: 1,
+            version: LEDGER_VERSION,
             files: &self.files,
         };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
@@ -305,10 +408,29 @@ impl Ledger {
                 changed |= read;
                 let mut tally = tally;
                 tally.spent.retain(|(at, _)| *at >= since);
+                tally.reasoning_spent.retain(|(at, _)| *at >= since);
+                let mut expired_gap = 0_u64;
+                tally.reasoning_gap.retain(|(at, tokens)| {
+                    if *at < since {
+                        expired_gap = expired_gap.saturating_add(*tokens);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if expired_gap > 0 {
+                    tally.reasoning_gap.insert(0, (since - 1, expired_gap));
+                }
                 for &(at, tokens) in &tally.spent {
                     spend.week += tokens;
                     if now - at <= RECENT_SECONDS {
                         spend.five_hours += tokens;
+                    }
+                }
+                for &(at, tokens) in &tally.reasoning_spent {
+                    spend.reasoning_week += tokens;
+                    if now - at <= RECENT_SECONDS {
+                        spend.reasoning_five_hours += tokens;
                     }
                 }
                 self.files.insert(path, tally);
@@ -412,6 +534,95 @@ mod tests {
     }
 
     #[test]
+    fn weighted_allocation_uses_largest_remainders() {
+        assert_eq!(
+            allocate_weighted(2, &[(1, 1), (2, 2), (3, 2)]),
+            vec![(2, 1), (3, 1)]
+        );
+        assert_eq!(
+            allocate_weighted(5, &[(1, 1), (2, 2), (3, 2)]),
+            vec![(1, 1), (2, 2), (3, 2)]
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_gaps_coalesce_and_prune_with_the_week() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        for total in [100, 200] {
+            let line = format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":{total}}}}}}}}}\n",
+                now.to_rfc3339()
+            );
+            tally.record(&line, Format::Codex);
+        }
+        assert_eq!(tally.reasoning_gap, vec![(now.timestamp(), 200)]);
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-a.jsonl");
+        std::fs::write(&rollout, codex_line(now - Duration::days(8), 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+            cursor: None,
+        };
+        let mut ledger = Ledger::default();
+        ledger.tally(&stores, now);
+        assert_eq!(
+            ledger.files[&rollout].reasoning_gap,
+            vec![(now.timestamp() - WEEK_SECONDS - 1, 1_000)],
+            "expired reasoning gaps should collapse into one bounded weight"
+        );
+    }
+
+    #[test]
+    fn pruning_reasoning_gaps_preserves_incremental_scan_distribution() {
+        let home = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let old = now - Duration::days(8);
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-a.jsonl");
+        std::fs::write(&rollout, codex_line(old, 100_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+            cursor: None,
+        };
+
+        let mut incremental = Ledger::default();
+        incremental.tally(&stores, now);
+        let reasoning_line = format!(
+            "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":200000,\"reasoning_output_tokens\":100000}}}}}}}}\n",
+            now.to_rfc3339()
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap()
+            .write_all(reasoning_line.as_bytes())
+            .unwrap();
+        incremental.tally(&stores, now);
+
+        let mut fresh = Ledger::default();
+        fresh.tally(&stores, now);
+        assert_eq!(
+            incremental.files[&rollout].reasoning_spent,
+            fresh.files[&rollout].reasoning_spent
+        );
+        assert_eq!(
+            incremental.files[&rollout].reasoning_spent,
+            vec![(now.timestamp(), 50_000)]
+        );
+    }
+
+    #[test]
     fn sums_codex_and_claude_tokens_by_window_and_reads_only_what_was_appended() {
         let home = tempfile::tempdir().unwrap();
         let now = Utc::now();
@@ -462,14 +673,18 @@ mod tests {
             spend[&AccountSlot::CodexMain.id()],
             TokenSpend {
                 five_hours: 500,
-                week: 1_500
+                week: 1_500,
+                reasoning_five_hours: 0,
+                reasoning_week: 0,
             }
         );
         assert_eq!(
             spend[&AccountSlot::ClaudeMain.id()],
             TokenSpend {
                 five_hours: 1_050,
-                week: 1_050 + 1_050
+                week: 1_050 + 1_050,
+                reasoning_five_hours: 0,
+                reasoning_week: 0,
             }
         );
 
@@ -485,7 +700,9 @@ mod tests {
             spend[&AccountSlot::CodexMain.id()],
             TokenSpend {
                 five_hours: 800,
-                week: 1_800
+                week: 1_800,
+                reasoning_five_hours: 0,
+                reasoning_week: 0,
             }
         );
     }
@@ -495,11 +712,166 @@ mod tests {
         let now = Utc::now();
         let mut tally = Tally::default();
         let line = format!(
-            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":123,\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":\"bad\",\"output_tokens\":5}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":123,\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":\"bad\",\"output_tokens\":5,\"output_tokens_details\":\"bad\"}}}}}}\n",
             now.to_rfc3339()
         );
         tally.record(&line, Format::Claude);
         assert_eq!(tally.spent, vec![(now.timestamp(), 15)]);
+    }
+
+    #[test]
+    fn codex_reasoning_resets_and_is_clamped_to_spent_tokens() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":1000,\"reasoning_output_tokens\":120}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":10}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":200,\"reasoning_output_tokens\":130}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":300,\"reasoning_output_tokens\":400}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
+        assert_eq!(
+            tally.spent,
+            vec![
+                (now.timestamp(), 1_000),
+                (now.timestamp(), 10),
+                (now.timestamp(), 190),
+                (now.timestamp(), 100),
+            ]
+        );
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 350)]);
+    }
+
+    #[test]
+    fn codex_reasoning_spans_missing_samples() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":100,\"reasoning_output_tokens\":50}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":200}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":300,\"reasoning_output_tokens\":180}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 180)]);
+    }
+
+    #[test]
+    fn codex_reasoning_is_distributed_across_missing_samples() {
+        let now = Utc::now();
+        let old = now - Duration::hours(10);
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":10,\"reasoning_output_tokens\":0}}}}}}}}\n",
+                (now - Duration::hours(11)).to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":100}}}}}}}}\n",
+                old.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":110,\"reasoning_output_tokens\":100}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
+        assert_eq!(
+            tally.reasoning_spent,
+            vec![(old.timestamp(), 90), (now.timestamp(), 10)]
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_resets_with_the_total_token_counter() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":1000,\"reasoning_output_tokens\":120}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":500,\"reasoning_output_tokens\":200}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 320)]);
+    }
+
+    #[test]
+    fn spend_tracks_reasoning_tokens_by_window() {
+        let home = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-a.jsonl"),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":1000,\"reasoning_output_tokens\":120}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let claude_home = home.path().join("claude");
+        let project = claude_home.join("projects").join("C--code");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("chat.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":\"msg_1\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":30,\"output_tokens_details\":{{\"thinking_tokens\":12}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: vec![(account(AccountSlot::ClaudeMain), claude_home)],
+            devin: None,
+            cursor: None,
+        };
+        let mut ledger = Ledger::default();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(spend[&AccountSlot::CodexMain.id()].reasoning_week, 120);
+        assert_eq!(
+            spend[&AccountSlot::CodexMain.id()].reasoning_five_hours,
+            120
+        );
+        assert_eq!(spend[&AccountSlot::ClaudeMain.id()].reasoning_week, 12);
+        assert_eq!(
+            spend[&AccountSlot::ClaudeMain.id()].reasoning_five_hours,
+            12
+        );
     }
 
     #[test]
