@@ -825,8 +825,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Loaded(id, reply) if id == state.generation => {
             open.pending = false;
             match reply {
-                Ok(Reply::Status { root, files }) => {
+                Ok(Reply::Status { root, mut files }) => {
                     let selected = open.files.get(open.selected).map(|file| &file.path);
+                    sort_review_files(&mut files);
                     let found =
                         selected.and_then(|path| files.iter().position(|file| &file.path == path));
                     open.selected = found.unwrap_or(0);
@@ -1279,6 +1280,78 @@ fn render_patch(patch: &PatchView, body: Rect, cx: &ViewCx, buf: &mut Buffer) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ChangeTier {
+    Source,
+    Test,
+    Generated,
+}
+
+fn change_tier(path: &std::path::Path) -> ChangeTier {
+    let segments: Vec<_> = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .collect();
+    let name = segments.last().copied().unwrap_or_default();
+    let generated_name = matches!(
+        name,
+        "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "bun.lock"
+            | "bun.lockb"
+            | "deno.lock"
+            | "Cargo.lock"
+            | "go.sum"
+            | "go.work.sum"
+            | "gradle.lockfile"
+            | "composer.lock"
+            | "Gemfile.lock"
+            | "packages.lock.json"
+            | "Pipfile.lock"
+            | "poetry.lock"
+            | "pdm.lock"
+            | "uv.lock"
+            | "pixi.lock"
+            | "flake.lock"
+            | "Podfile.lock"
+            | "MODULE.bazel.lock"
+            | "Package.resolved"
+            | "pubspec.lock"
+            | "mix.lock"
+            | ".terraform.lock.hcl"
+    ) || name.ends_with(".snap")
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.contains(".generated.");
+    if generated_name
+        || segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .any(|segment| {
+                matches!(
+                    *segment,
+                    "__snapshots__" | "__generated__" | "dist" | "build" | "vendor"
+                )
+            })
+    {
+        return ChangeTier::Generated;
+    }
+    if name.contains(".test.")
+        || name.contains(".spec.")
+        || segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .any(|segment| matches!(*segment, "__tests__" | "tests" | "test"))
+    {
+        return ChangeTier::Test;
+    }
+    ChangeTier::Source
+}
+
+fn sort_review_files(files: &mut [Change]) {
+    files.sort_by_key(|file| change_tier(&file.path));
+}
+
 fn display_path(path: &std::path::Path) -> String {
     path.to_string_lossy()
         .chars()
@@ -1314,7 +1387,7 @@ mod tests {
     }
 
     fn load_files(app: &mut crate::app::AppState, id: u64) -> Vec<Change> {
-        let files = vec![
+        let mut files = vec![
             Change {
                 status: *b"M ",
                 path: PathBuf::from("src/main.rs"),
@@ -1326,6 +1399,7 @@ mod tests {
                 previous: None,
             },
         ];
+        sort_review_files(&mut files);
         update(
             app,
             Action::Review(Msg::Loaded(
@@ -1337,6 +1411,56 @@ mod tests {
             )),
         );
         files
+    }
+
+    #[test]
+    fn review_files_order_sources_before_tests_and_generated_files() {
+        let change = |path: &str| Change {
+            status: *b" M",
+            path: PathBuf::from(path),
+            previous: None,
+        };
+        let mut files = vec![
+            change("Cargo.lock"),
+            change("crates/tui/tests/review.rs"),
+            change("assets/bundle.min.js"),
+            change("src/main.rs"),
+            change("vendor/generated/lib.rs"),
+            change("crates/tui/src/review.spec.rs"),
+            change("crates/tui/src/review.rs"),
+        ];
+        sort_review_files(&mut files);
+        let paths: Vec<_> = files
+            .iter()
+            .map(|file| file.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "src/main.rs",
+                "crates/tui/src/review.rs",
+                "crates/tui/tests/review.rs",
+                "crates/tui/src/review.spec.rs",
+                "Cargo.lock",
+                "assets/bundle.min.js",
+                "vendor/generated/lib.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_bazel_pixi_and_go_work_lockfiles_are_generated() {
+        for path in [
+            "MODULE.bazel.lock",
+            "pixi.lock",
+            "go.work.sum",
+            ".terraform.lock.hcl",
+        ] {
+            assert_eq!(
+                change_tier(std::path::Path::new(path)),
+                ChangeTier::Generated
+            );
+        }
     }
 
     #[test]
