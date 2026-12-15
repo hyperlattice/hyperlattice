@@ -3,7 +3,8 @@ use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
-    SessionId, SessionMeta, UsageState, fold_search_text, folded_search_range,
+    SessionConfig, SessionId, SessionMeta, SessionSetting, UsageState, fold_search_text,
+    folded_search_range,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -100,7 +101,7 @@ struct Args {
     #[arg(
         long,
         value_name = "tcp://host:port",
-        help = "Connect the interactive UI to a remote Hyperlattice daemon"
+        help = "Connect to a remote Hyperlattice daemon"
     )]
     engine_server: Option<String>,
     #[arg(
@@ -350,6 +351,25 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
+    },
+    #[command(about = "Show or change a session's model, effort, mode, and permission")]
+    Configure {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(long, help = "Model slug")]
+        model: Option<String>,
+        #[arg(long, help = "Model effort")]
+        effort: Option<String>,
+        #[arg(long, help = "Interaction mode")]
+        mode: Option<String>,
+        #[arg(long, help = "Permission mode")]
+        permission: Option<String>,
+        #[arg(long, conflicts_with = "no_fast", help = "Enable fast mode")]
+        fast: bool,
+        #[arg(long, help = "Disable fast mode")]
+        no_fast: bool,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
     },
     #[command(about = "Summarize session activity across accounts and projects")]
     Stats {
@@ -746,6 +766,190 @@ async fn remote_client_options(
         token,
         client,
     })
+}
+
+struct ConfigureSessionRequest {
+    target: String,
+    engine_server: Option<String>,
+    engine_token: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    permission: Option<String>,
+    fast: bool,
+    no_fast: bool,
+    json: bool,
+}
+
+fn configure_text(value: Option<String>, flag: &str) -> Result<Option<String>> {
+    match value {
+        Some(value) if value.trim().is_empty() => bail!("{flag} cannot be empty"),
+        Some(value) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+async fn configure_session(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    request: ConfigureSessionRequest,
+) -> Result<()> {
+    let last = request.target == "@last";
+    let wanted = (!last)
+        .then(|| {
+            request
+                .target
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {}", request.target))
+        })
+        .transpose()?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = if let Some(endpoint) = request.engine_server.clone() {
+        if !matches!(engine_kind, EngineKind::Live) {
+            bail!("--engine-server requires the live engine");
+        }
+        hl_engine::remote::connect_remote(
+            remote_client_options(
+                &paths,
+                endpoint,
+                request.engine_token.clone(),
+                "hyperlattice-configure".into(),
+            )
+            .await?,
+        )
+    } else {
+        match engine_kind {
+            EngineKind::Live => live::spawn(LiveOptions {
+                data: paths.data.clone(),
+                adopt: adopt_defaults,
+                workspace,
+                scan_history: true,
+                startup_usage: false,
+                startup_spend: false,
+            }),
+            EngineKind::Fake => fake::spawn(FakeOptions {
+                fixture_root: workspace,
+                ..FakeOptions::default()
+            }),
+        }
+    };
+    let snapshot = loop {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::Snapshot(snapshot))) => break snapshot,
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped before startup completed"),
+            Err(_) => bail!("engine startup timed out"),
+        }
+    };
+    let meta = if last {
+        snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| Some(meta.id) == wanted)
+    };
+    let Some(meta) = meta.cloned() else {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        if last {
+            bail!("no sessions are available to configure");
+        }
+        bail!("no session matches {}", request.target);
+    };
+    let session = meta.id;
+    let mut config = SessionConfig::default();
+    while let Ok(event) = engine.events.try_recv() {
+        if let EngineEvent::SessionConfig {
+            session: configured,
+            config: current,
+        } = event
+            && configured == session
+        {
+            config = current;
+        }
+    }
+
+    let mut settings = Vec::new();
+    if let Some(value) = configure_text(request.model, "--model")? {
+        settings.push(SessionSetting::Model(value));
+    }
+    if let Some(value) = configure_text(request.effort, "--effort")? {
+        settings.push(SessionSetting::Effort(value));
+    }
+    if let Some(value) = configure_text(request.mode, "--mode")? {
+        settings.push(SessionSetting::Mode(value));
+    }
+    if let Some(value) = configure_text(request.permission, "--permission")? {
+        settings.push(SessionSetting::Permission(value));
+    }
+    if request.fast {
+        settings.push(SessionSetting::Fast(true));
+    }
+    if request.no_fast {
+        settings.push(SessionSetting::Fast(false));
+    }
+    let matches = |config: &SessionConfig| {
+        settings.iter().all(|setting| match setting {
+            SessionSetting::Model(value) => config.model.as_ref() == Some(value),
+            SessionSetting::Effort(value) => config.effort.as_ref() == Some(value),
+            SessionSetting::Mode(value) => config.mode.as_ref() == Some(value),
+            SessionSetting::Permission(value) => config.permission.as_ref() == Some(value),
+            SessionSetting::Fast(value) => config.fast == *value,
+        })
+    };
+    for setting in settings.iter().cloned() {
+        engine
+            .commands
+            .send(EngineCommand::SetSessionConfig { session, setting })?;
+    }
+    while !matches(&config) {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionConfig {
+                session: configured,
+                config: current,
+            })) if configured == session => {
+                config = current;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while configuring the session"),
+            Err(_) => bail!("configuring the session timed out"),
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+
+    let account = snapshot
+        .accounts
+        .iter()
+        .find(|account| account.id == meta.account);
+    if request.json {
+        let row = serde_json::json!({
+            "session": session,
+            "title": meta.title,
+            "account": account.map(|account| account.slug()),
+            "provider": account.map(|account| account.provider.slug()),
+            "model": config.model,
+            "effort": config.effort,
+            "mode": config.mode,
+            "permission": config.permission,
+            "fast": config.fast,
+        });
+        println!("{}", serde_json::to_string(&row)?);
+    } else {
+        let account_slug = account.map(|account| account.slug());
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            session,
+            account_slug.as_deref().unwrap_or("-"),
+            account.map_or("-", |account| account.provider.slug()),
+            config.model.as_deref().unwrap_or("-"),
+            config.effort.as_deref().unwrap_or("-"),
+            config.mode.as_deref().unwrap_or("-"),
+            config.permission.as_deref().unwrap_or("-"),
+            config.fast,
+        );
+    }
+    Ok(())
 }
 
 async fn delete_session(
@@ -1173,6 +1377,36 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 method,
                 api_key,
                 folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Configure {
+            session,
+            model,
+            effort,
+            mode,
+            permission,
+            fast,
+            no_fast,
+            json,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return configure_session(
+                paths,
+                args.engine,
+                adopt_defaults,
+                ConfigureSessionRequest {
+                    target: session,
+                    engine_server: args.engine_server.clone(),
+                    engine_token: args.engine_token.clone(),
+                    model,
+                    effort,
+                    mode,
+                    permission,
+                    fast,
+                    no_fast,
+                    json,
+                },
             )
             .await;
         }

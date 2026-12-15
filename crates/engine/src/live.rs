@@ -66,6 +66,58 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
     }
 }
 
+const SESSION_CONFIGS_FILE: &str = "session-configs.json";
+
+type SessionConfigKey = (ProviderId, String);
+type SessionConfigStore = BTreeMap<SessionConfigKey, SessionConfig>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSessionConfigs {
+    version: u32,
+    sessions: Vec<StoredSessionConfig>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSessionConfig {
+    provider: ProviderId,
+    native: String,
+    config: SessionConfig,
+}
+
+fn load_session_configs(data: &Path) -> SessionConfigStore {
+    let Ok(text) = std::fs::read_to_string(data.join(SESSION_CONFIGS_FILE)) else {
+        return SessionConfigStore::new();
+    };
+    let Ok(stored) = serde_json::from_str::<StoredSessionConfigs>(&text) else {
+        return SessionConfigStore::new();
+    };
+    if stored.version != 1 {
+        return SessionConfigStore::new();
+    }
+    stored
+        .sessions
+        .into_iter()
+        .filter(|entry| entry.config != SessionConfig::default())
+        .map(|entry| ((entry.provider, entry.native), entry.config))
+        .collect()
+}
+
+fn save_session_configs(data: &Path, configs: &SessionConfigStore) -> std::io::Result<()> {
+    let stored = StoredSessionConfigs {
+        version: 1,
+        sessions: configs
+            .iter()
+            .map(|((provider, native), config)| StoredSessionConfig {
+                provider: *provider,
+                native: native.clone(),
+                config: config.clone(),
+            })
+            .collect(),
+    };
+    let text = serde_json::to_string_pretty(&stored).map_err(std::io::Error::other)?;
+    write_atomic(&data.join(SESSION_CONFIGS_FILE), &text)
+}
+
 fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(data)?;
     #[cfg(unix)]
@@ -235,6 +287,7 @@ struct Live {
     sessions: HashMap<SessionId, Entry>,
     handoffs: HashMap<SessionId, HandoffState>,
     configs: HashMap<SessionId, SessionConfig>,
+    stored_configs: SessionConfigStore,
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
@@ -632,6 +685,7 @@ async fn run(
         sessions: HashMap::new(),
         handoffs: HashMap::new(),
         configs: HashMap::new(),
+        stored_configs: load_session_configs(&options.data),
         goals: HashMap::new(),
         projects: HashMap::new(),
         owners,
@@ -716,6 +770,15 @@ async fn run(
             .collect(),
         workspace,
     }));
+    let configured: Vec<(SessionId, SessionConfig)> = live
+        .configs
+        .iter()
+        .filter(|(_, config)| *config != &SessionConfig::default())
+        .map(|(session, config)| (*session, config.clone()))
+        .collect();
+    for (session, config) in configured {
+        live.emit(EngineEvent::SessionConfig { session, config });
+    }
     if options.startup_usage {
         for id in account_ids {
             live.refresh(id);
@@ -1325,6 +1388,7 @@ impl Live {
                     history_cutoff: None,
                 },
             );
+            self.restore_session_config(session);
             self.handoffs.insert(
                 session,
                 HandoffState {
@@ -1413,6 +1477,7 @@ impl Live {
                 history_cutoff: None,
             },
         );
+        self.restore_session_config(id);
         (meta, new_project, changed)
     }
 
@@ -1434,6 +1499,16 @@ impl Live {
                 native_id: native_id.clone(),
                 resume_session: history::session_id(&account_slug, &native_id),
             });
+            if let Some(config) = self
+                .configs
+                .get(&session)
+                .filter(|config| **config != SessionConfig::default())
+            {
+                self.emit(EngineEvent::SessionConfig {
+                    session,
+                    config: config.clone(),
+                });
+            }
         }
         self.warm_history_cursor(meta.id);
     }
@@ -1870,6 +1945,12 @@ impl Live {
                     if let Some(native) = entry.native.take() {
                         self.cleared_native.insert(native.clone());
                         let _ = write_atomic(&cleared_native_path(&self.data, &native), &native);
+                        if let Some(record) = self.profiles.get(entry.account) {
+                            let key = (record.provider, native);
+                            if self.stored_configs.remove(&key).is_some() {
+                                let _ = save_session_configs(&self.data, &self.stored_configs);
+                            }
+                        }
                     }
                     entry.source = None;
                     entry.fork = None;
@@ -2152,6 +2233,7 @@ impl Live {
                 }
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });
+                self.persist_session_config(session);
                 self.forward(session, SessionControl::SetSetting(setting));
             }
             EngineCommand::SignIn {
@@ -3053,6 +3135,9 @@ impl Live {
                 resume_session,
             });
         }
+        if bound.is_some() {
+            self.persist_session_config(session);
+        }
         if let Some(native) = archived {
             self.remember_archived(native, true);
         }
@@ -3129,12 +3214,50 @@ impl Live {
         }
     }
 
+    fn restore_session_config(&mut self, session: SessionId) {
+        if self.configs.contains_key(&session) {
+            return;
+        }
+        let Some(key) = self.session_config_key(session) else {
+            return;
+        };
+        if let Some(config) = self.stored_configs.get(&key).cloned() {
+            self.configs.insert(session, config);
+        }
+    }
+
+    fn session_config_key(&self, session: SessionId) -> Option<SessionConfigKey> {
+        let entry = self.sessions.get(&session)?;
+        let native = entry.native.clone()?;
+        let provider = self.profiles.get(entry.account)?.provider;
+        Some((provider, native))
+    }
+
+    fn persist_session_config(&mut self, session: SessionId) {
+        let Some(key) = self.session_config_key(session) else {
+            return;
+        };
+        let config = self.configs.get(&session).cloned().unwrap_or_default();
+        let changed = if config == SessionConfig::default() {
+            self.stored_configs.remove(&key).is_some()
+        } else if self.stored_configs.get(&key) == Some(&config) {
+            false
+        } else {
+            self.stored_configs.insert(key, config);
+            true
+        };
+        if changed {
+            let _ = save_session_configs(&self.data, &self.stored_configs);
+        }
+    }
+
     fn notice_mode(&mut self, session: SessionId, mode: String) {
         let config = self.configs.entry(session).or_default();
         if config.mode.as_deref() != Some(mode.as_str()) {
             config.mode = Some(mode);
             let config = config.clone();
             self.emit(EngineEvent::SessionConfig { session, config });
+            self.persist_session_config(session);
         }
     }
 
@@ -3144,6 +3267,7 @@ impl Live {
             config.model = Some(model);
             let config = config.clone();
             self.emit(EngineEvent::SessionConfig { session, config });
+            self.persist_session_config(session);
         }
     }
 
@@ -3222,6 +3346,7 @@ impl Live {
             config.effort = Some(effort);
             let config = config.clone();
             self.emit(EngineEvent::SessionConfig { session, config });
+            self.persist_session_config(session);
         }
     }
 
@@ -4423,16 +4548,15 @@ mod tests {
         (data, profiles)
     }
 
-    fn test_live(
+    fn live_in(
         connector: Connector,
+        data: &Path,
     ) -> (
-        tempfile::TempDir,
         Live,
         mpsc::UnboundedReceiver<EngineEvent>,
         mpsc::UnboundedReceiver<SessionNotice>,
     ) {
-        let data = tempfile::tempdir().unwrap();
-        let profiles = Profiles::load(data.path().to_owned(), false);
+        let profiles = Profiles::load(data.to_owned(), false);
         let capabilities = profiles
             .accounts()
             .iter()
@@ -4447,6 +4571,7 @@ mod tests {
             sessions: HashMap::new(),
             handoffs: HashMap::new(),
             configs: HashMap::new(),
+            stored_configs: load_session_configs(data),
             goals: HashMap::new(),
             projects: HashMap::new(),
             owners: BTreeMap::new(),
@@ -4465,7 +4590,7 @@ mod tests {
             reverting: HashMap::new(),
             superseded: HashMap::new(),
             resume_contexts: HashMap::new(),
-            data: data.path().to_owned(),
+            data: data.to_owned(),
             agent_notices,
             connector,
             ledger: std::sync::Arc::default(),
@@ -4476,6 +4601,19 @@ mod tests {
             signing_in: None,
             events,
         };
+        (live, event_rx, notice_rx)
+    }
+
+    fn test_live(
+        connector: Connector,
+    ) -> (
+        tempfile::TempDir,
+        Live,
+        mpsc::UnboundedReceiver<EngineEvent>,
+        mpsc::UnboundedReceiver<SessionNotice>,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let (live, event_rx, notice_rx) = live_in(connector, data.path());
         (data, live, event_rx, notice_rx)
     }
 
@@ -4505,6 +4643,124 @@ mod tests {
             },
         );
         (session, account)
+    }
+
+    #[test]
+    fn session_config_persists_after_binding_and_restores_by_native_id() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut live, mut events, _notices) = live_in(
+            mock_connector(Vec::new(), |_, _| async move {}),
+            data.path(),
+        );
+        let (session, account) = insert_test_session(&mut live, 910);
+        for setting in [
+            SessionSetting::Model("gpt-5.5".into()),
+            SessionSetting::Effort("high".into()),
+            SessionSetting::Mode("agent".into()),
+            SessionSetting::Permission("full-access".into()),
+            SessionSetting::Fast(true),
+        ] {
+            live.handle(EngineCommand::SetSessionConfig { session, setting });
+        }
+        assert!(!data.path().join(SESSION_CONFIGS_FILE).exists());
+
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "native-config".into(),
+        });
+        assert!(data.path().join(SESSION_CONFIGS_FILE).is_file());
+        while events.try_recv().is_ok() {}
+        drop(live);
+
+        let (mut restored, _events, _notices) = live_in(
+            mock_connector(Vec::new(), |_, _| async move {}),
+            data.path(),
+        );
+        let account = restored.account_ref(account).unwrap();
+        let found = Found {
+            account,
+            native_id: "native-config".into(),
+            title: "restored".into(),
+            cwd: data.path().to_owned(),
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::new()),
+        };
+        let stable = found.session_id();
+        restored.insert(found, true);
+
+        let config = restored.configs.get(&stable).unwrap();
+        assert_eq!(config.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(config.effort.as_deref(), Some("high"));
+        assert_eq!(config.mode.as_deref(), Some("agent"));
+        assert_eq!(config.permission.as_deref(), Some("full-access"));
+        assert!(config.fast);
+    }
+
+    #[test]
+    fn clearing_a_session_forgets_its_stored_native_config() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut live, _events, _notices) = live_in(
+            mock_connector(Vec::new(), |_, _| async move {}),
+            data.path(),
+        );
+        let (session, _) = insert_test_session(&mut live, 912);
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "cleared-config".into(),
+        });
+        live.handle(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::Model("cleared-model".into()),
+        });
+        assert!(
+            load_session_configs(data.path())
+                .contains_key(&(ProviderId::Codex, "cleared-config".into()))
+        );
+
+        live.handle(EngineCommand::ClearSession { session });
+
+        assert!(
+            !load_session_configs(data.path())
+                .contains_key(&(ProviderId::Codex, "cleared-config".into()))
+        );
+        assert_eq!(
+            live.configs[&session].model.as_deref(),
+            Some("cleared-model")
+        );
+    }
+
+    #[test]
+    fn provider_reported_config_changes_are_persisted() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut live, _events, _notices) = live_in(
+            mock_connector(Vec::new(), |_, _| async move {}),
+            data.path(),
+        );
+        let (session, _) = insert_test_session(&mut live, 911);
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "provider-config".into(),
+        });
+        live.handle_notice(SessionNotice::ModelChanged {
+            session,
+            model: "provider-model".into(),
+        });
+        live.handle_notice(SessionNotice::EffortChanged {
+            session,
+            effort: "medium".into(),
+        });
+        live.handle_notice(SessionNotice::ModeChanged {
+            session,
+            mode: "plan".into(),
+        });
+
+        let stored = load_session_configs(data.path());
+        let config = stored
+            .get(&(ProviderId::Codex, "provider-config".into()))
+            .unwrap();
+        assert_eq!(config.model.as_deref(), Some("provider-model"));
+        assert_eq!(config.effort.as_deref(), Some("medium"));
+        assert_eq!(config.mode.as_deref(), Some("plan"));
     }
 
     fn queue_events(
