@@ -89,6 +89,181 @@ fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<boo
     Ok(requires_force)
 }
 
+fn retained_gitdir(repository: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
+    let output = git_command()
+        .current_dir(repository)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .map_err(|error| format!("could not inspect the worktree metadata: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not inspect the worktree metadata: {}",
+            command_error(&output)
+        ));
+    }
+    let git_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    let mut retained = git_dir.join("modules");
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("submodule {relative} has an unsafe path"));
+        }
+        retained.push(part);
+    }
+    if !retained.exists() {
+        return Ok(None);
+    }
+    let canonical = retained
+        .canonicalize()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    let expected = git_dir
+        .join("modules")
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.join("modules"));
+    if !canonical.starts_with(expected) {
+        return Err(format!(
+            "submodule {relative} metadata resolves outside the worktree metadata directory; move it before removal"
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn retained_child_gitdir(gitdir: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
+    let mut retained = gitdir.join("modules");
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("submodule {relative} has an unsafe path"));
+        }
+        retained.push(part);
+    }
+    if !retained.exists() {
+        return Ok(None);
+    }
+    let canonical = retained
+        .canonicalize()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    let expected = gitdir
+        .join("modules")
+        .canonicalize()
+        .unwrap_or_else(|_| gitdir.join("modules"));
+    if !canonical.starts_with(expected) {
+        return Err(format!(
+            "submodule {relative} metadata resolves outside the parent submodule metadata directory; move it before removal"
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn retained_git_command(gitdir: &Path) -> std::process::Command {
+    let mut command = git_command();
+    command
+        .arg("-c")
+        .arg("core.bare=true")
+        .arg("--git-dir")
+        .arg(gitdir)
+        .env("GIT_WORK_TREE", gitdir);
+    command
+}
+
+fn validate_retained_gitlink(relative: &str, gitdir: &Path, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("submodules are nested too deeply to remove safely".to_owned());
+    }
+    for operation in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        if gitdir.join(operation).exists() {
+            return Err(format!(
+                "submodule {relative} has a Git operation in progress; finish or abort it before removing the worktree"
+            ));
+        }
+    }
+
+    let entries = retained_git_command(gitdir)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !entries.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
+            command_error(&entries)
+        ));
+    }
+    for record in entries
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let Some((metadata, path)) = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .map(|separator| (&record[..separator], &record[separator + 1..]))
+        else {
+            continue;
+        };
+        if !metadata.starts_with(b"160000 ") {
+            continue;
+        }
+        let child = String::from_utf8(path.to_vec()).map_err(|_| {
+            "non-UTF-8 submodule paths are not supported during worktree removal".to_owned()
+        })?;
+        if let Some(child_gitdir) = retained_child_gitdir(gitdir, &child)? {
+            validate_retained_gitlink(&format!("{relative}/{child}"), &child_gitdir, depth + 1)?;
+        }
+    }
+
+    let head = retained_git_command(gitdir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !head.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
+            command_error(&head)
+        ));
+    }
+    let published = retained_git_command(gitdir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            "HEAD",
+            "refs/remotes",
+            "refs/tags",
+        ])
+        .output()
+        .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
+    if !published.status.success() {
+        return Err(format!(
+            "could not inspect submodule {relative}: {}",
+            command_error(&published)
+        ));
+    }
+    if published.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Err(format!(
+            "submodule {relative} retains commits not known to be reachable from a remote ref; publish them before removing the worktree"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_unpopulated_gitlink(
+    repository: &Path,
+    relative: &str,
+    depth: usize,
+) -> Result<bool, String> {
+    match retained_gitdir(repository, relative)? {
+        Some(gitdir) => {
+            validate_retained_gitlink(relative, &gitdir, depth)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 fn validate_gitlink(
     root: &Path,
     repository: &Path,
@@ -97,7 +272,7 @@ fn validate_gitlink(
 ) -> Result<bool, String> {
     let path = repository.join(relative);
     let Ok(metadata) = path.symlink_metadata() else {
-        return Ok(false);
+        return validate_unpopulated_gitlink(repository, relative, depth);
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
@@ -107,7 +282,7 @@ fn validate_gitlink(
     let mut entries = std::fs::read_dir(&path)
         .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
     if entries.next().is_none() {
-        return Ok(false);
+        return validate_unpopulated_gitlink(repository, relative, depth);
     }
     let git_marker = path.join(".git");
     if git_marker.is_dir() {
@@ -2778,6 +2953,53 @@ mod checkout_option_tests {
         );
         let error = prepare_for_removal(&embedded).unwrap_err();
         assert!(error.contains("embedded repository metadata"), "{error}");
+
+        let deinitialized = temp.path().join("worktrees/deinitialized");
+        create(&root, "submodules/deinitialized", &deinitialized).unwrap();
+        std::fs::remove_dir_all(deinitialized.join("inner")).unwrap();
+        std::fs::create_dir(deinitialized.join("inner")).unwrap();
+        assert!(deinitialized.join("inner").is_dir());
+        assert!(!deinitialized.join("inner/.git").exists());
+        assert!(prepare_for_removal(&deinitialized).unwrap());
+        let deinitialized_path = deinitialized.to_string_lossy().into_owned();
+        let ordinary = Command::new("git")
+            .current_dir(&root)
+            .args(["worktree", "remove", &deinitialized_path])
+            .output()
+            .unwrap();
+        assert!(!ordinary.status.success());
+        git(
+            &root,
+            &["worktree", "remove", "--force", &deinitialized_path],
+        );
+        assert!(!deinitialized.exists());
+
+        let retained_unpublished = temp.path().join("worktrees/retained-unpublished");
+        create(
+            &root,
+            "submodules/retained-unpublished",
+            &retained_unpublished,
+        )
+        .unwrap();
+        std::fs::write(retained_unpublished.join("inner/local.txt"), "local\n").unwrap();
+        git(&retained_unpublished.join("inner"), &["add", "local.txt"]);
+        git(
+            &retained_unpublished.join("inner"),
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "local submodule commit",
+            ],
+        );
+        std::fs::remove_dir_all(retained_unpublished.join("inner")).unwrap();
+        std::fs::create_dir(retained_unpublished.join("inner")).unwrap();
+        let error = prepare_for_removal(&retained_unpublished).unwrap_err();
+        assert!(error.contains("not known to be reachable"), "{error}");
+        assert!(retained_unpublished.join("inner").is_dir());
 
         std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
         std::fs::write(
