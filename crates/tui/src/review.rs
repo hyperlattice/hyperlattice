@@ -1339,6 +1339,8 @@ fn change_tier(path: &std::path::Path) -> ChangeTier {
     }
     if name.contains(".test.")
         || name.contains(".spec.")
+        || name.ends_with("_test.go")
+        || name.ends_with("_tests.rs")
         || segments[..segments.len().saturating_sub(1)]
             .iter()
             .any(|segment| matches!(*segment, "__tests__" | "tests" | "test"))
@@ -1427,6 +1429,8 @@ mod tests {
             change("src/main.rs"),
             change("vendor/generated/lib.rs"),
             change("crates/tui/src/review.spec.rs"),
+            change("codec_test.go"),
+            change("crates/tui/src/architecture_tests.rs"),
             change("crates/tui/src/review.rs"),
         ];
         sort_review_files(&mut files);
@@ -1441,6 +1445,8 @@ mod tests {
                 "crates/tui/src/review.rs",
                 "crates/tui/tests/review.rs",
                 "crates/tui/src/review.spec.rs",
+                "codec_test.go",
+                "crates/tui/src/architecture_tests.rs",
                 "Cargo.lock",
                 "assets/bundle.min.js",
                 "vendor/generated/lib.rs",
