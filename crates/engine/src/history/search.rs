@@ -166,12 +166,25 @@ fn bloom_insert_bytes(bloom: &mut [u64; BLOOM_WORDS], bytes: &[u8]) {
     }
 }
 
+fn byte_insert_bytes(bitmap: &mut [u64; 4], bytes: &[u8]) {
+    for byte in bytes {
+        let byte = usize::from(byte.to_ascii_lowercase());
+        bitmap[byte / 64] |= 1_u64 << (byte % 64);
+    }
+}
+
+fn byte_maybe(bitmap: &[u64; 4], byte: u8) -> bool {
+    let byte = usize::from(byte.to_ascii_lowercase());
+    bitmap[byte / 64] & (1_u64 << (byte % 64)) != 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompressedBlock {
     compressed: Vec<u8>,
     len: usize,
-    bloom: [u64; BLOOM_WORDS],
 }
+
+const COMPRESSED_BLOOM_GROUP_SIZE: usize = 4;
 
 fn compressed_block_bytes(bytes: &[u8]) -> Vec<u8> {
     COMPRESSED_BLOCK_COMPRESSOR.with(|cell| {
@@ -185,8 +198,7 @@ fn compressed_block_bytes(bytes: &[u8]) -> Vec<u8> {
     })
 }
 
-fn compressed_block(original: &str, previous_end: &[u8]) -> CompressedBlock {
-    let bytes = original.as_bytes();
+fn compressed_block_bloom(bytes: &[u8], previous_end: &[u8]) -> [u64; BLOOM_WORDS] {
     let mut bloom = [0_u64; BLOOM_WORDS];
     bloom_insert_bytes(&mut bloom, bytes);
     if !previous_end.is_empty() && !bytes.is_empty() {
@@ -195,10 +207,14 @@ fn compressed_block(original: &str, previous_end: &[u8]) -> CompressedBlock {
         boundary.extend_from_slice(&bytes[..bytes.len().min(2)]);
         bloom_insert_bytes(&mut bloom, &boundary);
     }
+    bloom
+}
+
+fn compressed_block(original: &str) -> CompressedBlock {
+    let bytes = original.as_bytes();
     CompressedBlock {
         compressed: compressed_block_bytes(bytes),
         len: bytes.len(),
-        bloom,
     }
 }
 
@@ -210,15 +226,25 @@ fn decompress(block: &CompressedBlock) -> Vec<u8> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AsciiText {
     blocks: Vec<CompressedBlock>,
+    block_blooms: Vec<[u64; BLOOM_WORDS]>,
     starts: Vec<usize>,
     original_tail: String,
     len: usize,
     compressed_end: [u8; 2],
     compressed_end_len: usize,
+    bytes_present: [u64; 4],
     bloom: [u64; BLOOM_WORDS],
 }
 
 impl AsciiText {
+    fn bloom_group_mut(&mut self, block_index: usize) -> &mut [u64; BLOOM_WORDS] {
+        let group = block_index / COMPRESSED_BLOOM_GROUP_SIZE;
+        if self.block_blooms.len() <= group {
+            self.block_blooms.resize(group + 1, [0_u64; BLOOM_WORDS]);
+        }
+        &mut self.block_blooms[group]
+    }
+
     fn trailing_end(&self) -> ([u8; 2], usize) {
         let tail = self.original_tail.as_bytes();
         if tail.len() >= 2 {
@@ -238,6 +264,7 @@ impl AsciiText {
 
     fn append_raw(&mut self, text: &str) {
         debug_assert!(text.is_ascii());
+        byte_insert_bytes(&mut self.bytes_present, text.as_bytes());
         let (prior_end, prior_end_len) = self.trailing_end();
         self.len += text.len();
         self.original_tail.push_str(text);
@@ -269,18 +296,27 @@ impl AsciiText {
         }
         let previous_end = self.compressed_end;
         let previous_end_len = self.compressed_end_len;
-        let compressed = compressed_block(block, &previous_end[..previous_end_len]);
+        let bytes = block.as_bytes();
+        let compressed = compressed_block(block);
+        let block_bloom = compressed_block_bloom(bytes, &previous_end[..previous_end_len]);
         let start = self
             .starts
             .last()
             .zip(self.blocks.last())
             .map_or(0, |(start, block)| start + block.len);
-        for (target, source) in self.bloom.iter_mut().zip(compressed.bloom) {
+        for (target, source) in self.bloom.iter_mut().zip(block_bloom) {
+            *target |= source;
+        }
+        let block_index = self.blocks.len();
+        for (target, source) in self
+            .bloom_group_mut(block_index)
+            .iter_mut()
+            .zip(block_bloom)
+        {
             *target |= source;
         }
         self.starts.push(start);
         self.blocks.push(compressed);
-        let bytes = block.as_bytes();
         self.compressed_end = [0; 2];
         if bytes.len() >= 2 {
             self.compressed_end_len = 2;
@@ -306,7 +342,7 @@ impl AsciiText {
         }
     }
 
-    fn append_compressed(&mut self, mut source: AsciiText) {
+    fn append_compressed(&mut self, source: AsciiText) {
         if self.len == 0 {
             *self = source;
             return;
@@ -317,15 +353,19 @@ impl AsciiText {
             return;
         }
         let source_compressed_len = source.compressed_len();
+        for (target, source_bits) in self.bytes_present.iter_mut().zip(source.bytes_present) {
+            *target |= source_bits;
+        }
         for (target, source_bits) in self.bloom.iter_mut().zip(source.bloom) {
             *target |= source_bits;
         }
+        let target_block_base = self.blocks.len();
         let first = decompress(&source.blocks[0]);
         if !first.is_empty() && self.compressed_end_len > 0 {
             let mut boundary = Vec::with_capacity(self.compressed_end_len + first.len().min(2));
             boundary.extend_from_slice(&self.compressed_end[..self.compressed_end_len]);
             boundary.extend_from_slice(&first[..first.len().min(2)]);
-            bloom_insert_bytes(&mut source.blocks[0].bloom, &boundary);
+            bloom_insert_bytes(self.bloom_group_mut(target_block_base), &boundary);
             bloom_insert_bytes(&mut self.bloom, &boundary);
             if first.len() == 1 && source.blocks.len() > 1 {
                 let second = decompress(&source.blocks[1]);
@@ -335,8 +375,31 @@ impl AsciiText {
                         first[0],
                         next,
                     ];
-                    bloom_insert_bytes(&mut source.blocks[1].bloom, &boundary);
+                    bloom_insert_bytes(self.bloom_group_mut(target_block_base + 1), &boundary);
                     bloom_insert_bytes(&mut self.bloom, &boundary);
+                }
+            }
+        }
+        let source_block_count = source.blocks.len();
+        for (source_group, bits) in source.block_blooms.iter().enumerate() {
+            let source_start = source_group * COMPRESSED_BLOOM_GROUP_SIZE;
+            if source_start >= source_block_count {
+                break;
+            }
+            let source_end =
+                (source_start + COMPRESSED_BLOOM_GROUP_SIZE).min(source_block_count) - 1;
+            let first_target = target_block_base + source_start;
+            let last_target = target_block_base + source_end;
+            for target_group in first_target / COMPRESSED_BLOOM_GROUP_SIZE
+                ..=last_target / COMPRESSED_BLOOM_GROUP_SIZE
+            {
+                if self.block_blooms.len() <= target_group {
+                    self.block_blooms
+                        .resize(target_group + 1, [0_u64; BLOOM_WORDS]);
+                }
+                for (target, source) in self.block_blooms[target_group].iter_mut().zip(bits.iter())
+                {
+                    *target |= *source;
                 }
             }
         }
@@ -375,30 +438,46 @@ impl AsciiText {
         String::from_utf8(bytes).expect("ascii history block")
     }
 
-    fn needle_can_match(block: &CompressedBlock, needle: &[u8]) -> bool {
+    fn group_bloom_maybe(&self, block_index: usize, key: u32) -> bool {
+        self.block_blooms
+            .get(block_index / COMPRESSED_BLOOM_GROUP_SIZE)
+            .is_none_or(|bloom| bloom_maybe(bloom, key))
+    }
+
+    fn needle_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
         match needle.len() {
             0 => true,
-            1 => bloom_maybe(&block.bloom, unigram_key(needle[0])),
-            2 => bloom_maybe(&block.bloom, bigram_key(needle)),
-            _ => bloom_maybe(&block.bloom, trigram_key(&needle[..3])),
+            1 => self.group_bloom_maybe(block_index, unigram_key(needle[0])),
+            2 => self.group_bloom_maybe(block_index, bigram_key(needle)),
+            _ => self.group_bloom_maybe(block_index, trigram_key(&needle[..3])),
         }
     }
 
-    fn needle_part_can_match(block: &CompressedBlock, needle: &[u8]) -> bool {
+    fn needle_part_can_match(&self, block_index: usize, needle: &[u8]) -> bool {
         match needle.len() {
             0 => true,
-            1 => bloom_maybe(&block.bloom, unigram_key(needle[0])),
-            2 => bloom_maybe(&block.bloom, bigram_key(needle)),
+            1 => self.group_bloom_maybe(block_index, unigram_key(needle[0])),
+            2 => self.group_bloom_maybe(block_index, bigram_key(needle)),
             _ => needle
                 .windows(3)
-                .any(|window| bloom_maybe(&block.bloom, trigram_key(window))),
+                .any(|window| self.group_bloom_maybe(block_index, trigram_key(window))),
         }
     }
 
     fn document_can_match(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let rarest = needle
+            .iter()
+            .max_by_key(|byte| ascii_frequency_class(**byte))
+            .copied()
+            .unwrap_or_default();
+        if !byte_maybe(&self.bytes_present, rarest) {
+            return false;
+        }
         match needle.len() {
-            0 => true,
-            1 => bloom_maybe(&self.bloom, unigram_key(needle[0])),
+            1 => true,
             2 => bloom_maybe(&self.bloom, bigram_key(needle)),
             _ => needle
                 .windows(3)
@@ -438,7 +517,7 @@ impl AsciiText {
         let mut needed = vec![false; self.blocks.len()];
         let mut has_candidate = false;
         for index in 0..self.blocks.len() {
-            if !Self::needle_can_match(&self.blocks[index], needle_bytes) {
+            if !self.needle_can_match(index, needle_bytes) {
                 continue;
             }
             needed[index] = true;
@@ -458,7 +537,7 @@ impl AsciiText {
                     break;
                 }
                 let next_block = &self.blocks[next];
-                if next_block.len >= 3 && !Self::needle_part_can_match(next_block, needle_bytes) {
+                if next_block.len >= 3 && !self.needle_part_can_match(next, needle_bytes) {
                     break;
                 }
                 needed[next] = true;
@@ -1098,6 +1177,15 @@ impl Text {
         self.compress_ascii();
     }
 
+    fn can_contain(&self, needle: &str) -> bool {
+        if self.len() == 0 {
+            return false;
+        }
+        self.compressed
+            .as_ref()
+            .is_none_or(|compressed| compressed.document_can_match(needle.as_bytes()))
+    }
+
     fn len(&self) -> usize {
         self.compressed
             .as_ref()
@@ -1697,6 +1785,15 @@ impl Matcher {
             .map(|requirement| find_requirement(&doc.title_folded, requirement).is_some())
             .collect();
         let title_match = title_hits.iter().all(|hit| *hit);
+        for (requirement, title_hit) in self.requirements.iter().zip(&title_hits) {
+            if !title_hit
+                && let CompiledRequirement::Term { term, .. } = requirement
+                && !doc.committed.can_contain(term)
+                && !doc.pending.can_contain(term)
+            {
+                return None;
+            }
+        }
         let mut candidate = None;
         let mut exact_found = false;
         if let Some((needle, finder, len, ascii)) = &self.exact_unquoted {

@@ -11,6 +11,7 @@ SCENARIOS = {
     "stress-quoted-phrase": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "\"alpha omega\""],
     "stress-scattered-multi": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--scattered", "--query", "alpha omega"],
     "stress-short-miss": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "zz"],
+    "stress-late-unique-hit": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "127"],
     "stress-large-hit": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha omega"],
     "stress-large-miss": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha zzzmissing"],
 }
