@@ -326,10 +326,20 @@ fn keybinding_key_part_count(key: KeyCombo) -> usize {
         + 1
 }
 
+fn keybinding_char_matches(c: char, token: &str) -> bool {
+    let mut buffer = [0; 4];
+    let text = c.encode_utf8(&mut buffer);
+    if c.is_ascii() {
+        text.eq_ignore_ascii_case(token)
+    } else {
+        fold_search_text(text) == token
+    }
+}
+
 fn keybinding_key_name_matches(code: KeyCode, token: &str) -> bool {
     match code {
         KeyCode::Char(' ') => token == "space",
-        KeyCode::Char(c) => c.to_lowercase().eq(token.chars()),
+        KeyCode::Char(c) => keybinding_char_matches(c, token),
         KeyCode::F(number) => {
             token
                 .strip_prefix('f')
@@ -901,6 +911,17 @@ mod tests {
         let rows = keybinding_rows(&bindings, &specs, "ctrl + k");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command.id, "palette.open");
+
+        let accented = vec![Binding {
+            key: KeyCombo::parse("ctrl+é").unwrap(),
+            command: Command::new("test.accented"),
+            when: None,
+        }];
+        for query in ["é ctrl", "e ctrl"] {
+            let rows = keybinding_rows(&accented, &[], query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].command.id, "test.accented");
+        }
 
         for (key, query) in [("ctrl+enter", "ctrl return"), ("ctrl+delete", "ctrl del")] {
             let aliases = vec![Binding {
