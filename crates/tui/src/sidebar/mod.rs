@@ -307,6 +307,21 @@ fn group_member_metas<'a>(
     sessions.into_iter().map(|(_, session)| session).collect()
 }
 
+fn visible_group_member_metas<'a>(
+    state: &State,
+    model: &'a Model,
+    name: &str,
+) -> Vec<&'a hl_core::SessionMeta> {
+    group_member_metas(state, model, name)
+        .into_iter()
+        .filter(|session| {
+            !session.archived
+                && project_visible(state, session.project)
+                && !state.snoozed.contains_key(&session.id)
+        })
+        .collect()
+}
+
 pub(crate) fn project_archived(state: &State, project: ProjectId) -> bool {
     state.archived_projects.contains(&project)
 }
@@ -485,10 +500,7 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     let grouped = grouped_session_ids(state);
     for name in ordered_group_names(state) {
-        let members: Vec<_> = group_member_metas(state, model, name)
-            .into_iter()
-            .filter(|session| !session.archived && project_visible(state, session.project))
-            .collect();
+        let members: Vec<_> = visible_group_member_metas(state, model, name);
         if members.is_empty() {
             continue;
         }
@@ -2176,9 +2188,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
                             Some(Row::Session(session))
                         } else {
-                            cx.model
-                                .session(session)
-                                .map(|meta| Row::Project(meta.project))
+                            cx.model.session(session).map(|meta| {
+                                session_group(state, session).map_or_else(
+                                    || Row::Project(meta.project),
+                                    |name| Row::Group(group_row_id(name)),
+                                )
+                            })
                         };
                     return vec![Action::Effect(Effect::SavePrefs)];
                 }
@@ -2741,7 +2756,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                         width.saturating_sub(7),
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
-                    let count = group_member_metas(state, cx.model, name).len();
+                    let count = visible_group_member_metas(state, cx.model, name).len();
                     if tree.width > 12 {
                         buf.set_stringn(
                             plus_column(tree),
@@ -4744,6 +4759,60 @@ mod tests {
         );
         press(&mut state, "alt+1");
         assert_eq!(state.model.active, Some(older));
+    }
+
+    #[test]
+    fn hidden_group_members_are_not_counted_or_rendered_as_empty_groups() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(4)
+            .collect();
+        for session in &sessions {
+            super::add_session_to_group(&mut state.sidebar, *session, "release".to_string());
+        }
+        snooze(&mut state.sidebar, &state.model, sessions[2], None);
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == sessions[3])
+            .unwrap()
+            .archived = true;
+
+        assert_eq!(
+            super::visible_group_member_metas(&state.sidebar, &state.model, "release").len(),
+            2
+        );
+        for session in &sessions[..2] {
+            snooze(&mut state.sidebar, &state.model, *session, None);
+        }
+        state.sidebar.shape_revision += 1;
+        assert!(
+            !rows(&state.sidebar, &state.model)
+                .iter()
+                .any(|row| matches!(row, Row::Group(_)))
+        );
+    }
+
+    #[test]
+    fn pinning_a_chat_in_a_collapsed_group_selects_the_group() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        super::add_session_to_group(&mut state.sidebar, session, "release".to_string());
+        state.sidebar.collapsed_groups.insert("release".to_string());
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", session.to_string())),
+        );
+
+        assert_eq!(
+            state.sidebar.cursor,
+            Some(Row::Group(super::group_row_id("release")))
+        );
     }
 
     #[test]
