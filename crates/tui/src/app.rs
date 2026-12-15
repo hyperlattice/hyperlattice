@@ -2062,7 +2062,8 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
-            if !state.model.session_tags(*session).is_empty()
+            if sidebar::remove_session(&mut state.sidebar, *session)
+                || !state.model.session_tags(*session).is_empty()
                 || state.model.session_note(*session).is_some()
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
