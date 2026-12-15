@@ -161,6 +161,10 @@ struct Quote {
     block: String,
 }
 
+fn fold_patch_search(text: &str) -> String {
+    hl_core::fold_search_text(text).replace('ς', "σ")
+}
+
 impl PatchView {
     fn parse(text: &str) -> Self {
         let mut lines = Vec::new();
@@ -480,12 +484,16 @@ impl PatchView {
         if query.is_empty() {
             return 0;
         }
-        let needle = query.to_lowercase();
+        let needle = fold_patch_search(query);
         self.search_matches = self
             .lines
             .iter()
             .enumerate()
-            .filter_map(|(index, line)| line.text.to_lowercase().contains(&needle).then_some(index))
+            .filter_map(|(index, line)| {
+                fold_patch_search(&line.text)
+                    .contains(&needle)
+                    .then_some(index)
+            })
             .collect();
         if let Some(index) = self
             .search_matches
@@ -960,7 +968,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return vec![Action::OpenPicker(crate::picker::Spec {
                     title: "Find in diff".into(),
-                    kind: crate::picker::Kind::Input {
+                    kind: crate::picker::Kind::LiteralInput {
                         initial: open.search.clone().unwrap_or_default(),
                     },
                     purpose: crate::picker::Purpose::Module {
@@ -1649,6 +1657,43 @@ diff --git a/src/main.rs b/src/main.rs
         assert_eq!(patch_view(&app).cursor, first);
         press(&mut app, "shift+n");
         assert_eq!(patch_view(&app).cursor, third);
+    }
+
+    #[test]
+    fn diff_search_preserves_significant_spaces() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1 +1,3 @@
++    indented
++  two spaces
+ context
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "    ");
+        press(&mut app, "enter");
+        assert_eq!(review_search(&app).as_deref(), Some("    "));
+        assert_eq!(patch_view(&app).search_matches.len(), 1);
+
+        press(&mut app, "/");
+        press(&mut app, "ctrl+u");
+        press(&mut app, "enter");
+        assert_eq!(review_search(&app), None);
+        assert!(patch_view(&app).search_matches.is_empty());
+    }
+
+    #[test]
+    fn diff_search_matches_sigma_inside_greek_words() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1 +1,2 @@
++ΟΣΑ
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "ΟΣ");
+        press(&mut app, "enter");
+        assert_eq!(patch_view(&app).search_matches.len(), 1);
     }
 
     #[test]
