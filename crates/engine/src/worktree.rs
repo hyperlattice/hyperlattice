@@ -40,8 +40,8 @@ impl Default for CheckoutPlan {
 }
 
 /// Validate submodule checkouts before removing a worktree. Returns whether
-/// indexed submodules are present, meaning the caller must use Git's forced
-/// worktree removal after these checks. Removal must not deinitialize
+/// populated submodule checkouts require Git's forced worktree removal after
+/// these checks. Removal must not deinitialize
 /// submodules: linked worktrees share the repository's submodule
 /// configuration, and deinitializing from one checkout would erase settings
 /// used by the others.
@@ -65,7 +65,7 @@ fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<boo
         ));
     }
 
-    let mut found = false;
+    let mut requires_force = false;
     for record in output
         .stdout
         .split(|byte| *byte == 0)
@@ -81,13 +81,12 @@ fn validate_gitlinks(root: &Path, repository: &Path, depth: usize) -> Result<boo
         if !metadata.starts_with(b"160000 ") {
             continue;
         }
-        found = true;
         let relative = String::from_utf8(path.to_vec()).map_err(|_| {
             "non-UTF-8 submodule paths are not supported during worktree removal".to_owned()
         })?;
-        validate_gitlink(root, repository, &relative, depth)?;
+        requires_force |= validate_gitlink(root, repository, &relative, depth)?;
     }
-    Ok(found)
+    Ok(requires_force)
 }
 
 fn validate_gitlink(
@@ -95,10 +94,10 @@ fn validate_gitlink(
     repository: &Path,
     relative: &str,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = repository.join(relative);
     let Ok(metadata) = path.symlink_metadata() else {
-        return Ok(());
+        return Ok(false);
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
@@ -108,7 +107,7 @@ fn validate_gitlink(
     let mut entries = std::fs::read_dir(&path)
         .map_err(|error| format!("could not inspect submodule {relative}: {error}"))?;
     if entries.next().is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let git_marker = path.join(".git");
     if git_marker.is_dir() {
@@ -194,7 +193,7 @@ fn validate_gitlink(
     }
 
     validate_gitlinks(&root, &path, depth + 1)?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn create(root: &Path, branch: &str, target: &Path) -> Result<CreatedWorktree, String> {
@@ -2803,6 +2802,31 @@ mod checkout_option_tests {
         assert!(error.contains("not initialized"), "{error}");
         assert!(uninitialized.join("vendor/sdk/notes.txt").is_file());
 
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"none\"\n",
+        )
+        .unwrap();
+        commit(&root, "no submodules");
+        let no_submodules = temp.path().join("worktrees/no-submodules");
+        create(&root, "submodules/unpopulated", &no_submodules).unwrap();
+        assert!(!prepare_for_removal(&no_submodules).unwrap());
+        std::fs::write(no_submodules.join("README.md"), "saved during cleanup\n").unwrap();
+        let no_submodules_path = no_submodules.to_string_lossy().into_owned();
+        let ordinary = Command::new("git")
+            .current_dir(&root)
+            .args(["worktree", "remove", &no_submodules_path])
+            .output()
+            .unwrap();
+        assert!(!ordinary.status.success());
+        assert!(no_submodules.join("README.md").is_file());
+
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        commit(&root, "recursive submodules again");
         git(
             &root,
             &["config", "submodule.inner.url", &daemon.url("inner-source")],
