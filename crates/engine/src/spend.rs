@@ -409,7 +409,18 @@ impl Ledger {
                 let mut tally = tally;
                 tally.spent.retain(|(at, _)| *at >= since);
                 tally.reasoning_spent.retain(|(at, _)| *at >= since);
-                tally.reasoning_gap.retain(|(at, _)| *at >= since);
+                let mut expired_gap = 0_u64;
+                tally.reasoning_gap.retain(|(at, tokens)| {
+                    if *at < since {
+                        expired_gap = expired_gap.saturating_add(*tokens);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if expired_gap > 0 {
+                    tally.reasoning_gap.insert(0, (since - 1, expired_gap));
+                }
                 for &(at, tokens) in &tally.spent {
                     spend.week += tokens;
                     if now - at <= RECENT_SECONDS {
@@ -561,9 +572,53 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         ledger.tally(&stores, now);
-        assert!(
-            ledger.files[&rollout].reasoning_gap.is_empty(),
-            "expired reasoning gaps should not be serialized"
+        assert_eq!(
+            ledger.files[&rollout].reasoning_gap,
+            vec![(now.timestamp() - WEEK_SECONDS - 1, 1_000)],
+            "expired reasoning gaps should collapse into one bounded weight"
+        );
+    }
+
+    #[test]
+    fn pruning_reasoning_gaps_preserves_incremental_scan_distribution() {
+        let home = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let old = now - Duration::days(8);
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-a.jsonl");
+        std::fs::write(&rollout, codex_line(old, 100_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+            cursor: None,
+        };
+
+        let mut incremental = Ledger::default();
+        incremental.tally(&stores, now);
+        let reasoning_line = format!(
+            "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":200000,\"reasoning_output_tokens\":100000}}}}}}}}\n",
+            now.to_rfc3339()
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap()
+            .write_all(reasoning_line.as_bytes())
+            .unwrap();
+        incremental.tally(&stores, now);
+
+        let mut fresh = Ledger::default();
+        fresh.tally(&stores, now);
+        assert_eq!(
+            incremental.files[&rollout].reasoning_spent,
+            fresh.files[&rollout].reasoning_spent
+        );
+        assert_eq!(
+            incremental.files[&rollout].reasoning_spent,
+            vec![(now.timestamp(), 50_000)]
         );
     }
 
