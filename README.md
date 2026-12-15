@@ -81,7 +81,15 @@ async = false
 timeout_secs = 600
 ```
 
-`async` defaults to `true`, allowing the agent and prompts to start while setup runs. Set it to `false` to make the agent and queued prompts wait; a failing blocking setup marks the chat failed instead. Setup output is written to a per-chat log, and the script receives `HYPERLATTICE_WORKTREE_PATH` and `HYPERLATTICE_PROJECT_ROOT`.
+Because the command comes from the project, Hyperlattice does not run it until you trust that exact command on this machine:
+
+```sh
+hyperlattice trust-worktree-setup
+```
+
+The trust record is stored in Git's local metadata rather than in the repository. Changing the command requires trusting it again. Only trust projects whose setup you are willing to run; a command can use other files from the project.
+
+`async` defaults to `true`, allowing the agent and prompts to start while setup runs. Set it to `false` to make the agent and queued prompts wait; a failing blocking setup marks the chat failed instead. Setup output is written to a private per-chat log, and the script receives `HYPERLATTICE_WORKTREE_PATH` and `HYPERLATTICE_PROJECT_ROOT`.
 
 ## Agent orchestration
 

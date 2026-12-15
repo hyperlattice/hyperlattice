@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at};
@@ -32,6 +33,8 @@ const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKTREE_SETUP_LOG_BYTES: usize = 1024 * 1024;
+const WORKTREE_SETUP_STOP_GRACE: Duration = Duration::from_millis(200);
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 const DEVIN_SWAP_OWNER: &str = "credentials.hyperlattice-signing-in";
 
@@ -112,11 +115,31 @@ pub fn spawn(options: LiveOptions) -> EngineHandle {
     spawn_with(options, agent::process_connector())
 }
 
+pub fn spawn_headless(options: LiveOptions) -> (EngineHandle, mpsc::UnboundedReceiver<()>) {
+    spawn_inner(options, agent::process_connector(), true)
+}
+
 fn spawn_with(options: LiveOptions, connector: Connector) -> EngineHandle {
+    spawn_inner(options, connector, false).0
+}
+
+fn spawn_inner(
+    options: LiveOptions,
+    connector: Connector,
+    wait_for_worktree_setup: bool,
+) -> (EngineHandle, mpsc::UnboundedReceiver<()>) {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (outbox, events) = mpsc::unbounded_channel();
-    tokio::spawn(run(options, connector, inbox, outbox));
-    EngineHandle { commands, events }
+    let (shutdown_finished, shutdown) = mpsc::unbounded_channel();
+    tokio::spawn(run(
+        options,
+        connector,
+        inbox,
+        outbox,
+        shutdown_finished,
+        wait_for_worktree_setup,
+    ));
+    (EngineHandle { commands, events }, shutdown)
 }
 
 #[derive(Default)]
@@ -200,6 +223,8 @@ struct WorktreeSetupScript {
 struct WorktreeSetupState {
     name: String,
     concurrent: bool,
+    cancel: tokio::sync::watch::Sender<bool>,
+    cancelled: bool,
 }
 
 struct PendingRevert {
@@ -563,10 +588,94 @@ fn config_bool(table: &toml::Table, snake: &str, camel: &str) -> Option<bool> {
         .or_else(|| table.get(camel).and_then(toml::Value::as_bool))
 }
 
-fn worktree_setup_script(cwd: &Path) -> Option<WorktreeSetupScript> {
-    let text = read_project_config(&cwd.join(".hyperlattice.toml")).ok()?;
-    let table = text.parse::<toml::Table>().ok()?;
-    let scripts = table.get("scripts").and_then(toml::Value::as_table)?;
+fn enclosing_git_root(cwd: &Path) -> Option<PathBuf> {
+    let output = crate::process::git_command()
+        .current_dir(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!root.is_empty()).then_some(PathBuf::from(root))
+}
+
+enum WorktreeSetupSelection {
+    Trusted(WorktreeSetupScript),
+    Untrusted { name: String },
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash_trust_part(hash: &mut Sha256, text: &str) {
+    hash.update((text.len() as u64).to_le_bytes());
+    hash.update(text.as_bytes());
+}
+
+fn worktree_setup_trust_key(project_root: &Path, command: &str) -> String {
+    let mut hash = Sha256::new();
+    hash_trust_part(&mut hash, &project_root.to_string_lossy());
+    hash_trust_part(&mut hash, command);
+    hex_digest(&hash.finalize())
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let output = crate::process::git_command()
+        .current_dir(root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
+
+fn worktree_setup_trust_path(project_root: &Path) -> Option<PathBuf> {
+    Some(git_common_dir(project_root)?.join("info/hyperlattice-trusted-worktree-setups"))
+}
+
+fn worktree_setup_is_trusted(script: &WorktreeSetupScript) -> bool {
+    let Some(path) = worktree_setup_trust_path(&script.project_root) else {
+        return false;
+    };
+    let key = worktree_setup_trust_key(&script.project_root, &script.command);
+    std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|trusted| trusted.lines().any(|line| line.trim() == key))
+}
+
+fn find_worktree_setup_script(cwd: &Path) -> Result<Option<WorktreeSetupScript>, String> {
+    let direct = cwd.join(".hyperlattice.toml");
+    let config_root = if direct.is_file() {
+        cwd.to_owned()
+    } else {
+        let Some(root) =
+            enclosing_git_root(cwd).filter(|root| root.join(".hyperlattice.toml").is_file())
+        else {
+            return Ok(None);
+        };
+        root
+    };
+    let config_path = config_root.join(".hyperlattice.toml");
+    let text = read_project_config(&config_path).map_err(|error| error.to_string())?;
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|error| format!("{} is invalid TOML: {error}", config_path.display()))?;
+    let Some(scripts) = table.get("scripts").and_then(toml::Value::as_table) else {
+        return Ok(None);
+    };
     for (name, value) in scripts {
         let Some(script) = value.as_table() else {
             continue;
@@ -588,27 +697,180 @@ fn worktree_setup_script(cwd: &Path) -> Option<WorktreeSetupScript> {
             .and_then(|seconds| u64::try_from(seconds).ok())
             .filter(|seconds| *seconds > 0)
             .map(Duration::from_secs);
-        return Some(WorktreeSetupScript {
+        return Ok(Some(WorktreeSetupScript {
             name: name.clone(),
             command: command.to_owned(),
             concurrent: config_bool(script, "async", "async").unwrap_or(true),
             timeout,
-            project_root: cwd.to_owned(),
-        });
+            project_root: config_root.clone(),
+        }));
     }
-    None
+    Ok(None)
+}
+
+fn worktree_setup_script(cwd: &Path) -> Result<Option<WorktreeSetupSelection>, String> {
+    let Some(script) = find_worktree_setup_script(cwd)? else {
+        return Ok(None);
+    };
+    if worktree_setup_is_trusted(&script) {
+        Ok(Some(WorktreeSetupSelection::Trusted(script)))
+    } else {
+        Ok(Some(WorktreeSetupSelection::Untrusted {
+            name: script.name.clone(),
+        }))
+    }
+}
+
+/// Trust the exact worktree setup command currently configured for this
+/// project on this machine. The trust record lives in Git's local metadata,
+/// not in the repository contents.
+pub fn trust_worktree_setup(cwd: &Path) -> Result<Option<String>, String> {
+    let Some(script) = find_worktree_setup_script(cwd)? else {
+        return Ok(None);
+    };
+    let key = worktree_setup_trust_key(&script.project_root, &script.command);
+    let Some(path) = worktree_setup_trust_path(&script.project_root) else {
+        return Err("could not locate Git local metadata for this project".into());
+    };
+    let already = std::fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|trusted| trusted.lines().any(|line| line.trim() == key));
+    if already {
+        return Ok(Some(key));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    use std::io::Write as _;
+    writeln!(file, "{key}").map_err(|error| error.to_string())?;
+    Ok(Some(key))
+}
+
+fn create_worktree_setup_log(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+type SetupLog = std::sync::Arc<std::sync::Mutex<(std::fs::File, usize, bool)>>;
+
+async fn copy_setup_output<R>(mut reader: R, log: SetupLog)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = [0; 8192];
+    loop {
+        let count = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let Ok(mut guard) = log.lock() else {
+            break;
+        };
+        let (file, seen, truncated) = &mut *guard;
+        use std::io::Write as _;
+        if *seen < MAX_WORKTREE_SETUP_LOG_BYTES {
+            let allowed = (MAX_WORKTREE_SETUP_LOG_BYTES - *seen).min(count);
+            let _ = file.write_all(&buffer[..allowed]);
+            if allowed < count && !*truncated {
+                let _ = file.write_all(b"\n[setup output truncated]\n");
+                *truncated = true;
+            }
+        } else if !*truncated {
+            let _ = file.write_all(b"\n[setup output truncated]\n");
+            *truncated = true;
+        }
+        *seen = seen.saturating_add(count);
+    }
+}
+
+#[cfg(unix)]
+fn signal_setup_process_group(pid: u32, signal: rustix::process::Signal) -> bool {
+    let Some(group) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    rustix::process::kill_process_group(group, signal).is_ok()
+}
+
+struct SetupChildGuard(Option<u32>);
+
+impl SetupChildGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SetupChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            let _ = signal_setup_process_group(pid, rustix::process::Signal::TERM);
+            let _ = signal_setup_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+async fn terminate_worktree_setup_child(child: &mut tokio::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = signal_setup_process_group(pid, rustix::process::Signal::TERM);
+    }
+    #[cfg(unix)]
+    tokio::time::sleep(WORKTREE_SETUP_STOP_GRACE).await;
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // The shell is still unreaped here, so its process-group number cannot
+        // have been recycled while cleanup was waiting.
+        let _ = signal_setup_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn run_worktree_setup_script(
     script: WorktreeSetupScript,
     cwd: PathBuf,
     log_path: PathBuf,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if let Some(parent) = log_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
-    let stderr = log.try_clone().map_err(|error| error.to_string())?;
+    let log = create_worktree_setup_log(&log_path)?;
+    let log = std::sync::Arc::new(std::sync::Mutex::new((log, 0usize, false)));
     let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
     let shell_args: &[&str] = if cfg!(windows) { &["/C"] } else { &["-c"] };
     let mut process = crate::process::command(shell);
@@ -619,39 +881,70 @@ async fn run_worktree_setup_script(
         .env("HYPERLATTICE_WORKTREE_PATH", &cwd)
         .env("HYPERLATTICE_PROJECT_ROOT", &script.project_root)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(log))
-        .stderr(std::process::Stdio::from(stderr))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     process.process_group(0);
     let mut child = process.spawn().map_err(|error| error.to_string())?;
-    let waited = if let Some(limit) = script.timeout {
-        tokio::time::timeout(limit, child.wait()).await.ok()
-    } else {
-        Some(child.wait().await)
+    let mut guard = SetupChildGuard(child.id());
+    let mut stdout = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(copy_setup_output(stdout, log.clone())));
+    let mut stderr = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(copy_setup_output(stderr, log.clone())));
+
+    enum Wait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+    }
+
+    let wait_or_cancel = async {
+        loop {
+            tokio::select! {
+                status = child.wait() => break Wait::Exited(status),
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        break Wait::Cancelled;
+                    }
+                }
+            }
+        }
     };
-    let Some(waited) = waited else {
-        let pid = child.id();
-        #[cfg(unix)]
-        {
-            if let Some(group) = pid.and_then(|pid| rustix::process::Pid::from_raw(pid as i32)) {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+    let outcome = if let Some(limit) = script.timeout {
+        match tokio::time::timeout(limit, wait_or_cancel).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                terminate_worktree_setup_child(&mut child).await;
+                guard.disarm();
+                for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                }
+                return Err(format!("timed out after {} seconds", limit.as_secs()));
             }
         }
-        let _ = child.kill().await;
-        #[cfg(unix)]
-        {
-            if let Some(group) = pid.and_then(|pid| rustix::process::Pid::from_raw(pid as i32)) {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
+    } else {
+        wait_or_cancel.await
+    };
+    if matches!(outcome, Wait::Cancelled) {
+        terminate_worktree_setup_child(&mut child).await;
+        guard.disarm();
+        for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
         }
-        let _ = child.wait().await;
-        return Err(format!(
-            "timed out after {} seconds",
-            script.timeout.map_or(0, |limit| limit.as_secs())
-        ));
+        return Err("cancelled".into());
+    }
+    let Wait::Exited(waited) = outcome else {
+        unreachable!()
     };
     let status = waited.map_err(|error| error.to_string())?;
+    guard.disarm();
+    for task in [&mut stdout, &mut stderr].into_iter().flatten() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+    }
     if status.success() {
         Ok(())
     } else {
@@ -733,6 +1026,8 @@ async fn run(
     connector: Connector,
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
+    shutdown_finished: mpsc::UnboundedSender<()>,
+    wait_for_worktree_setup: bool,
 ) {
     let profiles = Profiles::load(options.data.clone(), options.adopt);
     let owners = std::fs::read_to_string(options.data.join(OWNERS_FILE))
@@ -852,12 +1147,19 @@ async fn run(
         Instant::now() + HANDOFF_INBOX_INTERVAL,
         HANDOFF_INBOX_INTERVAL,
     );
+    let mut shutting_down = false;
     loop {
         tokio::select! {
-            command = commands.recv() => match command {
+            command = commands.recv(), if !shutting_down => match command {
                 Some(EngineCommand::Shutdown) | None => {
                     live.close_all_agents();
-                    break;
+                    if live.worktree_setups.is_empty() {
+                        break;
+                    }
+                    if !wait_for_worktree_setup {
+                        live.cancel_all_worktree_setups();
+                    }
+                    shutting_down = true;
                 }
                 Some(command) => live.handle(command),
             },
@@ -869,6 +1171,9 @@ async fn run(
             result = live.tasks.join_next(), if !live.tasks.is_empty() => {
                 if let Some(Ok(job)) = result {
                     live.complete(job);
+                }
+                if shutting_down && live.worktree_setups.is_empty() {
+                    break;
                 }
             }
             _ = handoff_inbox.tick() => {
@@ -883,6 +1188,7 @@ async fn run(
             }
         }
     }
+    let _ = shutdown_finished.send(());
 }
 
 impl Live {
@@ -1706,13 +2012,33 @@ impl Live {
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
                         self.emit_prompt_commands(id);
-                        if let Some(script) = worktree_setup_script(&root) {
-                            if script.concurrent {
+                        match worktree_setup_script(&root) {
+                            Ok(Some(WorktreeSetupSelection::Trusted(script))) => {
+                                if script.concurrent {
+                                    self.start_agent(id, true);
+                                }
+                                self.start_worktree_setup(id, script);
+                            }
+                            Ok(Some(WorktreeSetupSelection::Untrusted { name })) => {
+                                self.notice(
+                                    NoticeLevel::Error,
+                                    format!(
+                                        "Worktree setup script \"{name}\" is not trusted on this machine. Run `hyperlattice trust-worktree-setup` from the project root to trust this exact script, then create the worktree again."
+                                    ),
+                                );
+                                self.emit(EngineEvent::SessionStatus {
+                                    session: id,
+                                    status: SessionStatus::Failed,
+                                });
+                            }
+                            Ok(None) => self.start_agent(id, true),
+                            Err(error) => {
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    format!("Could not read worktree setup configuration: {error}"),
+                                );
                                 self.start_agent(id, true);
                             }
-                            self.start_worktree_setup(id, script);
-                        } else {
-                            self.start_agent(id, true);
                         }
                     }
                     Err(err) => {
@@ -1824,7 +2150,9 @@ impl Live {
                         session,
                         config: default_cfg,
                     });
-                    self.start_agent(session, true);
+                    if !self.worktree_setup_blocks_turns(session) {
+                        self.start_agent(session, true);
+                    }
                     self.notice(NoticeLevel::Success, format!("Switched account to {name}."));
                 } else {
                     let meta = SessionMeta {
@@ -1991,7 +2319,7 @@ impl Live {
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
-                self.worktree_setups.remove(&session);
+                self.cancel_worktree_setup(session);
                 self.pending_replacements.remove(&session);
                 self.clear_turn_queue(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
@@ -2041,6 +2369,13 @@ impl Live {
                 self.close_agent(session);
                 self.reverting.remove(&session);
                 self.active_turns.remove(&session);
+                self.cancel_worktree_setup(session);
+                self.worktree_setups.remove(&session);
+                let _ = std::fs::remove_file(
+                    self.data
+                        .join("worktree-setup")
+                        .join(format!("{session}.log")),
+                );
                 self.pending_replacements.remove(&session);
                 self.turn_queues.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
@@ -3082,12 +3417,29 @@ impl Live {
             .is_some_and(|state| !state.concurrent)
     }
 
+    fn cancel_worktree_setup(&mut self, session: SessionId) {
+        if let Some(state) = self.worktree_setups.get_mut(&session) {
+            state.cancelled = true;
+            let _ = state.cancel.send(true);
+        }
+    }
+
+    fn cancel_all_worktree_setups(&mut self) {
+        let sessions: Vec<SessionId> = self.worktree_setups.keys().copied().collect();
+        for session in sessions {
+            self.cancel_worktree_setup(session);
+        }
+    }
+
     fn start_worktree_setup(&mut self, session: SessionId, script: WorktreeSetupScript) {
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
         self.worktree_setups.insert(
             session,
             WorktreeSetupState {
                 name: script.name.clone(),
                 concurrent: script.concurrent,
+                cancel,
+                cancelled: false,
             },
         );
         self.notice(
@@ -3107,7 +3459,7 @@ impl Live {
             return;
         };
         self.tasks.spawn(async move {
-            let result = run_worktree_setup_script(script, cwd, log_path).await;
+            let result = run_worktree_setup_script(script, cwd, log_path, cancelled).await;
             Job::WorktreeSetup { session, result }
         });
     }
@@ -4070,6 +4422,12 @@ impl Live {
                 let Some(state) = self.worktree_setups.remove(&session) else {
                     return;
                 };
+                if state.cancelled {
+                    if self.sessions.contains_key(&session) {
+                        self.start_next_queued(session);
+                    }
+                    return;
+                }
                 if !self.sessions.contains_key(&session) {
                     return;
                 }
@@ -4086,7 +4444,11 @@ impl Live {
                     }
                     Err(error) => {
                         self.notice(
-                            NoticeLevel::Warning,
+                            if state.concurrent {
+                                NoticeLevel::Warning
+                            } else {
+                                NoticeLevel::Error
+                            },
                             format!(
                                 "Worktree setup script \"{}\" failed: {error}. Output is in {}",
                                 state.name,
@@ -4101,7 +4463,7 @@ impl Live {
                                 session,
                                 status: SessionStatus::Failed,
                             });
-                            self.clear_turn_queue(session);
+                            self.cancel_turn_queue(session);
                         }
                     }
                 }
@@ -7895,7 +8257,7 @@ timeout_secs = 7
 "#,
         )
         .unwrap();
-        let script = worktree_setup_script(dir.path()).unwrap();
+        let script = find_worktree_setup_script(dir.path()).unwrap().unwrap();
         assert_eq!(script.name, "setup");
         assert_eq!(script.command, "echo ready> setup-ran");
         assert!(!script.concurrent);
@@ -7910,8 +8272,39 @@ runOnWorktreeCreate = true
 "#,
         )
         .unwrap();
-        let script = worktree_setup_script(dir.path()).unwrap();
+        let script = find_worktree_setup_script(dir.path()).unwrap().unwrap();
         assert!(script.concurrent);
+    }
+
+    #[test]
+    fn worktree_setup_script_falls_back_to_the_enclosing_git_root() {
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let nested = repository.path().join("crates/engine");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+
+        let script = find_worktree_setup_script(&nested).unwrap().unwrap();
+        assert_eq!(script.project_root, repository.path());
     }
 
     #[cfg(unix)]
@@ -7923,6 +8316,7 @@ runOnWorktreeCreate = true
             "trap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 30' &\nwait\n",
         )
         .unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
         let result = run_worktree_setup_script(
             WorktreeSetupScript {
                 name: "setup".into(),
@@ -7933,6 +8327,7 @@ runOnWorktreeCreate = true
             },
             dir.path().to_owned(),
             dir.path().join("setup.log"),
+            cancelled,
         )
         .await;
         assert!(
@@ -7954,6 +8349,185 @@ runOnWorktreeCreate = true
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("timed-out setup child process survived");
+    }
+
+    #[test]
+    fn worktree_setup_requires_exact_local_trust() {
+        let repository = tempfile::tempdir().unwrap();
+        let output = crate::process::git_command()
+            .current_dir(repository.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Untrusted { .. }))
+        ));
+        let key = trust_worktree_setup(repository.path()).unwrap().unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Trusted(_)))
+        ));
+
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "echo changed> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            worktree_setup_script(repository.path()),
+            Ok(Some(WorktreeSetupSelection::Untrusted { .. }))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_worktree_setup_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "trap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: None,
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+            cancelled,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("child.pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        cancel.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancellation timed out")
+            .unwrap();
+        assert!(matches!(result, Err(ref error) if error == "cancelled"));
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("cancelled setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_worktree_setup_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("setup.sh"),
+            "sh -c 'echo $$ > child.pid; exec sleep 30' &\nwait\n",
+        )
+        .unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "sh setup.sh".into(),
+                concurrent: false,
+                timeout: None,
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("setup.log"),
+            cancelled,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("child.pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        task.abort();
+        let _ = task.await;
+        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("aborted setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_setup_log_is_private_and_capped() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let result = run_worktree_setup_script(
+            WorktreeSetupScript {
+                name: "setup".into(),
+                command: "head -c 1100000 /dev/zero | tr '\\0' x".into(),
+                concurrent: false,
+                timeout: Some(Duration::from_secs(5)),
+                project_root: dir.path().to_owned(),
+            },
+            dir.path().to_owned(),
+            dir.path().join("logs/setup.log"),
+            cancelled,
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let log = dir.path().join("logs/setup.log");
+        let metadata = std::fs::metadata(&log).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(log.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(metadata.len() < MAX_WORKTREE_SETUP_LOG_BYTES as u64 + 128);
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains("[setup output truncated]")
+        );
     }
 
     #[tokio::test]
@@ -7983,6 +8557,7 @@ runOnWorktreeCreate = true
             "[scripts.setup]\ncommand = \"echo ready> setup-ran\"\nrun_on_worktree_create = true\nasync = false\n",
         )
         .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
 
         let project = ProjectId::random();
         live.projects.insert(
@@ -8045,5 +8620,515 @@ runOnWorktreeCreate = true
         assert!(!live.turn_queues.contains_key(&session));
         assert!(live.active_turns.contains(&session));
         assert!(!live.worktree_setups.contains_key(&session));
+    }
+
+    #[tokio::test]
+    async fn failing_blocking_worktree_setup_cancels_queued_prompts_for_restore() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "exit 42"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/failing-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "restore me".into(),
+            attachments: Vec::new(),
+        });
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("failing setup timed out");
+        live.complete(job);
+
+        assert!(!live.agents.contains_key(&session));
+        assert!(!live.turn_queues.contains_key(&session));
+        let mut restored = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                EngineEvent::TurnQueueCancelled { session: id, entries }
+                    if id == session
+                        && entries.iter().any(|entry| entry.text.as_ref() == "restore me")
+            ) {
+                restored = true;
+            }
+        }
+        assert!(restored, "queued prompt was not emitted for restoration");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clearing_session_cancels_blocking_setup_before_new_turns() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/clear-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-clear-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+
+        live.handle(EngineCommand::ClearSession { session });
+        assert!(live.worktree_setup_blocks_turns(session));
+        live.handle(EngineCommand::Prompt {
+            session,
+            text: "continue".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(live.turn_queues[&session].len(), 1);
+        assert!(!live.agents.contains_key(&session));
+
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("cancelled setup timed out");
+        live.complete(job);
+        assert!(!live.worktree_setups.contains_key(&session));
+        assert!(live.active_turns.contains(&session));
+
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("cleared setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_session_cancels_setup_and_removes_its_log() {
+        let (data, mut live, _events, _notices) = test_live(pending_connector());
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+async = false
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = ProjectId::random();
+        live.projects.insert(
+            project,
+            Project {
+                id: project,
+                root: repository.path().to_owned(),
+                name: "repository".into(),
+            },
+        );
+        live.handle(EngineCommand::CreateWorktreeSession {
+            account: AccountSlot::CodexMain.id(),
+            project,
+            branch: Some("feature/delete-setup".into()),
+        });
+        crate::worktree::drain_cache_tasks();
+        let session = live
+            .sessions
+            .values()
+            .find(|entry| entry.meta.project == project)
+            .map(|entry| entry.meta.id)
+            .expect("the worktree session was created");
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-delete-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+        let log = data
+            .path()
+            .join("worktree-setup")
+            .join(format!("{session}.log"));
+        assert!(log.exists());
+
+        live.handle(EngineCommand::DeleteSession { session });
+        assert!(!log.exists());
+        let job = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = live
+                    .tasks
+                    .join_next()
+                    .await
+                    .expect("setup task missing")
+                    .expect("setup task panicked");
+                if matches!(job, Job::WorktreeSetup { .. }) {
+                    break job;
+                }
+                live.complete(job);
+            }
+        })
+        .await
+        .expect("deleted setup timed out");
+        live.complete(job);
+
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("deleted setup child process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_shutdown_cancels_worktree_setup_process_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            false,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sh -c 'echo $$ > child.pid; exec sleep 30' & wait"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/shutdown-setup".into()),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    engine.events.recv().await,
+                    Some(EngineEvent::SessionUpserted(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+        let pid_file = repository
+            .path()
+            .join(".worktrees/feature-shutdown-setup/child.pid");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup child did not start");
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), shutdown.recv())
+            .await
+            .expect("interactive shutdown did not finish");
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("shutdown left a setup child process alive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_shutdown_waits_for_async_worktree_setup() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut engine, mut shutdown) = spawn_inner(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: None,
+                scan_history: false,
+                startup_usage: false,
+                startup_spend: false,
+            },
+            pending_connector(),
+            true,
+        );
+        while !matches!(engine.events.recv().await, Some(EngineEvent::Snapshot(_))) {}
+
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::process::git_command()
+                .current_dir(repository.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        std::fs::write(repository.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+        std::fs::write(
+            repository.path().join(".hyperlattice.toml"),
+            r#"[scripts.setup]
+command = "sleep 1; echo ready> setup-ran"
+run_on_worktree_create = true
+"#,
+        )
+        .unwrap();
+        trust_worktree_setup(repository.path()).unwrap();
+
+        let project = crate::history::project_id(repository.path());
+        engine
+            .commands
+            .send(EngineCommand::AddProject {
+                root: repository.path().to_owned(),
+            })
+            .unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateWorktreeSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+                branch: Some("feature/async-setup".into()),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    engine.events.recv().await,
+                    Some(EngineEvent::SessionUpserted(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worktree session was not created");
+        crate::worktree::drain_cache_tasks();
+
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), shutdown.recv())
+                .await
+                .is_err(),
+            "headless shutdown finished before asynchronous setup"
+        );
+        tokio::time::timeout(Duration::from_secs(4), shutdown.recv())
+            .await
+            .expect("headless shutdown did not wait for asynchronous setup");
+        let worktree = repository.path().join(".worktrees/feature-async-setup");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("setup-ran"))
+                .unwrap()
+                .trim(),
+            "ready"
+        );
     }
 }

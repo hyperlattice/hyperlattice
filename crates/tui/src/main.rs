@@ -374,6 +374,11 @@ enum CliCommand {
         )]
         strict: bool,
     },
+    #[command(about = "Trust the exact worktree setup script configured in a repository")]
+    TrustWorktreeSetup {
+        #[arg(help = "Repository or project folder (defaults to the current directory)")]
+        path: Option<PathBuf>,
+    },
     #[command(about = "List imported projects and session counts")]
     Projects {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -1661,6 +1666,24 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 },
             )?);
         }
+        Some(CliCommand::TrustWorktreeSetup { path }) => {
+            let path = match path {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            match live::trust_worktree_setup(&path) {
+                Ok(Some(key)) => {
+                    println!(
+                        "Trusted the current worktree setup script for {} ({})",
+                        path.display(),
+                        &key[..12]
+                    );
+                    return Ok(());
+                }
+                Ok(None) => bail!("no run_on_worktree_create script is configured there"),
+                Err(error) => bail!("could not trust worktree setup script: {error}"),
+            }
+        }
         Some(CliCommand::Projects { json }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
@@ -2791,6 +2814,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         prefs_path: paths.prefs(),
                         remote_repository: None,
                     },
+                    None,
                 )
                 .await;
                 match result {
@@ -2933,21 +2957,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
             };
             let spawn_engine = || {
                 if let Some(options) = remote_engine.clone() {
-                    return hl_engine::remote::connect_remote(options);
+                    return (hl_engine::remote::connect_remote(options), None);
                 }
                 match args.engine {
-                    EngineKind::Live => live::spawn(LiveOptions {
-                        data: paths.data.clone(),
-                        adopt: adopt_defaults,
-                        workspace: Some(cwd.clone()),
-                        scan_history,
-                        startup_usage: false,
-                        startup_spend: false,
-                    }),
-                    EngineKind::Fake => fake::spawn(FakeOptions {
-                        fixture_root: Some(cwd.clone()),
-                        ..FakeOptions::default()
-                    }),
+                    EngineKind::Live => {
+                        let (engine, completion) = live::spawn_headless(LiveOptions {
+                            data: paths.data.clone(),
+                            adopt: adopt_defaults,
+                            workspace: Some(cwd.clone()),
+                            scan_history,
+                            startup_usage: false,
+                            startup_spend: false,
+                        });
+                        (engine, Some(completion))
+                    }
+                    EngineKind::Fake => (
+                        fake::spawn(FakeOptions {
+                            fixture_root: Some(cwd.clone()),
+                            ..FakeOptions::default()
+                        }),
+                        None,
+                    ),
                 }
             };
             let options_for = |session| headless::ExecOptions {
@@ -2976,8 +3006,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }),
             };
             if sessions.len() <= 1 {
+                let (engine, completion) = spawn_engine();
                 let code =
-                    headless::run(spawn_engine(), options_for(sessions.first().copied())).await?;
+                    headless::run(engine, options_for(sessions.first().copied()), completion)
+                        .await?;
                 std::process::exit(code);
             }
             let mut worst_code = 0;
@@ -2986,7 +3018,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     if !json {
                         println!("==> {session} <==");
                     }
-                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                    let (engine, completion) = spawn_engine();
+                    match headless::run(engine, options_for(Some(session)), completion).await {
                         Ok(code) => worst_code = worst_code.max(code),
                         Err(error) => {
                             worst_code = worst_code.max(1);
@@ -2999,10 +3032,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 for chunk in sessions.chunks(jobs) {
                     runs.extend(
                         futures_util::future::join_all(chunk.iter().map(|session| async {
-                            (
-                                *session,
-                                headless::run(spawn_engine(), options_for(Some(*session))).await,
-                            )
+                            (*session, {
+                                let (engine, completion) = spawn_engine();
+                                headless::run(engine, options_for(Some(*session)), completion).await
+                            })
                         }))
                         .await,
                     );

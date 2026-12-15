@@ -187,11 +187,15 @@ async fn wait_for_launch_commit() -> Result<()> {
     std::process::exit(2);
 }
 
-pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+pub async fn run(
+    engine: EngineHandle,
+    options: ExecOptions,
+    shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+) -> Result<i32> {
     wait_for_launch_commit().await?;
     let json = options.json;
     let mut outcome = Outcome::default();
-    let result = execute(engine, options, &mut outcome).await;
+    let result = execute(engine, options, &mut outcome, shutdown_completion).await;
     if !json {
         return result;
     }
@@ -236,6 +240,7 @@ async fn execute(
     mut engine: EngineHandle,
     mut options: ExecOptions,
     outcome: &mut Outcome,
+    mut shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
 ) -> Result<i32> {
     let mut remote_node = None;
     let snapshot = timeout(Duration::from_secs(30), async {
@@ -576,6 +581,9 @@ async fn execute(
         }
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
+    if let Some(mut completion) = shutdown_completion.take() {
+        let _ = completion.recv().await;
+    }
     if !options.json && !ends_with_newline {
         println!();
     }
@@ -856,6 +864,7 @@ mod tests {
                 remote_repository: None,
             },
             &mut outcome,
+            None,
         )
         .await
         .unwrap_err();
