@@ -7997,6 +7997,77 @@ mod tests {
     }
 
     #[test]
+    fn automatic_startup_restore_preserves_manual_unread() {
+        let session = SessionId::from_u128(0xC06);
+        let prefs = crate::prefs::Prefs {
+            save_prompt_history: false,
+            last_session: Some(session),
+            manual_unread_sessions: vec![session],
+            ..crate::prefs::Prefs::default()
+        };
+        let state = crate::testing::booted_with_prefs(100, 30, prefs);
+        assert_eq!(state.model.active, Some(session));
+        assert!(state.model.read_state_unread(session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+    }
+
+    #[test]
+    fn manual_unread_lifecycle_changes_save_prefs() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&session));
+
+        state.model.manual_unread.insert(session);
+        let mut replacement = state.model.session(session).unwrap().clone();
+        replacement.id = SessionId::from_u128(0xD01);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: session,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.manual_unread.contains(&replacement.id));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(replacement.id)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&replacement.id));
+    }
+
+    #[test]
+    fn manual_unread_persists_the_bound_resume_identity() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let resume = SessionId::from_u128(0xABC);
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        let saved = state.prefs().manual_unread_sessions;
+        assert_eq!(saved.len(), 2);
+        assert!(saved.contains(&session));
+        assert!(saved.contains(&resume));
+    }
+
+    #[test]
     fn attention_selection_reveals_a_chat_collapsed_behind_the_terminal() {
         let mut state = booted(140, 30);
         update(&mut state, Action::Command(Command::new("terminal.toggle")));

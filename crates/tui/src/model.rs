@@ -2216,6 +2216,27 @@ mod tests {
     }
 
     #[test]
+    fn manual_unread_survives_engine_switch_but_not_explicit_removal() {
+        let session = SessionId::from_u128(77);
+        let mut model = Model::new(Utc::now());
+        model.manual_unread.insert(session);
+
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+        }));
+        assert!(model.manual_unread.contains(&session));
+
+        model.apply(EngineEvent::SessionRemoved(session));
+        assert!(!model.manual_unread.contains(&session));
+    }
+
+    #[test]
     fn history_merges_external_turns_without_overwriting_live_rows() {
         let id = SessionId::from_u128(1);
         let mut model = Model::new(Utc::now());
