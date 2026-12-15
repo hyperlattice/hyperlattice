@@ -49,17 +49,36 @@ fn write_fixture(
     events: usize,
     event_bytes: usize,
     adjacent: bool,
+    varied: bool,
 ) -> Vec<Found> {
     for session in 0..sessions {
         let path = root.join(format!("session-{session:04}.jsonl"));
         let mut text = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\"}}\n");
         for event in 0..events {
             let marker = marker(event, adjacent);
-            let filler =
-                format!("filler session{session:04} event{event:04} parser retry backoff ");
             let mut body = String::new();
-            while body.len() + marker.len() + 2 < event_bytes {
-                body.push_str(&filler);
+            if varied {
+                const WORDS: [&str; 16] = [
+                    "parser", "retry", "backoff", "compile", "cache", "index", "render", "query",
+                    "worker", "stream", "memory", "socket", "branch", "kernel", "search", "write",
+                ];
+                let mut state = (session as u64) << 32 | event as u64;
+                let mut position = 0_usize;
+                while body.len() + marker.len() + 16 < event_bytes {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    body.push_str(WORDS[(state >> 32) as usize % WORDS.len()]);
+                    body.push_str(&(position % 997).to_string());
+                    body.push(' ');
+                    position += 1;
+                }
+            } else {
+                let filler =
+                    format!("filler session{session:04} event{event:04} parser retry backoff ");
+                while body.len() + marker.len() + 2 < event_bytes {
+                    body.push_str(&filler);
+                }
             }
             body.truncate(event_bytes.saturating_sub(marker.len() + 2));
             body.push(' ');
@@ -91,14 +110,33 @@ fn append_fixture(root: &Path, sessions: usize, events: usize, event_bytes: usiz
     }
 }
 
+fn digest_field(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_be_bytes());
+    digest.update(bytes);
+}
+
 fn digest_hits(hits: &[hl_core::HistorySearchHit], snippets: bool) -> String {
     let mut digest = Sha256::new();
     for hit in hits {
-        digest.update(hit.session.to_string());
-        digest.update(hit.title.as_bytes());
-        digest.update(hit.title_match.to_string().as_bytes());
+        digest_field(&mut digest, hit.session.to_string().as_bytes());
+        digest_field(&mut digest, hit.title.as_bytes());
+        digest_field(
+            &mut digest,
+            hit.updated_at
+                .timestamp_nanos_opt()
+                .unwrap_or(0)
+                .to_be_bytes()
+                .as_slice(),
+        );
+        digest.update([u8::from(hit.title_match)]);
         if snippets {
-            digest.update(hit.snippet.as_deref().unwrap_or("").as_bytes());
+            match &hit.snippet {
+                Some(snippet) => {
+                    digest.update([1]);
+                    digest_field(&mut digest, snippet.as_bytes());
+                }
+                None => digest.update([0]),
+            }
         }
     }
     digest
@@ -117,6 +155,7 @@ fn main() {
     let mut query = "alpha".to_string();
     let mut fixture_root = None::<PathBuf>;
     let mut write_fixture_only = false;
+    let mut varied = false;
     let mut append_events = 0_usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -129,6 +168,7 @@ fn main() {
             "--query" => query = args.next().unwrap(),
             "--fixture-root" => fixture_root = Some(PathBuf::from(args.next().unwrap())),
             "--write-fixture-only" => write_fixture_only = true,
+            "--varied" => varied = true,
             "--append-events" => append_events = args.next().unwrap().parse().unwrap(),
             _ => panic!("unknown argument {arg}"),
         }
@@ -143,13 +183,13 @@ fn main() {
         .or_else(|| dir.as_ref().map(|dir| dir.path()))
         .unwrap();
     if write_fixture_only {
-        write_fixture(root, sessions, events, event_bytes, adjacent);
+        write_fixture(root, sessions, events, event_bytes, adjacent, varied);
         return;
     }
     let found = if fixture_root.is_some() {
         fixture_found(root, sessions)
     } else {
-        write_fixture(root, sessions, events, event_bytes, adjacent)
+        write_fixture(root, sessions, events, event_bytes, adjacent, varied)
     };
     let mut index = SearchIndex::new();
     index.refresh(&found);
@@ -160,6 +200,8 @@ fn main() {
         index.refresh(&found);
         append_refresh_ms = start.elapsed().as_secs_f64() * 1000.0;
     }
+    let warmup = index.search(&query, 500);
+    drop(warmup);
     let mut times = Vec::new();
     let mut identity = String::new();
     let mut snippet_identity = String::new();
@@ -173,7 +215,11 @@ fn main() {
         snippet_identity = digest_hits(&hits, true);
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    let median = times[times.len() / 2];
+    let median = if times.len() % 2 == 0 {
+        (times[times.len() / 2 - 1] + times[times.len() / 2]) / 2.0
+    } else {
+        times[times.len() / 2]
+    };
     let spread = times[times.len() - 1] - times[0];
     println!(
         "query={query:?} hits={count} hit_hash={identity} snippet_hash={snippet_identity} median_ms={median:.3} min_ms={:.3} max_ms={:.3} spread_ms={spread:.3} append_refresh_ms={append_refresh_ms:.3}",

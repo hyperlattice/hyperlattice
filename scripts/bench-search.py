@@ -17,6 +17,10 @@ SCENARIOS = {
     "stress-short-miss": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "zz"],
     "stress-late-unique-hit": ["--sessions", "64", "--events", "128", "--event-bytes", "4096", "--iterations", "20", "--query", "127"],
     "stress-incremental-append": ["--sessions", "64", "--events", "64", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha zzzmissing", "--append-events", "8"],
+    "stress-incremental-append-hit": ["--sessions", "64", "--events", "64", "--event-bytes", "4096", "--iterations", "20", "--query", "alpha omega", "--append-events", "8"],
+    "stress-varied-hit": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha omega", "--varied"],
+    "stress-varied-miss": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha zzzmissing", "--varied"],
+    "stress-varied-common-miss": ["--sessions", "64", "--events", "64", "--event-bytes", "8192", "--iterations", "20", "--query", "alpha missing", "--varied"],
     "stress-large-hit": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha omega"],
     "stress-large-miss": ["--sessions", "128", "--events", "128", "--event-bytes", "32768", "--iterations", "5", "--query", "alpha zzzmissing"],
 }
@@ -88,6 +92,8 @@ def main():
         for scenario in scenarios:
             base = [row for row in rows["baseline"] if row["scenario"] == scenario]
             cand = [row for row in rows["candidate"] if row["scenario"] == scenario]
+            baseline_append_ms = med(base, "append_refresh_ms")
+            candidate_append_ms = med(cand, "append_refresh_ms")
             item = {
                 "scenario": scenario,
                 "baseline_median_ms": med(base, "median_ms"),
@@ -99,10 +105,10 @@ def main():
                 "baseline_maxrss_kb": med(base, "maxrss_kb"),
                 "candidate_maxrss_kb": med(cand, "maxrss_kb"),
                 "peak_rss_reduction": med(base, "maxrss_kb") / med(cand, "maxrss_kb"),
-                "baseline_append_ms": med(base, "append_refresh_ms"),
-            "candidate_append_ms": med(cand, "append_refresh_ms"),
-            "append_speedup": med(base, "append_refresh_ms") / max(med(cand, "append_refresh_ms"), 0.000001),
-            "baseline_median_spread_ms": med(base, "spread_ms"),
+                "baseline_append_ms": baseline_append_ms,
+                "candidate_append_ms": candidate_append_ms,
+                "append_speedup": baseline_append_ms / candidate_append_ms if candidate_append_ms else None,
+                "baseline_median_spread_ms": med(base, "spread_ms"),
                 "candidate_median_spread_ms": med(cand, "spread_ms"),
                 "baseline_wall_round_spread_ms": (max(row["wall_s"] for row in base) - min(row["wall_s"] for row in base)) * 1000,
                 "candidate_wall_round_spread_ms": (max(row["wall_s"] for row in cand) - min(row["wall_s"] for row in cand)) * 1000,
