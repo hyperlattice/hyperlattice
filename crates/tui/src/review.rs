@@ -162,7 +162,10 @@ struct Quote {
 }
 
 fn fold_patch_search(text: &str) -> String {
-    hl_core::fold_search_text(text).replace('ς', "σ")
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
 }
 
 impl PatchView {
@@ -1679,6 +1682,20 @@ diff --git a/src/main.rs b/src/main.rs
         press(&mut app, "ctrl+u");
         press(&mut app, "enter");
         assert_eq!(review_search(&app), None);
+        assert!(patch_view(&app).search_matches.is_empty());
+    }
+
+    #[test]
+    fn diff_search_does_not_equate_ascii_and_curly_quotes() {
+        let patch_text = "\
+diff --git a/src/main.rs b/src/main.rs
+@@ -1 +1,2 @@
++// “hello”
+";
+        let mut app = open_patch_fixture(patch_text);
+        press(&mut app, "/");
+        type_text(&mut app, "\"");
+        press(&mut app, "enter");
         assert!(patch_view(&app).search_matches.is_empty());
     }
 
