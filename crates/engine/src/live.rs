@@ -3168,10 +3168,12 @@ impl Live {
     }
 
     fn fire_usage_resumes(&mut self) {
-        let Some(persisted_archived) = lock_archived(&self.profiles.data)
-            .ok()
-            .and_then(|_lock| read_archived(&self.profiles.data).ok())
-        else {
+        // Keep archive state consistent with the schedule claim. This is the
+        // only code path that holds both locks, so no reverse ordering exists.
+        let Ok(_archive_lock) = lock_archived(&self.profiles.data) else {
+            return;
+        };
+        let Ok(persisted_archived) = read_archived(&self.profiles.data) else {
             return;
         };
         let (claimed, stale) = self.claim_due_usage_resumes(Utc::now());
