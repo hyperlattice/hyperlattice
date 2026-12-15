@@ -172,6 +172,9 @@ pub enum Key {
     DialogConfirmCustomAnswer,
     DialogQuestionMultiHint,
     DialogQuestionSingleHint,
+    DialogAttachFilePrompt,
+    DialogAttachFileHint,
+    DialogAttachments,
     DialogPlanApproveBuild,
     DialogPlanApproveAutoAccept,
     DialogPlanRevisePrompt,
@@ -819,25 +822,50 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
             Language::Japanese => "その他 (自由入力)",
         },
         Key::DialogConfirmCustomAnswer => match lang {
-            Language::English => "Enter confirm custom answer  ·  Esc back",
-            Language::Spanish => "Enter confirmar respuesta  ·  Esc volver",
-            Language::French => "Entrée confirmer  ·  Échap retour",
-            Language::German => "Enter bestätigen  ·  Esc zurück",
-            Language::Japanese => "Enter 確定  ·  Esc 戻る",
+            Language::English => "Enter/Ctrl+S confirm custom answer  ·  Esc back",
+            Language::Spanish => "Enter/Ctrl+S confirmar respuesta  ·  Esc volver",
+            Language::French => "Entrée/Ctrl+S confirmer  ·  Échap retour",
+            Language::German => "Enter/Ctrl+S bestätigen  ·  Esc zurück",
+            Language::Japanese => "Enter/Ctrl+S 確定  ·  Esc 戻る",
         },
         Key::DialogQuestionMultiHint => match lang {
-            Language::English => "Space toggle  ·  Enter confirm  ·  Tab next  ·  Esc dismiss",
-            Language::Spanish => "Espacio marcar  ·  Enter confirmar  ·  Tab sig.  ·  Esc cerrar",
-            Language::French => "Espace cocher  ·  Entrée valider  ·  Tab suiv.  ·  Échap fermer",
-            Language::German => "Leertaste wählen  ·  Enter ok  ·  Tab weiter  ·  Esc schließen",
-            Language::Japanese => "Space 切替  ·  Enter 確定  ·  Tab 次へ  ·  Esc 閉じる",
+            Language::English => "Space toggle  ·  Ctrl+S send  ·  Ctrl+O/+X files  ·  Esc",
+            Language::Spanish => "Espacio marcar  ·  Ctrl+S enviar  ·  Ctrl+O/+X adjuntos  ·  Esc",
+            Language::French => "Espace cocher  ·  Ctrl+S envoyer  ·  Ctrl+O/+X fichiers  ·  Échap",
+            Language::German => "Leertaste wählen  ·  Ctrl+S senden  ·  Ctrl+O/+X Dateien  ·  Esc",
+            Language::Japanese => "Space 切替  ·  Ctrl+S 送信  ·  Ctrl+O/+X 添付  ·  Esc",
         },
         Key::DialogQuestionSingleHint => match lang {
-            Language::English => "1-9 or Enter select  ·  Arrows move  ·  Esc dismiss",
-            Language::Spanish => "1-9 o Enter elegir  ·  Flechas mover  ·  Esc cerrar",
-            Language::French => "1-9 ou Entrée choisir  ·  Flèches bouger  ·  Échap fermer",
-            Language::German => "1-9 oder Enter wählen  ·  Pfeile bewegen  ·  Esc schließen",
-            Language::Japanese => "1-9 または Enter 選択  ·  矢印 移動  ·  Esc 閉じる",
+            Language::English => "1-9/Enter select  ·  Ctrl+O/+X files  ·  Ctrl+S send  ·  Esc",
+            Language::Spanish => {
+                "1-9/Enter elegir  ·  Ctrl+O/+X adjuntos  ·  Ctrl+S enviar  ·  Esc"
+            }
+            Language::French => {
+                "1-9/Entrée choisir  ·  Ctrl+O/+X fichiers  ·  Ctrl+S envoyer  ·  Échap"
+            }
+            Language::German => "1-9/Enter wählen  ·  Ctrl+O/+X Dateien  ·  Ctrl+S senden  ·  Esc",
+            Language::Japanese => "1-9/Enter 選択  ·  Ctrl+O/+X 添付  ·  Ctrl+S 送信  ·  Esc",
+        },
+        Key::DialogAttachFilePrompt => match lang {
+            Language::English => "Attach file path",
+            Language::Spanish => "Adjuntar ruta de archivo",
+            Language::French => "Joindre un chemin de fichier",
+            Language::German => "Dateipfad anhängen",
+            Language::Japanese => "ファイルパスを添付",
+        },
+        Key::DialogAttachFileHint => match lang {
+            Language::English => "Enter attach path  ·  Esc cancel",
+            Language::Spanish => "Enter adjuntar ruta  ·  Esc cancelar",
+            Language::French => "Entrée joindre le chemin  ·  Échap annuler",
+            Language::German => "Enter Pfad anhängen  ·  Esc abbrechen",
+            Language::Japanese => "Enter パスを添付  ·  Esc キャンセル",
+        },
+        Key::DialogAttachments => match lang {
+            Language::English => "Attachments",
+            Language::Spanish => "Adjuntos",
+            Language::French => "Pièces jointes",
+            Language::German => "Anhänge",
+            Language::Japanese => "添付ファイル",
         },
         Key::DialogPlanApproveBuild => match lang {
             Language::English => "Approve plan and start building",
@@ -881,6 +909,7 @@ pub const fn t(lang: Language, key: Key) -> &'static str {
 mod tests {
     use super::{Key, Language, t};
     use std::collections::HashSet;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn five_distinct_languages_round_trip() {
@@ -891,6 +920,19 @@ mod tests {
             assert_eq!(Language::from_code(lang.code()), Some(lang));
             assert_eq!(Language::from_code(lang.english_name()), Some(lang));
             assert_eq!(Language::from_code(lang.native_name()), Some(lang));
+        }
+    }
+
+    #[test]
+    fn question_hints_fit_the_dialog_panel() {
+        for lang in Language::ALL {
+            for key in [Key::DialogQuestionMultiHint, Key::DialogQuestionSingleHint] {
+                assert!(
+                    UnicodeWidthStr::width(t(lang, key)) <= 74,
+                    "{lang:?} {key:?} is too wide: {}",
+                    t(lang, key)
+                );
+            }
         }
     }
 
