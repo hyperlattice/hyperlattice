@@ -1746,6 +1746,9 @@ fn remove_session_from_groups(state: &mut State, session: SessionId) -> bool {
 }
 
 fn add_session_to_group(state: &mut State, session: SessionId, name: String) {
+    if session_group(state, session) == Some(name.as_str()) {
+        return;
+    }
     remove_session_from_groups(state, session);
     state.session_groups.entry(name).or_default().push(session);
 }
@@ -4190,6 +4193,22 @@ mod tests {
         assert!(state.sidebar.session_group_order.is_empty());
         let visible = rows(&state.sidebar, &state.model);
         assert_eq!(visible[0], Row::Group(super::group_row_id("beta")));
+    }
+
+    #[test]
+    fn readding_a_chat_to_its_group_preserves_group_state() {
+        let state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut sidebar = crate::sidebar::State::default();
+        super::add_session_to_group(&mut sidebar, session, "release".to_string());
+        sidebar.collapsed_groups.insert("release".to_string());
+        sidebar.session_group_order.push("release".to_string());
+
+        super::add_session_to_group(&mut sidebar, session, "release".to_string());
+
+        assert_eq!(sidebar.session_groups.get("release"), Some(&vec![session]));
+        assert!(sidebar.collapsed_groups.contains("release"));
+        assert_eq!(sidebar.session_group_order, vec!["release"]);
     }
 
     #[test]
