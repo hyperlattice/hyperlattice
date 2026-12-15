@@ -119,6 +119,15 @@ fn scan_retained_gitdirs(
     if dir.join("HEAD").is_file() && dir.join("config").is_file() {
         gitdirs.push(dir.to_path_buf());
         let nested = dir.join("modules");
+        if nested
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(
+                "retained submodule metadata contains a symlink; repair it before removing the worktree"
+                    .to_owned(),
+            );
+        }
         if nested.is_dir() {
             scan_retained_gitdirs(&nested, depth + 1, gitdirs)?;
         }
@@ -2533,7 +2542,10 @@ printf ran > hook-ran.txt
 
 #[cfg(test)]
 mod checkout_option_tests {
-    use super::{checkout_parallel_config, create, prepare_for_removal, run_git_output_with_input};
+    use super::{
+        checkout_parallel_config, create, prepare_for_removal, run_git_output_with_input,
+        worktree_gitdir,
+    };
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -2993,6 +3005,19 @@ mod checkout_option_tests {
         let error = prepare_for_removal(&retained_unpublished).unwrap_err();
         assert!(error.contains("not known to be reachable"), "{error}");
         assert!(retained_unpublished.join("inner").is_dir());
+
+        let nested_symlink = temp.path().join("worktrees/nested-symlink");
+        create(&root, "submodules/nested-symlink", &nested_symlink).unwrap();
+        std::fs::remove_dir_all(nested_symlink.join("inner")).unwrap();
+        std::fs::create_dir(nested_symlink.join("inner")).unwrap();
+        let inner_modules = worktree_gitdir(&nested_symlink)
+            .unwrap()
+            .join("modules/inner/modules");
+        let moved_modules = temp.path().join("moved-inner-modules");
+        std::fs::rename(&inner_modules, &moved_modules).unwrap();
+        std::os::unix::fs::symlink(&moved_modules, &inner_modules).unwrap();
+        let error = prepare_for_removal(&nested_symlink).unwrap_err();
+        assert!(error.contains("contains a symlink"), "{error}");
 
         std::fs::write(root.join("sparse.txt"), "/inner/\n").unwrap();
         std::fs::write(
