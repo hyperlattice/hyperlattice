@@ -384,6 +384,12 @@ fn keybinding_shortcut_matches(key: KeyCombo, tokens: &[String]) -> bool {
         return false;
     }
     let parts = keybinding_key_parts(key);
+    let includes_key_token = tokens
+        .iter()
+        .any(|token| !matches!(token.as_str(), "ctrl" | "alt" | "shift" | "super"));
+    if includes_key_token && parts.len() != tokens.len() {
+        return false;
+    }
     tokens
         .iter()
         .all(|token| parts.iter().any(|part| part == token))
@@ -821,6 +827,23 @@ mod tests {
             assert_eq!(rows[0].command.id, "palette.open");
         }
         assert!(keybinding_rows(&bindings, &specs, "shift k").is_empty());
+
+        let shifted = vec![
+            Binding {
+                key: KeyCombo::parse("ctrl+shift+g").unwrap(),
+                command: Command::new("terminal.grid"),
+                when: None,
+            },
+            Binding {
+                key: KeyCombo::parse("ctrl+g").unwrap(),
+                command: Command::new("editor.external"),
+                when: None,
+            },
+        ];
+        let rows = keybinding_rows(&shifted, &[], "ctrl g");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command.id, "editor.external");
+        assert_eq!(keybinding_rows(&shifted, &[], "ctrl").len(), 2);
 
         let plus = vec![Binding {
             key: KeyCombo::parse("ctrl++").unwrap(),
