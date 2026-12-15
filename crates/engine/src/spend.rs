@@ -11,7 +11,37 @@ const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
 const READ_BUFFER: usize = 64 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
-const LEDGER_VERSION: u32 = 3;
+const LEDGER_VERSION: u32 = 4;
+
+fn allocate_weighted(amount: u64, weights: &[(i64, u64)]) -> Vec<(i64, u64)> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    let total: u128 = weights.iter().map(|(_, weight)| u128::from(*weight)).sum();
+    if total == 0 || u128::from(amount) > total {
+        return Vec::new();
+    }
+    let mut shares = Vec::with_capacity(weights.len());
+    let mut allocated = 0_u64;
+    for &(at, weight) in weights {
+        let share = (u128::from(amount) * u128::from(weight) / total) as u64;
+        allocated += share;
+        shares.push((at, weight, share));
+    }
+    let mut remainder = amount - allocated;
+    for (_, weight, share) in &mut shares {
+        let extra = (*weight - *share).min(remainder);
+        *share += extra;
+        remainder -= extra;
+        if remainder == 0 {
+            break;
+        }
+    }
+    shares
+        .into_iter()
+        .filter_map(|(at, _, share)| (share > 0).then_some((at, share)))
+        .collect()
+}
 
 #[derive(serde::Deserialize)]
 struct SpendLine {
@@ -77,7 +107,7 @@ struct Tally {
     #[serde(default)]
     running_reasoning_total: u64,
     #[serde(default)]
-    token_total_at_reasoning: u64,
+    reasoning_gap: Vec<(i64, u64)>,
     last_message: Option<(String, u64, u64)>,
     spent: Vec<(i64, u64)>,
     #[serde(default)]
@@ -85,6 +115,19 @@ struct Tally {
 }
 
 impl Tally {
+    fn push_reasoning(&mut self, at: i64, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        if let Some((last_at, last_tokens)) = self.reasoning_spent.last_mut()
+            && *last_at == at
+        {
+            *last_tokens += tokens;
+        } else {
+            self.reasoning_spent.push((at, tokens));
+        }
+    }
+
     fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) -> bool {
         if listed == Some(self.offset) {
             return false;
@@ -127,7 +170,7 @@ impl Tally {
         else {
             return;
         };
-        let (tokens, reasoning) = match format {
+        let tokens = match format {
             Format::Codex => {
                 let Some(payload) = entry.payload else {
                     return;
@@ -148,28 +191,29 @@ impl Tally {
                     total - self.running_total
                 };
                 self.running_total = total;
+                if reset {
+                    self.running_reasoning_total = 0;
+                    self.reasoning_gap.clear();
+                }
                 if let Some(reasoning_total) = usage.reasoning_output_tokens {
-                    let total_since_reasoning = if reset || self.token_total_at_reasoning > total {
-                        total
-                    } else {
-                        total - self.token_total_at_reasoning
-                    };
-                    let reasoning = if reset || reasoning_total < self.running_reasoning_total {
+                    let reasoning = if reasoning_total < self.running_reasoning_total {
                         reasoning_total
                     } else {
                         reasoning_total - self.running_reasoning_total
-                    }
-                    .min(total_since_reasoning);
+                    };
                     self.running_reasoning_total = reasoning_total;
-                    self.token_total_at_reasoning = total;
-                    (spent, reasoning)
-                } else {
-                    if reset {
-                        self.running_reasoning_total = 0;
-                        self.token_total_at_reasoning = total;
+                    let mut weights = std::mem::take(&mut self.reasoning_gap);
+                    weights.push((at, spent));
+                    let gap_total = weights
+                        .iter()
+                        .fold(0_u64, |total, (_, weight)| total.saturating_add(*weight));
+                    for (at, tokens) in allocate_weighted(reasoning.min(gap_total), &weights) {
+                        self.push_reasoning(at, tokens);
                     }
-                    (spent, 0)
+                } else if spent > 0 {
+                    self.reasoning_gap.push((at, spent));
                 }
+                spent
             }
             Format::Claude => {
                 if entry.kind.as_deref() != Some("assistant") {
@@ -208,7 +252,7 @@ impl Tally {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                match &mut self.last_message {
+                let (tokens, reasoning) = match &mut self.last_message {
                     Some((last, counted, counted_reasoning)) if !id.is_empty() && last == &id => {
                         let extra = tokens.saturating_sub(*counted);
                         let extra_reasoning = reasoning.saturating_sub(*counted_reasoning);
@@ -220,14 +264,13 @@ impl Tally {
                         *last = Some((id, tokens, reasoning));
                         (tokens, reasoning)
                     }
-                }
+                };
+                self.push_reasoning(at, reasoning);
+                tokens
             }
         };
         if tokens > 0 {
             self.spent.push((at, tokens));
-        }
-        if reasoning > 0 {
-            self.reasoning_spent.push((at, reasoning));
         }
     }
 }
@@ -596,14 +639,7 @@ mod tests {
                 (now.timestamp(), 100),
             ]
         );
-        assert_eq!(
-            tally.reasoning_spent,
-            vec![
-                (now.timestamp(), 120),
-                (now.timestamp(), 130),
-                (now.timestamp(), 100),
-            ]
-        );
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 350)]);
     }
 
     #[test]
@@ -627,9 +663,34 @@ mod tests {
         for line in &lines {
             tally.record(line, Format::Codex);
         }
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 180)]);
+    }
+
+    #[test]
+    fn codex_reasoning_is_distributed_across_missing_samples() {
+        let now = Utc::now();
+        let old = now - Duration::hours(10);
+        let mut tally = Tally::default();
+        let lines = [
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":10,\"reasoning_output_tokens\":0}}}}}}}}\n",
+                (now - Duration::hours(11)).to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":100}}}}}}}}\n",
+                old.to_rfc3339()
+            ),
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":110,\"reasoning_output_tokens\":100}}}}}}}}\n",
+                now.to_rfc3339()
+            ),
+        ];
+        for line in &lines {
+            tally.record(line, Format::Codex);
+        }
         assert_eq!(
             tally.reasoning_spent,
-            vec![(now.timestamp(), 50), (now.timestamp(), 130)]
+            vec![(old.timestamp(), 90), (now.timestamp(), 10)]
         );
     }
 
@@ -650,10 +711,7 @@ mod tests {
         for line in &lines {
             tally.record(line, Format::Codex);
         }
-        assert_eq!(
-            tally.reasoning_spent,
-            vec![(now.timestamp(), 120), (now.timestamp(), 200)]
-        );
+        assert_eq!(tally.reasoning_spent, vec![(now.timestamp(), 320)]);
     }
 
     #[test]
