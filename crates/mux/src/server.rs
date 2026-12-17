@@ -6185,17 +6185,12 @@ fn spawn_process(
 
 #[cfg(target_os = "linux")]
 fn duplicate_pty_master_for_output(master: &dyn MasterPty) -> Option<std::fs::File> {
-    // Linux /dev/fd reopens /dev/ptmx instead of duplicating the existing master.
-    // pidfd_getfd duplicates the live descriptor without requiring unsafe fd borrowing.
-    let fd = master.as_raw_fd()?;
-    let pidfd = rustix::process::pidfd_open(
-        rustix::process::getpid(),
-        rustix::process::PidfdFlags::empty(),
-    )
-    .ok()?;
-    rustix::process::pidfd_getfd(&pidfd, fd, rustix::process::PidfdGetfdFlags::empty())
+    // Duplicate the existing PTY with F_DUPFD_CLOEXEC. Reopening /dev/fd
+    // would allocate a new master, and pidfd_getfd can be denied in containers.
+    filedescriptor::FileDescriptor::dup(&master.as_raw_fd()?)
+        .ok()?
+        .as_file()
         .ok()
-        .map(std::fs::File::from)
 }
 
 fn spawn_process_with_id(

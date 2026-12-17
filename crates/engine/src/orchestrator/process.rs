@@ -54,10 +54,10 @@ pub(super) fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine)
             native_id,
             resume_session,
         } => {
-            cursor.session_id = Some(resume_session);
-            if native_id.is_some() {
+            if native_id.is_some() || cursor.session_id != Some(resume_session) {
                 cursor.native_session_id = native_id;
             }
+            cursor.session_id = Some(resume_session);
         }
         HeadlessLine::Agent { event } => {
             cursor.event_count += 1;
@@ -98,32 +98,32 @@ pub(super) fn apply_headless_line(cursor: &mut OutputCursor, line: HeadlessLine)
 }
 
 pub fn scan_headless_output(path: &Path, cursor: &mut OutputCursor) -> Result<u64> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let length = path.metadata()?.len();
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let length = file.metadata()?.len();
     if length < cursor.stdout_offset {
         cursor.stdout_offset = 0;
     }
-    if length == cursor.stdout_offset {
+    let start = cursor.stdout_offset;
+    if length == start {
         return Ok(0);
     }
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    reader.seek(SeekFrom::Start(cursor.stdout_offset))?;
-    let start = cursor.stdout_offset;
-    let mut line = String::new();
+    file.seek(SeekFrom::Start(start))?;
+    // A producer can append during the poll, including half a UTF-8 character.
+    // Only commit complete records from the sampled range.
+    let mut reader = BufReader::new(file.take(length - start));
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let read = reader.read_line(&mut line)? as u64;
-        if read == 0 {
+        let read = reader.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
             break;
         }
-        if !line.ends_with('\n') {
-            break;
-        }
-        cursor.stdout_offset += read;
-        if let Ok(parsed) = serde_json::from_str::<HeadlessLine>(&line) {
+        cursor.stdout_offset += read as u64;
+        if let Ok(parsed) = serde_json::from_slice::<HeadlessLine>(&line) {
             apply_headless_line(cursor, parsed);
         }
     }
@@ -161,11 +161,11 @@ pub fn scan_stderr(path: &Path, cursor: &mut OutputCursor) -> Result<u64> {
     Ok(delta)
 }
 
-fn scan_process_output(worker: &mut WorkerRecord) -> Result<()> {
+fn scan_process_output(worker: &mut WorkerRecord) -> Result<u64> {
     let Some(process) = &worker.process else {
-        return Ok(());
+        return Ok(0);
     };
-    scan_headless_output(&process.stdout, &mut worker.output)?;
+    let scanned = scan_headless_output(&process.stdout, &mut worker.output)?;
     scan_stderr(&process.stderr, &mut worker.output)?;
     if let WorkerDriver::Structured { session_id, .. } = &mut worker.driver {
         *session_id = worker.output.session_id;
@@ -178,7 +178,7 @@ fn scan_process_output(worker: &mut WorkerRecord) -> Result<()> {
     {
         worker.branch = Some(branch);
     }
-    Ok(())
+    Ok(scanned)
 }
 
 fn derive_status(worker: &WorkerRecord) -> WorkerStatus {
@@ -212,7 +212,7 @@ fn derive_status(worker: &WorkerRecord) -> WorkerStatus {
 
 #[cfg(unix)]
 fn pid_raw(pid: u32) -> Option<rustix::process::Pid> {
-    rustix::process::Pid::from_raw(pid as i32)
+    rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)
 }
 
 #[cfg(unix)]
@@ -220,6 +220,14 @@ pub fn pid_alive(pid: u32) -> bool {
     let Some(pid) = pid_raw(pid) else {
         return false;
     };
+    // A zombie still has a PID until its parent reaps it, but cannot do work.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+        && let Some(end) = stat.iter().rposition(|&byte| byte == b')')
+        && matches!(stat.get(end + 2), Some(b'Z' | b'X'))
+    {
+        return false;
+    }
     match rustix::process::test_kill_process(pid) {
         Ok(()) => true,
         Err(error) => error != rustix::io::Errno::SRCH,
@@ -265,41 +273,59 @@ pub fn terminate_pid(pid: u32) -> std::io::Result<()> {
 }
 
 pub fn read_tail(path: &Path, lines: usize) -> Result<Vec<String>> {
-    if lines == 0 || !path.exists() {
+    if lines == 0 {
         return Ok(Vec::new());
     }
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
-    let mut position = length;
-    let mut chunks = Vec::new();
-    let mut newlines = 0_usize;
-    while position > 0 && newlines <= lines {
-        let read_len = 8192_usize.min(position as usize);
-        position -= read_len as u64;
-        let mut chunk = vec![0_u8; read_len];
-        file.seek(SeekFrom::Start(position))?;
-        file.read_exact(&mut chunk)?;
-        newlines += byte_line_count(&chunk);
-        chunks.push(chunk);
+    match File::open(path) {
+        Ok(file) => Ok(read_tail_bounded(file, lines, u64::MAX)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
     }
-    let total = chunks.iter().map(Vec::len).sum();
-    let mut bytes = Vec::with_capacity(total);
-    for chunk in chunks.iter().rev() {
-        bytes.extend_from_slice(chunk);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut rows = text.lines().map(str::to_owned).collect::<Vec<_>>();
-    if position > 0 && !rows.is_empty() {
-        rows.remove(0);
-    }
-    if rows.len() > lines {
-        rows.drain(..rows.len() - lines);
-    }
-    Ok(rows)
 }
 
-fn byte_line_count(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|byte| **byte == b'\n').count()
+/// Read whole lines within the byte limit, including an unterminated final line.
+pub fn read_tail_bounded(
+    mut file: File,
+    lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<Vec<String>> {
+    if lines == 0 || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let length = file.metadata()?.len();
+    // Inspect one preceding byte to distinguish a complete first line from a fragment.
+    let floor = length.saturating_sub(max_bytes).saturating_sub(1);
+    let mut position = length;
+    let mut remaining = lines;
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    while position > floor {
+        let count = (position - floor).min(chunk.len() as u64) as usize;
+        position -= count as u64;
+        file.seek(SeekFrom::Start(position))?;
+        file.read_exact(&mut chunk[..count])?;
+        for &byte in chunk[..count].iter().rev() {
+            if byte == b'\n' && !bytes.is_empty() {
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            bytes.push(byte);
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    if length > max_bytes && remaining > 0 {
+        // The oldest line crossed the byte limit.
+        bytes.truncate(bytes.iter().rposition(|&byte| byte == b'\n').unwrap_or(0));
+    }
+    bytes.reverse();
+    Ok(String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 impl OrchestratorStore {
@@ -307,16 +333,14 @@ impl OrchestratorStore {
         let _lock = self.lock()?;
         worker = self.read_worker_cached(worker.id)?;
         self.reconcile_launch_reservation(&worker)?;
-        let before_bytes = worker.output.stdout_offset;
-        scan_process_output(&mut worker)?;
+        let mut output_bytes = scan_process_output(&mut worker)?;
         if worker.process.as_ref().is_some_and(|process| {
             !pid_alive(process.pid)
                 && worker.output.result_success.is_none()
                 && worker.output.result_error.is_none()
         }) {
-            scan_process_output(&mut worker)?;
+            output_bytes += scan_process_output(&mut worker)?;
         }
-        let output_bytes = worker.output.stdout_offset.saturating_sub(before_bytes);
         let old_status = worker.status;
         worker.status = derive_status(&worker);
         worker.error = worker

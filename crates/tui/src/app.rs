@@ -4649,7 +4649,9 @@ fn snooze_deadline(value: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Ut
     if seconds <= 0 {
         return None;
     }
-    Some(Some(now + chrono::Duration::seconds(seconds)))
+    Some(Some(now.checked_add_signed(
+        chrono::Duration::try_seconds(seconds)?,
+    )?))
 }
 
 fn local_datetime(date: chrono::NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
@@ -4771,7 +4773,6 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
     let mut seconds = 0i64;
     let mut digits = String::new();
     let mut unit = String::new();
-    let mut consumed = false;
     let mut flush = |digits: &mut String, unit: &mut String| -> Option<()> {
         if digits.is_empty() {
             return None;
@@ -4794,19 +4795,18 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
         if c.is_ascii_digit() {
             if !unit.is_empty() && !digits.is_empty() {
                 flush(&mut digits, &mut unit)?;
-                consumed = true;
             }
             digits.push(c);
         } else if c.is_whitespace() {
             continue;
-        } else if c.is_ascii_alphabetic() {
+        } else if c.is_ascii_alphabetic() && !digits.is_empty() {
             unit.push(c);
         } else {
             return None;
         }
     }
     flush(&mut digits, &mut unit)?;
-    if !consumed && seconds == 0 || seconds <= 0 {
+    if seconds <= 0 {
         return None;
     }
     let delta = chrono::Duration::try_seconds(seconds)?;
@@ -10907,6 +10907,9 @@ mod tests {
         assert_eq!(parse_custom_snooze("garbage", now), None);
         assert_eq!(parse_custom_snooze("90", now), None);
         assert_eq!(parse_custom_snooze("", now), None);
+        assert_eq!(parse_custom_snooze("h2", now), None);
+        assert_eq!(snooze_deadline("9223372036854775807", now), None);
+        assert_eq!(snooze_deadline("10000000000000", now), None);
         assert_eq!(parse_custom_snooze("0am", now), None);
         assert_eq!(parse_custom_snooze("13pm", now), None);
         assert_eq!(parse_custom_snooze("23am", now), None);

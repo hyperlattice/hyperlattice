@@ -4,7 +4,7 @@ use super::{invalid, validate_label, write_current_run};
 use chrono::Utc;
 use sha2::Digest as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 pub struct NewWorker {
@@ -290,20 +290,36 @@ impl OrchestratorStore {
     pub fn append_event(&mut self, event: ControlPlaneEvent) -> Result<EventEnvelope> {
         let _lock = self.lock()?;
         let path = self.root.join("events.jsonl");
-        let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        secure_file(&file)?;
+        let length = file.metadata()?.len();
         let cached = *self.event_sequence_cache.borrow();
+        let mut needs_newline = false;
         let sequence = if let Some((cached_length, next)) = cached
             && cached_length == length
         {
             next
+        } else if length == 0 {
+            1
         } else {
-            read_tail(&path, 8)?
-                .into_iter()
-                .filter_map(|line| serde_json::from_str::<EventEnvelope>(&line).ok())
-                .map(|event| event.sequence)
-                .max()
-                .unwrap_or(0)
-                + 1
+            // A valid final JSON record need not have a trailing newline.
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            needs_newline = last[0] != b'\n';
+            let recent = read_tail(&path, 8)?;
+            let last_sequence = match recent.iter().rfind(|line| !line.trim().is_empty()) {
+                Some(line) => serde_json::from_str::<EventEnvelope>(line)?.sequence,
+                // Do not restart numbering after a run of blank lines.
+                None => self.events()?.last().map_or(0, |event| event.sequence),
+            };
+            last_sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("event sequence exhausted"))?
         };
         let envelope = EventEnvelope {
             sequence,
@@ -311,14 +327,16 @@ impl OrchestratorStore {
             at: Utc::now(),
             event,
         };
-        let mut encoded = serde_json::to_vec(&envelope)?;
+        let mut encoded = Vec::new();
+        if needs_newline {
+            encoded.push(b'\n');
+        }
+        serde_json::to_writer(&mut encoded, &envelope)?;
         encoded.push(b'\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        secure_file(&file)?;
         file.write_all(&encoded)?;
-        self.event_sequence_cache
-            .borrow_mut()
-            .replace((length + encoded.len() as u64, sequence + 1));
+        *self.event_sequence_cache.borrow_mut() = sequence
+            .checked_add(1)
+            .map(|next| (length + encoded.len() as u64, next));
         Ok(envelope)
     }
 

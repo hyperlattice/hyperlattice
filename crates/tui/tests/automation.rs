@@ -488,14 +488,7 @@ fn subprocess_pipe_holders_do_not_delay_gate_skip_records() {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    hl_engine::orchestrator::pid_alive(pid)
 }
 
 #[cfg(unix)]

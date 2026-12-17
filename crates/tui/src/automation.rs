@@ -1154,20 +1154,7 @@ fn read_pid(paths: &Paths) -> Option<u32> {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some((_, state)) = stat.rsplit_once(") ")
-            && state.starts_with('Z')
-        {
-            return false;
-        }
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        hl_engine::orchestrator::pid_alive(pid)
     }
     #[cfg(windows)]
     {
@@ -1280,10 +1267,15 @@ struct LegacyActiveRun {
 fn unix_process_stat(pid: u32) -> Option<(u32, u32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, fields) = stat.rsplit_once(") ")?;
-    let fields: Vec<&str> = fields.split_whitespace().collect();
-    let ppid = fields.get(1)?.parse().ok()?;
-    let group = fields.get(2)?.parse().ok()?;
-    let started = fields.get(19)?.parse().ok()?;
+    let mut fields = fields.split_whitespace();
+    // Exited members can remain in /proc until reaped. They cannot keep a job active.
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    let ppid = fields.next()?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    // starttime is field 22, after pgrp (field 5).
+    let started = fields.nth(16)?.parse().ok()?;
     Some((ppid, group, started))
 }
 

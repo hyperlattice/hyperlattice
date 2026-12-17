@@ -41,13 +41,20 @@ impl Screen {
                     "\"{expected}\" never appeared. The screen shows:\n{text}"
                 ));
             }
-            if let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(50)) {
-                if bytes.windows(4).any(|window| window == b"\x1b[6n") {
-                    self.input.write_all(b"\x1b[1;1R").unwrap();
+            let bytes = match self.output.recv_timeout(Duration::from_millis(50)) {
+                Ok(bytes) => bytes,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "PTY closed before {expected:?} appeared. Screen shows\n{text}"
+                    ));
                 }
-                self.parser.process(&bytes);
-                self.raw.extend_from_slice(&bytes);
+            };
+            if bytes.windows(4).any(|window| window == b"\x1b[6n") {
+                self.input.write_all(b"\x1b[1;1R").unwrap();
             }
+            self.parser.process(&bytes);
+            self.raw.extend_from_slice(&bytes);
         }
     }
 
@@ -111,6 +118,7 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         .expect("a pseudo terminal");
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
     command.cwd(workspace);
+    command.env_remove("NO_COLOR");
     command.env("COLORTERM", "truecolor");
     command.env("PROMPT", "HL_SHELL$G");
     command.env("PS1", "HL_SHELL>");
@@ -621,6 +629,7 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
     command.arg("setup");
     command.env("HOME", &home);
+    command.env("CODEX_HOME", home.join(".codex"));
     command.env(
         "PATH",
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),

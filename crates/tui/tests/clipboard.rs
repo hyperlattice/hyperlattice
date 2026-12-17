@@ -367,13 +367,20 @@ esac
 #[test]
 fn clipboard_clear_rejects_invalid_age_values() {
     let dir = tempfile::tempdir().unwrap();
-    let output = clipboard(dir.path(), &["clear", "--older-than", "0d"], None);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("invalid --older-than")
-    );
+    for age in [
+        "0d",
+        "9223372036854775807s",
+        "10000000000000s",
+        "9223372036854775807d",
+    ] {
+        let output = clipboard(dir.path(), &["clear", "--older-than", age], None);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("invalid --older-than")
+        );
+    }
 }
 
 #[test]
