@@ -10922,14 +10922,14 @@ run_on_worktree_create = true
                 .is_err_and(|error| error.contains("timed out")),
             "{result:?}"
         );
-        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+        let child: u32 = std::fs::read_to_string(dir.path().join("child.pid"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -11177,7 +11177,9 @@ run_on_worktree_create = true
             cancelled,
         ));
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !dir.path().join("child.pid").exists() {
+            while !std::fs::read_to_string(dir.path().join("child.pid"))
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -11189,14 +11191,14 @@ run_on_worktree_create = true
             .expect("cancellation timed out")
             .unwrap();
         assert!(matches!(result, Err(ref error) if error == "cancelled"));
-        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+        let child: u32 = std::fs::read_to_string(dir.path().join("child.pid"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -11227,7 +11229,9 @@ run_on_worktree_create = true
             cancelled,
         ));
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !dir.path().join("child.pid").exists() {
+            while !std::fs::read_to_string(dir.path().join("child.pid"))
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -11235,14 +11239,14 @@ run_on_worktree_create = true
         .expect("setup child did not start");
         task.abort();
         let _ = task.await;
-        let child: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+        let child: u32 = std::fs::read_to_string(dir.path().join("child.pid"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -11534,7 +11538,9 @@ async = false
             .path()
             .join(".worktrees/feature-clear-setup/child.pid");
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !pid_file.exists() {
+            while !std::fs::read_to_string(&pid_file)
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -11571,14 +11577,14 @@ async = false
         assert!(!live.worktree_setups.contains_key(&session));
         assert!(live.active_turns.contains(&session));
 
-        let child: i32 = std::fs::read_to_string(pid_file)
+        let child: u32 = std::fs::read_to_string(pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -11645,7 +11651,9 @@ async = false
             .path()
             .join(".worktrees/feature-delete-setup/child.pid");
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !pid_file.exists() {
+            while !std::fs::read_to_string(&pid_file)
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -11677,14 +11685,14 @@ async = false
         .expect("deleted setup timed out");
         live.complete(job);
 
-        let child: i32 = std::fs::read_to_string(pid_file)
+        let child: u32 = std::fs::read_to_string(pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -11771,7 +11779,9 @@ run_on_worktree_create = true
             .path()
             .join(".worktrees/feature-shutdown-setup/child.pid");
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !pid_file.exists() {
+            while !std::fs::read_to_string(&pid_file)
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -11782,14 +11792,14 @@ run_on_worktree_create = true
         tokio::time::timeout(Duration::from_secs(3), shutdown.recv())
             .await
             .expect("interactive shutdown did not finish");
-        let child: i32 = std::fs::read_to_string(pid_file)
+        let child: u32 = std::fs::read_to_string(pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let pid = rustix::process::Pid::from_raw(child).unwrap();
+        assert!(child > 0);
         for _ in 0..20 {
-            if rustix::process::test_kill_process(pid).is_err() {
+            if !crate::orchestrator::pid_alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

@@ -72,9 +72,6 @@ fn push_colored(
     reset: &'static [u8],
     color: CrosstermColor,
 ) {
-    if Colored::ansi_color_disabled_memoized() {
-        return;
-    }
     if color == CrosstermColor::Reset {
         output.extend_from_slice(reset);
     } else {
@@ -223,6 +220,9 @@ impl<W: Write> Backend for BatchBackend<W> {
     {
         self.output.clear();
         let output = &mut self.output;
+        // Empty SGR parameters reset attributes, including bold and underline.
+        // Suppress the entire color command when NO_COLOR is set.
+        let color_enabled = !Colored::ansi_color_disabled_memoized();
         let mut fg = ratatui::style::Color::Reset;
         let mut bg = ratatui::style::Color::Reset;
         let mut underline_color = ratatui::style::Color::Reset;
@@ -237,8 +237,8 @@ impl<W: Write> Backend for BatchBackend<W> {
                 Self::queue_modifier_diff(output, modifier, cell.modifier)?;
                 modifier = cell.modifier;
             }
-            let fg_changed = cell.fg != fg;
-            let bg_changed = cell.bg != bg;
+            let fg_changed = color_enabled && cell.fg != fg;
+            let bg_changed = color_enabled && cell.bg != bg;
             if fg_changed && bg_changed {
                 push_colors(output, cell.fg.into_crossterm(), cell.bg.into_crossterm());
                 fg = cell.fg;
@@ -250,7 +250,7 @@ impl<W: Write> Backend for BatchBackend<W> {
                 push_color(output, b"48;", b"49", cell.bg.into_crossterm());
                 bg = cell.bg;
             }
-            if cell.underline_color != underline_color {
+            if color_enabled && cell.underline_color != underline_color {
                 push_underline_color(output, cell.underline_color.into_crossterm());
                 underline_color = cell.underline_color;
             }
@@ -394,7 +394,16 @@ mod tests {
 
         let crossterm_writer = SharedWriter::default();
         let mut crossterm = ratatui::backend::CrosstermBackend::new(crossterm_writer.clone());
-        crossterm.draw(content()).unwrap();
+        let mut reference = cells.clone();
+        if Colored::ansi_color_disabled_memoized() {
+            for (_, _, cell) in &mut reference {
+                cell.fg = Color::Reset;
+                cell.bg = Color::Reset;
+            }
+        }
+        crossterm
+            .draw(reference.iter().map(|(x, y, cell)| (*x, *y, cell)))
+            .unwrap();
 
         let batch_writer = SharedWriter::default();
         let mut batch = BatchBackend::new(batch_writer.clone());
@@ -427,6 +436,10 @@ mod tests {
             .unwrap();
         let bytes = writer.0.lock().unwrap();
         let text = String::from_utf8_lossy(&bytes);
+        if Colored::ansi_color_disabled_memoized() {
+            assert!(text.starts_with("\x1b[1;1Hab"), "{text:?}");
+            return;
+        }
         assert!(text.contains("\x1b[38;5;1m"));
         assert!(text.contains("\x1b[38;5;6m"));
         let first_color = text.find("\x1b[38;5;1m").unwrap();

@@ -14,7 +14,6 @@ use hl_mux::server::{ListenOptions as MuxListenOptions, NodeOptions, ResizePolic
 use hl_mux::wire::{Request, Response, ServerStatus};
 use serde::Serialize;
 use serde_json::json;
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -2189,26 +2188,10 @@ async fn status(paths: &Paths, json: bool) -> Result<()> {
 
 fn tail_text(path: &Path, lines: usize) -> Result<String> {
     const MAX_TAIL_READ: u64 = 256 * 1024;
-    let mut file =
+    let file =
         std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(MAX_TAIL_READ);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut rows: Vec<&str> = text.lines().collect();
-    if start != 0 && !rows.is_empty() {
-        rows.remove(0);
-    }
-    let rows = rows
-        .into_iter()
-        .rev()
-        .take(lines.clamp(1, 10_000))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>();
+    let rows =
+        hl_engine::orchestrator::read_tail_bounded(file, lines.clamp(1, 10_000), MAX_TAIL_READ)?;
     Ok(rows.join("\n"))
 }
 
@@ -2318,12 +2301,7 @@ fn private_file_check(path: &Path, fix: bool) -> DoctorCheck {
 
 #[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+    hl_engine::orchestrator::pid_alive(pid)
 }
 
 #[cfg(not(unix))]

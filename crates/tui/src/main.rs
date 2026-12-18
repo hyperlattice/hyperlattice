@@ -4237,7 +4237,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let count = if let Some(age) = older_than {
                 let age = clipboard::parse_age(&age)
                     .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
-                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
+                let cutoff = Utc::now().checked_sub_signed(age).ok_or_else(|| {
+                    eyre!("invalid --older-than value: age exceeds the supported date range")
+                })?;
+                clipboard::clear_history_before(&data, cutoff, keep.unwrap_or(usize::MAX))
                     .map_err(|error| eyre!("could not update clipboard history: {error}"))?
             } else {
                 clipboard::clear_history(&data, keep.unwrap_or(0))
