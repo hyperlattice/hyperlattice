@@ -1,0 +1,186 @@
+{
+  "agent": "claude",
+  "version": 2,
+  "label": "Claude Code",
+  "process_names": [
+    "claude",
+    "claude-code"
+  ],
+  "package_names": [
+    "@anthropic-ai/claude-code"
+  ],
+  "title_prefixes": [
+    "Claude Code"
+  ],
+  "rules": [
+    {
+      "id": "login_prompt",
+      "state": "blocked",
+      "kind": "auth",
+      "region": {
+        "last_lines": 20
+      },
+      "matcher": {
+        "contains": "Select login method:"
+      }
+    },
+    {
+      "id": "trust_dialog",
+      "state": "blocked",
+      "kind": "question",
+      "region": {
+        "last_lines": 4
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "I trust this folder"
+          },
+          {
+            "contains": "enter to confirm"
+          }
+        ]
+      }
+    },
+    {
+      "id": "permission_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": {
+        "last_lines": 20
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "Do you want to"
+          },
+          {
+            "any_of": [
+              {
+                "contains": "1. Yes"
+              },
+              {
+                "contains": "Esc to cancel"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "plan_approval",
+      "state": "blocked",
+      "kind": "permission",
+      "region": {
+        "last_lines": 20
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "Would you like to proceed?"
+          },
+          {
+            "contains": "1. Yes"
+          }
+        ]
+      }
+    },
+    {
+      "id": "question_menu",
+      "state": "blocked",
+      "kind": "question",
+      "region": {
+        "last_lines": 4
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "Enter to select"
+          },
+          {
+            "contains": "Esc to cancel"
+          }
+        ]
+      }
+    },
+    {
+      "id": "confirm_dialog",
+      "state": "blocked",
+      "kind": "question",
+      "region": "last_line",
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "enter to confirm"
+          },
+          {
+            "any_of": [
+              {
+                "contains": "esc to cancel"
+              },
+              {
+                "contains": "esc to close"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "interrupt_hint",
+      "state": "working",
+      "region": {
+        "last_lines": 10
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "contains": "esc to interrupt"
+      }
+    },
+    {
+      "id": "prompt_footer",
+      "state": "idle",
+      "region": {
+        "last_lines": 6
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          {
+            "contains": "? for shortcuts"
+          },
+          {
+            "contains": "shift+tab to cycle"
+          }
+        ]
+      }
+    },
+    {
+      "id": "input_box",
+      "state": "idle",
+      "region": {
+        "last_lines": 4
+      },
+      "matcher": {
+        "all_of": [
+          {
+            "starts_with": "❯"
+          },
+          {
+            "starts_with": "────────"
+          },
+          {
+            "not": {
+              "contains": "again to exit"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

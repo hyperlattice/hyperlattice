@@ -1,0 +1,17 @@
+Microsoft Windows [Version 10.0.26300.10253]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\work\project>devin
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.17.20
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+
+
+ ● ~\project
+────────────────────────────────────────────────────────────────────────────────
+❭ Ask Devin to build features, fix bugs, or work on your code
+────────────────────────────────────────────────────────────────────────────────
+Claude Fable 5.2 XHigh                                         Starting session…

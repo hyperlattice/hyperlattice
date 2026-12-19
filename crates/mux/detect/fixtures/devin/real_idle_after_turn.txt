@@ -1,0 +1,24 @@
+C:\work\project>devin
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.17.20
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Plan · 00% remaining (resets in 0h 0m)
+
+│ Run the shell command: echo hl-detect-test
+
+ ✓ echo hl-detect-test
+
+ The command ran successfully and printed:
+
+
+   hl-detect-test
+
+
+ ● ~\project
+────────────────────────────────────────── Run Shell Command to Echo Test Text ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+────────────────────────────────────────────────────────────────────────────────
+Claude Fable 5.2 XHigh                                                  00k (0%)

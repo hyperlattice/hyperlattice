@@ -1,0 +1,17 @@
+ Plan · 00% remaining (resets in 0h 0m)
+
+│ Run the shell command: echo hl-detect-test
+
+ ✓ echo hl-detect-test
+
+ The command ran successfully and printed:
+
+
+   hl-detect-test
+
+
+│ Run the shell command: mkdir hl-detect-test
+
+ ✗ mkdir hl-detect-test
+
+ ✱ Canceled. What should Devin do?

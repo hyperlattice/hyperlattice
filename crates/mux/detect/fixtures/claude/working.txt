@@ -1,0 +1,13 @@
+> add a retry to the upload client
+
+● I'll look at the upload client first.
+
+● Read(src/upload/client.rs)
+  ⎿  Read 212 lines
+
+✻ Pondering… (14s · ↓ 1.2k tokens · esc to interrupt)
+
+╭──────────────────────────────────────────────────────────────────────────╮
+│ >                                                                        │
+╰──────────────────────────────────────────────────────────────────────────╯
+  ⏵⏵ accept edits on (shift+tab to cycle)

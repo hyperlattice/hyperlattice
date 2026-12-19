@@ -1,0 +1,19 @@
+Microsoft Windows [Version 10.0.26300.10253]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\work\project>devin
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.17.20
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Plan · 00% remaining (resets in 0h 0m)
+
+│ Run the shell command: echo hl-detect-test
+
+⠐⠒ Thinking · 4s (esc twice to interrupt)
+───────────────────────────────────── Run the shell command: echo hl-detect-t… ─
+❭ Guide Devin while it works
+────────────────────────────────────────────────────────────────────────────────
+Claude Fable 5.2 XHigh                          Press Ctrl+L to clear the screen

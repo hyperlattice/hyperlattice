@@ -99,6 +99,13 @@ struct Args {
     home: Option<PathBuf>,
     #[arg(
         long,
+    #[arg(
+        long,
+        global = true,
+        value_name = "LABEL_OR_NAME",
+        help = "Run a `mux` API command on a saved machine from `hyperlattice machine list`"
+    )]
+    machine: Option<String>,
         value_name = "tcp://host:port",
         help = "Connect the interactive UI to a remote Hyperlattice daemon"
     )]
@@ -244,6 +251,11 @@ enum CliCommand {
     },
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
+    #[command(about = "Manage saved remote machines")]
+    Machine {
+        #[command(subcommand)]
+        command: hyperlattice::machine::MachineCommand,
+    },
         #[command(flatten)]
         connection: hl_mux::cli::ConnectionArgs,
         #[command(subcommand)]
@@ -660,6 +672,9 @@ enum ClipboardCommand {
         interval_ms: u64,
         #[arg(long, help = "Record the current text once and exit")]
         once: bool,
+    if args.machine.is_some() && !matches!(&args.command, Some(CliCommand::Mux { .. })) {
+        bail!("--machine only applies to `hyperlattice mux` commands that talk to a mux server");
+    }
         #[arg(long, help = "Do not record clipboard text containing this text")]
         exclude: Vec<String>,
         #[arg(long, help = "Read newline-delimited exclusion text from a file")]
@@ -929,6 +944,12 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && args.home.is_none()
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
+            if let Some(machine) = args.machine.as_deref() {
+                return hyperlattice::machine::run_mux_on_machine(
+                    &paths, machine, command, connection,
+                )
+                .await;
+            }
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
     let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
@@ -939,6 +960,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     node,
                     placement,
                     session,
+        Some(CliCommand::Machine { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::machine::run(&paths, command).await;
+        }
                 },
         }) => Some((node.clone(), placement.clone(), session.clone())),
         _ => None,

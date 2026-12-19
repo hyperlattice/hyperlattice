@@ -1,0 +1,18 @@
+  Reply with the single word ok.
+
+
+  ok
+
+
+  Run the shell command: echo hl-detect-test
+
+
+  $ echo hl-detect-test Rejected
+
+ ⠘⠣ Running  39 tokens
+    Tip: Cursor CLI is now Grok Build! Run `cursor-agent update` to switch.
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+  → Add a follow-up                                             ctrl+c to stop
+ ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  Grok 4.7 256K High Fast · 0.0%
+  ~\project · master

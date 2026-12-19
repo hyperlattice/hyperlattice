@@ -1,0 +1,23 @@
+────────────────────────────────────────────────────────────────────────────────
+  ctrl+c again to exit
+
+Resume this session with:
+claude --resume 00000000-0000-0000-0000-000000000000
+The batch file cannot be found.
+
+C:\work\project>set DISABLE_AUTOUPDATER=1
+
+C:\work\project>claude
+'claude' is not recognized as an internal or external command,
+operable program or batch file.
+
+C:\work\project>claude
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Opus 5.5 with medium effort · Claude plan
+ ▝▝   ▝▝   ~\project
+
+
+────────────────────────────────────────────────────────────────────────────────
+❯ Try "how does <filepath> work?"
+────────────────────────────────────────────────────────────────────────────────
+  • 14 new features · /changelog · ↓ to see 1 more

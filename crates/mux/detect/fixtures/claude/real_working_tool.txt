@@ -1,0 +1,23 @@
+  Updated: 74 features, 400 fixes, 179 other changes
+  /changelog for details
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks
+▎ each tool call for risky actions and prompt injection before executing, runs
+▎ the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+∷ Auto now compacts near 400k tokens · /autocompact 1m to opt out
+
+❯ Run the shell command: echo hl-detect-test
+
+● Bash(echo hl-detect-test)
+  ⎿  Running…
+
+✢ Whirlpooling… (3s · ↓ 44 tokens)
+
+────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent
+                                                                Auto-updating…

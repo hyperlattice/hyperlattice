@@ -1,0 +1,7 @@
+ $ cargo test -p uploader
+
+ Run this command?
+ Not in allowlist: cargo
+  → Run (once) (y)
+    Reject (esc or p)
+    Add Shell(cargo) to allowlist? (tab)

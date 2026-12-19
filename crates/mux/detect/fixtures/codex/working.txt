@@ -1,0 +1,10 @@
+› add a retry to the upload client
+
+• Explored
+  └ Read client.rs
+
+• Working (12s • esc to interrupt)
+
+› Summarize recent commits
+
+  gpt-5-codex · 87% context left

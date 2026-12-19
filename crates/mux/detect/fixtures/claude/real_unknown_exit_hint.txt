@@ -1,0 +1,19 @@
+● Bash(echo hl-detect-test)
+  ⎿  hl-detect-test
+  ⎿  Allowed by auto mode
+
+● The command ran and printed:
+
+  hl-detect-test
+
+✻ Worked for 6s · done 00:00
+
+❯ Use the AskUserQuestion tool to ask me one question: tea or coffee?
+
+● Declined to answer Claude's questions:
+  ⎿  · Tea or coffee? (Tea / Coffee)
+
+────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────
+  ctrl+c again to exit

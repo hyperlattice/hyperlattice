@@ -1,0 +1,24 @@
+  permissions for it so that I am asked to approve it first.
+
+
+• I’ll request escalated permissions for the same command.
+
+    ▸ Running echo hl-detect-test
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Do you approve running `echo hl-detect-test` with escalated
+  permissions?
+
+  $ echo hl-detect-test
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `echo hl-detect-test`
+     (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

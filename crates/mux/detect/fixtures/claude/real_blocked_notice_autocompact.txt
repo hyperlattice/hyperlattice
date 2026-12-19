@@ -1,0 +1,33 @@
+Microsoft Windows [Version 10.0.26300.10253]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\work\project>claude
+
+
+C:\work\project>claude
+ ▐▛███▛█   Claude Code v2.1.352
+▝▜██████▀  Opus 5.5 · Claude plan
+ ▝▝   ▝▝   ~\project
+
+  Updated: 74 features, 400 fixes, 179 other changes
+  /changelog for details
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks
+▎ each tool call for risky actions and prompt injection before executing, runs
+▎ the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+────────────────────────────────────────────────────────────────────────────────
+  Autocompact now defaults to 400k tokens
+
+  Auto will now compact near 400k tokens instead of 1M. Quality should stay
+  the same for most tasks at lower usage and cost, especially on long
+  sessions. You can change your model's compaction threshold at any time with
+  /autocompact.
+
+  ❯ Apply (all models)
+    Apply (Opus 5.5 only)
+    Keep 1M
+
+  enter to confirm · esc to close

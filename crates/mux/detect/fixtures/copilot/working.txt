@@ -1,0 +1,7 @@
+ ● Read src/upload/client.rs
+
+ ◐ Thinking (Esc to cancel)
+
+ ~/app [main]
+ ────────────────────────────────────────────────────────────────────────
+ >

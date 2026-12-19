@@ -1,0 +1,21 @@
+{
+  "agent": "droid",
+  "version": 1,
+  "label": "Droid",
+  "process_names": ["droid"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "stop_hint",
+      "state": "working",
+      "region": { "last_lines": 8 },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          { "contains": "esc to stop" },
+          { "contains": "esc to interrupt" }
+        ]
+      }
+    }
+  ]
+}

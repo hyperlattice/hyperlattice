@@ -1,0 +1,112 @@
+{
+  "agent": "codex",
+  "version": 2,
+  "label": "Codex",
+  "process_names": [
+    "codex"
+  ],
+  "package_names": [
+    "@openai/codex"
+  ],
+  "rules": [
+    {
+      "id": "sign_in",
+      "state": "blocked",
+      "kind": "auth",
+      "region": "bottom",
+      "matcher": {
+        "contains": "Sign in with ChatGPT"
+      }
+    },
+    {
+      "id": "trust_folder",
+      "state": "blocked",
+      "kind": "permission",
+      "region": {
+        "last_lines": 4
+      },
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "1. Trust and continue"
+          },
+          {
+            "contains": "enter continue"
+          }
+        ]
+      }
+    },
+    {
+      "id": "approval_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": "bottom",
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          {
+            "contains": "Would you like to run the following command?"
+          },
+          {
+            "contains": "Would you like to make the following edits?"
+          },
+          {
+            "contains": "Would you like to grant these permissions?"
+          },
+          {
+            "contains": "Would you like to send input to"
+          },
+          {
+            "contains": "Do you want to approve network access to"
+          },
+          {
+            "contains": "Allow command?"
+          }
+        ]
+      }
+    },
+    {
+      "id": "plan_approval",
+      "state": "blocked",
+      "kind": "permission",
+      "region": {
+        "last_lines": 10
+      },
+      "matcher": {
+        "contains": "Implement this plan?"
+      }
+    },
+    {
+      "id": "interrupt_hint",
+      "state": "working",
+      "region": {
+        "last_lines": 8
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "contains": "esc to interrupt"
+      }
+    },
+    {
+      "id": "composer_footer",
+      "state": "idle",
+      "region": {
+        "last_lines": 4
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          {
+            "contains": "? for shortcuts"
+          },
+          {
+            "contains": "% context left"
+          },
+          {
+            "contains": "Ask Codex to do anything"
+          }
+        ]
+      }
+    }
+  ]
+}

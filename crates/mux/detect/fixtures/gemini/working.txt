@@ -1,0 +1,8 @@
+✦ I will read the upload client.
+
+⠏ Reading the client source (esc to cancel, 6s)
+
+╭──────────────────────────────────────────────────────────────────────────╮
+│ >                                                                        │
+╰──────────────────────────────────────────────────────────────────────────╯
+~/app (main*)                no sandbox (see /docs)      gemini-2.5-pro

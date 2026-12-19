@@ -1,0 +1,7 @@
+  Read src/upload/client.rs
+
+  ┃ add a retry to the upload client
+  ┃
+  ┃ Build  claude-sonnet-4-5
+
+  ⬝⬝■■■■⬝⬝  esc interrupt                                ctrl+p commands

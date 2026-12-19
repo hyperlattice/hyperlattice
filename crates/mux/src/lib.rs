@@ -1,6 +1,8 @@
+pub mod agents;
 pub mod attach;
 pub mod cli;
 pub mod client;
+pub mod detect;
 pub mod journal;
 pub mod model;
 pub mod render;

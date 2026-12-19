@@ -586,11 +586,13 @@ async fn run_server_inner(
         event_journal,
     ));
     restore_sessions(&state);
+    crate::agents::restore(&state);
     let _ = state.memory_bytes();
     spawn_session_store_worker(Arc::clone(&state));
     write_server_file(&root, &file)?;
     spawn_idle_monitor(&state);
     spawn_output_flush_monitor(&state);
+    crate::agents::spawn_reporter(&state);
     let shutdown = Arc::clone(&state.shutdown);
     let accept_state = Arc::clone(&state);
     let shutdown_root = root.clone();
@@ -653,6 +655,7 @@ async fn run_server_inner(
             "could not persist mux sessions during shutdown: {error}\n"
         ));
     }
+    state.agents.freeze();
     state.persist_automations();
     let panes: Vec<Arc<PaneHandle>> = state
         .inner
@@ -1874,6 +1877,8 @@ struct PaneCore {
     idle_reported: bool,
     last_activity: crate::model::PaneActivity,
     pending_activity_events: Vec<(crate::model::PaneActivity, crate::model::PaneActivity)>,
+    detect: crate::detect::PaneDetector,
+    completion: crate::agents::Completion,
 }
 
 fn effective_program_record(
@@ -1966,6 +1971,9 @@ fn pane_activity_with_record(
             crate::model::ProgramState::Error => crate::model::PaneActivity::Error,
         };
     }
+    if let Some(activity) = crate::detect::detected_activity(core.detect.state()) {
+        return activity;
+    }
     if core.last_output_at.elapsed() >= idle_timeout {
         crate::model::PaneActivity::Idle
     } else {
@@ -1973,9 +1981,81 @@ fn pane_activity_with_record(
     }
 }
 
-fn pane_activity(core: &PaneCore, idle_timeout: Duration) -> crate::model::PaneActivity {
+fn visible_program_records(core: &PaneCore) -> Vec<crate::model::ProgramStatusRecord> {
+    let records = core.parser.callbacks().program_records();
+    if records.is_empty() && matches!(core.status, PaneStatus::Running) {
+        return core.detect.record().into_iter().collect();
+    }
+    program_records_with_inherited_apps(records)
+}
+
+fn detect_pane_locked(
+    state: &ServerState,
+    pane: &PaneHandle,
+    core: &mut PaneCore,
+) -> Option<Duration> {
+    if !matches!(core.status, PaneStatus::Running)
+        || !core.parser.callbacks().program_records().is_empty()
+    {
+        core.detect.suspend();
+        return None;
+    }
+    let manifests = state.agents.manifests();
+    let quiet = core.last_output_at.elapsed();
+    let PaneCore {
+        detect,
+        parser,
+        title,
+        ..
+    } = core;
+    detect.run(
+        &manifests,
+        &pane.command.argv,
+        title.as_deref(),
+        Instant::now(),
+        quiet,
+        || crate::detect::snapshot_from_screen(parser.screen()),
+    )
+}
+
+fn schedule_pane_detection(state: &Arc<ServerState>, pane: &Arc<PaneHandle>, delay: Duration) {
+    let Some(runtime) = &state.runtime else {
+        pane.core.lock().unwrap().detect.timer_fired();
+        return;
+    };
+    let state = Arc::downgrade(state);
+    let pane = Arc::clone(pane);
+    runtime.spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Some(state) = state.upgrade() {
+            detect_pane_now(&state, &pane, true);
+        }
+    });
+}
+
+fn detect_pane_now(state: &Arc<ServerState>, pane: &Arc<PaneHandle>, from_timer: bool) {
+    let recheck = {
+        let mut core = pane.core.lock().unwrap();
+        if from_timer && !core.detect.timer_fired() {
+            None
+        } else {
+            detect_pane_locked(state, pane, &mut core)
+        }
+    };
+    if let Some(delay) = recheck {
+        schedule_pane_detection(state, pane, delay);
+    }
+    update_pane_activity(state, pane);
+}
+
+fn raw_pane_activity(core: &PaneCore, idle_timeout: Duration) -> crate::model::PaneActivity {
     let record = effective_program_record(core.parser.callbacks().program_records());
     pane_activity_with_record(core, idle_timeout, record)
+}
+
+fn pane_activity(core: &PaneCore, idle_timeout: Duration) -> crate::model::PaneActivity {
+    core.completion
+        .effective(raw_pane_activity(core, idle_timeout))
 }
 
 fn pane_heuristic_idle(core: &PaneCore, idle_timeout: Duration) -> bool {
@@ -2000,11 +2080,14 @@ fn queue_pane_activity(
 ) -> bool {
     let mut core = pane.core.lock().unwrap();
     let mut queued = false;
+    let named = core.detect.name().is_some();
     for record in activity_records {
-        let activity = pane_activity_with_record(&core, state.idle_timeout, record.as_ref());
+        let raw = pane_activity_with_record(&core, state.idle_timeout, record.as_ref());
+        let activity = core.completion.observe(raw, named);
         queued |= queue_activity_transition(&mut core, activity);
     }
-    let activity = pane_activity(&core, state.idle_timeout);
+    let raw = raw_pane_activity(&core, state.idle_timeout);
+    let activity = core.completion.observe(raw, named);
     queued | queue_activity_transition(&mut core, activity)
 }
 
@@ -2497,9 +2580,7 @@ impl PaneHandle {
             label: self.label.lock().unwrap().clone(),
             status: core.status.clone(),
             activity: pane_activity(&core, idle_timeout),
-            program_records: program_records_with_inherited_apps(
-                core.parser.callbacks().program_records(),
-            ),
+            program_records: visible_program_records(&core),
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
@@ -2509,6 +2590,7 @@ impl PaneHandle {
             title: core.title.as_deref().map(str::to_owned),
             input_locked: self.input_locked.load(Ordering::Relaxed),
             output_subscribers: self.subscriber_count(),
+            agent_name: core.detect.name().map(str::to_owned),
         }
     }
 
@@ -2525,9 +2607,8 @@ impl PaneHandle {
             window,
             status: core.status.clone(),
             activity: pane_activity(&core, idle_timeout),
-            program_records: program_records_with_inherited_apps(
-                core.parser.callbacks().program_records(),
-            ),
+            program_records: visible_program_records(&core),
+            agent_name: core.detect.name().map(str::to_owned),
         }
     }
 
@@ -3560,7 +3641,7 @@ fn process_pane_output(
     if !handle.output_pooled && handle.output_batch_pending.load(Ordering::Acquire) {
         schedule_output_flush(state, handle);
     }
-    let (replies, title, clipboard_copy, program_records) = {
+    let (replies, title, clipboard_copy, program_records, detect) = {
         let mut core = handle.core.lock().unwrap();
         core.parser.process(bytes);
         core.output_bytes += bytes.len() as u64;
@@ -3588,9 +3669,20 @@ fn process_pane_output(
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
         }
-        (replies, title, clipboard_copy, program_records)
+        let reported = !core.parser.callbacks().program_records().is_empty();
+        let now = core.last_output_at;
+        let detect = match core.detect.on_output(now, title.is_some(), reported) {
+            crate::detect::DetectDecision::Skip => None,
+            crate::detect::DetectDecision::Defer(delay) => Some(delay),
+            crate::detect::DetectDecision::Run => detect_pane_locked(state, handle, &mut core),
+        };
+        (replies, title, clipboard_copy, program_records, detect)
     };
     drop(output);
+    state.agents.note_output();
+    if let Some(delay) = detect {
+        schedule_pane_detection(state, handle, delay);
+    }
     for reply in replies {
         if input.try_send(reply).is_err() {
             tracingless_eprintln(format_args!(
@@ -3717,6 +3809,7 @@ pub struct ServerState {
     memory_refreshing: Arc<AtomicBool>,
     tailscale_identities: TailscaleIdentityCache,
     runtime: Option<tokio::runtime::Handle>,
+    agents: crate::agents::AgentService,
 }
 
 struct IdleScheduleEntry {
@@ -4118,6 +4211,7 @@ impl ServerState {
             memory_refreshing: Arc::new(AtomicBool::new(false)),
             tailscale_identities: TailscaleIdentityCache::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            agents: crate::agents::AgentService::new(&root),
         }
     }
 
@@ -4559,6 +4653,9 @@ impl ServerState {
             "pane_status_fanin".into(),
             "resize_policies".into(),
             "pane_activity_events".into(),
+            wire::CAPABILITY_AGENTS.into(),
+            wire::CAPABILITY_AGENT_DETECTION.into(),
+            wire::CAPABILITY_AGENTS_V2.into(),
             wire::CAPABILITY_SNAPSHOT_LZ4.into(),
             wire::CAPABILITY_SNAPSHOT_ZSTD.into(),
             wire::CAPABILITY_SNAPSHOT_DELTA.into(),
@@ -5760,7 +5857,8 @@ async fn handle_request_inner(
             Ok(Response::Done)
         }
         Request::Focus { session, target } => {
-            focus(&state, session, &target)?;
+            focus(&state, session.clone(), &target)?;
+            mark_focused_pane_seen(&state, session.as_deref());
             Ok(Response::Done)
         }
         Request::Zoom { session, pane, on } => {
@@ -5946,6 +6044,9 @@ async fn handle_request_inner(
                 get_clipboard(&state, selection.as_deref())
             }
         }
+        Request::Agent(request) => crate::agents::handle(state, request)
+            .await
+            .map(Response::Agent),
         Request::ClearClipboard => {
             let mut clipboard = state.clipboard.write().unwrap();
             let existed = clipboard.data.take().is_some();
@@ -5956,6 +6057,156 @@ async fn handle_request_inner(
             }
             Ok(Response::Done)
         }
+    }
+}
+
+impl crate::agents::AgentHost for ServerState {
+    fn agents(&self) -> &crate::agents::AgentService {
+        &self.agents
+    }
+
+    fn pane_info(&self, pane: &PaneId) -> Option<PaneInfo> {
+        let inner = self.inner.read().unwrap();
+        let handle = inner.panes.get(pane)?;
+        let session = handle.session_id();
+        let window = inner.sessions.get(&session).and_then(|session| {
+            session
+                .pane_window_index
+                .get(pane)
+                .map(|index| session.windows[*index].id.clone())
+        });
+        Some(handle.info_with_session(self.idle_timeout, session, window))
+    }
+
+    fn pane_infos(&self) -> Vec<PaneInfo> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .panes
+            .values()
+            .map(|handle| {
+                let session = handle.session_id();
+                let window = inner.sessions.get(&session).and_then(|session| {
+                    session
+                        .pane_window_index
+                        .get(&handle.id)
+                        .map(|index| session.windows[*index].id.clone())
+                });
+                handle.info_with_session(self.idle_timeout, session, window)
+            })
+            .collect()
+    }
+
+    fn find_pane(self: &Arc<Self>, target: &str) -> Result<PaneInfo> {
+        inspect_pane(self, target, None)
+    }
+
+    fn write_input(&self, pane: &PaneId, bytes: Bytes) -> Result<()> {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned();
+        handle
+            .ok_or_else(|| eyre!("pane {pane} is closed"))?
+            .write_input(bytes)
+    }
+
+    fn bracketed_paste(&self, pane: &PaneId) -> bool {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned();
+        handle.is_some_and(|handle| {
+            handle
+                .core
+                .lock()
+                .unwrap()
+                .parser
+                .screen()
+                .bracketed_paste()
+        })
+    }
+
+    fn output_quiet_for(&self, pane: &PaneId) -> Option<Duration> {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned()?;
+        let quiet = handle.core.lock().unwrap().last_output_at.elapsed();
+        Some(quiet)
+    }
+
+    fn registration_changed(
+        self: &Arc<Self>,
+        pane: &PaneId,
+        name: Option<&str>,
+        kind: Option<&str>,
+    ) {
+        let Some(handle) = self.inner.read().unwrap().panes.get(pane).cloned() else {
+            return;
+        };
+        handle
+            .core
+            .lock()
+            .unwrap()
+            .detect
+            .set_registration(name, kind);
+        detect_pane_now(self, &handle, false);
+    }
+
+    fn manifests_changed(self: &Arc<Self>) {
+        let panes: Vec<_> = self.inner.read().unwrap().panes.values().cloned().collect();
+        for handle in panes {
+            handle.core.lock().unwrap().detect.invalidate();
+            detect_pane_now(self, &handle, false);
+        }
+    }
+
+    fn detection(&self, pane: &PaneId) -> Option<crate::detect::PaneDetection> {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned()?;
+        let manifests = self.agents.manifests();
+        let core = handle.core.lock().unwrap();
+        let reported = !core.parser.callbacks().program_records().is_empty();
+        let snapshot = crate::detect::snapshot_from_screen(core.parser.screen());
+        Some(core.detect.explain(&manifests, reported, &snapshot))
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<(Arc<Event>, Frame)> {
+        self.events.subscribe()
+    }
+
+    fn mark_seen(self: &Arc<Self>, pane: &PaneId, reset: bool) {
+        let Some(handle) = self.inner.read().unwrap().panes.get(pane).cloned() else {
+            return;
+        };
+        handle.core.lock().unwrap().completion.mark_seen(reset);
+        update_pane_activity(self, &handle);
+    }
+
+    fn resumes_command(&self, pane: &PaneId) -> bool {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned();
+        handle.is_some_and(|handle| handle.resume && !handle.command.argv.is_empty())
+    }
+
+    fn read_text(
+        &self,
+        pane: &PaneId,
+        source: crate::agents::ReadSource,
+        lines: Option<usize>,
+        ansi: bool,
+    ) -> Option<String> {
+        let handle = self.inner.read().unwrap().panes.get(pane).cloned()?;
+        let core = handle.core.lock().unwrap();
+        Some(crate::agents::read_screen(
+            core.parser.screen(),
+            source,
+            lines,
+            ansi,
+        ))
+    }
+
+    fn focus_pane(self: &Arc<Self>, pane: &PaneInfo) -> Result<()> {
+        focus(self, Some(pane.session.to_string()), pane.id.as_str())
+    }
+
+    fn emit(&self, kind: &str, pane: &PaneInfo, data: serde_json::Value) {
+        self.event_for(
+            kind,
+            Some(&pane.session),
+            pane.window.as_ref(),
+            Some(&pane.id),
+            data,
+        );
     }
 }
 
@@ -6165,7 +6416,33 @@ fn spawn_process_with_id(
     command.env("TERM", "xterm-256color");
     command.env("HL_MUX_SESSION", session.as_str());
     command.env("HL_MUX_PANE", id.as_str());
-    if let Some(cwd) = &spawn.cwd {
+    let default_cwd = || {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+    };
+    let is_windows_system_dir = |path: &Path| {
+        if !cfg!(windows) {
+            return false;
+        }
+        let lower = path.to_string_lossy().to_lowercase().replace('/', "\\");
+        ["SystemRoot", "windir"].iter().any(|key| {
+            std::env::var_os(key).is_some_and(|root| {
+                let root = root.to_string_lossy().to_lowercase().replace('/', "\\");
+                !root.is_empty()
+                    && (lower == root
+                        || lower.starts_with(&format!("{}\\", root.trim_end_matches('\\'))))
+            })
+        })
+    };
+    let effective_cwd = spawn
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| !is_windows_system_dir(path))
+        .or_else(default_cwd);
+    if let Some(cwd) = effective_cwd {
         command.cwd(cwd);
     }
     let child = pty
@@ -6219,6 +6496,8 @@ fn spawn_process_with_id(
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         }),
         input: PaneMutex::new(Some(input)),
         master: PaneMutex::new(Some(pty.master)),
@@ -7228,6 +7507,8 @@ fn pane_info_revision(pane: &Arc<PaneHandle>, window: Option<&WindowId>) -> u64 
         revision = mux_list_mix_u64(revision, u64::from(core.cols));
         revision = mux_list_mix_u64(revision, core.output_bytes);
         revision = mux_list_mix_optional_str(revision, core.title.as_deref());
+        revision = mux_list_mix_optional_str(revision, core.detect.name());
+        revision = mux_list_mix_u64(revision, core.completion.revision());
     }
     mux_list_mix_u64(
         revision,
@@ -7330,7 +7611,9 @@ fn list_pane_activities(
     Ok(list_pane_handles(state, session_target)?
         .into_iter()
         .map(|(pane, session, window)| {
-            pane.activity_info_with_session(state.idle_timeout, session, window)
+            let mut info = pane.activity_info_with_session(state.idle_timeout, session, window);
+            info.agent_name = state.agents.name(&info.id);
+            info
         })
         .collect())
 }
@@ -8391,6 +8674,23 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         resize_window_panes(state, &session, &window);
     }
     Ok(())
+}
+
+fn mark_focused_pane_seen(state: &Arc<ServerState>, session_target: Option<&str>) {
+    let Ok(session_id) = resolve_session(state, session_target) else {
+        return;
+    };
+    let focused = {
+        let inner = state.inner.read().unwrap();
+        inner
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.windows.get(session.active_window))
+            .map(|window| window.focused.clone())
+    };
+    if let Some(pane) = focused {
+        crate::agents::AgentHost::mark_seen(state, &pane, false);
+    }
 }
 
 fn focus_named_pane(
@@ -10825,6 +11125,8 @@ mod tests {
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         };
         assert_eq!(
             pane_activity(&core, Duration::from_secs(30)),
@@ -10846,6 +11148,8 @@ mod tests {
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         };
         assert_eq!(
             pane_activity(&core, Duration::from_secs(30)),
@@ -10870,6 +11174,8 @@ mod tests {
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         };
         let change = take_program_status_change(&mut core).unwrap();
         assert!(change.records.is_empty());
@@ -10921,6 +11227,8 @@ mod tests {
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         };
         let change = take_program_status_change(&mut core).unwrap();
         assert_eq!(change.activity_records.len(), 3);
@@ -10955,6 +11263,8 @@ mod tests {
             idle_reported: false,
             last_activity: crate::model::PaneActivity::Running,
             pending_activity_events: Vec::new(),
+            detect: Default::default(),
+            completion: Default::default(),
         };
         assert_eq!(
             pane_activity(&core, Duration::from_secs(30)),

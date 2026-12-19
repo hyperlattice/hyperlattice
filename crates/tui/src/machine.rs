@@ -879,14 +879,17 @@ fn check_local_context(
     env_token_set: bool,
 ) -> Result<()> {
     if let MuxCommand::Agent {
-        command: AgentCommand::Start {
-            report_to: None, ..
-        },
+        command:
+            AgentCommand::Start {
+                report_to: None,
+                no_report: false,
+                ..
+            },
     } = command
         && local_pane.is_some_and(|pane| !pane.is_empty())
     {
         bail!(
-            "--machine with `mux agent start` needs an explicit --report-to: ${REPORT_PANE_ENV} names a pane on this machine and is not used as the remote default"
+            "--machine with `mux agent start` needs an explicit --report-to or --no-report: ${REPORT_PANE_ENV} names a pane on this machine and is not used as the remote default"
         );
     }
     if env_token_set && host.token.is_none() && host.endpoint.starts_with("ssh://") {

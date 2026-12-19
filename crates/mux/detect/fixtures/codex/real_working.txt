@@ -1,0 +1,23 @@
+  >_ OpenAI Codex (v0.179.0)
+     ~\project
+
+
+› Run the shell command: echo hl-detect-test
+
+
+
+
+
+
+
+
+
+
+• Working (0s • esc to interrupt)
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra low fast · ~\project · 5h 00% left ·
+  Ask for approval · weekly 00% left · Fast
+  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view

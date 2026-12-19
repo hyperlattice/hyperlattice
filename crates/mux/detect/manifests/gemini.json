@@ -1,0 +1,47 @@
+{
+  "agent": "gemini",
+  "version": 1,
+  "label": "Gemini CLI",
+  "process_names": ["gemini"],
+  "package_names": ["@google/gemini-cli"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "auth_wait",
+      "state": "blocked",
+      "kind": "auth",
+      "region": { "last_lines": 12 },
+      "case_insensitive": true,
+      "matcher": { "contains": "Waiting for auth" }
+    },
+    {
+      "id": "confirmation_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": { "last_lines": 20 },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          { "contains": "Waiting for user confirmation" },
+          { "contains": "Apply this change?" },
+          { "contains": "Allow execution of" },
+          { "contains": "Yes, allow once" }
+        ]
+      }
+    },
+    {
+      "id": "cancel_hint",
+      "state": "working",
+      "region": { "last_lines": 8 },
+      "case_insensitive": true,
+      "matcher": { "contains": "(esc to cancel" }
+    },
+    {
+      "id": "input_placeholder",
+      "state": "idle",
+      "region": { "last_lines": 8 },
+      "case_insensitive": true,
+      "matcher": { "contains": "Type your message or @path/to/file" }
+    }
+  ]
+}

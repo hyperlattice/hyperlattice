@@ -361,6 +361,11 @@ pub enum MuxCommand {
         #[command(subcommand)]
         command: PaneCommand,
     },
+    #[command(about = "Start, name, prompt, and wait on coding agents in panes")]
+    Agent {
+        #[command(subcommand)]
+        command: crate::agents::AgentCommand,
+    },
     #[command(about = "Measure mux server round-trip latency")]
     Ping {
         #[arg(long, short, default_value_t = 1)]
@@ -659,6 +664,20 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Type text into a pane without pressing Enter")]
+    SendText { pane: String, text: String },
+    #[command(about = "Submit a command line followed by Enter to an existing pane")]
+    Run { pane: String, command: String },
+    #[command(about = "Wait until a line of a pane's recent output contains a literal text")]
+    WaitOutput {
+        pane: String,
+        #[arg(long = "match", value_name = "TEXT")]
+        text: String,
+        #[arg(long, help = "Search the last N lines, default 80")]
+        lines: Option<usize>,
+        #[arg(long, value_name = "MS")]
+        timeout: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -924,6 +943,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 | ServerCommand::Stop
         }
     );
+    let command = match command {
+        MuxCommand::Agent { command } if command.is_local() => {
+            return crate::agents::run_local_agent_command(&root, command);
+        }
+        command => command,
+    };
     let client = Arc::new(connect_mux(&root, autostart, &connection).await?);
     let custom_scrollback = match &command {
         MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
@@ -1651,6 +1676,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 }
             }
         }
+        MuxCommand::Agent { command } => {
+            require_capability(&client, crate::wire::CAPABILITY_AGENTS).await?;
+            if command.needs_detection() {
+                require_capability(&client, crate::wire::CAPABILITY_AGENT_DETECTION).await?;
+            }
+            if command.needs_v2() {
+                require_capability(&client, crate::wire::CAPABILITY_AGENTS_V2).await?;
+            }
+            crate::agents::run_agent_command(&client, command).await?;
+        }
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
     }
     Ok(())
@@ -1882,7 +1917,7 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
     Err(eyre!("no pane is focused"))
 }
 
-fn key_bytes(key: &str) -> Option<Vec<u8>> {
+pub(crate) fn key_bytes(key: &str) -> Option<Vec<u8>> {
     let lower = key.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("ctrl+") {
         let ch = rest.chars().next()?;
@@ -2790,6 +2825,31 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             client
                 .request(Request::ClosePanes { targets, session })
                 .await?;
+        }
+        PaneCommand::SendText { .. } | PaneCommand::Run { .. } | PaneCommand::WaitOutput { .. } => {
+            require_capability(client, crate::wire::CAPABILITY_AGENTS_V2).await?;
+            let request = match command {
+                PaneCommand::SendText { pane, text } => {
+                    crate::agents::AgentRequest::PaneSendText { pane, text }
+                }
+                PaneCommand::Run { pane, command } => {
+                    crate::agents::AgentRequest::PaneRun { pane, command }
+                }
+                PaneCommand::WaitOutput {
+                    pane,
+                    text,
+                    lines,
+                    timeout,
+                } => crate::agents::AgentRequest::PaneWaitOutput {
+                    pane,
+                    text,
+                    lines,
+                    timeout_ms: timeout,
+                },
+                _ => unreachable!(),
+            };
+            let reply = crate::agents::pane_request(client, request).await?;
+            println!("{}", serde_json::to_string_pretty(&reply)?);
         }
         PaneCommand::Lock { target, session } => {
             client

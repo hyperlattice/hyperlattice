@@ -1,0 +1,19 @@
+  Reply with the single word ok.
+
+
+  ok
+
+
+  Run the shell command: echo hl-detect-test
+
+
+  $ echo hl-detect-test Waiting for approval...
+
+
+ ┌────────────────────────────────────────────────────────────────────────────┐
+ │ $  echo hl-detect-test in .                                                │
+ └────────────────────────────────────────────────────────────────────────────┘
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+  → Tell the agent what to do instead (Enter to send, empty     ctrl+c to stop
+    to skip, Esc to cancel)
+ ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀

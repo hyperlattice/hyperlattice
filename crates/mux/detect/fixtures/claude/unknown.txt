@@ -1,0 +1,4 @@
+me@box:~/app$ cargo build
+   Compiling app v0.1.0 (/home/me/app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.31s
+me@box:~/app$

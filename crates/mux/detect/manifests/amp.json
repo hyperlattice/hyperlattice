@@ -1,0 +1,17 @@
+{
+  "agent": "amp",
+  "version": 1,
+  "label": "Amp",
+  "process_names": ["amp"],
+  "package_names": ["@sourcegraph/amp"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "cancel_hint",
+      "state": "working",
+      "region": { "last_lines": 6 },
+      "case_insensitive": true,
+      "matcher": { "contains": "esc to cancel" }
+    }
+  ]
+}

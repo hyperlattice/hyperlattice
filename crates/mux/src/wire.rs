@@ -62,6 +62,9 @@ pub const CAPABILITY_STATUS_COMPACT: &str = "status-compact-v1";
 pub const CAPABILITY_STREAM_ATTACH: &str = "stream-attach-v1";
 pub const CAPABILITY_STREAM_EXCLUSIVE: &str = "stream-exclusive-v1";
 pub const CAPABILITY_TAILSCALE_AUTH: &str = "tailscale_auth";
+pub const CAPABILITY_AGENTS: &str = "agents_v1";
+pub const CAPABILITY_AGENT_DETECTION: &str = "agent_detection_v1";
+pub const CAPABILITY_AGENTS_V2: &str = "agents_v2";
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 pub const MAX_OUTPUT_V2_UNCOMPRESSED: usize = 1024 * 1024;
@@ -381,6 +384,7 @@ pub enum Request {
         session: String,
         mode: SessionViewportMode,
     },
+    Agent(crate::agents::AgentRequest),
 }
 
 /// Configuration for automatic viewport changes from attached clients.
@@ -1009,6 +1013,7 @@ pub enum Response {
     AutomationList(AutomationListResult),
     Done,
     SessionViewport(SessionViewport),
+    Agent(crate::agents::AgentResponse),
 }
 
 #[derive(Clone, Debug)]

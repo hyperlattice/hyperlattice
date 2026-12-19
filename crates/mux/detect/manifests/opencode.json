@@ -1,0 +1,49 @@
+{
+  "agent": "opencode",
+  "version": 1,
+  "label": "OpenCode",
+  "process_names": ["opencode"],
+  "package_names": ["opencode-ai"],
+  "title_prefixes": ["OpenCode"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "permission_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": { "last_lines": 15 },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          { "contains": "Permission required" },
+          {
+            "any_of": [
+              { "contains": "Allow once" },
+              { "contains": "Allow always" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "interrupt_hint",
+      "state": "working",
+      "region": { "last_lines": 6 },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          { "contains": "esc interrupt" },
+          { "contains": "esc to interrupt" },
+          { "contains": "esc again to interrupt" }
+        ]
+      }
+    },
+    {
+      "id": "command_footer",
+      "state": "idle",
+      "region": { "last_lines": 3 },
+      "case_insensitive": true,
+      "matcher": { "contains": "ctrl+p commands" }
+    }
+  ]
+}

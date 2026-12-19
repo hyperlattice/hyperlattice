@@ -1,0 +1,104 @@
+{
+  "agent": "cursor",
+  "version": 2,
+  "label": "Cursor Agent CLI",
+  "process_names": [
+    "cursor-agent"
+  ],
+  "rules": [
+    {
+      "id": "workspace_trust",
+      "state": "blocked",
+      "kind": "question",
+      "region": {
+        "last_lines": 6
+      },
+      "matcher": {
+        "all_of": [
+          {
+            "contains": "[a] Trust this workspace"
+          },
+          {
+            "contains": "[q] Quit"
+          },
+          {
+            "not": {
+              "contains": "Trusting workspace..."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "command_approval",
+      "state": "blocked",
+      "kind": "permission",
+      "region": {
+        "last_lines": 12
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          {
+            "contains": "Run this command?"
+          },
+          {
+            "contains": "Not in allowlist"
+          }
+        ]
+      }
+    },
+    {
+      "id": "skip_feedback",
+      "state": "blocked",
+      "kind": "question",
+      "region": {
+        "last_lines": 6
+      },
+      "matcher": {
+        "contains": "→ Tell the agent what to do instead"
+      }
+    },
+    {
+      "id": "stop_hint",
+      "state": "working",
+      "region": {
+        "last_lines": 6
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "contains": "ctrl+c to stop"
+      }
+    },
+    {
+      "id": "input_placeholder",
+      "state": "idle",
+      "region": {
+        "last_lines": 6
+      },
+      "case_insensitive": true,
+      "matcher": {
+        "all_of": [
+          {
+            "any_of": [
+              {
+                "contains": "Add a follow-up"
+              },
+              {
+                "contains": "Plan, search, build anything"
+              }
+            ]
+          },
+          {
+            "not": {
+              "contains": "To resume this session:"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "title_prefixes": [
+    "Cursor Agent"
+  ]
+}

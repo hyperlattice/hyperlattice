@@ -1,0 +1,12 @@
+ ╭──────────────────────────────────────────────────────────────────────╮
+ │ Run the uploader tests                                               │
+ │ cargo test -p uploader                                               │
+ │                                                                      │
+ │ Do you want to run this command?                                     │
+ │                                                                      │
+ │ ❯ 1. Yes                                                             │
+ │   2. Yes, and approve `cargo test` for the rest of the session       │
+ │   3. No, and tell Copilot what to do differently (Esc)               │
+ │                                                                      │
+ │ Confirm with number keys or ↑↓ keys and Enter, Cancel with Esc       │
+ ╰──────────────────────────────────────────────────────────────────────╯

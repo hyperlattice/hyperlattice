@@ -1,0 +1,7 @@
+ Which retry strategy should the client use?
+
+ ❯ 1. Exponential backoff
+   2. Fixed delay
+   3. Type something.
+
+ Enter to select · ↑/↓ to navigate · Esc to cancel

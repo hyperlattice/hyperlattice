@@ -1,0 +1,59 @@
+{
+  "agent": "devin",
+  "version": 2,
+  "label": "Devin CLI",
+  "process_names": ["devin"],
+  "title_prefixes": ["devin:"],
+  "rules": [
+    {
+      "id": "login_prompt",
+      "state": "blocked",
+      "kind": "auth",
+      "region": { "last_lines": 12 },
+      "matcher": { "contains": "Log in with browser" }
+    },
+    {
+      "id": "permission_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": { "last_lines": 6 },
+      "matcher": {
+        "all_of": [
+          { "contains": "↵ confirm" },
+          { "contains": "esc cancel" },
+          { "contains": "Allow" },
+          { "contains": "Deny" }
+        ]
+      }
+    },
+    {
+      "id": "plan_approval",
+      "state": "blocked",
+      "kind": "permission",
+      "region": { "last_lines": 12 },
+      "matcher": {
+        "all_of": [
+          { "contains": "Yes, implement plan" },
+          { "contains": "No, plan needs changes" }
+        ]
+      }
+    },
+    {
+      "id": "interrupt_hint",
+      "state": "working",
+      "region": { "last_lines": 6 },
+      "matcher": {
+        "any_of": [
+          { "contains": "(esc twice to interrupt)" },
+          { "contains": "❭ Guide Devin while it works" }
+        ]
+      }
+    },
+    {
+      "id": "composer_placeholder",
+      "state": "idle",
+      "region": { "last_lines": 4 },
+      "matcher": { "contains": "❭ Ask Devin to build features" }
+    }
+  ]
+}

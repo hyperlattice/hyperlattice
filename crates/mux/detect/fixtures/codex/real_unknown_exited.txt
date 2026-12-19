@@ -1,0 +1,10 @@
+Microsoft Windows [Version 10.0.26300.10253]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\work\project>codex
+Disconnected. No turn is running.
+To reconnect, run:
+  codex resume 00000000-0000-0000-0000-000000000000
+Token usage: total=0 input=0 (+ 0 cached) output=0
+
+C:\work\project>

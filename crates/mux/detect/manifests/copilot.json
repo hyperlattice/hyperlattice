@@ -1,0 +1,35 @@
+{
+  "agent": "copilot",
+  "version": 1,
+  "label": "GitHub Copilot CLI",
+  "process_names": ["copilot"],
+  "package_names": ["@github/copilot"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "permission_prompt",
+      "state": "blocked",
+      "kind": "permission",
+      "region": { "last_lines": 15 },
+      "case_insensitive": true,
+      "matcher": {
+        "any_of": [
+          { "contains": "Confirm with number keys" },
+          {
+            "all_of": [
+              { "contains": "Do you want to" },
+              { "contains": "1. Yes" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cancel_hint",
+      "state": "working",
+      "region": { "last_lines": 6 },
+      "case_insensitive": true,
+      "matcher": { "contains": "(esc to cancel" }
+    }
+  ]
+}

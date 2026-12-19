@@ -1,0 +1,17 @@
+{
+  "agent": "pi",
+  "version": 1,
+  "label": "Pi",
+  "process_names": ["pi"],
+  "package_names": ["@mariozechner/pi-coding-agent"],
+  "unverified": true,
+  "rules": [
+    {
+      "id": "interrupt_hint",
+      "state": "working",
+      "region": { "last_lines": 8 },
+      "case_insensitive": true,
+      "matcher": { "contains": "esc to interrupt" }
+    }
+  ]
+}

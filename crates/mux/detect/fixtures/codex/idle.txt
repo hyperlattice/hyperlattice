@@ -1,0 +1,5 @@
+• The retry is in place and the uploader tests pass.
+
+› Ask Codex to do anything
+
+  ? for shortcuts                                         100% context left

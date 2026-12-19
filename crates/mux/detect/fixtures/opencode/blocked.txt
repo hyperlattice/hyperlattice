@@ -1,0 +1,5 @@
+  △ Permission required
+    # Run the uploader tests
+    $ cargo test -p uploader
+
+   Allow once   Allow always   Reject                     ctrl+f fullscreen

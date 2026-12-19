@@ -611,6 +611,8 @@ pub struct PaneInfo {
     /// Number of live stream subscriptions on this pane.
     #[serde(default)]
     pub output_subscribers: u32,
+    #[serde(default)]
+    pub agent_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -623,6 +625,8 @@ pub struct PaneActivityInfo {
     pub activity: PaneActivity,
     #[serde(default)]
     pub program_records: Vec<ProgramStatusRecord>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -799,6 +803,7 @@ mod tests {
             title: None,
             input_locked: false,
             output_subscribers: 0,
+            agent_name: None,
         };
         let mut value = serde_json::to_value(&pane).unwrap();
         value.as_object_mut().unwrap().remove("activity");
