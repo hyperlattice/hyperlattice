@@ -147,7 +147,7 @@ pub(super) fn scan(account: &AccountRef, root: &Path, limit: usize) -> Vec<Found
                     .and_then(|meta| meta.get("name").and_then(Value::as_str))
                     .and_then(title_from)
             })
-            .unwrap_or_else(|| id.clone());
+            .unwrap_or_else(|| "Cursor session".into());
         let updated_at = FileFingerprint::at(&db)
             .or_else(|| FileFingerprint::at(&meta_path))
             .map(FileFingerprint::time)

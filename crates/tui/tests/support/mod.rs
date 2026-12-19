@@ -1,8 +1,11 @@
+mod fixture;
+pub(crate) mod transcripts;
 use crate::app::{Action, AppOptions, AppState, Effect, update, view};
 use crate::keymap::{KeyCombo, Keymap};
 use crate::prefs::Prefs;
 use crate::theme::Theme;
 use chrono::{DateTime, TimeZone, Utc};
+pub(crate) use fixture::fixture;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -51,7 +54,7 @@ pub fn booted(width: u16, height: u16) -> AppState {
 
 pub fn booted_with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
     let mut state = with_prefs(width, height, prefs);
-    for event in hl_engine::fake::fixture(now()).startup_events() {
+    for event in fixture(now()).startup_events() {
         update(&mut state, Action::Engine(event));
     }
     if let Some(session) = state.model.active
@@ -73,6 +76,17 @@ pub fn booted_with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
         );
     }
     state
+}
+
+#[cfg(test)]
+pub(crate) fn select_session(state: &mut AppState, title: &str) {
+    let session = state
+        .model
+        .sessions()
+        .find(|s| s.title == title)
+        .expect("test session")
+        .id;
+    update(state, Action::SelectSession(session));
 }
 
 pub fn press(state: &mut AppState, key: &str) -> Vec<Effect> {

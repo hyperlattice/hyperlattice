@@ -77,11 +77,10 @@ fn thread_names(home: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();
     scan_header(&home.join("session_index.jsonl"), |line| {
         if let Ok(entry) = serde_json::from_str::<Value>(line)
-            && let Some(name) = entry["thread_name"].as_str().map(str::trim)
+            && let Some(name) = entry["thread_name"].as_str().and_then(title_from)
             && let Some(id) = entry["id"].as_str()
-            && !name.is_empty()
         {
-            names.insert(id.to_owned(), name.to_owned());
+            names.insert(id.to_owned(), name);
         }
         true
     });

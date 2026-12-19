@@ -70,8 +70,12 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
                 cwd = entry["cwd"].as_str().map(PathBuf::from);
             }
             match entry["type"].as_str() {
-                Some("custom-title") => custom = entry["customTitle"].as_str().map(str::to_owned),
-                Some("ai-title") => generated = entry["aiTitle"].as_str().map(str::to_owned),
+                Some("custom-title") => {
+                    custom = entry["customTitle"].as_str().and_then(title_from);
+                }
+                Some("ai-title") => {
+                    generated = entry["aiTitle"].as_str().and_then(title_from);
+                }
                 Some("user")
                     if first.is_none()
                         && entry["isSidechain"] != true

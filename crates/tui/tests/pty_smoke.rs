@@ -1,6 +1,7 @@
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -55,243 +56,6 @@ impl Screen {
         self.input.write_all(bytes).unwrap();
         self.input.flush().unwrap();
     }
-
-    fn escape(&mut self) {
-        #[cfg(windows)]
-        self.send(b"\x1b[27;1;27;1;0;1_");
-        #[cfg(not(windows))]
-        self.send(b"\x1b");
-    }
-}
-
-#[test]
-fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
-    let home = std::env::temp_dir().join(format!("hl-pty-smoke-{}", uuid::Uuid::new_v4()));
-    let config = home.join("config");
-    let data = home.join("data");
-    let workspace = home.join("workspace");
-    fs::create_dir_all(config.join("themes")).unwrap();
-    fs::create_dir_all(&data).unwrap();
-    fs::create_dir_all(&workspace).unwrap();
-    let git = |args: &[&str]| {
-        let result = Command::new("git")
-            .current_dir(&workspace)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    fs::write(workspace.join("draft.txt"), "index version\n").unwrap();
-    git(&["add", "--", "draft.txt"]);
-    fs::write(workspace.join("draft.txt"), "working copy version\n").unwrap();
-    fs::write(workspace.join("notes [1].txt"), "untracked contents\n").unwrap();
-    fs::write(data.join("prefs.toml"), "theme = \"smoke\"\n").unwrap();
-    fs::write(
-        config.join("themes/smoke.toml"),
-        "\"header.title\" = \"#123abc\"\n",
-    )
-    .unwrap();
-    fs::write(
-        config.join("keybindings.toml"),
-        "[[bind]]\nkey = \"ctrl+l\"\ncommand = \"sidebar.toggle\"\n",
-    )
-    .unwrap();
-    let pty = native_pty_system()
-        .openpty(PtySize {
-            rows: ROWS,
-            cols: COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("a pseudo terminal");
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
-    command.cwd(workspace);
-    command.env("COLORTERM", "truecolor");
-    command.env("PROMPT", "HL_SHELL$G");
-    command.env("PS1", "HL_SHELL>");
-    #[cfg(not(windows))]
-    command.env("SHELL", "/bin/sh");
-    command.arg("--config-dir");
-    command.arg(config);
-    command.arg("--data-dir");
-    command.arg(data);
-    command.args(["--engine", "fake"]);
-    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
-    drop(pty.slave);
-
-    let mut reader = pty.master.try_clone_reader().unwrap();
-    let (sender, output) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 8192];
-        while let Ok(count) = reader.read(&mut buffer) {
-            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut screen = Screen {
-        output,
-        input: pty.master.take_writer().unwrap(),
-        parser: vt100::Parser::new(ROWS, COLS, 0),
-        raw: Vec::new(),
-    };
-
-    let checks = (|| {
-        screen.wait_for("≡  Workspace")?;
-        screen.wait_for("Ask Codex work anything")?;
-        if ![&b"\x1b]0;Hyperlattice"[..], b"\x1b]2;Hyperlattice"]
-            .iter()
-            .any(|title| {
-                screen
-                    .raw
-                    .windows(title.len())
-                    .any(|window| window == *title)
-            })
-        {
-            return Err("the window title was not set to Hyperlattice".into());
-        }
-        #[cfg(not(windows))]
-        if screen.parser.screen().cell(0, 5).unwrap().fgcolor()
-            != vt100::Color::Rgb(0x12, 0x3a, 0xbc)
-        {
-            return Err("the header did not use its custom RGB color".into());
-        }
-        screen.send(b"/diff\r");
-        screen.wait_for("AM  draft.txt")?;
-        screen.wait_for("??  notes [1].txt")?;
-        screen.send(b"\r");
-        screen.wait_for("+index version")?;
-        screen.wait_for("+working copy version")?;
-        screen.escape();
-        screen.wait_for("??  notes [1].txt")?;
-        screen.send(b"\x1b[B\r");
-        screen.wait_for("+untracked contents")?;
-        screen.escape();
-        screen.wait_for("??  notes [1].txt")?;
-        screen.escape();
-        screen.wait_for_prompt("Ask Codex work")?;
-        screen.send(&[0x0c]);
-        screen.wait_for("Codex personal")?;
-        screen.send(&[0x0c]);
-        screen.wait_for("≡  Workspace")?;
-        screen.send(b"from the pty\x01hello \x05");
-        #[cfg(windows)]
-        screen.send(b"\x1b[13;28;13;1;16;1_");
-        #[cfg(not(windows))]
-        screen.send(b"\x0a");
-        screen.send(b"second line");
-        screen.wait_for_prompt("hello from the pty")?;
-        screen.send(b"\r");
-        screen.wait_for("› hello from the pty")?;
-        screen.wait_for("second line")?;
-        screen.wait_for("Run `cargo test`?")?;
-        screen.send(b"y");
-        screen.wait_until("the demo turn finishes", |text| {
-            text.contains("All 12 tests pass.") && !text.contains("Running")
-        })?;
-        screen.send(b"\x1b[A");
-        screen.wait_for_prompt("hello from the pty")?;
-        #[cfg(windows)]
-        screen.send(b"\x1b[67;46;3;1;8;1_");
-        #[cfg(not(windows))]
-        screen.send(&[0x03]);
-        screen.wait_for_prompt("Ask Codex work")?;
-        screen.send(b"/resume\r");
-        screen.wait_for("Resume a session")?;
-        screen.send(b"fix-auth\r");
-        screen.wait_for("Ask Claude main anything")?;
-        screen.wait_for("Run `cargo test`?")?;
-        screen.escape();
-        screen.wait_for("I did not run the tests.")?;
-        screen.send(&[0x14]);
-        screen.wait_for("[1] New chat")?;
-        screen.wait_for("Type to start a new chat")?;
-        screen.send(&[0x14]);
-        screen.wait_for_prompt("Ask Claude main")?;
-        #[cfg(windows)]
-        screen.send(b"\x1b[68;32;4;1;10;1_");
-        #[cfg(not(windows))]
-        screen.send(b"\x1b[100;7u");
-        screen.wait_for("[1] New chat")?;
-        screen.wait_for("] Shell 2")?;
-        screen.wait_for("HL_SHELL>")?;
-        #[cfg(windows)]
-        screen.send(b"set /a 137+86\r");
-        #[cfg(not(windows))]
-        screen.send(b"echo $((137+86))\r");
-        screen.wait_for("223")?;
-        #[cfg(windows)]
-        screen.send(b"\x1b[68;32;4;1;10;1_");
-        #[cfg(not(windows))]
-        screen.send(b"\x1b[100;7u");
-        screen.wait_for("] Shell 3")?;
-        #[cfg(not(windows))]
-        {
-            screen.send(b"yes x | head -c 262144; echo FLOOD_DONE\r");
-            screen.wait_for("FLOOD_DONE")?;
-        }
-        screen.send(&[0x17]);
-        screen.wait_until("the second shell closes", |text| !text.contains("Shell 3"))?;
-        #[cfg(windows)]
-        screen.send(b"\x1b[68;32;4;1;24;1_");
-        #[cfg(not(windows))]
-        screen.send(b"\x1b[100;6u");
-        screen.wait_for("[3] New chat")?;
-        #[cfg(windows)]
-        screen.send(b"\x1b[90;44;26;1;24;1_");
-        #[cfg(not(windows))]
-        screen.send(b"\x1b[122;6u");
-        screen.wait_for("Zoomed")?;
-        screen.send(&[0x14]);
-        screen.wait_for_prompt("Ask Claude main")?;
-        screen.send(&[0x10]);
-        screen.wait_for("Commands")?;
-        screen.send(b"settings theme\r");
-        screen.wait_for("smoke  ·  Active")?;
-        screen.send(b"\x1b[A\r");
-        screen.wait_for("light  ·  Active")?;
-        screen.escape();
-        screen.wait_until("the settings overlay closes", |text| {
-            !text.contains("smoke  ·  Active") && !text.contains("light  ·  Active")
-        })?;
-        screen.send(b"?");
-        screen.wait_for("Keyboard shortcuts")?;
-        screen.wait_for("New chat in this folder")?;
-        screen.escape();
-        screen.wait_until("the help overlay closes", |text| {
-            !text.contains("Keyboard shortcuts")
-        })?;
-        screen.send(b"/quit\r");
-        Ok::<(), String>(())
-    })();
-
-    if checks.is_err() {
-        let _ = child.kill();
-    }
-    let deadline = Instant::now() + PATIENCE;
-    let status = loop {
-        match child.try_wait().unwrap() {
-            Some(status) => break Some(status),
-            None if Instant::now() > deadline => break None,
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    };
-    if status.is_none() {
-        child.kill().unwrap();
-    }
-    let prefs = fs::read_to_string(home.join("data/prefs.toml"));
-    let _ = fs::remove_dir_all(&home);
-    checks.unwrap();
-    assert!(
-        status.expect("the binary exits after /quit").success(),
-        "the binary exits with success"
-    );
-    assert!(prefs.unwrap().contains("theme = \"light\""));
 }
 
 #[test]
@@ -318,7 +82,6 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
     command.arg(home.join("config"));
     command.arg("--data-dir");
     command.arg(home.join("data"));
-    command.args(["--engine", "fake"]);
     let mut child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().unwrap();
@@ -340,7 +103,7 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
     let checks = (|| {
         screen.wait_for("a system folder")?;
         screen.wait_for("  ~")?;
-        screen.send(&[0x11]);
+        screen.send(&[0x04]);
         Ok::<(), String>(())
     })();
     if checks.is_err() {
@@ -352,8 +115,8 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
 }
 
 #[test]
-fn fake_codex_app_server() {
-    if std::env::var_os("HL_FAKE_CODEX").is_none() {
+fn codex_protocol_server() {
+    if std::env::var_os("HL_TEST_CODEX").is_none() {
         return;
     }
     let mut out = std::io::stdout();
@@ -369,8 +132,8 @@ fn fake_codex_app_server() {
             continue;
         };
         let result = match method {
-            "thread/start" => serde_json::json!({ "thread": { "id": "fake-thread" } }),
-            "turn/start" => serde_json::json!({ "turn": { "id": "fake-turn" } }),
+            "thread/start" => serde_json::json!({ "thread": { "id": "test-thread" } }),
+            "turn/start" => serde_json::json!({ "turn": { "id": "test-turn" } }),
             _ => serde_json::json!({}),
         };
         send(serde_json::json!({ "id": id, "result": result }));
@@ -380,7 +143,7 @@ fn fake_codex_app_server() {
                 .unwrap_or_default();
             send(
                 serde_json::json!({ "method": "item/agentMessage/delta", "params": {
-                "threadId": "fake-thread", "itemId": "m", "delta": format!("FAKE CODEX heard {text}")
+                "threadId": "test-thread", "itemId": "m", "delta": format!("TEST CODEX heard {text}")
             } }),
             );
             if text == "draw the build pipeline" {
@@ -392,20 +155,20 @@ fn fake_codex_app_server() {
                 ] {
                     send(
                         serde_json::json!({ "method": "item/agentMessage/delta", "params": {
-                        "threadId": "fake-thread", "itemId": "m", "delta": chunk
+                        "threadId": "test-thread", "itemId": "m", "delta": chunk
                     } }),
                     );
                 }
             }
             send(serde_json::json!({ "method": "turn/completed", "params": {
-                "threadId": "fake-thread", "turn": { "id": "fake-turn", "status": "completed" }
+                "threadId": "test-thread", "turn": { "id": "test-turn", "status": "completed" }
             } }));
         }
     }
 }
 
 #[test]
-fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
+fn streaming_a_reply_and_recalling_the_prompt_after_restart() {
     let home = std::env::temp_dir().join(format!("hl-pty-in-app-{}", uuid::Uuid::new_v4()));
     let bin = home.join("bin");
     let workspace = home.join("workspace");
@@ -413,12 +176,12 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
         fs::create_dir_all(dir).unwrap();
     }
     let me = std::env::current_exe().unwrap();
-    let serve = "fake_codex_app_server --exact --quiet --nocapture --test-threads=1";
+    let serve = "codex_protocol_server --exact --quiet --nocapture --test-threads=1";
     #[cfg(windows)]
     fs::write(
         bin.join("codex.cmd"),
         format!(
-            "@echo off\r\nset HL_FAKE_CODEX=1\r\n\"{}\" {serve}\r\n",
+            "@echo off\r\nset HL_TEST_CODEX=1\r\n\"{}\" {serve}\r\n",
             me.display()
         ),
     )
@@ -430,7 +193,7 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nHL_FAKE_CODEX=1 exec '{}' {serve}\n",
+                "#!/bin/sh\nHL_TEST_CODEX=1 exec '{}' {serve}\n",
                 me.display()
             ),
         )
@@ -442,69 +205,6 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let pty = native_pty_system()
-        .openpty(PtySize {
-            rows: ROWS,
-            cols: COLS,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("a pseudo terminal");
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
-    command.cwd(&workspace);
-    command.env("PATH", path);
-    command.arg("--config-dir");
-    command.arg(home.join("config"));
-    command.arg("--data-dir");
-    command.arg(home.join("data"));
-    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
-    drop(pty.slave);
-    let mut reader = pty.master.try_clone_reader().unwrap();
-    let (sender, output) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 8192];
-        while let Ok(count) = reader.read(&mut buffer) {
-            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut screen = Screen {
-        output,
-        input: pty.master.take_writer().unwrap(),
-        parser: vt100::Parser::new(ROWS, COLS, 0),
-        raw: Vec::new(),
-    };
-    let checks = (|| {
-        screen.wait_for("Ask Codex Main anything")?;
-        screen.send(b"draw the build pipeline\r");
-        screen.wait_until("the reply next to the composer", |text| {
-            text.contains("FAKE CODEX heard draw the build pipeline")
-                && text.contains("│ Compile │──▶│ Test │──▶│ Ship │")
-                && text.contains("Variance σ² = eˣ here.")
-                && text.contains("Ask Codex Main")
-        })?;
-        if screen.parser.screen().alternate_screen() {
-            screen.send(&[0x11]);
-            Ok::<(), String>(())
-        } else {
-            Err("Hyperlattice left its own screen".into())
-        }
-    })();
-    if checks.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    let _ = fs::remove_dir_all(&home);
-    checks.unwrap();
-}
-
-#[test]
-fn prompt_history_survives_restarting_the_binary() {
-    let home = std::env::temp_dir().join(format!("hl-pty-history-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(home.join("config")).unwrap();
-    fs::create_dir_all(home.join("data")).unwrap();
-    fs::create_dir_all(home.join("workspace")).unwrap();
     let launch = || {
         let pty = native_pty_system()
             .openpty(PtySize {
@@ -515,12 +215,12 @@ fn prompt_history_survives_restarting_the_binary() {
             })
             .expect("a pseudo terminal");
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
-        command.cwd(home.join("workspace"));
+        command.cwd(&workspace);
+        command.env("PATH", &path);
         command.arg("--config-dir");
         command.arg(home.join("config"));
         command.arg("--data-dir");
         command.arg(home.join("data"));
-        command.args(["--engine", "fake"]);
         let child = pty.slave.spawn_command(command).expect("the binary starts");
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().unwrap();
@@ -554,18 +254,22 @@ fn prompt_history_survives_restarting_the_binary() {
             }
         }
     };
-    let prompt = "remember this prompt across restarts";
-
+    let prompt = "draw the build pipeline";
     let (_master, child, mut screen) = launch();
     let first = (|| {
-        screen.wait_for("anything")?;
+        screen.wait_for("Ask Codex Main anything")?;
         screen.send(prompt.as_bytes());
-        screen.wait_for_prompt(prompt)?;
         screen.send(b"\r");
-        screen.wait_until("an empty prompt", |text| {
-            !text.contains(&format!("│ {prompt}"))
+        screen.wait_until("the reply next to the composer", |text| {
+            text.contains("TEST CODEX heard draw the build pipeline")
+                && text.contains("│ Compile │──▶│ Test │──▶│ Ship │")
+                && text.contains("Variance σ² = eˣ here.")
+                && text.contains("Ask Codex Main")
         })?;
-        screen.send(&[0x11]);
+        if !screen.parser.screen().alternate_screen() {
+            return Err("Hyperlattice left its own screen".into());
+        }
+        screen.send(&[0x04]);
         Ok::<(), String>(())
     })();
     let status = quit(child);
@@ -576,11 +280,11 @@ fn prompt_history_survives_restarting_the_binary() {
         screen.wait_for("anything")?;
         screen.send(&[0x12]);
         screen.wait_for("Reverse search prompt history")?;
-        screen.send(b"across rest");
+        screen.send(b"build pipe");
         screen.wait_for(prompt)?;
         screen.send(b"\r");
         screen.wait_for_prompt(prompt)?;
-        screen.send(&[0x11]);
+        screen.send(&[0x03, 0x04]);
         Ok::<(), String>(())
     })();
     let restarted = quit(child);
@@ -692,7 +396,6 @@ fn remote_mux_shell_streams_output_in_the_split_screen() {
     command.arg(config);
     command.arg("--data-dir");
     command.arg(data);
-    command.args(["--engine", "fake"]);
     let mut child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
 
@@ -821,7 +524,6 @@ fn remote_mux_shell_recovers_contiguous_output_after_transport_reconnect() {
     command.arg(config);
     command.arg("--data-dir");
     command.arg(data);
-    command.args(["--engine", "fake"]);
     let mut child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
 
@@ -921,7 +623,6 @@ fn remote_mux_shell_recovers_input_after_server_restart() {
     command.arg(config);
     command.arg("--data-dir");
     command.arg(data);
-    command.args(["--engine", "fake"]);
     let mut child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
 

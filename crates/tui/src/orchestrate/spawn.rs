@@ -219,7 +219,7 @@ fn spawn_structured(
                 "orchestrate send currently supports structured workers only",
             ));
         };
-        let mut args = vec!["--engine".into(), context.engine.into()];
+        let mut args = Vec::<String>::new();
         if context.explicit_config {
             args.push("--config-dir".into());
             args.push(context.config.to_string_lossy().into_owned());
@@ -508,7 +508,6 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data: temporary.path().join("data"),
-            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,

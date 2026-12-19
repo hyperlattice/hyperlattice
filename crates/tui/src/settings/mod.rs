@@ -571,7 +571,13 @@ mod tests {
     #[test]
     fn the_usage_screen_shows_windows_and_refreshes() {
         let mut state = booted(100, 40);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         press(&mut state, "ctrl+u");
         let screen = render(&state);
         assert!(screen.contains("All     2.5M last 5h  ·  63M last 7 days"));
@@ -598,7 +604,13 @@ mod tests {
     #[test]
     fn usage_display_can_switch_between_consumed_and_remaining() {
         let mut state = booted(100, 40);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         press(&mut state, "ctrl+u");
         let row = |screen: &str, label: &str| {
             screen

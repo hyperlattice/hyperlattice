@@ -16,20 +16,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            archive: tar.gz
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-            archive: tar.gz
             cross: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
-            archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
             exe: .exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -57,37 +52,21 @@ jobs:
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p hyperlattice
-      - name: Smoke test the binary
-        if: matrix.cross != true
-        shell: bash
-        run: "target/${{ matrix.target }}/release/hyperlattice${{ matrix.exe }} --version"
-      - name: Package Unix binary
-        if: matrix.archive == 'tar.gz'
-        shell: bash
+      - name: Package binaries and checksum
+        shell: python
         run: |
-          mkdir -p artifact/package
-          cp "target/${{ matrix.target }}/release/hyperlattice" artifact/package/hyperlattice
-          cp "target/${{ matrix.target }}/release/hl-handoff" artifact/package/hl-handoff
-          cp "target/${{ matrix.target }}/release/hyperlattice-mux-server" artifact/package/hyperlattice-mux-server
-          tar -czf "artifact/hyperlattice-${{ matrix.target }}.tar.gz" -C artifact/package hyperlattice hl-handoff hyperlattice-mux-server
-          cd artifact
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "hyperlattice-${{ matrix.target }}.tar.gz" > "hyperlattice-${{ matrix.target }}.tar.gz.sha256"
-          else
-            shasum -a 256 "hyperlattice-${{ matrix.target }}.tar.gz" > "hyperlattice-${{ matrix.target }}.tar.gz.sha256"
-          fi
-      - name: Package Windows binary
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path artifact/package | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/hyperlattice.exe" artifact/package/hyperlattice.exe
-          Copy-Item "target/${{ matrix.target }}/release/hl-handoff.exe" artifact/package/hl-handoff.exe
-          Copy-Item "target/${{ matrix.target }}/release/hyperlattice-mux-server.exe" artifact/package/hyperlattice-mux-server.exe
-          Compress-Archive -Path artifact/package/hyperlattice.exe, artifact/package/hl-handoff.exe, artifact/package/hyperlattice-mux-server.exe -DestinationPath "artifact/hyperlattice-${{ matrix.target }}.zip" -Force
-          $name = "hyperlattice-${{ matrix.target }}.zip"
-          $hash = (Get-FileHash -Path "artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name" | Out-File -FilePath "artifact/$name.sha256" -Encoding ascii
+          import hashlib, shutil
+          from pathlib import Path
+
+          target = "${{ matrix.target }}"
+          ext = "${{ matrix.exe }}"
+          package = Path("package")
+          package.mkdir()
+          for name in ("hyperlattice", "hl-handoff", "hyperlattice-mux-server"):
+              shutil.copy2(Path("target", target, "release", name + ext), package)
+          archive = Path(shutil.make_archive(f"artifact/hyperlattice-{target}", "zip" if ext else "gztar", package))
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
       - name: Test the Unix installer
         if: matrix.target == 'x86_64-unknown-linux-musl'
         shell: bash

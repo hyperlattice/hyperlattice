@@ -411,16 +411,17 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn capabilities(provider: ProviderId) -> Capabilities {
-    let models = |names: &[&str]| {
-        names
+    let models = |pairs: &[(&str, &str)]| {
+        pairs
             .iter()
-            .map(|name| ModelInfo {
-                id: (*name).into(),
-                label: (*name).into(),
+            .map(|(id, label)| ModelInfo {
+                id: (*id).into(),
+                label: (*label).into(),
                 efforts: Vec::new(),
             })
             .collect()
     };
+    let efforts = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
     let modes = |names: &[&str]| {
         names
             .iter()
@@ -451,6 +452,12 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             subagents: true,
             mcp_status: true,
             session_list: true,
+            models: models(&[
+                ("claude-opus-4-6", "Claude Opus 4.6"),
+                ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+                ("claude-haiku-4-5", "Claude Haiku 4.5"),
+            ]),
+            efforts: efforts(&["low", "medium", "high", "max"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
             slash_commands: slash(&[
@@ -474,6 +481,13 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
+            models: models(&[
+                ("gpt-5.4", "GPT-5.4"),
+                ("gpt-5.3-codex", "GPT-5.3 Codex"),
+                ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
+                ("gpt-5.2-codex", "GPT-5.2 Codex"),
+            ]),
+            efforts: efforts(&["low", "medium", "high", "xhigh"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["read-only", "auto", "full-access"]),
             slash_commands: slash(&[
@@ -488,7 +502,11 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             images: true,
             mentions: true,
             session_list: true,
-            models: models(&["devin-adaptive", "devin-fast"]),
+            models: models(&[
+                ("devin-adaptive", "Devin Adaptive"),
+                ("devin-fast", "Devin Fast"),
+            ]),
+            efforts: efforts(&["low", "medium", "high"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits"]),
             slash_commands: slash(&[("session-stats", "Show session statistics")]),
@@ -499,6 +517,13 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mentions: true,
             mcp_status: true,
             session_list: true,
+            models: models(&[
+                ("auto", "Auto"),
+                ("claude-4.5-sonnet", "Claude 4.5 Sonnet"),
+                ("gpt-5.3-codex", "GPT-5.3 Codex"),
+                ("composer-1", "Composer 1"),
+            ]),
+            efforts: efforts(&["low", "medium", "high"]),
             modes: modes(&["agent", "plan", "ask"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
             ..Capabilities::default()
@@ -599,11 +624,7 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
 }
 
 fn first_line_title(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(match line.char_indices().nth(80) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line.to_owned(),
-    })
+    hl_core::clean_session_title(text)
 }
 
 async fn run(
@@ -6740,7 +6761,8 @@ mod tests {
         )
         .unwrap();
         let mut caps = HashMap::from([(account, capabilities(ProviderId::Codex))]);
-        assert!(caps[&account].models.is_empty());
+        assert!(!caps[&account].models.is_empty());
+        assert_ne!(caps[&account].models[0].id, "gpt-real");
         load_options(data.path(), &mut caps);
         assert_eq!(caps[&account].models[0].id, "gpt-real");
         assert_eq!(caps[&account].efforts, ["low", "max"]);

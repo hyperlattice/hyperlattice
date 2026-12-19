@@ -38,7 +38,7 @@ pub(super) fn scan(account: &AccountRef, db: &Path, limit: usize) -> Vec<Found> 
                     title: title
                         .as_deref()
                         .and_then(title_from)
-                        .unwrap_or_else(|| id.clone()),
+                        .unwrap_or_else(|| "Devin session".into()),
                     cwd: PathBuf::from(cwd),
                     updated_at: DateTime::from_timestamp(updated, 0)?,
                     source: Source::Devin {

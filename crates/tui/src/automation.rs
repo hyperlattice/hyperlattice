@@ -194,7 +194,6 @@ struct StatusJson<'a> {
 pub async fn run(
     paths: Paths,
     command: AutomationCommand,
-    engine: &str,
     explicit_config: bool,
     explicit_data: bool,
 ) -> Result<()> {
@@ -328,7 +327,6 @@ pub async fn run(
                 &paths,
                 name,
                 automation,
-                engine,
                 explicit_config,
                 explicit_data,
                 AutomationRunKind::Manual,
@@ -372,10 +370,10 @@ pub async fn run(
                 }
             }
         }
-        AutomationCommand::Start => start_daemon(&paths, engine, explicit_config, explicit_data)?,
+        AutomationCommand::Start => start_daemon(&paths, explicit_config, explicit_data)?,
         AutomationCommand::Stop => stop_daemon(&paths)?,
         AutomationCommand::Status { json } => print_status(&paths, json)?,
-        AutomationCommand::Daemon => daemon(&paths, engine, explicit_config, explicit_data).await?,
+        AutomationCommand::Daemon => daemon(&paths, explicit_config, explicit_data).await?,
     }
     Ok(())
 }
@@ -563,12 +561,7 @@ fn custom_path_args(
     args
 }
 
-fn start_daemon(
-    paths: &Paths,
-    engine: &str,
-    explicit_config: bool,
-    explicit_data: bool,
-) -> Result<()> {
+fn start_daemon(paths: &Paths, explicit_config: bool, explicit_data: bool) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid_alive(pid)
     {
@@ -582,7 +575,6 @@ fn start_daemon(
     let err = log.try_clone()?;
     let exe = std::env::current_exe()?;
     let mut command = std::process::Command::new(exe);
-    command.arg("--engine").arg(engine);
     for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
         command.arg(flag).arg(path);
     }
@@ -724,12 +716,7 @@ fn print_status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn daemon(
-    paths: &Paths,
-    engine: &str,
-    explicit_config: bool,
-    explicit_data: bool,
-) -> Result<()> {
+async fn daemon(paths: &Paths, explicit_config: bool, explicit_data: bool) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid != std::process::id()
         && pid_alive(pid)
@@ -770,13 +757,11 @@ async fn daemon(
             }
             active.insert(name.clone());
             let paths = paths.clone();
-            let engine = engine.to_owned();
             tasks.spawn(async move {
                 execute_automation(
                     &paths,
                     name,
                     automation,
-                    &engine,
                     explicit_config,
                     explicit_data,
                     AutomationRunKind::Scheduled,
@@ -809,7 +794,6 @@ async fn execute_automation(
     paths: &Paths,
     name: String,
     automation: Automation,
-    engine: &str,
     explicit_config: bool,
     explicit_data: bool,
     kind: AutomationRunKind,
@@ -844,7 +828,6 @@ async fn execute_automation(
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
-    command.arg("--engine").arg(engine);
     for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
         command.arg(flag).arg(path);
     }

@@ -76,7 +76,6 @@ fn boot(home: &Path) -> Boot {
     command.arg(config);
     command.arg("--data-dir");
     command.arg(data);
-    command.args(["--engine", "fake"]);
     let child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().unwrap();

@@ -1,4 +1,4 @@
-use super::script::{after_permission, turn_events};
+use super::transcripts::{completed_edit, failed_deploy, pending_edit};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Account, AccountId, AccountSlot, AgentEvent, Capabilities, EngineEvent, Identity,
@@ -15,8 +15,6 @@ pub struct Fixture {
     pub tokens: Vec<(SessionId, TokenUsage)>,
     pub spend: Vec<(AccountId, TokenSpend)>,
     pub mcp: Vec<(AccountId, Vec<McpServerStatus>)>,
-    pub waiting: SessionId,
-    pub streaming: SessionId,
 }
 
 const CLAUDE_MAIN: AccountId = AccountSlot::ClaudeMain.id();
@@ -244,18 +242,17 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
     let mut waiting_history = vec![AgentEvent::UserMessage(
         "add retry to the token refresh".into(),
     )];
-    waiting_history.extend(turn_events("add retry to the token refresh", 0));
+    waiting_history.extend(pending_edit(0));
 
     let mut finished_history = vec![AgentEvent::UserMessage(
         "split the db module into a reader and a writer".into(),
     )];
-    finished_history.extend(turn_events("split the db module", 0));
-    finished_history.extend(after_permission(true, 0));
+    finished_history.extend(completed_edit(0));
 
     let mut failed_history = vec![AgentEvent::UserMessage(
         "why did the preview deploy fail".into(),
     )];
-    failed_history.extend(turn_events("why did the preview deploy fail", 0));
+    failed_history.extend(failed_deploy(0));
 
     let histories = vec![
         (FIX_AUTH_BUG, waiting_history),
@@ -271,7 +268,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             vec![
                 AgentEvent::UserMessage("draft the plan for the terminal UI".into()),
                 AgentEvent::TextDelta(
-                    "The plan has ten phases. Phase 0 settles the protocol questions and Phase 1 builds the base skeleton against a fake engine.".into(),
+                    "The plan has ten phases. Phase 0 settles the protocol questions and Phase 1 builds the base skeleton.".into(),
                 ),
                 AgentEvent::TurnEnded(StopReason::EndTurn),
                 AgentEvent::UserMessage("Show me a LaTeX rendering test.".into()),
@@ -397,8 +394,6 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
         ],
         tokens,
         mcp,
-        waiting: FIX_AUTH_BUG,
-        streaming: PERF_PASS,
     }
 }
 

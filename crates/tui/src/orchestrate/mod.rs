@@ -154,7 +154,6 @@ pub enum OrchestrateCommand {
 pub struct OrchestrateContext {
     pub config: PathBuf,
     pub data: PathBuf,
-    pub engine: &'static str,
     pub explicit_config: bool,
     pub explicit_data: bool,
     pub adopt: bool,
@@ -332,7 +331,6 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data: temporary.path().join("data"),
-            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,
@@ -387,7 +385,6 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data,
-            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,
@@ -419,7 +416,6 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data,
-            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,

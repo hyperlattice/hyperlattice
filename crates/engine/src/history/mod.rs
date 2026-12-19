@@ -286,7 +286,7 @@ pub(crate) struct HeaderScanCache {
 }
 
 impl HeaderScanCache {
-    const FILE_NAME: &'static str = "headers-v1.json";
+    const FILE_NAME: &'static str = "headers-v2.json";
     const ENTRY_LIMIT: usize = 2048;
 
     fn load(cache_dir: &Path) -> Self {
@@ -435,6 +435,7 @@ fn prune_scan_cache(cache_dir: &Path) {
 
 fn scan_key(stores: &Stores) -> String {
     let mut hash = Sha256::new();
+    hash.update(b"scan-v2\0");
     let mut files = Vec::new();
     for (account, home) in &stores.codex {
         hash.update(format!("codex:{}:{}\n", account.id, home.display()));
@@ -2888,9 +2889,7 @@ fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
 }
 
 fn title_from(text: &str) -> Option<String> {
-    let text = user_text(text)?;
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(clip(line, 80))
+    hl_core::clean_session_title(text)
 }
 
 fn clip(text: &str, limit: usize) -> String {

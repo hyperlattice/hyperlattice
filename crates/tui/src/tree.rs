@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn session_tree_filters_labels_copies_and_branches_from_turns() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        crate::testing::select_session(&mut state, "refactor-db");
         let session = state.model.active.unwrap();
 
         type_text(&mut state, "/tree");

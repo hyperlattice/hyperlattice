@@ -228,6 +228,7 @@ pub struct Model {
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
+    pub local_device_name: String,
     pub remote_node: Option<RemoteNode>,
     pub remote_peers: BTreeMap<NodeId, RemoteNode>,
     pub now: DateTime<Utc>,
@@ -492,6 +493,18 @@ fn history_text_is_a_deferred_prefix(history: &AgentEvent, deferred: &AgentEvent
     }
 }
 
+fn default_env_device_name() -> String {
+    for key in ["HYPERLATTICE_NODE_NAME", "COMPUTERNAME", "HOSTNAME"] {
+        if let Some(value) = std::env::var_os(key) {
+            let trimmed = value.to_string_lossy().trim().to_owned();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    "local".into()
+}
+
 impl Model {
     pub fn new(now: DateTime<Utc>) -> Self {
         Self {
@@ -525,6 +538,7 @@ impl Model {
             mcp: HashMap::new(),
             active: None,
             workspace: None,
+            local_device_name: default_env_device_name(),
             remote_node: None,
             remote_peers: BTreeMap::new(),
             now,
@@ -560,8 +574,71 @@ impl Model {
         lookup
     }
 
-    pub(crate) fn sidebar_revisions(&self) -> (u64, u64) {
-        (self.session_order_revision, self.account_revision)
+    pub(crate) fn sidebar_revisions(&self) -> (u64, u64, u64) {
+        (
+            self.session_order_revision,
+            self.account_revision,
+            self.sidebar_activity_key(),
+        )
+    }
+
+    pub fn device_name(&self) -> &str {
+        if let Some(remote) = &self.remote_node
+            && !remote.name.trim().is_empty()
+        {
+            return remote.name.trim();
+        }
+        let local = self.local_device_name.trim();
+        if local.is_empty() { "local" } else { local }
+    }
+
+    pub fn is_working_thread(&self, session: SessionId) -> bool {
+        matches!(
+            self.status_of(session),
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        ) || self.attention_pending.contains(&session)
+    }
+
+    pub fn is_active_thread(&self, session: SessionId) -> bool {
+        self.active == Some(session)
+            || self.status_of(session) != SessionStatus::Idle
+            || self.unread.contains(&session)
+            || self.attention_pending.contains(&session)
+    }
+
+    fn sidebar_activity_key(&self) -> u64 {
+        fn mix(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+        fn session_hash(id: SessionId, salt: u64) -> u64 {
+            let raw = id.0.as_u128();
+            mix((raw as u64) ^ ((raw >> 64) as u64).rotate_left(17) ^ salt)
+        }
+        let mut acc = self
+            .active
+            .map_or(0, |id| session_hash(id, 0x1111_2222_3333_4444));
+        for (&id, &status) in &self.status.values {
+            if status != SessionStatus::Idle {
+                let tag = match status {
+                    SessionStatus::Idle => 0,
+                    SessionStatus::Running => 1,
+                    SessionStatus::WaitingPermission => 2,
+                    SessionStatus::Failed => 3,
+                };
+                acc = acc.wrapping_add(session_hash(id, 0x5555_0000 ^ tag));
+            }
+        }
+        for &id in &self.unread {
+            acc = acc.wrapping_add(session_hash(id, 0x7777_8888_9999_aaaa));
+        }
+        for &id in &self.attention_pending {
+            acc = acc.wrapping_add(session_hash(id, 0xbbbb_cccc_dddd_eeee));
+        }
+        acc
     }
 
     pub(crate) fn session_order_revision(&self) -> u64 {

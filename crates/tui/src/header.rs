@@ -56,6 +56,15 @@ fn split_hint(_layout: &Layout, _keymap: &Keymap, theme: &Theme) -> Option<Line<
     ]))
 }
 
+fn panel_close_hint(layout: &Layout, theme: &Theme) -> Option<Line<'static>> {
+    layout.terminal.is_some().then(|| {
+        Line::from(vec![
+            Span::styled("× ", theme.fg(Role::TextMuted)),
+            Span::styled("Close panel", theme.fg(Role::TextMuted)),
+        ])
+    })
+}
+
 fn attention_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
     let count = model.attention_count();
     (count > 0).then(|| {
@@ -79,6 +88,7 @@ fn right_items(
         .into_iter()
         .chain(usage_meter(model, theme, show_remaining).map(|line| (line, "usage.open")))
         .chain(split_hint(layout, keymap, theme).map(|line| (line, SPAWN_COMMAND)))
+        .chain(panel_close_hint(layout, theme).map(|line| (line, "terminal.toggle")))
         .collect();
     let total = |lines: &[(Line<'static>, &'static str)]| {
         lines
@@ -202,7 +212,13 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
         add("Hyperlattice".into(), Role::HeaderTitle, true, None, GAP);
         return items;
     };
-    add(session.title.clone(), Role::HeaderTitle, true, None, GAP);
+    add(
+        hl_core::display_session_title(&session.title, "Untitled chat"),
+        Role::HeaderTitle,
+        true,
+        None,
+        GAP,
+    );
     if layout.show_project_badge {
         add(
             paths::display(&session.cwd),
@@ -431,18 +447,11 @@ mod tests {
         update(&mut state, click(hint, 0));
         let screen = render(&state);
         assert!(screen.contains("Shell 1"), "{screen}");
-        assert!(
-            screen
-                .lines()
-                .next()
-                .unwrap()
-                .contains("/spawn to add a pane"),
-            "{screen}"
-        );
-        update(
-            &mut state,
-            Action::Command(crate::commands::Command::new("terminal.toggle")),
-        );
+        let header = screen.lines().next().unwrap().to_owned();
+        assert!(header.contains("/spawn to add a pane"), "{header}");
+        assert!(header.contains("× Close panel"), "{header}");
+        let close_col = header.chars().take_while(|&c| c != '×').count() as u16;
+        update(&mut state, click(close_col, 0));
         assert!(!render(&state).contains("Shell 1"));
     }
 }

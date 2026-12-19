@@ -18,7 +18,7 @@ pub(super) fn attach_command(
 fn reconcile_native_sessions(context: &OrchestrateContext) -> Result<()> {
     let config = context.config.to_string_lossy().into_owned();
     let data = context.data.to_string_lossy().into_owned();
-    let mut args = vec!["--engine", context.engine];
+    let mut args = Vec::<&str>::new();
     if context.explicit_config {
         args.extend(["--config-dir", &config]);
     }
@@ -88,7 +88,7 @@ fn attach_worker(context: &OrchestrateContext, worker: &WorkerRecord) -> Result<
     let config = context.config.to_string_lossy().into_owned();
     let data = context.data.to_string_lossy().into_owned();
     let session = session.to_string();
-    let mut args = vec!["--engine", context.engine];
+    let mut args = Vec::<&str>::new();
     if context.explicit_config {
         args.extend(["--config-dir", &config]);
     }

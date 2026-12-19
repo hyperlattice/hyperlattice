@@ -82,5 +82,8 @@ pub use protocol::{
     NoticeLevel, PromptCommand, SessionSetting, Snapshot, TurnQueueChange, TurnQueueEntry,
     TurnQueueKind, apply_turn_queue_changes,
 };
-pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
+pub use session::{
+    Project, SessionConfig, SessionMeta, SessionStatus, clean_session_title, display_session_title,
+    is_opaque_session_id,
+};
 pub use usage::{TokenSpend, UsageState, UsageWindow, compare_quota_headroom};

@@ -1008,7 +1008,13 @@ mod tests {
     #[test]
     fn context_and_mcp_and_tasks_inspectors_render_and_dispatch_actions() {
         let mut state = booted(120, 32);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         let account = state.model.active_session().unwrap().account;
 

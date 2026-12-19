@@ -2794,9 +2794,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::*;
     use crate::app::update as dispatch;
+    use crate::testing::transcripts::{completed_edit, pending_edit};
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{EngineEvent, PermissionKind, ReviewFinding, ReviewResult};
-    use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
     #[test]
@@ -3290,7 +3290,7 @@ mod tests {
 
     #[test]
     fn a_permission_is_pending_until_it_is_answered() {
-        let mut transcript = replay(&turn_events("add retry", 1));
+        let mut transcript = replay(&pending_edit(1));
         let request = transcript.pending_permission().expect("pending").id.clone();
         transcript.answer_permission(&request, "allow-once");
         assert_eq!(transcript.pending_permission(), None);
@@ -3418,7 +3418,7 @@ mod tests {
                 status: SessionStatus::WaitingPermission,
             }),
         );
-        for event in turn_events("add retry", 1) {
+        for event in pending_edit(1) {
             dispatch(&mut state, agent(event));
         }
         let request = state
@@ -3464,15 +3464,14 @@ mod tests {
 
     #[test]
     fn a_cancelled_turn_leaves_no_pending_permission() {
-        let mut transcript = replay(&turn_events("add retry", 1));
+        let mut transcript = replay(&pending_edit(1));
         transcript.apply(&AgentEvent::TurnEnded(StopReason::Cancelled));
         assert_eq!(transcript.pending_permission(), None);
     }
 
     #[test]
     fn a_tool_update_changes_the_existing_work_row() {
-        let mut events = turn_events("add retry", 1);
-        events.extend(after_permission(true, 1));
+        let events = completed_edit(1);
         let transcript = replay(&events);
         let tools: Vec<&ToolCall> = transcript
             .items
@@ -3497,15 +3496,9 @@ mod tests {
     }
 
     #[test]
-    fn fake_tui_plan_shows_latex_and_a_flowchart() {
+    fn tui_plan_shows_latex_and_a_flowchart() {
         let mut state = booted(120, 40);
-        let session = state
-            .model
-            .sessions()
-            .find(|s| s.title == "tui-plan")
-            .unwrap()
-            .id;
-        dispatch(&mut state, Action::SelectSession(session));
+        crate::testing::select_session(&mut state, "tui-plan");
         let screen = render(&state);
         assert!(screen.contains("Inline math: αᵢ², e⁻ˣ and x ∈ ℝ."));
         assert!(screen.contains("E = mc²"));
@@ -3929,7 +3922,7 @@ mod tests {
     #[test]
     fn verbose_thinking_search_and_copy_last_work() {
         let mut state = booted(120, 40);
-        press(&mut state, "alt+4");
+        crate::testing::select_session(&mut state, "refactor-db");
         assert!(render(&state).contains("thinking  The token refresh"));
         assert_eq!(press(&mut state, "alt+t"), vec![Effect::SavePrefs]);
         assert!(!render(&state).contains("thinking  The token refresh"));
@@ -4059,7 +4052,7 @@ mod tests {
     #[test]
     fn slash_copy_last_copies_exactly_while_slash_copy_opens_the_picker() {
         let mut state = booted(120, 40);
-        press(&mut state, "alt+4");
+        crate::testing::select_session(&mut state, "refactor-db");
         let expected = state
             .model
             .active_transcript()
@@ -4095,7 +4088,7 @@ mod tests {
     #[test]
     fn raw_mode_clear_view_prompt_jumps_and_jsonl_html_export_work() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        crate::testing::select_session(&mut state, "refactor-db");
         press(&mut state, "ctrl+home");
         assert!(render(&state).contains("◆ Hyperlattice"));
         assert_eq!(press(&mut state, "alt+r"), vec![Effect::SavePrefs]);

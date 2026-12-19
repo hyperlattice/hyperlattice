@@ -5,10 +5,9 @@ use crate::picker::{self, Kind, Purpose, Spec};
 use crate::prefs::{Prefs, SnoozeAttention};
 use crate::{theme::Role, ui};
 use hl_core::{
-    AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
-    SessionStatus, UsageState, fold_search_text,
+    AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId, SessionStatus,
+    UsageState, display_session_title, fold_search_text,
 };
-use hl_engine::history;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -17,20 +16,11 @@ use ratatui::text::{Line, Span};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const INITIAL_SESSIONS: usize = 10;
+const RECENT_CHATS_LIMIT: usize = 50;
 const RECENT_FILTER_LIMIT: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
-
-fn project_pref_contains(set: &HashSet<ProjectId>, project: &hl_core::Project) -> bool {
-    set.contains(&project.id) || set.contains(&history::legacy_project_id(&project.root))
-}
-
-fn remove_project_pref(set: &mut HashSet<ProjectId>, project: &hl_core::Project) {
-    set.remove(&project.id);
-    set.remove(&history::legacy_project_id(&project.root));
-}
 
 #[derive(Clone, Debug)]
 struct Snooze {
@@ -42,8 +32,8 @@ struct Snooze {
 pub struct State {
     open: bool,
     cursor: Option<Row>,
+    history_scroll: usize,
     collapsed: HashSet<ProjectId>,
-    expanded: HashSet<ProjectId>,
     pinned_projects: HashSet<ProjectId>,
     archived_projects: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
@@ -65,8 +55,8 @@ impl Default for State {
         Self {
             open: true,
             cursor: None,
+            history_scroll: 0,
             collapsed: HashSet::new(),
-            expanded: HashSet::new(),
             pinned_projects: HashSet::new(),
             archived_projects: HashSet::new(),
             pinned: HashSet::new(),
@@ -87,22 +77,21 @@ impl Default for State {
 
 #[derive(Clone, Debug)]
 struct RowsCache {
-    model_revision: (u64, u64),
+    model_revision: (u64, u64, u64),
     shape_revision: u64,
     rows: Rc<Vec<Row>>,
 }
 
 #[derive(Clone, Debug)]
 struct OrderCache {
-    model_revision: (u64, u64),
+    model_revision: (u64, u64, u64),
     shape_revision: u64,
-    by_account: bool,
     sessions: Rc<Vec<SessionId>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct CursorCache {
-    model_revision: (u64, u64),
+    model_revision: (u64, u64, u64),
     shape_revision: u64,
     cursor: Row,
     index: usize,
@@ -118,45 +107,20 @@ pub enum Msg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Working,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
-    Account(AccountId),
-    Project(ProjectId),
+    Section(Section),
     Session(SessionId),
-    More(ProjectId),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Menu {
     target: Row,
     selected: usize,
-}
-
-fn pinned_first<'a>(
-    state: &State,
-    sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
-) -> Vec<&'a hl_core::SessionMeta> {
-    let mut pinned = Vec::new();
-    let mut rest = Vec::new();
-    for session in sessions {
-        if state.pinned.contains(&session.id) {
-            pinned.push(session);
-        } else {
-            rest.push(session);
-        }
-    }
-    pinned.extend(rest);
-    pinned
-}
-
-fn visible_project_groups<'a>(
-    state: &State,
-    model: &'a Model,
-) -> Vec<(&'a hl_core::Project, Vec<&'a hl_core::SessionMeta>)> {
-    let mut groups = model.session_groups_matching(|id| project_visible(state, id));
-    if !state.pinned_projects.is_empty() {
-        groups.sort_by_key(|(project, _)| !state.pinned_projects.contains(&project.id));
-    }
-    groups
 }
 
 fn project_visible(state: &State, project: ProjectId) -> bool {
@@ -178,8 +142,53 @@ fn matches_filter(state: &State, model: &Model, session: SessionId) -> bool {
         .is_none_or(|tag| model.has_tag(session, tag))
 }
 
+fn partitioned_sessions<'a>(
+    state: &State,
+    model: &'a Model,
+    apply_tag_filter: bool,
+) -> (Vec<&'a hl_core::SessionMeta>, Vec<&'a hl_core::SessionMeta>) {
+    let mut history = Vec::new();
+    let mut working = Vec::new();
+    for session in model.sessions() {
+        if session.archived
+            || !project_visible(state, session.project)
+            || state.snoozed.contains_key(&session.id)
+            || (apply_tag_filter && !matches_filter(state, model, session.id))
+        {
+            continue;
+        }
+        if model.is_working_thread(session.id) {
+            working.push(session);
+        } else {
+            history.push(session);
+        }
+    }
+    history.sort_unstable_by(|a, b| {
+        state
+            .pinned
+            .contains(&b.id)
+            .cmp(&state.pinned.contains(&a.id))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    working.sort_unstable_by(|a, b| {
+        state
+            .pinned
+            .contains(&b.id)
+            .cmp(&state.pinned.contains(&a.id))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (history, working)
+}
+
 pub fn all_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
-    sessions_in_order_filtered(state, model, false)
+    let (history, working) = partitioned_sessions(state, model, false);
+    history
+        .into_iter()
+        .chain(working)
+        .map(|session| session.id)
+        .collect()
 }
 
 pub fn sessions_in_order(state: &State, model: &Model) -> Rc<Vec<hl_core::SessionId>> {
@@ -187,7 +196,6 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Rc<Vec<hl_core::Sessio
     if let Some(cache) = state.order_cache.borrow().as_ref()
         && cache.model_revision == model_revision
         && cache.shape_revision == state.shape_revision
-        && cache.by_account == state.by_account
     {
         return Rc::clone(&cache.sessions);
     }
@@ -195,56 +203,17 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Rc<Vec<hl_core::Sessio
     *state.order_cache.borrow_mut() = Some(OrderCache {
         model_revision,
         shape_revision: state.shape_revision,
-        by_account: state.by_account,
         sessions: Rc::clone(&ordered),
     });
     ordered
 }
 
 fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
-    sessions_in_order_filtered(state, model, true)
-}
-
-fn sessions_in_order_filtered(
-    state: &State,
-    model: &Model,
-    apply_filter: bool,
-) -> Vec<hl_core::SessionId> {
-    let keep = |session: SessionId| {
-        !state.snoozed.contains_key(&session)
-            && (!apply_filter || matches_filter(state, model, session))
-    };
-    if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project) && keep(meta.id))
-            .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
-        let mut ordered = Vec::new();
-        for account in model.session_accounts() {
-            ordered.extend(
-                sessions
-                    .iter()
-                    .filter(|session| session.account == account.id)
-                    .map(|session| session.id),
-            );
-        }
-        let grouped: HashSet<_> = ordered.iter().copied().collect();
-        ordered.extend(
-            visible_project_groups(state, model)
-                .into_iter()
-                .flat_map(|(_, sessions)| pinned_first(state, sessions))
-                .map(|session| session.id)
-                .filter(|session| keep(*session) && !grouped.contains(session)),
-        );
-        return ordered;
-    }
-    visible_project_groups(state, model)
+    let (history, working) = partitioned_sessions(state, model, true);
+    history
         .into_iter()
-        .flat_map(|(_, sessions)| pinned_first(state, sessions))
+        .chain(working)
         .map(|session| session.id)
-        .filter(|session| keep(*session))
         .collect()
 }
 
@@ -256,111 +225,43 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let query = filter_case(state.filter.trim());
     let text_filtering = !query.is_empty();
     let filtering = text_filtering || state.tag_filter.is_some();
-    let matches = |session: &hl_core::SessionMeta| {
-        !state.snoozed.contains_key(&session.id)
-            && (!text_filtering
-                || filter_case(&session.title).contains(&query)
-                || model
-                    .project(session.project)
-                    .is_some_and(|project| filter_case(&project.name).contains(&query))
-                || model
-                    .account(session.account)
-                    .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
-            && matches_filter(state, model, session.id)
+    let device_folded = text_filtering.then(|| filter_case(model.device_name()));
+    let matches_text = |session: &hl_core::SessionMeta| {
+        if !text_filtering {
+            return true;
+        }
+        let clean = display_session_title(&session.title, "Untitled chat");
+        filter_case(&clean).contains(&query)
+            || filter_case(&session.title).contains(&query)
+            || model
+                .project(session.project)
+                .is_some_and(|project| filter_case(&project.name).contains(&query))
+            || device_folded
+                .as_deref()
+                .is_some_and(|device| device.contains(&query))
+            || model
+                .account(session.account)
+                .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
     };
-    let mut rows = Vec::new();
-    if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions()
-            .filter(|meta| !meta.archived && project_visible(state, meta.project))
-            .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        let sessions = pinned_first(state, sessions);
-        for account in model.session_accounts() {
-            let matching: Vec<_> = sessions
-                .iter()
-                .filter(|session| session.account == account.id && matches(session))
-                .collect();
-            if filtering && matching.is_empty() {
-                continue;
-            }
-            rows.push(Row::Account(account.id));
-            rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
-        }
-        return rows;
-    }
-    let groups = visible_project_groups(state, model);
-    rows.reserve(
-        groups
+
+    let (mut history, mut working) = partitioned_sessions(state, model, true);
+    if text_filtering {
+        history.retain(|session| matches_text(session));
+        working.retain(|session| matches_text(session));
+    } else if !filtering {
+        let pinned_history = history
             .iter()
-            .map(|(_, sessions)| 1 + sessions.len().min(INITIAL_SESSIONS + 1))
-            .sum(),
-    );
-    for (project, sessions) in groups {
-        if filtering {
-            let matching: Vec<_> = sessions
-                .into_iter()
-                .filter(|session| matches(session))
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            rows.push(Row::Project(project.id));
-            rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
-            continue;
-        }
-        rows.push(Row::Project(project.id));
-        if project_pref_contains(&state.collapsed, project) {
-            continue;
-        }
-        if state.pinned.is_empty()
-            && !state.snoozed.is_empty()
-            && !state.expanded.contains(&project.id)
-        {
-            let mut has_more = false;
-            for (visible, session) in sessions
-                .into_iter()
-                .filter(|session| !state.snoozed.contains_key(&session.id))
-                .enumerate()
-            {
-                if visible == INITIAL_SESSIONS {
-                    has_more = true;
-                    break;
-                }
-                rows.push(Row::Session(session.id));
-            }
-            if has_more {
-                rows.push(Row::More(project.id));
-            }
-            continue;
-        }
-        let mut sessions = sessions;
-        if !state.snoozed.is_empty() {
-            sessions.retain(|session| !state.snoozed.contains_key(&session.id));
-        }
-        let (sessions, pinned) = if state.pinned.is_empty() {
-            (sessions, 0)
-        } else {
-            let sessions = pinned_first(state, sessions);
-            let pinned = sessions
-                .iter()
-                .take_while(|session| state.pinned.contains(&session.id))
-                .count();
-            (sessions, pinned)
-        };
-        let initial = pinned.max(INITIAL_SESSIONS);
-        let show_more =
-            sessions.len() > initial && !project_pref_contains(&state.expanded, project);
-        let limit = if show_more { initial } else { sessions.len() };
-        rows.extend(
-            sessions
-                .into_iter()
-                .take(limit)
-                .map(|session| Row::Session(session.id)),
-        );
-        if show_more {
-            rows.push(Row::More(project.id));
-        }
+            .take_while(|session| state.pinned.contains(&session.id))
+            .count();
+        let limit = pinned_history.max(RECENT_CHATS_LIMIT);
+        history.truncate(limit);
+    }
+
+    let mut rows = Vec::with_capacity(history.len() + working.len() + 1);
+    rows.extend(history.into_iter().map(|session| Row::Session(session.id)));
+    if !working.is_empty() {
+        rows.push(Row::Section(Section::Working));
+        rows.extend(working.into_iter().map(|session| Row::Session(session.id)));
     }
     rows
 }
@@ -752,13 +653,41 @@ fn archive_read(state: &State, cx: &UpdateCx, confirmed: &str) -> Vec<Action> {
     actions
 }
 
-fn row_command(row: Row) -> Action {
+fn row_command(row: Row) -> Option<Action> {
     match row {
-        Row::Account(_) => Action::Command(Command::new("accounts.open")),
-        Row::Project(project) => cmd("sidebar.expand", project),
-        Row::Session(session) => cmd("session.select", session),
-        Row::More(project) => cmd("sidebar.more", project),
+        Row::Section(_) => None,
+        Row::Session(session) => Some(cmd("session.select", session)),
     }
+}
+
+fn row_height(row: Row) -> u16 {
+    match row {
+        Row::Section(_) => 1,
+        Row::Session(_) => 2,
+    }
+}
+
+fn first_session_index(rows: &[Row]) -> usize {
+    rows.iter()
+        .position(|row| matches!(row, Row::Session(_)))
+        .unwrap_or(0)
+}
+
+fn step_session_row(rows: &[Row], selected: usize, delta: isize) -> Option<Row> {
+    let sessions: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| matches!(row, Row::Session(_)).then_some(idx))
+        .collect();
+    if sessions.is_empty() {
+        return None;
+    }
+    let pos = sessions
+        .iter()
+        .position(|&idx| idx == selected)
+        .unwrap_or_else(|| if delta >= 0 { 0 } else { sessions.len() - 1 });
+    let next = (pos as isize + delta).clamp(0, sessions.len() as isize - 1) as usize;
+    rows.get(sessions[next]).copied()
 }
 
 fn cursor(state: &State, model: &Model, rows: &[Row]) -> usize {
@@ -775,7 +704,7 @@ fn cursor(state: &State, model: &Model, rows: &[Row]) -> usize {
     let index = state
         .cursor
         .and_then(|cursor| rows.iter().position(|&row| row == cursor))
-        .unwrap_or(0);
+        .unwrap_or_else(|| first_session_index(rows));
     if let Some(cursor) = state.cursor {
         *state.cursor_cache.borrow_mut() = Some(CursorCache {
             model_revision,
@@ -789,6 +718,244 @@ fn cursor(state: &State, model: &Model, rows: &[Row]) -> usize {
 
 fn first_visible(cursor: usize, height: u16) -> usize {
     (cursor + 1).saturating_sub(usize::from(height))
+}
+
+fn first_visible_row(rows: &[Row], selected: usize, height: u16) -> usize {
+    if rows.is_empty() || height == 0 {
+        return 0;
+    }
+    let target = selected.min(rows.len() - 1);
+    let mut start = target;
+    let mut used = row_height(rows[target]);
+    while start > 0 {
+        let prev = row_height(rows[start - 1]);
+        if used + prev > height {
+            break;
+        }
+        used += prev;
+        start -= 1;
+    }
+    let mut total_from_zero = 0u16;
+    for &row in &rows[..=target] {
+        total_from_zero = total_from_zero.saturating_add(row_height(row));
+    }
+    if total_from_zero <= height {
+        return 0;
+    }
+    start
+}
+
+struct TreeLayout {
+    history_slice: std::ops::Range<usize>,
+    working_slice: std::ops::Range<usize>,
+    history_area: Rect,
+    working_rule: Option<Rect>,
+    working_area: Rect,
+}
+
+fn split_tree_sections(rows: &[Row], tree: Rect) -> TreeLayout {
+    let working_start = rows
+        .iter()
+        .position(|row| *row == Row::Section(Section::Working));
+    let (history_slice, working_slice) = match working_start {
+        Some(idx) => (0..idx, idx..rows.len()),
+        None => (0..rows.len(), rows.len()..rows.len()),
+    };
+    if working_slice.is_empty() || tree.is_empty() {
+        return TreeLayout {
+            history_slice,
+            working_slice,
+            history_area: tree,
+            working_rule: None,
+            working_area: Rect::default(),
+        };
+    }
+    let working_needed: u16 = rows[working_slice.clone()]
+        .iter()
+        .map(|&row| row_height(row))
+        .sum();
+    if history_slice.is_empty() {
+        return TreeLayout {
+            history_slice,
+            working_slice,
+            history_area: Rect::default(),
+            working_rule: None,
+            working_area: tree,
+        };
+    }
+    let has_rule = tree.height >= 5;
+    let rule_h = u16::from(has_rule);
+    let max_working = (tree.height.saturating_sub(rule_h) / 2).max(3.min(tree.height));
+    let working_h = working_needed.min(max_working).min(tree.height);
+    let history_h = tree.height.saturating_sub(working_h + rule_h);
+    let history_area = Rect::new(tree.x, tree.y, tree.width, history_h);
+    let working_rule = has_rule.then(|| Rect::new(tree.x, history_area.bottom(), tree.width, 1));
+    let working_y = history_area.bottom() + rule_h;
+    let working_area = Rect::new(tree.x, working_y, tree.width, working_h);
+    TreeLayout {
+        history_slice,
+        working_slice,
+        history_area,
+        working_rule,
+        working_area,
+    }
+}
+
+fn max_scroll_for(sub: &[Row], height: u16) -> usize {
+    if sub.is_empty() || height == 0 {
+        return 0;
+    }
+    let mut start = sub.len();
+    let mut used = 0u16;
+    while start > 0 {
+        let h = row_height(sub[start - 1]);
+        if used + h > height {
+            break;
+        }
+        used += h;
+        start -= 1;
+    }
+    start.min(sub.len().saturating_sub(1))
+}
+
+fn clamp_scroll_to_cursor(sub: &[Row], scroll: usize, target: usize, height: u16) -> usize {
+    let max_scroll = max_scroll_for(sub, height);
+    let mut scroll = scroll.min(max_scroll);
+    if sub.is_empty() || height == 0 {
+        return 0;
+    }
+    let target = target.min(sub.len() - 1);
+    if target < scroll {
+        scroll = target;
+    } else {
+        let mut used = 0u16;
+        for &row in &sub[scroll..=target] {
+            used = used.saturating_add(row_height(row));
+        }
+        if used > height {
+            scroll = first_visible_row(sub, target, height);
+        }
+    }
+    scroll.min(max_scroll)
+}
+
+fn push_section_spans(
+    rows: &[Row],
+    slice: std::ops::Range<usize>,
+    first: usize,
+    area: Rect,
+    out: &mut Vec<(usize, Row, Rect)>,
+) {
+    if slice.is_empty() || area.is_empty() {
+        return;
+    }
+    let sub = &rows[slice.clone()];
+    let first = first.min(max_scroll_for(sub, area.height));
+    let mut y = area.y;
+    for (offset, &row) in sub.iter().enumerate().skip(first) {
+        if y >= area.bottom() {
+            break;
+        }
+        let h = row_height(row).min(area.bottom() - y);
+        out.push((
+            slice.start + offset,
+            row,
+            Rect::new(area.x, y, area.width, h),
+        ));
+        y = y.saturating_add(h);
+    }
+}
+
+fn visible_row_spans(
+    rows: &[Row],
+    selected: usize,
+    history_scroll: usize,
+    tree: Rect,
+) -> Vec<(usize, Row, Rect)> {
+    if rows.is_empty() || tree.is_empty() {
+        return Vec::new();
+    }
+    let layout = split_tree_sections(rows, tree);
+    let mut out = Vec::new();
+    let history_sub = &rows[layout.history_slice.clone()];
+    let history_first = history_scroll.min(max_scroll_for(history_sub, layout.history_area.height));
+    push_section_spans(
+        rows,
+        layout.history_slice,
+        history_first,
+        layout.history_area,
+        &mut out,
+    );
+    let working_sub = &rows[layout.working_slice.clone()];
+    let working_selected = if layout.working_slice.contains(&selected) {
+        selected - layout.working_slice.start
+    } else {
+        0
+    };
+    let working_first =
+        first_visible_row(working_sub, working_selected, layout.working_area.height);
+    push_section_spans(
+        rows,
+        layout.working_slice,
+        working_first,
+        layout.working_area,
+        &mut out,
+    );
+    out
+}
+
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let ch_width = ch.width().unwrap_or(0);
+        if width + ch_width + 1 > max_width {
+            break;
+        }
+        out.push(ch);
+        width += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+fn format_project_device(project: &str, device: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let sep = " · ";
+    let sep_w = sep.width();
+    let project_w = project.width();
+    let device_w = device.width();
+    if project_w + sep_w + device_w <= budget {
+        return format!("{project}{sep}{device}");
+    }
+    if budget <= sep_w + 2 {
+        return truncate_display_width(project, budget);
+    }
+    let avail = budget - sep_w;
+    let project_budget = if project_w <= avail / 2 {
+        project_w
+    } else if device_w <= avail / 2 {
+        avail - device_w
+    } else {
+        (avail * 55 / 100).max(2).min(avail - 2)
+    };
+    let device_budget = avail.saturating_sub(project_budget);
+    format!(
+        "{}{sep}{}",
+        truncate_display_width(project, project_budget),
+        truncate_display_width(device, device_budget),
+    )
 }
 
 const NEW_BUTTON: &str = "+";
@@ -855,13 +1022,9 @@ fn new_button(title: Rect) -> Rect {
     Rect::new(right - width, title.y, width, title.height)
 }
 
-fn plus_column(tree: Rect) -> u16 {
-    tree.right().saturating_sub(2)
-}
-
 fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
     match row {
-        Row::Account(_) => &[],
+        Row::Section(_) => &[],
         Row::Session(_) => &[
             ("Pin or unpin", "sidebar.pin"),
             ("Rename", "session.rename"),
@@ -874,15 +1037,6 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Open in CLI", "session.openInCli"),
             ("Tag", "session.tag"),
         ],
-        Row::Project(_) => &[
-            ("Pin or unpin project", "sidebar.pinProject"),
-            ("Archive project", "sidebar.archiveProject"),
-            ("New session", "session.new"),
-            ("New worktree", "session.newWorktree"),
-            ("Open in editor", "project.openInEditor"),
-            ("Remove", "project.remove"),
-        ],
-        Row::More(_) => &[],
     }
 }
 
@@ -896,9 +1050,8 @@ fn choose_menu(state: &mut State, menu: Menu) -> Vec<Action> {
         return Vec::new();
     };
     let action = match menu.target {
-        Row::Project(project) => cmd(id, project),
         Row::Session(session) => cmd(id, session),
-        Row::Account(_) | Row::More(_) => return Vec::new(),
+        Row::Section(_) => return Vec::new(),
     };
     vec![action]
 }
@@ -1176,60 +1329,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         state.pinned.insert(session);
                     }
                     state.shape_revision += 1;
-                    state.cursor =
-                        if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
-                            Some(Row::Session(session))
-                        } else {
-                            cx.model
-                                .session(session)
-                                .map(|meta| Row::Project(meta.project))
-                        };
+                    let updated_rows = crate::sidebar::rows(state, cx.model);
+                    state.cursor = if updated_rows.contains(&Row::Session(session)) {
+                        Some(Row::Session(session))
+                    } else {
+                        updated_rows
+                            .iter()
+                            .copied()
+                            .find(|row| matches!(row, Row::Session(_)))
+                    };
                     return vec![Action::Effect(Effect::SavePrefs)];
                 }
             }
-            "sidebar.expand" | "sidebar.more" => {
-                let project = command
-                    .arg
-                    .as_deref()
-                    .and_then(|arg| arg.parse().ok())
-                    .or_else(|| match rows.get(selected)? {
-                        Row::Account(_) => None,
-                        Row::Project(project) | Row::More(project) => Some(*project),
-                        Row::Session(session) => {
-                            cx.model.session(*session).map(|meta| meta.project)
-                        }
-                    });
-                if let Some(project) =
-                    project.filter(|&id| !state.by_account && cx.model.project(id).is_some())
-                {
-                    if command.id == "sidebar.more" {
-                        state.expanded.insert(project);
-                        state.shape_revision += 1;
-                        if state.cursor == Some(Row::More(project))
-                            && let Some(session) =
-                                cx.model.sessions_of(project).get(INITIAL_SESSIONS)
-                        {
-                            state.cursor = Some(Row::Session(session.id));
-                        }
-                    } else {
-                        state.cursor = Some(Row::Project(project));
-                        if state.filter.is_empty() {
-                            let collapsed = cx.model.project(project).is_some_and(|record| {
-                                project_pref_contains(&state.collapsed, record)
-                            });
-                            if collapsed {
-                                if let Some(record) = cx.model.project(project) {
-                                    remove_project_pref(&mut state.collapsed, record);
-                                }
-                            } else {
-                                state.collapsed.insert(project);
-                            }
-                            state.shape_revision += 1;
-                            return vec![Action::Effect(Effect::SavePrefs)];
-                        }
-                    }
-                }
-            }
+            "sidebar.expand" | "sidebar.more" => {}
             "sidebar.filter" => {
                 if let Some(query) = command.arg.as_deref() {
                     return set_filter(state, query);
@@ -1319,58 +1431,80 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Reveal(session) => {
             let row = Row::Session(session);
             state.cursor = rows.contains(&row).then_some(row).or_else(|| {
-                cx.model
-                    .session(session)
-                    .map(|meta| Row::Project(meta.project))
-            });
-        }
-        Msg::Key(key) => match key.code {
-            KeyCode::Down => {
-                state.cursor = rows
-                    .get((selected + 1).min(rows.len().saturating_sub(1)))
+                rows.iter()
                     .copied()
-            }
-            KeyCode::Up => state.cursor = rows.get(selected.saturating_sub(1)).copied(),
-            KeyCode::Home => state.cursor = rows.first().copied(),
-            KeyCode::End => state.cursor = rows.last().copied(),
-            KeyCode::Esc => return vec![Action::Focus(Focus::Composer)],
-            KeyCode::Char('?') => return vec![Action::Command(Command::new("help.open"))],
-            KeyCode::Left | KeyCode::Right => {
-                let project = match rows.get(selected) {
-                    Some(Row::Project(project) | Row::More(project)) => Some(*project),
-                    Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
-                    _ => None,
-                };
-                if state.by_account {
-                    if key.code == KeyCode::Left
-                        && let Some(Row::Session(session)) = rows.get(selected)
-                    {
-                        state.cursor = cx
-                            .model
-                            .session(*session)
-                            .map(|meta| Row::Account(meta.account));
-                    }
-                } else if let Some(project) = project {
-                    let collapsed = cx
-                        .model
-                        .project(project)
-                        .is_some_and(|record| project_pref_contains(&state.collapsed, record));
-                    if collapsed == (key.code == KeyCode::Right) {
-                        return vec![cmd("sidebar.expand", project)];
-                    }
-                    state.cursor = Some(Row::Project(project));
+                    .find(|row| matches!(row, Row::Session(_)))
+            });
+            if let Some(area) = cx.layout.sidebar
+                && let Some(target_row) = state.cursor
+                && let Some(target_idx) = rows.iter().position(|&r| r == target_row)
+            {
+                let tree = areas(
+                    area,
+                    cx.model.usage_accounts().count(),
+                    state.tag_filter.is_some(),
+                )
+                .tree;
+                let layout = split_tree_sections(&rows, tree);
+                if layout.history_slice.contains(&target_idx) {
+                    state.history_scroll = clamp_scroll_to_cursor(
+                        &rows[layout.history_slice.clone()],
+                        state.history_scroll,
+                        target_idx - layout.history_slice.start,
+                        layout.history_area.height,
+                    );
                 }
             }
-            KeyCode::Enter => {
-                return rows
-                    .get(selected)
+        }
+        Msg::Key(key) => {
+            let next_cursor = match key.code {
+                KeyCode::Down => step_session_row(&rows, selected, 1),
+                KeyCode::Up => step_session_row(&rows, selected, -1),
+                KeyCode::PageDown => step_session_row(&rows, selected, 5),
+                KeyCode::PageUp => step_session_row(&rows, selected, -5),
+                KeyCode::Home => rows
+                    .iter()
                     .copied()
-                    .map(row_command)
-                    .into_iter()
-                    .collect();
+                    .find(|row| matches!(row, Row::Session(_))),
+                KeyCode::End => rows
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|row| matches!(row, Row::Session(_))),
+                KeyCode::Esc => return vec![Action::Focus(Focus::Composer)],
+                KeyCode::Char('?') => return vec![Action::Command(Command::new("help.open"))],
+                KeyCode::Enter => {
+                    return rows
+                        .get(selected)
+                        .copied()
+                        .and_then(row_command)
+                        .into_iter()
+                        .collect();
+                }
+                _ => return Vec::new(),
+            };
+            state.cursor = next_cursor;
+            if let Some(area) = cx.layout.sidebar
+                && let Some(target_row) = state.cursor
+                && let Some(target_idx) = rows.iter().position(|&r| r == target_row)
+            {
+                let tree = areas(
+                    area,
+                    cx.model.usage_accounts().count(),
+                    state.tag_filter.is_some(),
+                )
+                .tree;
+                let layout = split_tree_sections(&rows, tree);
+                if layout.history_slice.contains(&target_idx) {
+                    state.history_scroll = clamp_scroll_to_cursor(
+                        &rows[layout.history_slice.clone()],
+                        state.history_scroll,
+                        target_idx - layout.history_slice.start,
+                        layout.history_area.height,
+                    );
+                }
             }
-            _ => {}
-        },
+        }
         Msg::Mouse(mouse) => {
             let Some(area) = cx.layout.sidebar else {
                 return Vec::new();
@@ -1423,30 +1557,29 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     _ => {}
                 }
             } else if ui::contains(tree, mouse.column, mouse.row) {
-                let index = first_visible(selected, tree.height) + usize::from(mouse.row - tree.y);
-                match (mouse.kind, rows.get(index).copied()) {
-                    (
-                        MouseEventKind::Down(MouseButton::Left),
-                        Some(row @ Row::Project(project)),
-                    ) if mouse.column + 1 >= plus_column(tree) => {
+                let layout = split_tree_sections(&rows, tree);
+                let hit = visible_row_spans(&rows, selected, state.history_scroll, tree)
+                    .into_iter()
+                    .find(|(_, _, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                    .map(|(_, row, _)| row);
+                match (mouse.kind, hit) {
+                    (MouseEventKind::Down(MouseButton::Left), Some(row @ Row::Session(_))) => {
                         state.cursor = Some(row);
-                        return vec![cmd("session.new", project)];
+                        return row_command(row).into_iter().collect();
                     }
-                    (MouseEventKind::Down(MouseButton::Left), Some(row)) => {
-                        state.cursor = Some(row);
-                        return vec![row_command(row)];
-                    }
-                    (MouseEventKind::Down(MouseButton::Right), Some(row)) => {
+                    (MouseEventKind::Down(MouseButton::Right), Some(row @ Row::Session(_))) => {
                         state.cursor = Some(row);
                         return vec![Action::Command(Command::new("sidebar.context"))];
                     }
                     (MouseEventKind::ScrollUp, _) => {
-                        state.cursor = rows.get(selected.saturating_sub(3)).copied()
+                        state.history_scroll = state.history_scroll.saturating_sub(1);
                     }
                     (MouseEventKind::ScrollDown, _) => {
-                        state.cursor = rows
-                            .get((selected + 3).min(rows.len().saturating_sub(1)))
-                            .copied();
+                        let max_scroll = max_scroll_for(
+                            &rows[layout.history_slice.clone()],
+                            layout.history_area.height,
+                        );
+                        state.history_scroll = (state.history_scroll + 1).min(max_scroll);
                     }
                     _ => {}
                 }
@@ -1459,6 +1592,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let theme = cx.theme;
     buf.set_style(area, theme.pair(Role::Text, Role::SidebarBg));
+    if area.width > 0 {
+        let divider_x = area.right() - 1;
+        let divider_style = theme.pair(Role::Border, Role::SidebarBg);
+        for y in area.y..area.bottom() {
+            buf.set_stringn(divider_x, y, "│", 1, divider_style);
+        }
+    }
     let focused_pane = cx.focus == Focus::Sidebar;
     let Areas {
         title,
@@ -1489,15 +1629,10 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         } else {
             theme.fg(Role::TextMuted)
         };
-        let label = if state.by_account {
-            " Accounts".to_owned()
-        } else {
-            " Chats".to_owned()
-        };
         let label = if state.filter.is_empty() {
-            label
+            " Chats".to_owned()
         } else {
-            format!("{label} /{}", state.filter)
+            format!(" Chats /{}", state.filter)
         };
         buf.set_stringn(title.x, title.y, label, usize::from(title.width), heading);
         for (button, label) in [
@@ -1556,7 +1691,6 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         );
     }
     let selected = cursor(state, cx.model, &rows);
-    let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
     if rows.is_empty() && !state.filter.is_empty() && !tree.is_empty() {
         buf.set_stringn(
@@ -1567,9 +1701,25 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             theme.fg(Role::TextMuted),
         );
     }
-    for (y, (index, row)) in
-        (tree.y..tree.bottom()).zip(rows.iter().copied().enumerate().skip(first))
+    let tree_layout = split_tree_sections(&rows, tree);
+    if let Some(rule) = tree_layout.working_rule
+        && rule.width > 2
     {
+        buf.set_stringn(
+            rule.x + 1,
+            rule.y,
+            "─".repeat(usize::from(rule.width - 2)),
+            usize::from(rule.width - 2),
+            theme.fg(Role::Border),
+        );
+    }
+    let working_count = tree_layout
+        .working_slice
+        .clone()
+        .filter(|&i| matches!(rows[i], Row::Session(_)))
+        .count();
+    let device_name = cx.model.device_name();
+    for (index, row, rect) in visible_row_spans(&rows, selected, state.history_scroll, tree) {
         let focused = cx.focus == Focus::Sidebar && selected == index;
         let active = matches!(row, Row::Session(session) if cx.model.active == Some(session));
         let style = if focused || active {
@@ -1577,67 +1727,23 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         } else {
             theme.fg(Role::Text)
         };
-        buf.set_style(Rect::new(tree.x, y, tree.width, 1), style);
+        buf.set_style(rect, style);
         match row {
-            Row::Account(account) => {
-                if let Some(account) = cx.model.account(account) {
-                    buf.set_stringn(
-                        area.x,
-                        y,
-                        format!(" {}", account.display_name()),
-                        width,
-                        style.fg(theme.color(Role::SidebarHeading)),
-                    );
-                }
-            }
-            Row::Project(project) => {
-                if let Some(project) = cx.model.project(project) {
-                    let caret = if state.filter.is_empty()
-                        && project_pref_contains(&state.collapsed, project)
-                    {
-                        '▸'
-                    } else {
-                        '▾'
-                    };
-                    buf.set_stringn(
-                        area.x,
-                        y,
-                        format!(" {caret}"),
-                        width,
-                        style.fg(theme.color(Role::TextFaint)),
-                    );
-                    buf.set_stringn(
-                        area.x + 3,
-                        y,
-                        &project.name,
-                        width.saturating_sub(6),
-                        style.fg(theme.color(Role::SidebarHeading)),
-                    );
-                    if state.pinned_projects.contains(&project.id) && tree.width > 12 {
-                        buf.set_stringn(
-                            plus_column(tree).saturating_sub(2),
-                            y,
-                            "*",
-                            1,
-                            style.fg(theme.color(Role::Accent)),
-                        );
-                    }
-                    if tree.width > 12 {
-                        buf.set_stringn(
-                            plus_column(tree),
-                            y,
-                            "+",
-                            1,
-                            style.fg(theme.color(Role::TextFaint)),
-                        );
-                    }
-                }
+            Row::Section(Section::Working) => {
+                buf.set_stringn(
+                    area.x,
+                    rect.y,
+                    format!(" WORKING ({working_count})"),
+                    width,
+                    theme.fg(Role::SidebarHeading).add_modifier(Modifier::BOLD),
+                );
             }
             Row::Session(session) => {
                 let Some(session) = cx.model.session(session) else {
                     continue;
                 };
                 let (mark, role) = match cx.model.mark(session.id) {
+                    StatusMark::Idle if active => ('▸', Role::Accent),
                     StatusMark::Idle => (' ', Role::StatusIdle),
                     StatusMark::Running => ('●', Role::StatusRunning),
                     StatusMark::Waiting => ('?', Role::StatusWaiting),
@@ -1645,100 +1751,139 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     StatusMark::Unread => ('●', Role::StatusUnread),
                 };
                 buf.set_stringn(
-                    area.x + 2,
-                    y,
+                    area.x + 1,
+                    rect.y,
                     mark.to_string(),
                     1,
                     style.fg(theme.color(role)),
                 );
-                let title = if focused || active {
-                    style
-                } else {
-                    style.fg(theme.color(Role::TextMuted))
-                };
-                let title_budget = width.saturating_sub(14);
-                let tags = cx.model.session_tags(session.id);
-                if tags.is_empty() || title_budget < 8 {
-                    buf.set_stringn(area.x + 4, y, &session.title, title_budget, title);
-                } else {
-                    let tag_badge = if tags.len() == 1 {
-                        format!("#{}", tags[0])
-                    } else {
-                        format!("#{} +{}", tags[0], tags.len() - 1)
-                    };
-                    let tag_w = tag_badge.width().min(title_budget / 2);
-                    let max_title = title_budget.saturating_sub(tag_w + 1);
-                    let (next_x, _) =
-                        buf.set_stringn(area.x + 4, y, &session.title, max_title, title);
-                    let remaining =
-                        (area.x + 4 + title_budget as u16).saturating_sub(next_x + 1) as usize;
-                    if remaining > 0 {
-                        buf.set_stringn(
-                            next_x + 1,
-                            y,
-                            &tag_badge,
-                            remaining,
-                            style.fg(theme.color(Role::Accent)),
-                        );
-                    }
+
+                let mut right_edge = area.right().saturating_sub(5);
+                if area.width > 8 {
+                    buf.set_stringn(
+                        right_edge,
+                        rect.y,
+                        format!("{:>4}", ui::age(cx.model.now, session.updated_at)),
+                        4,
+                        style.fg(theme.color(Role::TextFaint)),
+                    );
                 }
-                let badge = cx
-                    .model
-                    .account(session.account)
-                    .map(|account| account.badge())
-                    .unwrap_or_default();
-                if area.width > 18
+                if state.pinned.contains(&session.id) && area.width > 12 {
+                    right_edge = right_edge.saturating_sub(2);
+                    buf.set_stringn(
+                        right_edge,
+                        rect.y,
+                        "*",
+                        1,
+                        style.fg(theme.color(Role::Accent)),
+                    );
+                }
+                if area.width > 14
                     && let Some(passed) = cx
                         .model
                         .transcripts
                         .get(&session.id)
                         .and_then(|transcript| transcript.latest_verification_status())
                 {
-                    let (mark, role) = if passed {
+                    let (vmark, vrole) = if passed {
                         ('✓', Role::Success)
                     } else {
                         ('×', Role::Error)
                     };
+                    right_edge = right_edge.saturating_sub(2);
                     buf.set_stringn(
-                        area.right() - 11,
-                        y,
-                        mark.to_string(),
+                        right_edge,
+                        rect.y,
+                        vmark.to_string(),
                         1,
-                        style.fg(theme.color(role)),
+                        style.fg(theme.color(vrole)),
                     );
                 }
-                if state.pinned.contains(&session.id) && area.width > 12 {
-                    buf.set_stringn(
-                        area.right() - 10,
-                        y,
-                        "*",
-                        1,
-                        style.fg(theme.color(Role::Accent)),
-                    );
+
+                let title_style = if focused || active {
+                    style
+                } else {
+                    style.fg(theme.color(Role::Text))
+                };
+                let title_x = area.x + 3;
+                let title_budget = usize::from(right_edge.saturating_sub(title_x + 1));
+                let display_title = display_session_title(&session.title, "Untitled chat");
+                let rendered_title = truncate_display_width(&display_title, title_budget);
+                buf.set_stringn(title_x, rect.y, rendered_title, title_budget, title_style);
+
+                if rect.height >= 2 {
+                    let sub_y = rect.y + 1;
+                    let badge = cx
+                        .model
+                        .account(session.account)
+                        .map(|account| account.badge())
+                        .unwrap_or_default();
+                    let badge_x = area.right().saturating_sub(3);
+                    if area.width > 8 {
+                        buf.set_stringn(
+                            badge_x,
+                            sub_y,
+                            badge,
+                            2,
+                            style.fg(theme.color(Role::TextFaint)),
+                        );
+                    }
+                    let sub_x = area.x + 3;
+                    let sub_budget = usize::from(badge_x.saturating_sub(sub_x + 1));
+                    let project_name = cx
+                        .model
+                        .project(session.project)
+                        .map(|project| project.name.as_str())
+                        .unwrap_or("unknown");
+                    let sub_style = if focused || active {
+                        style
+                    } else {
+                        style.fg(theme.color(Role::TextFaint))
+                    };
+                    let tags = cx.model.session_tags(session.id);
+                    if tags.is_empty() || sub_budget < 12 {
+                        let meta = format_project_device(project_name, device_name, sub_budget);
+                        buf.set_stringn(sub_x, sub_y, meta, sub_budget, sub_style);
+                    } else {
+                        let tag_badge = if tags.len() == 1 {
+                            format!("#{}", tags[0])
+                        } else {
+                            format!("#{} +{}", tags[0], tags.len() - 1)
+                        };
+                        let tag_w = tag_badge.width().min(sub_budget / 3);
+                        let meta_budget = sub_budget.saturating_sub(tag_w + 1);
+                        let meta = format_project_device(project_name, device_name, meta_budget);
+                        let (next_x, _) =
+                            buf.set_stringn(sub_x, sub_y, meta, meta_budget, sub_style);
+                        let remaining =
+                            usize::from((sub_x + sub_budget as u16).saturating_sub(next_x + 1));
+                        if remaining > 0 {
+                            buf.set_stringn(
+                                next_x + 1,
+                                sub_y,
+                                &tag_badge,
+                                remaining,
+                                style.fg(theme.color(Role::Accent)),
+                            );
+                        }
+                    }
                 }
-                buf.set_stringn(
-                    area.right() - 9,
-                    y,
-                    badge,
-                    2,
-                    style.fg(theme.color(Role::TextFaint)),
-                );
-                buf.set_stringn(
-                    area.right() - 5,
-                    y,
-                    format!("{:>4}", ui::age(cx.model.now, session.updated_at)),
-                    4,
-                    style.fg(theme.color(Role::TextFaint)),
-                );
             }
-            Row::More(_) => {
-                buf.set_stringn(
-                    area.x + 4,
-                    y,
-                    "Show more",
-                    width.saturating_sub(4),
-                    style.fg(theme.color(Role::TextFaint)),
-                );
+        }
+    }
+    let history_sub = &rows[tree_layout.history_slice.clone()];
+    let max_scroll = max_scroll_for(history_sub, tree_layout.history_area.height);
+    if max_scroll > 0 && tree_layout.history_area.height >= 2 && area.width > 4 {
+        let track_h = usize::from(tree_layout.history_area.height);
+        let total_rows = history_sub.len().max(1);
+        let thumb_h = ((track_h * track_h) / (total_rows * 2)).clamp(1, track_h);
+        let clamped = state.history_scroll.min(max_scroll);
+        let thumb_y = (clamped * track_h.saturating_sub(thumb_h)) / max_scroll;
+        let bar_x = area.right().saturating_sub(1);
+        for offset in 0..thumb_h {
+            let y = tree_layout.history_area.y + (thumb_y + offset) as u16;
+            if y < tree_layout.history_area.bottom() {
+                buf.set_stringn(bar_x, y, "▐", 1, theme.fg(Role::ScrollbarThumb));
             }
         }
     }
@@ -1864,29 +2009,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order, snooze};
-    #[cfg(target_os = "macos")]
-    use super::{project_pref_contains, remove_project_pref};
+    use super::{RECENT_CHATS_LIMIT, Row, Section, rows, sessions_in_order, snooze};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn legacy_project_ids_still_match_unicode_project_state() {
-        let root = std::path::PathBuf::from("/tmp/e\u{301}");
-        let project = hl_core::Project {
-            id: hl_engine::history::project_id(&root),
-            root: root.clone(),
-            name: "project".into(),
-        };
-        let mut saved = std::collections::HashSet::new();
-        saved.insert(hl_engine::history::legacy_project_id(&root));
-        assert!(project_pref_contains(&saved, &project));
-        remove_project_pref(&mut saved, &project);
-        assert!(saved.is_empty());
-    }
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
     fn verification_results_show_a_session_badge() {
@@ -1897,7 +2024,8 @@ mod tests {
         let row = |state: &_| {
             render(state)
                 .lines()
-                .find(|line| line.starts_with("    ") && line.trim_start().starts_with(&title))
+                .skip(2)
+                .find(|line| line.contains(&title))
                 .unwrap_or_default()
                 .to_owned()
         };
@@ -2072,100 +2200,112 @@ mod tests {
     }
 
     #[test]
-    fn expanding_a_filtered_project_does_not_change_hidden_collapse_state() {
-        let mut state = booted(100, 30);
+    fn sidebar_shows_chats_without_history_heading_keeps_selected_in_place_and_scrolls() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let mut state = booted(120, 30);
+        state.model.local_device_name = "laptop".into();
         press(&mut state, "ctrl+b");
-        let session = state
+
+        let screen = render(&state);
+        assert!(!screen.contains(" HISTORY"), "{screen}");
+        let working_header = screen
+            .lines()
+            .position(|line| line.starts_with(" WORKING"))
+            .expect("WORKING section header");
+        assert!(working_header > 2, "{screen}");
+        assert!(!screen.contains("selected"), "{screen}");
+        assert!(screen.contains(" ▸ Workspace"), "{screen}");
+        assert!(screen.contains("hyperlattice · laptop"), "{screen}");
+        assert!(screen.contains("api · laptop"), "{screen}");
+        assert!(!screen.contains(" ▾ "));
+        assert!(!screen.contains("Show more"));
+
+        let before_rows = rows(&state.sidebar, &state.model);
+        let other = state
             .model
             .sessions()
             .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        let other_pos_before = before_rows
+            .iter()
+            .position(|row| *row == Row::Session(other))
             .unwrap();
-        let project = session.project.to_string();
-        assert!(render(&state).contains("pricing-table"));
-
-        update(
-            &mut state,
-            Action::Command(crate::commands::Command::with_arg(
-                "sidebar.expand",
-                project.clone(),
-            )),
-        );
-        assert!(!render(&state).contains("pricing-table"));
-
-        type_text(&mut state, "/filter pricing");
-        press(&mut state, "enter");
-        assert!(render(&state).contains("pricing-table"));
-        update(
-            &mut state,
-            Action::Command(crate::commands::Command::with_arg(
-                "sidebar.expand",
-                project,
-            )),
-        );
-
-        type_text(&mut state, "/clear-filter");
-        press(&mut state, "enter");
-        assert!(!render(&state).contains("pricing-table"));
-    }
-
-    #[test]
-    fn left_on_a_filtered_chat_selects_its_parent_project() {
-        let mut state = booted(100, 30);
-        press(&mut state, "ctrl+b");
-        type_text(&mut state, "/filter pricing");
-        press(&mut state, "enter");
-        state.focus = crate::app::Focus::Sidebar;
-        let chat = rows(&state.sidebar, &state.model)
+        assert!(other_pos_before > 0);
+        update(&mut state, Action::SelectSession(other));
+        let after_rows = rows(&state.sidebar, &state.model);
+        let other_pos_after = after_rows
             .iter()
-            .position(|row| matches!(row, Row::Session(_)))
-            .expect("a filtered chat row");
-        state.sidebar.cursor = rows(&state.sidebar, &state.model).get(chat).copied();
+            .position(|row| *row == Row::Session(other))
+            .unwrap();
+        assert_eq!(other_pos_after, other_pos_before);
 
-        update(
-            &mut state,
-            Action::Sidebar(super::Msg::Key(KeyEvent::new(
-                KeyCode::Left,
-                KeyModifiers::NONE,
-            ))),
-        );
-
-        assert!(matches!(state.sidebar.cursor, Some(Row::Project(_))));
+        state.sidebar.history_scroll = 0;
+        let scroll_down = Action::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 6,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        update(&mut state, scroll_down);
+        assert!(state.sidebar.history_scroll > 0);
     }
 
     #[test]
-    fn left_on_a_filtered_account_grouped_chat_selects_its_account() {
-        let mut state = booted(100, 30);
+    fn sidebar_renders_clean_legible_titles_for_messy_and_opaque_names() {
+        let mut state = booted(120, 30);
         press(&mut state, "ctrl+b");
-        update(&mut state, Action::Command(Command::new("sidebar.group")));
-        type_text(&mut state, "/filter pricing");
-        press(&mut state, "enter");
-        state.focus = crate::app::Focus::Sidebar;
-        let rows = rows(&state.sidebar, &state.model);
-        let chat = rows
-            .iter()
-            .position(|row| matches!(row, Row::Session(_)))
-            .expect("a filtered chat row");
-        let session = match rows[chat] {
-            Row::Session(session) => session,
-            _ => unreachable!(),
-        };
-        let account = state.model.session(session).unwrap().account;
-        state.sidebar.cursor = rows.get(chat).copied();
-        drop(rows);
+        let active = state.model.active.unwrap();
+        let mut messy = state.model.session(active).unwrap().clone();
+        messy.title =
+            "<system_info>os</system_info>\n<user_request>## Fix login bug</user_request>".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(messy));
+        assert!(render(&state).contains("Fix login bug"));
+        assert!(!render(&state).contains("<system_info>"));
 
-        update(
-            &mut state,
-            Action::Sidebar(super::Msg::Key(KeyEvent::new(
-                KeyCode::Left,
-                KeyModifiers::NONE,
-            ))),
-        );
-
-        assert_eq!(state.sidebar.cursor, Some(Row::Account(account)));
+        let mut opaque = state.model.session(active).unwrap().clone();
+        opaque.title = "550e8400-e29b-41d4-a716-446655440000".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(opaque));
+        assert!(render(&state).contains("Untitled chat"));
+        assert!(!render(&state).contains("550e8400"));
     }
 
     #[test]
-    fn an_upserted_session_moves_its_project_and_row_to_the_top() {
+    fn sidebar_uses_remote_node_name_when_connected_to_remote() {
+        let mut state = booted(120, 30);
+        state.model.local_device_name = "local-box".into();
+        state.model.apply(hl_core::EngineEvent::RemoteNode {
+            node: hl_core::NodeId::from_u128(7),
+            name: "builder-01".into(),
+            connected: true,
+        });
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        assert!(screen.contains("builder-01"), "{screen}");
+        assert!(!screen.contains("local-box"), "{screen}");
+    }
+
+    #[test]
+    fn sidebar_caps_history_chats_to_most_recent() {
+        let state = booted(120, 40);
+        let visible = rows(&state.sidebar, &state.model);
+        let working_idx = visible
+            .iter()
+            .position(|row| *row == Row::Section(Section::Working))
+            .unwrap_or(visible.len());
+        let history_count = visible[..working_idx]
+            .iter()
+            .filter(|row| matches!(row, Row::Session(_)))
+            .count();
+        assert!(history_count <= RECENT_CHATS_LIMIT);
+    }
+
+    #[test]
+    fn a_running_session_moves_into_the_working_section() {
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+b");
         let _ = render(&state);
@@ -2175,18 +2315,22 @@ mod tests {
         bumped.updated_at = state.model.now + chrono::Duration::minutes(1);
         state
             .model
-            .apply(hl_core::EngineEvent::SessionUpserted(bumped.clone()));
+            .apply(hl_core::EngineEvent::SessionUpserted(bumped));
+        state.model.apply(hl_core::EngineEvent::SessionStatus {
+            session: last,
+            status: hl_core::SessionStatus::Running,
+        });
 
         let visible = rows(&state.sidebar, &state.model);
-        assert_eq!(
-            &visible[..2],
-            &[Row::Project(bumped.project), Row::Session(last)]
-        );
-        assert_eq!(sessions_in_order(&state.sidebar, &state.model)[0], last);
+        let working_idx = visible
+            .iter()
+            .position(|row| *row == Row::Section(Section::Working))
+            .unwrap();
+        assert!(visible[working_idx + 1..].contains(&Row::Session(last)));
     }
 
     #[test]
-    fn the_sidebar_expands_projects_and_dispatches_session_menu_commands() {
+    fn the_sidebar_dispatches_session_menu_commands() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+b");
@@ -2200,15 +2344,7 @@ mod tests {
         };
         let line = |state: &_, row| render(state).lines().nth(row).unwrap().to_owned();
         assert!(line(&state, 0).starts_with(" Chats"));
-        assert_eq!(
-            update(&mut state, mouse(MouseButton::Left, 2)),
-            vec![Effect::SavePrefs]
-        );
-        assert!(line(&state, 2).starts_with(" ▸ hyperlattice"));
-        assert!(!render(&state).contains("tui-plan"));
-        assert_eq!(state.prefs().collapsed_projects.len(), 1);
-        update(&mut state, mouse(MouseButton::Left, 2));
-        update(&mut state, mouse(MouseButton::Right, 3));
+        update(&mut state, mouse(MouseButton::Right, 2));
         assert!(render(&state).contains("Copy path"));
         for _ in 0..6 {
             press(&mut state, "down");
@@ -2221,81 +2357,18 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(press(&mut state, "enter"), vec![Effect::CopyText(path)]);
-        let screen = render(&state);
-        let row = screen
-            .lines()
-            .position(|line| line.contains("Show more"))
-            .unwrap();
-        update(&mut state, mouse(MouseButton::Left, row as u16));
-        assert!(render(&state).contains("redirects"));
-        update(&mut state, Action::Command(Command::new("sidebar.group")));
-        assert!(state.prefs().sidebar_by_account);
-        assert!(render(&state).contains(" Claude main"));
-    }
-
-    #[test]
-    fn pinned_projects_move_to_the_top_and_unpinning_restores_activity_order() {
-        let mut state = booted(100, 30);
-        let project_order = |state: &crate::app::AppState| {
-            rows(&state.sidebar, &state.model)
-                .iter()
-                .filter_map(|row| match row {
-                    Row::Project(project) => {
-                        Some(state.model.project(*project).unwrap().name.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let website_session = state
-            .model
-            .sessions()
-            .find(|meta| {
-                state
-                    .model
-                    .project(meta.project)
-                    .is_some_and(|project| project.name == "website")
-            })
-            .map(|meta| meta.id)
-            .unwrap();
-        assert_ne!(project_order(&state)[0], "website");
-        update(&mut state, Action::SelectSession(website_session));
-
-        type_text(&mut state, "/pin-project");
-        press(&mut state, "enter");
-
-        assert_eq!(project_order(&state)[0], "website");
-        assert!(
-            state
-                .prefs()
-                .pinned_projects
-                .contains(&state.model.session(website_session).unwrap().project)
-        );
-        assert!(render(&state).contains("Pinned project website."));
-
-        type_text(&mut state, "/pin-project");
-        press(&mut state, "enter");
-
-        assert_ne!(project_order(&state)[0], "website");
-        assert!(
-            !state
-                .prefs()
-                .pinned_projects
-                .contains(&state.model.session(website_session).unwrap().project)
-        );
     }
 
     #[test]
     fn new_sessions_skip_an_archived_active_project() {
         let mut state = booted(100, 30);
-        let visible_project = rows(&state.sidebar, &state.model)
-            .iter()
-            .filter_map(|row| match row {
-                Row::Project(project) => Some(*project),
-                _ => None,
-            })
-            .next()
-            .unwrap();
+        let visible_project = state
+            .model
+            .projects_newest_first()
+            .into_iter()
+            .find(|project| project.name != "website")
+            .unwrap()
+            .id;
         let (website_session, website_project) = state
             .model
             .sessions()
@@ -2337,20 +2410,14 @@ mod tests {
             })
             .map(|meta| (meta.id, meta.project))
             .unwrap();
-        assert!(rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
+        assert!(sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
         update(&mut state, Action::SelectSession(website_session));
 
         type_text(&mut state, "/archive-project");
         press(&mut state, "enter");
 
-        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
         assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(website_session)));
         assert!(!sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
-        state.sidebar.by_account = true;
-        state.sidebar.shape_revision += 1;
-        assert!(!rows(&state.sidebar, &state.model).contains(&Row::Session(website_session)));
-        state.sidebar.by_account = false;
-        state.sidebar.shape_revision += 1;
         assert!(state.prefs().archived_projects.contains(&website_project));
         assert!(render(&state).contains("Archived project website."));
 
@@ -2358,7 +2425,7 @@ mod tests {
         let mut restarted = booted(100, 30);
         crate::sidebar::apply_prefs(&mut restarted.sidebar, &prefs);
         assert!(
-            !rows(&restarted.sidebar, &restarted.model).contains(&Row::Project(website_project))
+            !rows(&restarted.sidebar, &restarted.model).contains(&Row::Session(website_session))
         );
 
         type_text(&mut state, "/archived-projects");
@@ -2367,7 +2434,6 @@ mod tests {
         assert!(render(&state).contains("website"));
         press(&mut state, "enter");
 
-        assert!(rows(&state.sidebar, &state.model).contains(&Row::Project(website_project)));
         assert!(sessions_in_order(&state.sidebar, &state.model).contains(&website_session));
         assert!(state.prefs().archived_projects.is_empty());
         assert!(render(&state).contains("Unarchived project website."));
@@ -2414,13 +2480,13 @@ mod tests {
             .unwrap()
             .id;
         let before = render(&state);
-        let deploy_before = before
+        let landing_before = before
             .lines()
-            .position(|line| line.contains("deploy-preview"));
+            .position(|line| line.contains("landing-copy"));
         let pricing_before = before
             .lines()
             .position(|line| line.contains("pricing-table"));
-        assert!(pricing_before > deploy_before);
+        assert!(pricing_before > landing_before);
         assert_eq!(
             update(
                 &mut state,
@@ -2429,13 +2495,11 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         let after = render(&state);
-        let deploy = after
-            .lines()
-            .position(|line| line.contains("deploy-preview"));
+        let landing = after.lines().position(|line| line.contains("landing-copy"));
         let pricing = after
             .lines()
             .position(|line| line.contains("pricing-table"));
-        assert!(pricing < deploy);
+        assert!(pricing < landing);
         assert!(
             after
                 .lines()
@@ -2465,27 +2529,25 @@ mod tests {
             &mut state,
             Action::Command(Command::with_arg("sidebar.pin", older.to_string())),
         );
-        press(&mut state, "alt+1");
+        let position = sessions_in_order(&state.sidebar, &state.model)
+            .iter()
+            .position(|&id| id == older)
+            .unwrap();
+        press(&mut state, &format!("alt+{}", position + 1));
         assert_eq!(state.model.active, Some(older));
     }
 
     #[test]
-    fn every_pinned_chat_stays_before_show_more_and_unpinning_keeps_a_visible_cursor() {
+    fn every_pinned_chat_stays_visible_and_unpinning_keeps_a_valid_cursor() {
         let mut state = booted(100, 30);
-        let project = state
-            .model
-            .projects()
-            .find(|project| project.name == "website")
-            .unwrap()
-            .id;
         let pinned: Vec<_> = state
             .model
-            .sessions_of(project)
-            .into_iter()
-            .take(INITIAL_SESSIONS + 1)
+            .sessions()
+            .filter(|session| Some(session.id) != state.model.active)
+            .take(5)
             .map(|session| session.id)
             .collect();
-        assert_eq!(pinned.len(), INITIAL_SESSIONS + 1);
+        assert_eq!(pinned.len(), 5);
         for session in &pinned {
             update(
                 &mut state,
@@ -2493,31 +2555,20 @@ mod tests {
             );
         }
         let visible = rows(&state.sidebar, &state.model);
-        let more = visible
-            .iter()
-            .position(|row| matches!(row, Row::More(row_project) if *row_project == project))
-            .unwrap();
         for session in &pinned {
-            let position = visible
-                .iter()
-                .position(|row| *row == Row::Session(*session))
-                .unwrap();
-            assert!(position < more);
+            assert!(visible.contains(&Row::Session(*session)));
         }
 
-        let hidden_after_unpin = pinned[INITIAL_SESSIONS];
+        let unpinned = pinned[0];
         update(
             &mut state,
-            Action::Command(Command::with_arg(
-                "sidebar.pin",
-                hidden_after_unpin.to_string(),
-            )),
+            Action::Command(Command::with_arg("sidebar.pin", unpinned.to_string())),
         );
-        assert_eq!(state.sidebar.cursor, Some(Row::Project(project)));
+        assert!(matches!(state.sidebar.cursor, Some(Row::Session(_))));
     }
 
     #[test]
-    fn account_grouping_keeps_saved_chats_from_signed_out_accounts_in_session_order() {
+    fn saved_chats_from_signed_out_accounts_stay_in_session_order() {
         let mut state = booted(100, 30);
         let saved = state
             .model
@@ -2526,7 +2577,6 @@ mod tests {
             .unwrap()
             .id;
         let account = state.model.session(saved).unwrap().account;
-        update(&mut state, Action::Command(Command::new("sidebar.group")));
         state
             .model
             .usage
@@ -2535,7 +2585,7 @@ mod tests {
     }
 
     #[test]
-    fn the_project_plus_and_the_settings_links_dispatch_their_commands() {
+    fn the_new_button_and_the_settings_links_dispatch_their_commands() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let click = |state: &mut _, column, row| {
             update(
@@ -2553,12 +2603,12 @@ mod tests {
         let screen = render(&state);
         let plus = screen
             .lines()
-            .nth(2)
+            .next()
             .unwrap()
             .chars()
             .position(|c| c == '+')
             .unwrap() as u16;
-        click(&mut state, plus, 2);
+        click(&mut state, plus, 0);
         assert!(crate::picker::captures_input(&state.picker));
         press(&mut state, "esc");
         let screen = render(&state);
@@ -2611,7 +2661,9 @@ mod tests {
             let sidebar: String = lines[row].chars().take(31).collect();
             let sidebar = sidebar.trim_end();
             assert_eq!(sidebar, format!(" {}", "─".repeat(29)));
+            assert_eq!(lines[row].chars().nth(31), Some('│'));
         }
+        assert_eq!(lines[0].chars().nth(31), Some('│'));
         let click = |row: usize| {
             Action::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

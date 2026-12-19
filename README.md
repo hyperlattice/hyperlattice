@@ -24,10 +24,9 @@ The installers fetch GitHub release archives with `gh` and verify their checksum
 ```sh
 hyperlattice
 hyperlattice setup
-hyperlattice --engine fake
 ```
 
-Run Hyperlattice from your project folder to start a chat there. Use `hyperlattice setup` to connect your first account or `hyperlattice --engine fake` to try sample chats.
+Run Hyperlattice from your project folder to start a chat there. Use `hyperlattice setup` to connect your first account.
 
 Pick a chat in the sidebar to reopen it. Press `Enter` to send a prompt or `Alt+Enter` to add a line. Type `/cli` to switch to the agent's own CLI. When you exit it, Hyperlattice reloads the chat.
 
@@ -188,7 +187,7 @@ To move keybindings, preferences, and themes to another machine, run `hyperlatti
 
 ## Release downloads
 
-The **Release downloads** GitHub Actions workflow reports binary archive downloads by release and platform. To get the same counts locally, use Python 3 and an authenticated GitHub CLI.
+To check binary archive downloads by release and platform, use Python 3 and an authenticated GitHub CLI.
 
 ```sh
 python scripts/release-downloads.py --json
