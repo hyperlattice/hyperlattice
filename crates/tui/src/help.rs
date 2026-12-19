@@ -115,7 +115,21 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
             "Ctrl+Shift+B",
             "Collapse or show the main chat",
         ),
+        bound("terminal.close", "Ctrl+W", "Close the focused pane"),
+        bound("terminal.toggle", "Ctrl+T", "Show or hide the side panel"),
         bound("focus.next", "F6", "Focus the next pane"),
+        literal(
+            "Ctrl+B v/-/h/j/k/l",
+            "Split, focus (HJKL swaps), c/1..9 tabs",
+        ),
+        literal(
+            "Ctrl+B g/m/t/r/[/w",
+            "GoTo, Machines, Popup, Resize, Copy, Nav",
+        ),
+        literal(
+            "Ctrl+B b/z/s · Mouse",
+            "Rail/Zoom/Sync; menu, 2x/3x copy, URL",
+        ),
         Line::Section("Model & modes"),
         bound("composer.model", "Alt+P", "Choose a model"),
         both(
@@ -161,7 +175,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         bound("inspector.context", "Alt+I", "Context and token use"),
         bound("settings.open", "Ctrl+,", "Settings"),
         literal("?", "This list"),
-        bound("app.quit", "Ctrl+Q", "Quit"),
+        bound("app.quit", "Ctrl+D", "Quit"),
     ]
 }
 
@@ -298,7 +312,7 @@ mod tests {
                 "{key} {what} is clipped\n{screen}"
             );
         }
-        for key in ["Ctrl+U", "Alt+G", "/spawn", "Ctrl+Q"] {
+        for key in ["Ctrl+U", "Alt+G", "/spawn", "Ctrl+D"] {
             assert!(screen.contains(key), "{key}");
         }
     }

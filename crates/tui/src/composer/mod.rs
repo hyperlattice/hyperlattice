@@ -122,6 +122,9 @@ pub struct State {
     last_esc: Option<DateTime<Utc>>,
     last_ctrl_c: Option<DateTime<Utc>>,
     scoped_models: Vec<String>,
+    last_model: Option<String>,
+    last_effort: Option<String>,
+    last_fast: Option<bool>,
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
     saved_prompts: VecDeque<String>,
@@ -450,6 +453,9 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.vim_enabled = prefs.vim_mode;
     state.vim_mode = VimMode::Insert;
     state.scoped_models = prefs.scoped_models.clone();
+    state.last_model = prefs.last_model.clone();
+    state.last_effort = prefs.last_effort.clone();
+    state.last_fast = prefs.last_fast;
     state.status_line = prefs.status_line.clone();
     state.presets = prefs.presets.clone();
     state.save_prompts = prefs.save_prompt_history;
@@ -463,11 +469,49 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.vim_mode = state.vim_enabled;
     prefs.scoped_models = state.scoped_models.clone();
+    prefs.last_model = state.last_model.clone();
+    prefs.last_effort = state.last_effort.clone();
+    prefs.last_fast = state.last_fast;
     prefs.status_line = state.status_line.clone();
     prefs.presets = state.presets.clone();
     prefs.save_prompt_history = state.save_prompts;
     prefs.templates = state.templates.clone();
     prefs.prompt_stash = state.prompt_stash.iter().cloned().collect();
+}
+
+pub fn remember_setting(state: &mut State, setting: &SessionSetting) -> bool {
+    match setting {
+        SessionSetting::Model(model)
+            if !model.trim().is_empty() && state.last_model.as_deref() != Some(model.as_str()) =>
+        {
+            state.last_model = Some(model.clone());
+            true
+        }
+        SessionSetting::Effort(effort)
+            if !effort.trim().is_empty()
+                && state.last_effort.as_deref() != Some(effort.as_str()) =>
+        {
+            state.last_effort = Some(effort.clone());
+            true
+        }
+        SessionSetting::Fast(fast) if state.last_fast != Some(*fast) => {
+            state.last_fast = Some(*fast);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn last_model(state: &State) -> Option<&str> {
+    state.last_model.as_deref()
+}
+
+pub fn last_effort(state: &State) -> Option<&str> {
+    state.last_effort.as_deref()
+}
+
+pub fn last_fast(state: &State) -> Option<bool> {
+    state.last_fast
 }
 
 pub fn is_vim_insert(state: &State) -> bool {
@@ -1767,46 +1811,152 @@ fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
     (!query.contains(char::is_whitespace)).then_some(query)
 }
 
+fn ordered_accounts(
+    model: &crate::model::Model,
+    current: hl_core::AccountId,
+) -> Vec<&hl_core::Account> {
+    let mut accounts: Vec<_> = model.session_accounts().collect();
+    if let Some(pos) = accounts.iter().position(|account| account.id == current) {
+        let active = accounts.remove(pos);
+        accounts.insert(0, active);
+    } else if let Some(active) = model.account(current) {
+        accounts.insert(0, active);
+    }
+    accounts
+}
+
 fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
     let Some(session) = cx.active_session() else {
         return Vec::new();
     };
-    let items: Vec<Item> = cx
-        .model
-        .capabilities
-        .get(&session.account)
-        .map(|caps| match kind {
-            SettingKind::Model => caps
-                .models
-                .iter()
-                .map(|item| Item::new(&item.id, &item.label))
-                .collect(),
-            SettingKind::Effort => caps
-                .efforts
-                .iter()
-                .map(|value| Item::new(value, value))
-                .collect(),
-            SettingKind::Mode => caps
-                .modes
-                .iter()
-                .map(|item| Item::new(&item.id, &item.label))
-                .collect(),
-            SettingKind::Permission => caps
-                .permission_modes
-                .iter()
-                .map(|item| Item::new(&item.id, &item.label))
-                .collect(),
-        })
-        .unwrap_or_default();
+    let items: Vec<Item> = match kind {
+        SettingKind::Model => {
+            let active_model = cx
+                .model
+                .configs
+                .get(&session.id)
+                .and_then(|cfg| cfg.model.as_deref());
+            let mut items = Vec::new();
+            for account in ordered_accounts(cx.model, session.account) {
+                let Some(caps) = cx.model.capabilities.get(&account.id) else {
+                    continue;
+                };
+                if caps.models.is_empty() {
+                    continue;
+                }
+                let account_name = account.display_name();
+                let mut detail_parts = Vec::new();
+                if let Some(identity) = &account.identity {
+                    if !identity.email.trim().is_empty() {
+                        detail_parts.push(identity.email.trim().to_owned());
+                    }
+                    if let Some(plan) = identity
+                        .plan
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    {
+                        detail_parts.push(plan.to_owned());
+                    }
+                }
+                if account.id == session.account {
+                    detail_parts.push("active".to_owned());
+                }
+                let account_detail = detail_parts.join(" · ");
+                items.push(Item::header(account_name.clone()).detail(account_detail.clone()));
+                for model in &caps.models {
+                    let value = if account.id == session.account {
+                        model.id.clone()
+                    } else {
+                        format!("{}|{}", account.id, model.id)
+                    };
+                    let is_current =
+                        account.id == session.account && active_model == Some(model.id.as_str());
+                    let model_detail = if model.label != model.id {
+                        model.id.clone()
+                    } else {
+                        String::new()
+                    };
+                    let search_text = format!(
+                        "{} {} {} {} {}",
+                        model.label,
+                        model.id,
+                        account_name,
+                        account.provider.name(),
+                        account_detail
+                    );
+                    items.push(
+                        Item::new(value, &model.label)
+                            .detail(model_detail)
+                            .search(&search_text)
+                            .checked(is_current),
+                    );
+                }
+            }
+            items
+        }
+        SettingKind::Effort => {
+            let mut items = Vec::new();
+            let mut seen = HashSet::new();
+            for account in ordered_accounts(cx.model, session.account) {
+                let Some(caps) = cx.model.capabilities.get(&account.id) else {
+                    continue;
+                };
+                let account_name = account.display_name();
+                for effort in &caps.efforts {
+                    if !seen.insert(effort.clone()) {
+                        continue;
+                    }
+                    let item = if account.id == session.account {
+                        Item::new(effort, effort)
+                    } else {
+                        Item::new(format!("{}|{}", account.id, effort), effort)
+                            .detail(account_name.clone())
+                    };
+                    items.push(item);
+                }
+            }
+            items
+        }
+        SettingKind::Mode => cx
+            .model
+            .capabilities
+            .get(&session.account)
+            .map(|caps| {
+                caps.modes
+                    .iter()
+                    .map(|item| Item::new(&item.id, &item.label))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        SettingKind::Permission => cx
+            .model
+            .capabilities
+            .get(&session.account)
+            .map(|caps| {
+                caps.permission_modes
+                    .iter()
+                    .map(|item| Item::new(&item.id, &item.label))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
     if items.is_empty() {
         return vec![Action::Notify(Notice {
             level: NoticeLevel::Info,
             text: format!("{title} options appear once this chat connects to its agent."),
         })];
     }
+    let picker_kind = match kind {
+        SettingKind::Model => Kind::Search {
+            items: items.into(),
+            initial: String::new(),
+        },
+        _ => Kind::List(items),
+    };
     vec![Action::OpenPicker(Spec {
         title: title.into(),
-        kind: Kind::List(items),
+        kind: picker_kind,
         purpose: Purpose::SessionSetting {
             session: session.id,
             kind,
@@ -5095,15 +5245,31 @@ fn chip_entries(
             "account" => model
                 .account(session.account)
                 .map(|account| (account.display_name(), "composer.account")),
-            "model" => has(|caps| !caps.models.is_empty())
-                .then(|| value(|cfg| cfg.model.as_ref()).unwrap_or_else(|| "default model".into()))
-                .map(|label| (label, "composer.model")),
+            "model" => {
+                let any_models = has(|caps| !caps.models.is_empty())
+                    || model.session_accounts().any(|a| {
+                        model
+                            .capabilities
+                            .get(&a.id)
+                            .is_some_and(|c| !c.models.is_empty())
+                    });
+                any_models
+                    .then(|| {
+                        value(|cfg| cfg.model.as_ref())
+                            .or_else(|| state.last_model.clone())
+                            .or_else(|| caps.and_then(|c| c.models.first().map(|m| m.id.clone())))
+                            .unwrap_or_else(|| "model".into())
+                    })
+                    .map(|label| (label, "composer.model"))
+            }
             "model-with-reasoning" => has(|caps| !caps.models.is_empty())
-                .then(|| value(|cfg| cfg.model.as_ref()))
+                .then(|| value(|cfg| cfg.model.as_ref()).or_else(|| state.last_model.clone()))
                 .flatten()
-                .map(|model| match value(|cfg| cfg.effort.as_ref()) {
-                    Some(effort) if !effort.is_empty() => format!("{model} {effort}"),
-                    _ => model,
+                .map(|model| {
+                    match value(|cfg| cfg.effort.as_ref()).or_else(|| state.last_effort.clone()) {
+                        Some(effort) if !effort.is_empty() => format!("{model} {effort}"),
+                        _ => model,
+                    }
                 })
                 .map(|label| (label, "composer.model")),
             "tokens" => model
@@ -5135,11 +5301,36 @@ fn chip_entries(
                         (format!("{name} {pct:.0}% {suffix}"), "usage.open")
                     })
             }
-            "effort" => has(|caps| !caps.efforts.is_empty())
-                .then(|| value(|cfg| cfg.effort.as_ref()).unwrap_or_else(|| "default".into()))
-                .map(|effort| (format!("{effort} effort"), "composer.effort")),
+            "effort" => {
+                let any_efforts = has(|caps| !caps.efforts.is_empty())
+                    || model.session_accounts().any(|a| {
+                        model
+                            .capabilities
+                            .get(&a.id)
+                            .is_some_and(|c| !c.efforts.is_empty())
+                    });
+                any_efforts
+                    .then(|| {
+                        value(|cfg| cfg.effort.as_ref())
+                            .or_else(|| state.last_effort.clone())
+                            .or_else(|| caps.and_then(|c| c.efforts.first().cloned()))
+                            .unwrap_or_else(|| "effort".into())
+                    })
+                    .map(|effort| {
+                        if effort == "effort" {
+                            effort
+                        } else {
+                            format!("{effort} effort")
+                        }
+                    })
+                    .map(|label| (label, "composer.effort"))
+            }
             "speed" => Some((
-                if config.is_some_and(|cfg| cfg.fast) {
+                if config
+                    .map(|cfg| cfg.fast)
+                    .or(state.last_fast)
+                    .unwrap_or(false)
+                {
                     "fast speed"
                 } else {
                     "standard speed"
@@ -5348,6 +5539,12 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("orchestrate", "terminal.orchestrate"),
     ("pane", "terminal.focusPane"),
     ("pane-name", "terminal.renamePane"),
+    ("goto", "terminal.goto"),
+    ("machines", "terminal.machines"),
+    ("popup", "terminal.popup"),
+    ("rail", "terminal.toggleRail"),
+    ("tab-bar", "terminal.toggleTabBar"),
+    ("symbols", "terminal.toggleSymbols"),
     ("sidebar", "sidebar.toggle"),
     ("group", "sidebar.group"),
     ("help", "help.open"),
@@ -5855,7 +6052,7 @@ mod tests {
     fn the_footer_opens_the_active_accounts_model_picker() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let screen = render(&state);
         let (row, controls) = screen
             .lines()
@@ -5879,21 +6076,50 @@ mod tests {
             }),
         );
         assert!(render(&state).contains("codex-small"));
+        assert!(render(&state).contains("claude-large"));
         press(&mut state, "down");
-        assert_eq!(
-            press(&mut state, "enter"),
-            vec![Effect::Engine(EngineCommand::SetSessionConfig {
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
                 session: state.model.active.unwrap(),
                 setting: SessionSetting::Model("codex-small".into()),
-            })]
+            }))
         );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert_eq!(state.prefs().last_model.as_deref(), Some("codex-small"));
+    }
+
+    #[test]
+    fn model_picker_switches_account_for_models_on_other_accounts_and_remembers_last_model() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+2");
+        let active = state.model.active.unwrap();
+        let claude = state
+            .model
+            .accounts
+            .iter()
+            .find(|a| a.display_name() == "Claude main")
+            .unwrap()
+            .id;
+        assert_ne!(state.model.session(active).unwrap().account, claude);
+
+        press(&mut state, "alt+p");
+        type_text(&mut state, "claude-large");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SwitchAccount {
+                session: active,
+                account: claude,
+            }))
+        );
+        assert_eq!(state.prefs().last_model.as_deref(), Some("claude-large"));
     }
 
     #[test]
     fn clicking_the_queue_indicator_opens_queue_actions() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "follow-up");
@@ -5920,7 +6146,7 @@ mod tests {
     #[test]
     fn the_prompt_bar_shows_model_effort_speed_and_the_line_break_key() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let screen = render(&state);
         let bar = screen
             .lines()
@@ -5965,7 +6191,7 @@ mod tests {
     #[test]
     fn ctrl_enter_sends_instead_of_choosing_a_slash_completion() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/mod");
         assert!(render(&state).contains("/model"));
         assert_eq!(
@@ -5981,7 +6207,7 @@ mod tests {
     #[test]
     fn slash_commands_dispatch_builtins_and_provider_commands() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/sidebar");
         assert!(render(&state).contains("/sidebar"));
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
@@ -6008,7 +6234,7 @@ mod tests {
     #[test]
     fn project_slash_commands_expand_markdown_prompts() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6035,7 +6261,7 @@ mod tests {
     #[test]
     fn queued_project_prompts_do_not_expand_shell_shortcuts() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6232,7 +6458,7 @@ mod tests {
     #[test]
     fn project_slash_commands_expand_with_attachments() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6264,7 +6490,7 @@ mod tests {
     #[test]
     fn restored_project_prompts_do_not_expand_shell_shortcuts() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6323,7 +6549,7 @@ mod tests {
     #[test]
     fn queued_followups_can_be_reordered_before_they_dispatch() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6363,7 +6589,7 @@ mod tests {
     #[test]
     fn queued_followups_can_be_removed_before_they_dispatch() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6394,7 +6620,7 @@ mod tests {
     #[test]
     fn natural_followups_preserve_client_local_queue_order() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -6431,7 +6657,7 @@ mod tests {
     #[test]
     fn incremental_shared_queue_changes_reorder_entries_and_acknowledge_direct_dispatches() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = |index: u128| TurnQueueEntry {
             id: hl_core::TurnQueueId::from_u128(index),
@@ -6483,7 +6709,7 @@ mod tests {
     #[test]
     fn snapshot_reconciliation_preserves_unacknowledged_payloads() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: hl_core::TurnQueueId::from_u128(42),
@@ -6507,7 +6733,7 @@ mod tests {
                 expand_shortcuts: true,
             },
         );
-        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        let mut snapshot = crate::testing::fixture(crate::testing::now()).snapshot;
         snapshot.turn_queues.clear();
 
         update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
@@ -6538,7 +6764,7 @@ mod tests {
     #[test]
     fn the_queue_overview_marks_shared_and_client_local_entries() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "/queue shared follow-up");
@@ -6556,7 +6782,7 @@ mod tests {
     #[test]
     fn the_footer_marks_host_shared_queue_entries() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "first");
         press(&mut state, "enter");
         type_text(&mut state, "shared follow-up");
@@ -6567,7 +6793,7 @@ mod tests {
     #[test]
     fn the_queue_overview_remembers_acknowledged_entries_from_this_client() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6592,7 +6818,7 @@ mod tests {
     #[test]
     fn the_queue_picker_can_edit_a_shared_follow_up() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6624,7 +6850,7 @@ mod tests {
     #[test]
     fn editing_a_shared_follow_up_warns_when_it_changes_elsewhere() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6654,7 +6880,7 @@ mod tests {
     #[test]
     fn editing_a_shared_follow_up_warns_when_a_full_queue_update_changes_it() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6684,7 +6910,7 @@ mod tests {
     #[test]
     fn alt_q_inspects_the_queue_without_queuing_the_current_draft() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "/queue shared follow-up");
@@ -6705,7 +6931,7 @@ mod tests {
     #[test]
     fn the_queue_picker_can_copy_a_shared_follow_up() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "/queue shared follow-up");
@@ -6729,7 +6955,7 @@ mod tests {
     #[test]
     fn the_queue_picker_can_move_a_shared_follow_up() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "initial");
         press(&mut state, "enter");
@@ -6764,7 +6990,7 @@ mod tests {
     #[test]
     fn queue_without_text_lists_numbered_followups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "/queue first follow-up");
@@ -6784,7 +7010,7 @@ mod tests {
     #[test]
     fn a_running_footer_shows_the_stop_shortcut() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         assert!(render(&state).contains("Running · Esc stop"));
@@ -6793,7 +7019,7 @@ mod tests {
     #[test]
     fn queue_move_rejects_positions_outside_the_queue() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "initial");
         press(&mut state, "enter");
         type_text(&mut state, "/queue only follow-up");
@@ -6807,7 +7033,7 @@ mod tests {
     #[test]
     fn empty_project_expansions_are_not_submitted() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6841,7 +7067,7 @@ mod tests {
     #[test]
     fn attached_builtin_names_are_not_claimed_by_project_prompts() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -6873,7 +7099,7 @@ mod tests {
     #[test]
     fn erasing_a_restored_project_prompt_reenables_slash_expansion() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         update(
             &mut state,
@@ -7036,7 +7262,7 @@ mod tests {
             Some("theme")
         );
 
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/undo");
         press(&mut state, "enter");
         assert!(render(&state).contains("Rewind to checkpoint"));
@@ -7056,7 +7282,7 @@ mod tests {
     #[test]
     fn the_name_alias_still_reports_the_current_title() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/name");
         let effects = press(&mut state, "enter");
         assert!(render(&state).contains("Session name:"), "{effects:?}");
@@ -7108,7 +7334,7 @@ mod tests {
     #[test]
     fn slash_menu_has_no_dotted_command_ids_and_supports_logout_and_sidebar() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let entries = super::slash_entries(
             "",
             &state.model,
@@ -7167,7 +7393,7 @@ mod tests {
         let mut failures = Vec::new();
         for &(name, id) in super::SLASH_NAMES {
             let mut state = booted(100, 30);
-            press(&mut state, "alt+4");
+            press(&mut state, "alt+2");
             assert!(
                 state.commands.get(id).is_some(),
                 "/{name} points to unregistered command {id}"
@@ -7187,7 +7413,7 @@ mod tests {
         }
         for &(name, id) in super::SLASH_NAMES.iter().chain(super::SLASH_ALIASES) {
             let mut state = booted(100, 30);
-            press(&mut state, "alt+4");
+            press(&mut state, "alt+2");
             let before = render(&state);
             type_text(&mut state, &format!("/{name}"));
             let effects = press(&mut state, "enter");
@@ -7221,7 +7447,7 @@ mod tests {
     #[test]
     fn a_queued_provider_command_stays_with_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -7259,7 +7485,7 @@ mod tests {
     #[test]
     fn research_slash_submits_a_structured_math_and_diagram_prompt() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "/research topological data analysis");
         let effects = press(&mut state, "enter");
@@ -7279,7 +7505,7 @@ mod tests {
     #[test]
     fn a_prompt_preset_waits_behind_the_running_turn() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "first");
         press(&mut state, "enter");
         state.composer.presets.push(crate::prefs::Preset {
@@ -7302,7 +7528,7 @@ mod tests {
     #[test]
     fn a_steer_preset_reaches_the_running_turn_immediately() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7330,7 +7556,7 @@ mod tests {
     #[test]
     fn ctrl_enter_promotes_a_queued_follow_up_while_preserving_the_draft() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7361,7 +7587,7 @@ mod tests {
     #[test]
     fn host_queue_payloads_survive_updates_for_other_sessions() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         press(&mut state, "enter");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
@@ -7469,7 +7695,7 @@ mod tests {
     #[test]
     fn a_full_host_queue_update_restores_a_rejected_queued_steer() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7511,7 +7737,7 @@ mod tests {
     #[test]
     fn queue_edit_loads_the_selected_shared_prompt_in_place() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7546,7 +7772,7 @@ mod tests {
     #[test]
     fn queue_edit_defaults_to_the_newest_queued_prompt() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7570,7 +7796,7 @@ mod tests {
     #[test]
     fn queue_edit_submit_updates_the_shared_prompt_in_place() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7609,7 +7835,7 @@ mod tests {
     #[test]
     fn queue_edit_submit_without_changes_does_not_send_a_host_command() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7633,7 +7859,7 @@ mod tests {
     #[test]
     fn queue_edit_rejects_shell_text_without_leaving_edit_mode() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -7664,7 +7890,7 @@ mod tests {
     #[test]
     fn queue_edit_submit_replaces_attachments_when_the_payload_is_known() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(91),
@@ -7727,7 +7953,7 @@ mod tests {
     #[test]
     fn queue_edit_removing_a_suffix_attachment_sends_no_attachment_bytes() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(96),
@@ -7791,7 +8017,7 @@ mod tests {
     #[test]
     fn queue_edit_text_changes_do_not_resend_unchanged_attachments() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(93),
@@ -7843,7 +8069,7 @@ mod tests {
     #[test]
     fn queue_edit_added_attachments_are_available_when_editing_again() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(94),
@@ -7900,7 +8126,7 @@ mod tests {
     #[test]
     fn queue_edit_submit_preserves_unknown_remote_attachments() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(92),
@@ -7944,7 +8170,7 @@ mod tests {
     #[test]
     fn queue_edit_appends_new_attachments_without_copying_hidden_remote_attachments() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(95),
@@ -7999,7 +8225,7 @@ mod tests {
     #[test]
     fn queue_edit_discards_payloads_stale_at_the_same_attachment_count() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(96),
@@ -8056,7 +8282,7 @@ mod tests {
     #[test]
     fn queue_edit_with_incomplete_attachments_only_appends_without_hiding_remote_bytes() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(97),
@@ -8109,7 +8335,7 @@ mod tests {
     #[test]
     fn queue_edit_with_incomplete_attachments_rejects_unsafe_reordering() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let entry = TurnQueueEntry {
             id: TurnQueueId::from_u128(98),
@@ -8152,7 +8378,7 @@ mod tests {
     #[test]
     fn queue_edit_ctrl_c_cancels_the_in_place_edit() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8172,7 +8398,7 @@ mod tests {
     #[test]
     fn queue_edit_restores_a_client_local_prompt_without_a_host_command() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8194,7 +8420,7 @@ mod tests {
     #[test]
     fn ctrl_enter_does_not_promote_a_queue_when_the_provider_cannot_steer() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let account = state.model.active_session().unwrap().account;
         let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
@@ -8229,7 +8455,7 @@ mod tests {
     #[test]
     fn ctrl_enter_sends_a_queued_steer_or_shell_command_immediately() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8261,7 +8487,7 @@ mod tests {
     #[test]
     fn ctrl_enter_keeps_a_queued_steer_when_the_provider_cannot_steer() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let account = state.model.active_session().unwrap().account;
         let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
@@ -8286,7 +8512,7 @@ mod tests {
     #[test]
     fn ctrl_enter_treats_unknown_slash_text_as_a_natural_follow_up() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8300,7 +8526,7 @@ mod tests {
     #[test]
     fn ctrl_enter_treats_a_bare_shell_prefix_as_natural_language() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8320,7 +8546,7 @@ mod tests {
     #[test]
     fn ctrl_enter_preserves_shortcut_suppression_with_attachments() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8349,7 +8575,7 @@ mod tests {
     #[test]
     fn ctrl_enter_keeps_a_queued_command_in_place_while_the_turn_is_running() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8365,7 +8591,7 @@ mod tests {
     #[test]
     fn a_queued_local_command_does_not_strand_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8395,7 +8621,7 @@ mod tests {
     #[test]
     fn a_queued_steer_keeps_later_follow_ups_in_the_composer_queue() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8441,7 +8667,7 @@ mod tests {
     #[test]
     fn a_mixed_case_steer_preset_reaches_the_running_turn_immediately() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8469,7 +8695,7 @@ mod tests {
     #[test]
     fn a_queued_session_command_uses_the_originating_chat_context() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -8510,7 +8736,7 @@ mod tests {
     #[test]
     fn a_queued_plan_stays_on_its_chat_and_holds_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -8556,7 +8782,7 @@ mod tests {
     #[test]
     fn a_bare_queued_plan_does_not_hold_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8589,7 +8815,7 @@ mod tests {
     #[test]
     fn a_queued_turn_starting_preset_keeps_follow_ups_behind_it() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         state.composer.presets.push(crate::prefs::Preset {
             name: "insights".into(),
@@ -8629,7 +8855,7 @@ mod tests {
     #[test]
     fn a_queued_shell_preset_does_not_hold_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         state.composer.presets.push(crate::prefs::Preset {
             name: "pwd".into(),
@@ -8668,7 +8894,7 @@ mod tests {
     #[test]
     fn a_queued_bare_steer_preset_does_not_hold_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         state.composer.presets.push(crate::prefs::Preset {
             name: "steer".into(),
@@ -8703,7 +8929,7 @@ mod tests {
     #[test]
     fn a_queued_cd_changes_directory_before_follow_ups() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8735,7 +8961,7 @@ mod tests {
     #[test]
     fn a_deferred_preset_command_stays_on_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -8778,7 +9004,7 @@ mod tests {
     #[test]
     fn a_stop_preset_interrupts_the_running_turn() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -8802,7 +9028,7 @@ mod tests {
     #[test]
     fn a_queued_copy_last_copies_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -8850,7 +9076,7 @@ mod tests {
     #[test]
     fn a_queued_name_command_renames_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let other = state
             .model
@@ -8884,7 +9110,7 @@ mod tests {
     #[test]
     fn a_project_mention_inserts_the_folder_without_attaching_it() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active_session().unwrap().clone();
         type_text(&mut state, "@hyp");
         update(
@@ -8907,7 +9133,7 @@ mod tests {
     #[test]
     fn a_file_mention_and_clipboard_image_stay_with_the_queued_message() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active_session().unwrap().clone();
         type_text(&mut state, "first");
         press(&mut state, "enter");
@@ -9059,7 +9285,7 @@ mod tests {
     #[test]
     fn a_queued_bug_catcher_stays_with_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active_session().unwrap().clone();
         let other = state
             .model
@@ -9114,7 +9340,7 @@ mod tests {
     #[test]
     fn inline_shell_vim_mode_fast_mode_steering_and_double_esc_rewind_work() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active_session().unwrap().clone();
 
         type_text(&mut state, "!git status");
@@ -9205,7 +9431,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prompt-history.jsonl");
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         type_text(&mut state, "rename the parser module");
         let effects = press(&mut state, "enter");
@@ -9241,7 +9467,7 @@ mod tests {
     #[test]
     fn up_recalls_the_chat_first_then_saved_prompts_without_repeats() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         update(
             &mut state,
@@ -9273,7 +9499,7 @@ mod tests {
     #[test]
     fn ctrl_s_stashes_and_restores_input_and_attachments() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         let image = Attachment::Image {
             mime: "image/png".into(),
@@ -9322,7 +9548,7 @@ mod tests {
     #[test]
     fn composer_stash_rejects_arguments_and_clears_whitespace_only_input() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         update(
             &mut state,
             Action::Command(Command::with_arg("composer.stash", "unexpected")),
@@ -9339,7 +9565,7 @@ mod tests {
     #[test]
     fn prompt_stash_image_storage_cap_preserves_the_current_draft() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         state
             .composer
             .prompt_stash
@@ -9369,7 +9595,7 @@ mod tests {
     #[test]
     fn text_only_stashes_still_work_when_image_storage_is_full() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         state
             .composer
             .prompt_stash
@@ -9391,7 +9617,7 @@ mod tests {
     #[test]
     fn ctrl_s_opens_the_stash_menu_when_multiple_prompts_are_saved() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "first draft");
         press(&mut state, "ctrl+s");
         type_text(&mut state, "second draft");
@@ -9413,7 +9639,7 @@ mod tests {
     #[test]
     fn a_full_prompt_stash_keeps_the_current_draft() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         state.composer.prompt_stash = (0..super::PROMPT_STASH_LIMIT)
             .map(|index| crate::prefs::PromptStashEntry {
                 text: format!("saved {index}"),
@@ -9430,7 +9656,7 @@ mod tests {
     #[test]
     fn prompt_stash_round_trips_through_preferences() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         update(
             &mut state,
             Action::Composer(Msg::Attach(Attachment::File(PathBuf::from(
@@ -9459,7 +9685,7 @@ mod tests {
     #[test]
     fn reloading_prefs_turns_prompt_history_off_and_back_on() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         update(
             &mut state,
@@ -9485,7 +9711,7 @@ mod tests {
     #[test]
     fn private_and_bare_command_input_is_not_saved() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         type_text(&mut state, " token is hunter2");
         assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
@@ -9496,7 +9722,7 @@ mod tests {
     #[test]
     fn an_absolute_path_prompt_is_saved() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         type_text(&mut state, "/tmp/notes.txt");
         assert_eq!(
@@ -9508,7 +9734,7 @@ mod tests {
     #[test]
     fn prompt_history_can_be_turned_off_and_cleared() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         save_prompts(&mut state);
         update(
             &mut state,
@@ -9561,7 +9787,7 @@ mod tests {
     #[test]
     fn reverse_history_search_and_external_editor_and_double_esc_work() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         press(&mut state, "ctrl+r");
         assert!(render(&state).contains("Reverse search prompt history"));
         press(&mut state, "enter");
@@ -9586,7 +9812,7 @@ mod tests {
     #[test]
     fn codex_and_pi_composer_controls_work_end_to_end() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active_session().unwrap().clone();
 
         type_text(&mut state, "!!pwd");
@@ -9735,7 +9961,7 @@ mod tests {
             ..crate::prefs::Prefs::default()
         };
         let mut state = crate::testing::booted_with_prefs(120, 30, prefs);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/statusline weekly-limit");
         press(&mut state, "enter");
         assert!(render(&state).contains("Week 45% left"));
@@ -9744,7 +9970,7 @@ mod tests {
     #[test]
     fn scoped_models_statusline_and_presets_modals_work() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
 
         type_text(&mut state, "/scoped-models");
         press(&mut state, "enter");
@@ -9789,7 +10015,7 @@ mod tests {
     #[test]
     fn the_composer_text_saves_as_a_named_template_and_stays_in_place() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "Explain this module");
         press(&mut state, "alt+enter");
         type_text(&mut state, "in two sentences");
@@ -9813,7 +10039,7 @@ mod tests {
     #[test]
     fn save_template_takes_the_lines_below_it_and_overwrites_by_name() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/save-template Code  Review");
         press(&mut state, "alt+enter");
         type_text(&mut state, "Review the diff for bugs");
@@ -9835,7 +10061,7 @@ mod tests {
     #[test]
     fn save_template_without_text_saves_the_last_sent_prompt() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let session = state.model.active.unwrap();
         type_text(&mut state, "Summarize the failing tests");
         assert_eq!(send(&mut state), "Summarize the failing tests");
@@ -9857,7 +10083,7 @@ mod tests {
     #[test]
     fn templates_are_listed_searched_and_inserted_into_the_composer() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/template");
         press(&mut state, "enter");
         assert!(render(&state).contains("No prompt templates yet"));
@@ -9905,7 +10131,7 @@ mod tests {
     #[test]
     fn templates_survive_a_restart_and_can_be_deleted() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/save-template triage");
         press(&mut state, "alt+enter");
         type_text(&mut state, "Triage the open issues");
@@ -9930,7 +10156,7 @@ mod tests {
     #[test]
     fn long_template_names_sharing_a_prefix_stay_separate() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let prefix = "a".repeat(45);
         for (suffix, text) in [("one", "First body"), ("two", "Second body")] {
             type_text(&mut state, &format!("/save-template {prefix}{suffix}"));
@@ -9950,7 +10176,7 @@ mod tests {
     #[test]
     fn save_template_with_text_below_a_bare_slash_line_asks_for_a_name() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         type_text(&mut state, "/save-template");
         press(&mut state, "alt+enter");
         type_text(&mut state, "Review the diff");
@@ -9968,7 +10194,7 @@ mod tests {
     #[test]
     fn deferred_template_commands_use_the_originating_chat() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        press(&mut state, "alt+2");
         let active = state.model.active.unwrap();
         let other = state
             .model

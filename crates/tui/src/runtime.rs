@@ -74,6 +74,38 @@ fn valid_prompt_stash_blob_path(relative: &Path) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn open_external_url(url: &str) -> io::Result<()> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http:// and https:// URLs can be opened",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 fn prompt_stash_blob_digest_matches(relative: &Path, bytes: &[u8]) -> bool {
     relative
         .file_stem()
@@ -234,14 +266,13 @@ pub fn install_panic_hook() {
 pub async fn run(
     engine: EngineHandle,
     paths: Paths,
-    live_usage: bool,
     launch: Launch,
     requested_session: Option<String>,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
     let mut prefs = Prefs::load(&prefs_path);
-    if live_usage && !prefs_path.exists() {
+    if !prefs_path.exists() {
         prefs.sidebar_open = true;
     }
     let save_prompt_history = prefs.save_prompt_history;
@@ -262,6 +293,7 @@ pub async fn run(
         actions: actions.clone(),
         requested_session,
     });
+    state.model.local_device_name = hl_mux::server::default_node_name();
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {
             level: NoticeLevel::Warning,
@@ -491,13 +523,49 @@ async fn event_loop(
     tokio::spawn(async move {
         loop {
             let _ = crate::hosts::refresh_topology_caches(&refresh_paths).await;
+            let saved_hosts = crate::hosts::load(&refresh_paths).unwrap_or_default();
             if let Ok(reports) = crate::hosts::read_host_session_cache(&refresh_paths) {
                 let now = Utc::now();
                 let mut choices = Vec::new();
+                let mut machines = Vec::new();
                 for report in reports {
                     let age_seconds = report
                         .probed_at
                         .map(|probed_at| (now - probed_at).num_seconds().max(0) as u64);
+                    let total_panes: usize = report.sessions.iter().map(|s| s.panes).sum();
+                    let status = if report.online {
+                        shell::overlays::MachineStatus::Online
+                    } else if let Some(err) = &report.error {
+                        let lower = err.to_ascii_lowercase();
+                        if lower.contains("auth")
+                            || lower.contains("permission denied")
+                            || lower.contains("host key")
+                            || lower.contains("unauthorized")
+                        {
+                            shell::overlays::MachineStatus::AuthError
+                        } else {
+                            shell::overlays::MachineStatus::Error(err.clone())
+                        }
+                    } else {
+                        shell::overlays::MachineStatus::Offline
+                    };
+                    let tailscale = saved_hosts.get(&report.name).is_some_and(|h| h.tailscale);
+                    let tags = report
+                        .node
+                        .as_ref()
+                        .map(|n| n.tags.clone())
+                        .unwrap_or_default();
+                    machines.push(shell::overlays::RemoteMachineInfo {
+                        name: report.name.clone(),
+                        endpoint: report.endpoint.clone(),
+                        status,
+                        latency_ms: report.rtt_ms.map(|ms| ms.round() as u32),
+                        sessions: report.sessions.len(),
+                        panes: total_panes,
+                        tags,
+                        tailscale,
+                        last_error: report.error.clone(),
+                    });
                     for session in report.sessions {
                         let session_id = session.id.to_string();
                         choices.push(shell::RemoteSessionChoice {
@@ -524,6 +592,8 @@ async fn event_loop(
                         }
                     }
                 }
+                let _ =
+                    refresh_actions.send(Action::Terminal(shell::Msg::RemoteMachines(machines)));
                 let _ = refresh_actions.send(Action::Terminal(shell::Msg::RemoteSessions(choices)));
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -725,6 +795,141 @@ async fn event_loop(
                 }
                 Effect::Terminal(operation) => {
                     shell_operation(&mut shells, actions, paths, operation)
+                }
+                Effect::OpenUrl(url) => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = open_external_url(&url);
+                        if let Err(error) = result {
+                            let _ = actions.send(Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("Could not open link {url}: {error}"),
+                            }));
+                        }
+                    });
+                    None
+                }
+                Effect::AddRemoteHost {
+                    name,
+                    endpoint,
+                    tailscale,
+                } => {
+                    let paths = paths.clone();
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result =
+                            crate::hosts::add_host(&paths, name.clone(), endpoint, tailscale);
+                        match result {
+                            Ok(()) => {
+                                let _ = actions.send(Action::Notify(Notice {
+                                    level: NoticeLevel::Success,
+                                    text: format!("Saved remote machine {name}. Probing…"),
+                                }));
+                                let _ = actions.send(Action::Effect(Effect::RefreshRemoteHosts));
+                            }
+                            Err(error) => {
+                                let _ = actions.send(Action::Notify(Notice {
+                                    level: NoticeLevel::Error,
+                                    text: format!("Could not add machine {name}: {error}"),
+                                }));
+                            }
+                        }
+                    });
+                    None
+                }
+                Effect::RemoveRemoteHost(name) => {
+                    let paths = paths.clone();
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = crate::hosts::remove_host(&paths, &name);
+                        match result {
+                            Ok(()) => {
+                                let _ = actions.send(Action::Notify(Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!("Removed remote machine {name}."),
+                                }));
+                                let _ = actions.send(Action::Effect(Effect::RefreshRemoteHosts));
+                            }
+                            Err(error) => {
+                                let _ = actions.send(Action::Notify(Notice {
+                                    level: NoticeLevel::Error,
+                                    text: format!("Could not remove machine {name}: {error}"),
+                                }));
+                            }
+                        }
+                    });
+                    None
+                }
+                Effect::RefreshRemoteHosts => {
+                    let refresh_paths = paths.clone();
+                    let refresh_actions = actions.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::hosts::refresh_topology_caches(&refresh_paths).await;
+                        let saved_hosts = crate::hosts::load(&refresh_paths).unwrap_or_default();
+                        if let Ok(reports) = crate::hosts::read_host_session_cache(&refresh_paths) {
+                            let now = Utc::now();
+                            let mut choices = Vec::new();
+                            let mut machines = Vec::new();
+                            for report in reports {
+                                let age_seconds = report
+                                    .probed_at
+                                    .map(|probed_at| (now - probed_at).num_seconds().max(0) as u64);
+                                let total_panes: usize =
+                                    report.sessions.iter().map(|s| s.panes).sum();
+                                let status = if report.online {
+                                    shell::overlays::MachineStatus::Online
+                                } else if let Some(err) = &report.error {
+                                    let lower = err.to_ascii_lowercase();
+                                    if lower.contains("auth")
+                                        || lower.contains("permission denied")
+                                        || lower.contains("host key")
+                                        || lower.contains("unauthorized")
+                                    {
+                                        shell::overlays::MachineStatus::AuthError
+                                    } else {
+                                        shell::overlays::MachineStatus::Error(err.clone())
+                                    }
+                                } else {
+                                    shell::overlays::MachineStatus::Offline
+                                };
+                                let tailscale =
+                                    saved_hosts.get(&report.name).is_some_and(|h| h.tailscale);
+                                let tags = report
+                                    .node
+                                    .as_ref()
+                                    .map(|n| n.tags.clone())
+                                    .unwrap_or_default();
+                                machines.push(shell::overlays::RemoteMachineInfo {
+                                    name: report.name.clone(),
+                                    endpoint: report.endpoint.clone(),
+                                    status,
+                                    latency_ms: report.rtt_ms.map(|ms| ms.round() as u32),
+                                    sessions: report.sessions.len(),
+                                    panes: total_panes,
+                                    tags,
+                                    tailscale,
+                                    last_error: report.error.clone(),
+                                });
+                                for session in report.sessions {
+                                    let session_id = session.id.to_string();
+                                    choices.push(shell::RemoteSessionChoice {
+                                        host: report.name.clone(),
+                                        session: session_id.clone(),
+                                        pane: None,
+                                        label: session.label.clone(),
+                                        panes: session.panes,
+                                        age_seconds,
+                                        online: report.online,
+                                    });
+                                }
+                            }
+                            let _ = refresh_actions
+                                .send(Action::Terminal(shell::Msg::RemoteMachines(machines)));
+                            let _ = refresh_actions
+                                .send(Action::Terminal(shell::Msg::RemoteSessions(choices)));
+                        }
+                    });
+                    None
                 }
                 Effect::Review(request) => {
                     let actions = actions.clone();
@@ -1628,7 +1833,11 @@ fn open_shell(
         command.arg(arg);
     }
     command.env("TERM", "xterm-256color");
-    if let Some(cwd) = cwd {
+    let effective_cwd = cwd
+        .filter(|path| path.is_dir() && !crate::paths::is_system_dir(path))
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir);
+    if let Some(cwd) = effective_cwd {
         command.cwd(cwd);
     }
     let mut child = pty

@@ -345,8 +345,9 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
             "composerFocus && composerEmpty && !turnRunning && !permissionPending && !overlayOpen && !paneFocus",
         ),
     ),
-    ("ctrl+q", "app.quit", None, None),
     ("ctrl+b", "sidebar.toggle", None, None),
+    ("ctrl+b", "terminal.prefix", None, Some("terminalFocus")),
+    ("ctrl+w", "sidebar.toggle", None, Some("sidebarFocus")),
     ("ctrl+shift+b", "chat.toggle", None, None),
     ("f2", "sidebar.rename", None, Some("sidebarFocus")),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
@@ -565,7 +566,18 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("terminalFocus"),
     ),
     ("f3", "terminal.searchAgain", None, Some("terminalFocus")),
-    ("ctrl+w", "terminal.close", None, Some("terminalFocus")),
+    (
+        "ctrl+w",
+        "terminal.close",
+        None,
+        Some("terminalFocus || paneFocus"),
+    ),
+    (
+        "ctrl+shift+w",
+        "terminal.toggle",
+        None,
+        Some("terminalOpen"),
+    ),
     (
         "ctrl+pagedown",
         "terminal.nextTab",
@@ -1084,7 +1096,11 @@ when = "composerFocus &&"
         );
         assert_eq!(
             keymap.resolve(&press("ctrl+q"), &WhenContext::default()),
-            Some(&Command::new("app.quit"))
+            None
+        );
+        assert_eq!(
+            keymap.resolve(&press("ctrl+b"), &WhenContext::default()),
+            Some(&Command::new("sidebar.toggle"))
         );
     }
 }

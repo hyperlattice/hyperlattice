@@ -2542,6 +2542,8 @@ async fn node_target_plan(
     let mut endpoint_index = std::collections::HashMap::new();
     let mut target_names = std::collections::HashSet::from(["local".to_owned()]);
     let mut static_names = std::collections::HashSet::new();
+    let disabled = crate::machine::disabled_names(paths);
+    let mut disabled_endpoints = std::collections::HashSet::new();
 
     for node in nodes_file.nodes.iter().filter(|node| node.enabled) {
         let (host, auth_method, pre_error) = configured_node_parts(node)?;
@@ -2575,6 +2577,11 @@ async fn node_target_plan(
                 "remote registry entry {} is shadowed by nodes.toml and was not probed separately",
                 host.name
             ));
+            continue;
+        }
+        if disabled.contains(&host.name) {
+            target_names.insert(host_name_key);
+            disabled_endpoints.insert(host.endpoint.to_ascii_lowercase());
             continue;
         }
         let auth_method = registry_auth_method(&host);
@@ -2611,7 +2618,9 @@ async fn node_target_plan(
                 continue;
             };
             let target_name_key = name.to_ascii_lowercase();
-            if target_names.contains(&target_name_key) {
+            if target_names.contains(&target_name_key)
+                || disabled_endpoints.contains(&host.endpoint.to_ascii_lowercase())
+            {
                 continue;
             }
             let added = push_probe_target(
@@ -3155,6 +3164,44 @@ pub async fn nodes(
     Ok(reports)
 }
 
+pub fn add_host(paths: &Paths, name: String, endpoint: String, tailscale: bool) -> Result<()> {
+    if !valid_name(&name) {
+        bail!("host names may use ASCII letters, digits, '.', '_' and '-' only");
+    }
+    validate_host_endpoint(&endpoint)?;
+    if endpoint.starts_with("tcp://") && !tailscale {
+        bail!("tcp hosts need --token, HYPERLATTICE_MUX_TOKEN, or --tailscale");
+    }
+    let mut hosts = load(paths)?;
+    if hosts.contains_key(&name) {
+        bail!("remote host already exists: {name}");
+    }
+    hosts.insert(
+        name.clone(),
+        RemoteHost {
+            name,
+            endpoint,
+            tags: Vec::new(),
+            repos: Vec::new(),
+            engine_endpoint: None,
+            token: None,
+            tailscale,
+        },
+    );
+    save(paths, &hosts)?;
+    Ok(())
+}
+
+pub fn remove_host(paths: &Paths, name: &str) -> Result<()> {
+    let mut hosts = load(paths)?;
+    if hosts.remove(name).is_none() {
+        bail!("unknown remote host: {name}");
+    }
+    save(paths, &hosts)?;
+    crate::machine::forget(paths, name);
+    Ok(())
+}
+
 pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
     match command {
         HostsCommand::Add {
@@ -3290,6 +3337,7 @@ pub async fn run(paths: &Paths, command: HostsCommand) -> Result<()> {
                 bail!("remote host not found: {name}");
             }
             save(paths, &hosts)?;
+            crate::machine::forget(paths, &name);
             println!("removed {name}");
         }
         HostsCommand::Attach { name, session } => {

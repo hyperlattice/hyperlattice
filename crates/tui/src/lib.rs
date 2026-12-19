@@ -17,6 +17,7 @@ pub mod hosts;
 pub(crate) mod inspector;
 pub(crate) mod keymap;
 pub(crate) mod layout;
+pub mod machine;
 pub(crate) mod model;
 pub mod node_config;
 pub(crate) mod notices;
@@ -36,6 +37,7 @@ pub mod setup;
 pub(crate) mod shell_flow;
 pub(crate) mod sidebar;
 pub mod terminal;
+#[path = "../tests/support/mod.rs"]
 pub mod testing;
 pub(crate) mod theme;
 pub(crate) mod transcript;

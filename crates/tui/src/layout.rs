@@ -409,6 +409,105 @@ impl<T: Copy + Eq> Splits<T> {
         }
     }
 
+    pub(crate) fn swap(&mut self, a: T, b: T) {
+        if a == b {
+            return;
+        }
+        match self {
+            Self::Pane(id) => {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+            Self::Pair { first, second, .. } => {
+                first.swap(a, b);
+                second.swap(a, b);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, target: T) -> bool {
+        match self {
+            Self::Pane(id) => *id == target,
+            Self::Pair { first, second, .. } => first.contains(target) || second.contains(target),
+        }
+    }
+
+    pub(crate) fn nudge_pane(&mut self, target: T, direction: Direction, step: u16) -> bool {
+        let wanted_axis = match direction {
+            Direction::Left | Direction::Right => SplitAxis::Columns,
+            Direction::Up | Direction::Down => SplitAxis::Rows,
+        };
+        let grow_first = matches!(direction, Direction::Right | Direction::Down);
+        self.nudge_inner(target, wanted_axis, grow_first, step.max(1))
+    }
+
+    fn nudge_inner(
+        &mut self,
+        target: T,
+        wanted_axis: SplitAxis,
+        grow_first: bool,
+        step: u16,
+    ) -> bool {
+        let Self::Pair {
+            axis,
+            first,
+            second,
+            first_weight,
+            second_weight,
+        } = self
+        else {
+            return false;
+        };
+        let in_first = first.contains(target);
+        let in_second = !in_first && second.contains(target);
+        if !in_first && !in_second {
+            return false;
+        }
+        let child_changed = if in_first {
+            first.nudge_inner(target, wanted_axis, grow_first, step)
+        } else {
+            second.nudge_inner(target, wanted_axis, grow_first, step)
+        };
+        if child_changed {
+            return true;
+        }
+        if *axis != wanted_axis {
+            return false;
+        }
+        let total = u32::from(*first_weight) + u32::from(*second_weight);
+        let (fw, sw) = if total < 20 {
+            let scale = 20u32.div_ceil(total.max(1));
+            (
+                (u32::from(*first_weight) * scale) as u16,
+                (u32::from(*second_weight) * scale) as u16,
+            )
+        } else {
+            (*first_weight, *second_weight)
+        };
+        let total = fw.saturating_add(sw);
+        if total < 4 {
+            return false;
+        }
+        let min_w = (total / 10).max(2);
+        let max_w = total.saturating_sub(min_w).max(min_w);
+        let next_first = if grow_first {
+            fw.saturating_add(step).min(max_w)
+        } else {
+            fw.saturating_sub(step).max(min_w)
+        };
+        let next_second = total.saturating_sub(next_first).max(1);
+        if next_first == fw && next_second == sw {
+            return false;
+        }
+        *first_weight = next_first;
+        *second_weight = next_second;
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn resize_terminal(
         &mut self,
         area: Rect,
@@ -417,14 +516,18 @@ impl<T: Copy + Eq> Splits<T> {
         column: u16,
         row: u16,
     ) -> bool {
+        self.resize_in_content(terminal_content_area(area, left_border), node, column, row)
+    }
+
+    pub(crate) fn resize_in_content(
+        &mut self,
+        content: Rect,
+        node: usize,
+        column: u16,
+        row: u16,
+    ) -> bool {
         let mut next = 0;
-        self.resize_at(
-            terminal_content_area(area, left_border),
-            node,
-            column,
-            row,
-            &mut next,
-        )
+        self.resize_at(content, node, column, row, &mut next)
     }
 
     fn resize_at(
@@ -553,6 +656,7 @@ fn split_areas(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_content_area(area: Rect, left_border: bool) -> Rect {
     let title = area.height.min(1);
     let left = u16::from(left_border && area.width > 1);
@@ -564,6 +668,7 @@ pub(crate) fn terminal_content_area(area: Rect, left_border: bool) -> Rect {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_regions<T: Copy + Eq>(
     area: Rect,
     splits: &Splits<T>,
@@ -571,7 +676,20 @@ pub(crate) fn terminal_regions<T: Copy + Eq>(
     zoomed: bool,
     left_border: bool,
 ) -> TerminalRegions<T> {
-    let content = terminal_content_area(area, left_border);
+    terminal_regions_in_content(
+        terminal_content_area(area, left_border),
+        splits,
+        active,
+        zoomed,
+    )
+}
+
+pub(crate) fn terminal_regions_in_content<T: Copy + Eq>(
+    content: Rect,
+    splits: &Splits<T>,
+    active: T,
+    zoomed: bool,
+) -> TerminalRegions<T> {
     let mut regions = TerminalRegions {
         panes: Vec::with_capacity(splits.len()),
         dividers: Vec::with_capacity(splits.len().saturating_sub(1)),
@@ -626,6 +744,7 @@ pub(crate) fn terminal_neighbor<T: Copy + Eq>(
         .map(|(_, _, id)| id)
 }
 
+#[allow(dead_code)]
 pub(crate) fn terminal_tabs(
     area: Rect,
     count: usize,

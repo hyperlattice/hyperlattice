@@ -1,8 +1,14 @@
+pub mod agent;
+pub mod modes;
+pub mod overlays;
+pub mod rail;
+pub mod selection;
+
 use crate::app::{Action, ActionSender, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::layout::{
     Direction, Layout, MIN_RIGHT_TERMINAL_WIDTH, MIN_SIDE_CHAT_WIDTH, SplitAxis, Splits,
-    TerminalDock, terminal_neighbor, terminal_regions, terminal_tabs,
+    TerminalDock, terminal_neighbor, terminal_regions_in_content,
 };
 use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
@@ -14,9 +20,11 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Widget};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use unicode_width::UnicodeWidthStr;
+use std::time::Instant;
 
 const MIN_PANE_WIDTH: u16 = 17;
 const MIN_PANE_HEIGHT: u16 = 5;
@@ -174,12 +182,41 @@ pub struct State {
     window_focused: bool,
     surface_focused: bool,
     remote_sessions: Vec<RemoteSessionChoice>,
+    remote_machines: Vec<overlays::RemoteMachineInfo>,
+    collapsed_machines: HashSet<String>,
+    rail_open: bool,
+    tab_bar_bottom: bool,
+    distinct_symbols: bool,
+    mode: modes::TerminalMode,
+    mouse_selection: Option<selection::MouseSelection>,
+    last_click: Option<selection::LastClick>,
+    last_tab_click: Option<(usize, Instant)>,
+    hovered_link: Option<selection::HoveredLink>,
+    context_menu: Option<overlays::ContextMenu>,
+    goto: Option<overlays::GotoPicker>,
+    machines_modal: Option<overlays::MachinesModal>,
+    popup: Option<Pane>,
+    last_rail_hits: RefCell<Vec<rail::RailRowHit>>,
+    last_nav_actions: RefCell<Vec<rail::RailHit>>,
+    last_tab_hits: RefCell<Vec<(Rect, TabBarHit)>>,
     tabs: Vec<Tab>,
     tab: usize,
     next_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabBarHit {
+    ToggleRail,
+    SelectTab(usize),
+    NewTab,
+    ToggleZoom,
+    ToggleSync,
+    OpenMachines,
+    ClosePanel,
+}
+
 struct Tab {
+    name: Option<String>,
     panes: Vec<Pane>,
     active: usize,
     splits: Splits<PaneId>,
@@ -218,18 +255,27 @@ struct Pane {
     pending_input: Vec<String>,
     search_query: Option<String>,
     search_match: Option<usize>,
+    agent: Option<agent::PaneAgent>,
+    last_agent_scan: Option<Instant>,
 }
 
 #[derive(Default)]
 struct Replies {
     bytes: Vec<u8>,
     title: Option<Vec<u8>>,
+    osc7501: Vec<agent::Osc7501Update>,
     scrollback_generation_tracked: bool,
 }
 
 impl vt100::Callbacks for Replies {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = Some(title.to_vec());
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let Some(update) = agent::parse_osc_7501(params) {
+            self.osc7501.push(update);
+        }
     }
 
     fn unhandled_csi(
@@ -265,6 +311,23 @@ impl State {
             window_focused: true,
             surface_focused: false,
             remote_sessions: Vec::new(),
+            remote_machines: Vec::new(),
+            collapsed_machines: HashSet::new(),
+            rail_open: true,
+            tab_bar_bottom: false,
+            distinct_symbols: false,
+            mode: modes::TerminalMode::Normal,
+            mouse_selection: None,
+            last_click: None,
+            last_tab_click: None,
+            hovered_link: None,
+            context_menu: None,
+            goto: None,
+            machines_modal: None,
+            popup: None,
+            last_rail_hits: RefCell::new(Vec::new()),
+            last_nav_actions: RefCell::new(Vec::new()),
+            last_tab_hits: RefCell::new(Vec::new()),
             tabs: Vec::new(),
             tab: 0,
             next_id: 1,
@@ -296,6 +359,8 @@ impl State {
             pending_input: Vec::new(),
             search_query: None,
             search_match: None,
+            agent: None,
+            last_agent_scan: None,
         }
     }
 
@@ -303,6 +368,7 @@ impl State {
         let pane = self.pane(cx, kind);
         self.tab = self.tabs.len();
         self.tabs.push(Tab {
+            name: None,
             splits: Splits::Pane(pane.id),
             panes: vec![pane],
             active: 0,
@@ -317,6 +383,11 @@ impl State {
     }
 
     fn by_id(&mut self, id: PaneId) -> Option<&mut Pane> {
+        if let Some(popup) = self.popup.as_mut()
+            && popup.id == id
+        {
+            return Some(popup);
+        }
         self.tabs
             .iter_mut()
             .flat_map(|tab| &mut tab.panes)
@@ -383,6 +454,7 @@ pub enum Msg {
         mux_pane: String,
     },
     RemoteSessions(Vec<RemoteSessionChoice>),
+    RemoteMachines(Vec<overlays::RemoteMachineInfo>),
     Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
@@ -476,13 +548,57 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.nextTab", "Terminal: next terminal tab"),
         ("terminal.prevTab", "Terminal: previous terminal tab"),
         ("terminal.nextPane", "Terminal: focus the next split"),
+        ("terminal.prefix", "Terminal: enter prefix mode (Ctrl+B)"),
+        (
+            "terminal.goto",
+            "Terminal: Go To agent or pane across machines",
+        ),
+        (
+            "terminal.machines",
+            "Terminal: manage remote SSH/Tailscale machines",
+        ),
+        (
+            "terminal.popup",
+            "Terminal: toggle floating popup scratch terminal",
+        ),
+        ("terminal.copyMode", "Terminal: enter vim copy mode"),
+        (
+            "terminal.resizeMode",
+            "Terminal: enter keyboard resize mode",
+        ),
+        (
+            "terminal.toggleRail",
+            "Terminal: toggle agents & machines rail",
+        ),
+        (
+            "terminal.toggleTabBar",
+            "Terminal: move tab bar between top and bottom",
+        ),
+        (
+            "terminal.toggleSymbols",
+            "Terminal: toggle distinct agent status symbols",
+        ),
+        ("terminal.renameTab", "Terminal: rename the active tab"),
+        (
+            "terminal.swapLeft",
+            "Terminal: swap pane with left neighbor",
+        ),
+        (
+            "terminal.swapRight",
+            "Terminal: swap pane with right neighbor",
+        ),
+        ("terminal.swapUp", "Terminal: swap pane with upper neighbor"),
+        (
+            "terminal.swapDown",
+            "Terminal: swap pane with lower neighbor",
+        ),
     ]
     .into_iter()
     .map(|(id, title)| {
         let spec = CommandSpec::new(id, title);
         if matches!(
             id,
-            "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask"
+            "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask" | "terminal.prefix"
         ) {
             spec.hidden()
         } else {
@@ -490,6 +606,14 @@ pub fn commands() -> Vec<CommandSpec> {
         }
     })
     .collect()
+}
+
+pub fn captures_input(state: &State) -> bool {
+    state.context_menu.is_some()
+        || state.goto.is_some()
+        || state.machines_modal.is_some()
+        || state.popup.is_some()
+        || state.mode.is_modal()
 }
 
 pub fn is_open(state: &State) -> bool {
@@ -501,7 +625,9 @@ pub fn side_chat_width(state: &State) -> Option<u16> {
 }
 
 pub fn is_dragging(state: &State) -> bool {
-    state.dragging || state.split_drag.is_some()
+    state.dragging
+        || state.split_drag.is_some()
+        || state.mouse_selection.is_some_and(|sel| sel.active)
 }
 
 pub fn tab_count(state: &State) -> usize {
@@ -738,6 +864,67 @@ pub fn orchestrated_sessions(state: &State, orchestrator_session: SessionId) -> 
     workers
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SurfaceLayout {
+    bar: Rect,
+    rail: Option<Rect>,
+    content: Rect,
+    left_border: bool,
+}
+
+fn surface_layout(
+    state: &State,
+    area: Rect,
+    dock: TerminalDock,
+    chat_shown: bool,
+) -> SurfaceLayout {
+    let left_border = has_left_border(dock, chat_shown);
+    let left = u16::from(left_border && area.width > 1);
+    let inner = Rect::new(
+        area.x + left,
+        area.y,
+        area.width.saturating_sub(left),
+        area.height,
+    );
+    let bar_h = inner.height.min(1);
+    let (bar, body) = if state.tab_bar_bottom && inner.height > 1 {
+        (
+            Rect::new(inner.x, inner.bottom() - bar_h, inner.width, bar_h),
+            Rect::new(inner.x, inner.y, inner.width, inner.height - bar_h),
+        )
+    } else {
+        (
+            Rect::new(inner.x, inner.y, inner.width, bar_h),
+            Rect::new(inner.x, inner.y + bar_h, inner.width, inner.height - bar_h),
+        )
+    };
+    let show_rail = state.rail_open
+        && body.width >= rail::RAIL_MIN_TERMINAL_WIDTH
+        && (!chat_shown || body.width >= 96);
+    if show_rail {
+        let rail_rect = Rect::new(body.x, body.y, rail::RAIL_WIDTH, body.height);
+        let content = Rect::new(
+            body.x + rail::RAIL_WIDTH,
+            body.y,
+            body.width.saturating_sub(rail::RAIL_WIDTH),
+            body.height,
+        );
+        SurfaceLayout {
+            bar,
+            rail: Some(rail_rect),
+            content,
+            left_border,
+        }
+    } else {
+        SurfaceLayout {
+            bar,
+            rail: None,
+            content: body,
+            left_border,
+        }
+    }
+}
+
 pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
     let (Some(tab), Some(area)) = (state.tabs.get(state.tab), layout.terminal) else {
         return Vec::new();
@@ -746,12 +933,12 @@ pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
         return Vec::new();
     }
     let count = tab.panes.len();
-    terminal_regions(
-        area,
+    let surface = surface_layout(state, area, layout.terminal_dock, layout.chat_shown);
+    terminal_regions_in_content(
+        surface.content,
         &tab.splits,
         tab.panes[tab.active].id,
         tab.zoomed,
-        has_left_border(layout.terminal_dock, layout.chat_shown),
     )
     .panes
     .into_iter()
@@ -770,10 +957,16 @@ pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
 
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.side_chat_width = prefs.side_chat_width;
+    state.rail_open = prefs.terminal_rail_open;
+    state.tab_bar_bottom = prefs.terminal_tab_bar_bottom;
+    state.distinct_symbols = prefs.terminal_distinct_symbols;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.side_chat_width = state.side_chat_width;
+    prefs.terminal_rail_open = state.rail_open;
+    prefs.terminal_tab_bar_bottom = state.tab_bar_bottom;
+    prefs.terminal_distinct_symbols = state.distinct_symbols;
 }
 
 pub fn preferred_height(_state: &State) -> u16 {
@@ -909,7 +1102,11 @@ fn sync_layout(
     dock: TerminalDock,
     chat_shown: bool,
 ) -> Vec<Action> {
-    let (Some(tab), Some(area)) = (state.tabs.get_mut(state.tab), area) else {
+    let Some(area) = area else {
+        return Vec::new();
+    };
+    let surface = surface_layout(state, area, dock, chat_shown);
+    let Some(tab) = state.tabs.get_mut(state.tab) else {
         return Vec::new();
     };
     if tab.panes.iter().any(|pane| pane.defer_layout) {
@@ -918,12 +1115,11 @@ fn sync_layout(
     reconcile_splits(tab);
     let pane_count = tab.panes.len();
     let zoomed = tab.zoomed;
-    let regions = terminal_regions(
-        area,
+    let regions = terminal_regions_in_content(
+        surface.content,
         &tab.splits,
         tab.panes[tab.active].id,
         zoomed,
-        has_left_border(dock, chat_shown),
     );
     let ordered = regions.panes.len() == tab.panes.len()
         && regions
@@ -1044,41 +1240,6 @@ fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
         tab.splits = splits;
     }
     tab.zoomed = false;
-}
-
-fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'static str)> {
-    if area.height == 0 {
-        return Vec::new();
-    }
-    let items: [(&'static str, &'static str); 3] = [
-        (" Grid ", "terminal.grid"),
-        (" + Shell ", "terminal.splitShell"),
-        (
-            if chat_shown {
-                " Hide chat "
-            } else {
-                " Show chat "
-            },
-            "chat.toggle",
-        ),
-    ];
-    let total: u16 = items
-        .iter()
-        .map(|(label, _)| label.width() as u16 + 1)
-        .sum();
-    if total + 12 > area.width {
-        return Vec::new();
-    }
-    let mut x = area.right() - total;
-    items
-        .into_iter()
-        .map(|(label, command)| {
-            let width = label.width() as u16;
-            let rect = Rect::new(x, area.y, width, 1);
-            x += width + 1;
-            (rect, label, command)
-        })
-        .collect()
 }
 
 fn search_normalized(text: &str) -> String {
@@ -1222,6 +1383,7 @@ fn open_shell_pane(
         pane.pending_input = pending_input;
         state.tab = 0;
         state.tabs.push(Tab {
+            name: None,
             splits: Splits::Pane(pane.id),
             panes: vec![pane],
             active: 0,
@@ -1992,20 +2154,16 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     return !state.open;
                 };
                 let active = tab.panes[tab.active].id;
-                terminal_regions(
-                    area,
-                    &tab.splits,
-                    active,
-                    false,
-                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
-                )
-                .panes
-                .into_iter()
-                .find(|(id, _)| *id == active)
-                .is_some_and(|(_, pane_area)| match axis {
-                    SplitAxis::Columns => pane_area.width >= MIN_PANE_WIDTH,
-                    SplitAxis::Rows => pane_area.height >= MIN_PANE_HEIGHT,
-                })
+                let surface =
+                    surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+                terminal_regions_in_content(surface.content, &tab.splits, active, false)
+                    .panes
+                    .into_iter()
+                    .find(|(id, _)| *id == active)
+                    .is_some_and(|(_, pane_area)| match axis {
+                        SplitAxis::Columns => pane_area.width >= MIN_PANE_WIDTH,
+                        SplitAxis::Rows => pane_area.height >= MIN_PANE_HEIGHT,
+                    })
             };
             let mut created = false;
             if state.tabs.is_empty() {
@@ -2062,21 +2220,21 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 "terminal.focusUp" => Direction::Up,
                 _ => Direction::Down,
             };
-            if let Some(tab) = state.tabs.get_mut(state.tab)
-                && let Some(area) = cx.layout.terminal
-            {
-                let active = tab.panes[tab.active].id;
-                let regions = terminal_regions(
-                    area,
-                    &tab.splits,
-                    active,
-                    false,
-                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
-                );
-                if let Some(id) = terminal_neighbor(&regions.panes, active, direction)
-                    && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
-                {
-                    tab.active = index;
+            if let Some(area) = cx.layout.terminal {
+                let surface =
+                    surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    let active = tab.panes[tab.active].id;
+                    let regions =
+                        terminal_regions_in_content(surface.content, &tab.splits, active, false);
+                    if let Some(id) = terminal_neighbor(&regions.panes, active, direction)
+                        && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
+                    {
+                        tab.active = index;
+                        if let Some(agent) = tab.panes[index].agent.as_mut() {
+                            agent.mark_seen();
+                        }
+                    }
                 }
             }
         }
@@ -2279,8 +2437,13 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         "terminal.close" => {
-            if state.tabs.get(state.tab).is_some() {
-                let pane_index = state.tabs[state.tab].active;
+            if let Some(tab) = state.tabs.get(state.tab) {
+                let pane_index = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse::<u64>().ok())
+                    .and_then(|id| tab.panes.iter().position(|pane| pane.id == PaneId(id)))
+                    .unwrap_or(tab.active);
                 close_pane_at(state, state.tab, pane_index, &mut actions);
             }
         }
@@ -2320,6 +2483,100 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
         "terminal.nextPane" => {
             if let Some(tab) = state.tabs.get_mut(state.tab) {
                 tab.active = (tab.active + 1) % tab.panes.len();
+                if let Some(agent) = tab.panes[tab.active].agent.as_mut() {
+                    agent.mark_seen();
+                }
+            }
+        }
+        "terminal.prefix" => {
+            if state.open {
+                state.mode = match state.mode {
+                    modes::TerminalMode::Prefix => modes::TerminalMode::Normal,
+                    _ => modes::TerminalMode::Prefix,
+                };
+            }
+            return Vec::new();
+        }
+        "terminal.goto" => {
+            state.open = true;
+            state.mode = modes::TerminalMode::Normal;
+            state.context_menu = None;
+            state.machines_modal = None;
+            state.goto = Some(overlays::GotoPicker::default());
+            return vec![Action::Focus(Focus::Terminal)];
+        }
+        "terminal.machines" => {
+            state.open = true;
+            state.mode = modes::TerminalMode::Normal;
+            state.context_menu = None;
+            state.goto = None;
+            state.machines_modal = Some(overlays::MachinesModal::default());
+            return vec![
+                Action::Focus(Focus::Terminal),
+                Action::Effect(Effect::RefreshRemoteHosts),
+            ];
+        }
+        "terminal.popup" => {
+            return toggle_popup(state, cx);
+        }
+        "terminal.copyMode" => {
+            if let Some(pane) = state.active()
+                && let Some(parser) = pane.parser.as_ref()
+            {
+                state.mode = modes::TerminalMode::Copy(modes::CopyState::enter(parser.screen()));
+            }
+            return Vec::new();
+        }
+        "terminal.resizeMode" => {
+            if state.open {
+                state.mode = modes::TerminalMode::Resize;
+            }
+            return Vec::new();
+        }
+        "terminal.toggleRail" => {
+            state.rail_open = !state.rail_open;
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
+        "terminal.toggleTabBar" => {
+            state.tab_bar_bottom = !state.tab_bar_bottom;
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
+        "terminal.toggleSymbols" => {
+            state.distinct_symbols = !state.distinct_symbols;
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
+        "terminal.renameTab" => {
+            if let Some(tab) = state.tabs.get(state.tab) {
+                let current = tab.name.clone().unwrap_or_default();
+                return vec![Action::OpenPicker(Spec {
+                    title: "Rename active terminal tab".into(),
+                    kind: Kind::Input { initial: current },
+                    purpose: Purpose::Module {
+                        owner: "terminal",
+                        tag: "rename-tab".into(),
+                    },
+                })];
+            }
+            return Vec::new();
+        }
+        "terminal.swapLeft" | "terminal.swapRight" | "terminal.swapUp" | "terminal.swapDown" => {
+            let direction = match command.id.as_str() {
+                "terminal.swapLeft" => Direction::Left,
+                "terminal.swapRight" => Direction::Right,
+                "terminal.swapUp" => Direction::Up,
+                _ => Direction::Down,
+            };
+            if let Some(area) = cx.layout.terminal {
+                let surface =
+                    surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    let active = tab.panes[tab.active].id;
+                    let regions =
+                        terminal_regions_in_content(surface.content, &tab.splits, active, false);
+                    if let Some(neighbor) = terminal_neighbor(&regions.panes, active, direction) {
+                        tab.splits.swap(active, neighbor);
+                    }
+                }
             }
         }
         _ => return actions,
@@ -2567,6 +2824,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
         }
+        Msg::Picked { tag, value } if tag == "rename-tab" => {
+            if let Some(tab) = state.tabs.get_mut(state.tab) {
+                let trimmed = value.trim();
+                tab.name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+        }
         Msg::Picked { tag, value } if tag == "search" => {
             let query = value.trim();
             let found = state.active().and_then(|pane| {
@@ -2597,6 +2860,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             pane.pending_input = vec![command];
             state.tab = state.tabs.len();
             state.tabs.push(Tab {
+                name: None,
                 splits: Splits::Pane(pane.id),
                 panes: vec![pane],
                 active: 0,
@@ -2613,18 +2877,63 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             return actions;
         }
         Msg::Output { pane, bytes, len } => {
+            if state
+                .hovered_link
+                .as_ref()
+                .is_some_and(|link| link.pane == pane)
+            {
+                state.hovered_link = None;
+            }
             let active = state
                 .tabs
                 .get(state.tab)
                 .and_then(|tab| tab.panes.get(tab.active))
                 .is_some_and(|active| active.id == pane);
             let window_focused = state.window_focused;
-            if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+            let surface_focused = state.surface_focused;
+            let is_focused = active && window_focused && surface_focused;
+            if let Some(target_pane) = state.by_id(pane)
+                && let Some(parser) = target_pane.parser.as_mut()
+            {
                 let was_focus_reporting = parser.screen().focus_reporting();
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
                 let focus_reporting = parser.screen().focus_reporting();
                 let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
+                let osc_updates = std::mem::take(&mut parser.callbacks_mut().osc7501);
+                let window_title = parser
+                    .callbacks()
+                    .title
+                    .as_deref()
+                    .and_then(|raw| std::str::from_utf8(raw).ok())
+                    .map(str::to_owned);
+                for update in osc_updates {
+                    match target_pane.agent.as_mut() {
+                        Some(existing) => existing.apply_osc(update, is_focused),
+                        None => {
+                            target_pane.agent = Some(agent::PaneAgent::from_osc(update, is_focused))
+                        }
+                    }
+                }
+                let has_osc_agent = target_pane.agent.as_ref().is_some_and(|a| a.from_osc);
+                if !has_osc_agent {
+                    let now = Instant::now();
+                    let due = target_pane
+                        .last_agent_scan
+                        .is_none_or(|t| now.duration_since(t).as_millis() >= 120);
+                    if due {
+                        target_pane.last_agent_scan = Some(now);
+                        let label = target_pane.label.clone();
+                        let screen = target_pane.parser.as_ref().map(|p| p.screen());
+                        agent::refresh_detected_agent(
+                            &mut target_pane.agent,
+                            label.as_deref(),
+                            window_title.as_deref(),
+                            screen,
+                            is_focused,
+                        );
+                    }
+                }
                 let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
@@ -2635,7 +2944,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if !was_focus_reporting && focus_reporting {
                     actions.push(effect(Operation::Write {
                         pane,
-                        bytes: if active && window_focused && state.surface_focused {
+                        bytes: if is_focused {
                             b"\x1b[I".to_vec()
                         } else {
                             b"\x1b[O".to_vec()
@@ -2839,7 +3148,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::RemoteSessions(sessions) => {
             state.remote_sessions = sessions;
         }
+        Msg::RemoteMachines(machines) => {
+            state.remote_machines = machines;
+        }
         Msg::Exited(pane, status) => {
+            if state.popup.as_ref().is_some_and(|p| p.id == pane) {
+                state.popup = None;
+                return Vec::new();
+            }
             let visible = state.open
                 && state
                     .tabs
@@ -2887,12 +3203,198 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
+            // 1. Floating popup scratch terminal
+            if state.popup.is_some() {
+                if modes::is_prefix_key(key) {
+                    state.mode = modes::TerminalMode::Prefix;
+                    return Vec::new();
+                }
+                if state.mode == modes::TerminalMode::Prefix {
+                    state.mode = modes::TerminalMode::Normal;
+                    if matches!(
+                        key.code,
+                        KeyCode::Char('t') | KeyCode::Char('q') | KeyCode::Esc
+                    ) {
+                        return toggle_popup(state, cx);
+                    }
+                }
+                if let Some(popup) = state.popup.as_mut() {
+                    if popup.ended && matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                        let id = popup.id;
+                        state.popup = None;
+                        return vec![effect(Operation::Close(id))];
+                    }
+                    if !popup.ended
+                        && let Some(parser) = &mut popup.parser
+                        && let Some(bytes) = key_bytes(key, parser.screen().application_cursor())
+                    {
+                        parser.screen_mut().set_scrollback(0);
+                        return vec![effect(Operation::Write {
+                            pane: popup.id,
+                            bytes,
+                        })];
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 2. Context menu overlay
+            if let Some(menu) = state.context_menu.as_mut() {
+                if let Some(outcome) = menu.handle_key(key) {
+                    state.context_menu = None;
+                    if let Some(action) = outcome {
+                        return execute_context_action(state, action, cx);
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 3. Go To picker overlay (prefix+g)
+            if state.goto.is_some() {
+                let entries = build_goto_entries(state);
+                if let Some(goto) = state.goto.as_mut()
+                    && let Some(outcome) = goto.handle_key(key, &entries)
+                {
+                    state.goto = None;
+                    if let Some(target) = outcome {
+                        return activate_goto_target(state, target, cx);
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 4. Machines & remote connections modal (prefix+m)
+            if let Some(modal) = state.machines_modal.as_mut() {
+                if let Some(outcome) = modal.handle_key(key, &state.remote_machines) {
+                    return handle_machines_outcome(state, outcome, cx);
+                }
+                return Vec::new();
+            }
+
+            // 5. Modal terminal modes (Prefix / Resize / Copy / Navigate)
+            match &mut state.mode {
+                modes::TerminalMode::Prefix => {
+                    let action = modes::decode_prefix_key(key);
+                    state.mode = modes::TerminalMode::Normal;
+                    return execute_prefix_action(state, action, cx);
+                }
+                modes::TerminalMode::Resize => {
+                    let dir = match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            state.mode = modes::TerminalMode::Normal;
+                            return Vec::new();
+                        }
+                        KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
+                        KeyCode::Char('l') | KeyCode::Right => Some(Direction::Right),
+                        KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
+                        KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
+                        _ => None,
+                    };
+                    if let Some(direction) = dir
+                        && let Some(tab) = state.tabs.get_mut(state.tab)
+                    {
+                        let active = tab.panes[tab.active].id;
+                        if tab.splits.nudge_pane(active, direction, 2) {
+                            return sync_layout(
+                                state,
+                                cx.layout.terminal,
+                                cx.layout.terminal_dock,
+                                cx.layout.chat_shown,
+                            );
+                        }
+                    }
+                    return Vec::new();
+                }
+                modes::TerminalMode::Copy(copy) => {
+                    let mut copy_state = copy.clone();
+                    let outcome = state.active().and_then(|pane| {
+                        pane.parser.as_mut().map(|parser| {
+                            modes::handle_copy_key(&mut copy_state, key, parser.screen_mut())
+                        })
+                    });
+                    match outcome {
+                        Some(modes::CopyOutcome::Continue) => {
+                            state.mode = modes::TerminalMode::Copy(copy_state);
+                        }
+                        Some(modes::CopyOutcome::Exit) | None => {
+                            state.mode = modes::TerminalMode::Normal;
+                        }
+                        Some(modes::CopyOutcome::Yank(text)) => {
+                            state.mode = modes::TerminalMode::Normal;
+                            if !text.is_empty() {
+                                return vec![
+                                    Action::Effect(Effect::CopyText(text)),
+                                    Action::Notify(Notice {
+                                        level: NoticeLevel::Success,
+                                        text: "Copied selection to clipboard.".into(),
+                                    }),
+                                ];
+                            }
+                        }
+                        Some(modes::CopyOutcome::Search(query)) => {
+                            state.mode = modes::TerminalMode::Copy(copy_state);
+                            let found = state.active().and_then(|pane| {
+                                pane.search_query = Some(query.clone());
+                                let hit = pane.parser.as_mut().and_then(|p| {
+                                    search_scrollback_before(p, &query, pane.search_match)
+                                });
+                                pane.search_match = hit;
+                                hit
+                            });
+                            return vec![search_result_action(found.is_some(), false)];
+                        }
+                    }
+                    return Vec::new();
+                }
+                modes::TerminalMode::Navigate(nav) => {
+                    let nav_actions = state.last_nav_actions.borrow().clone();
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            state.mode = modes::TerminalMode::Normal;
+                            return Vec::new();
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if !nav_actions.is_empty() {
+                                nav.cursor =
+                                    (nav.cursor + nav_actions.len() - 1) % nav_actions.len();
+                            }
+                            return Vec::new();
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !nav_actions.is_empty() {
+                                nav.cursor = (nav.cursor + 1) % nav_actions.len();
+                            }
+                            return Vec::new();
+                        }
+                        KeyCode::Enter => {
+                            let hit = nav_actions.get(nav.cursor).cloned();
+                            state.mode = modes::TerminalMode::Normal;
+                            if let Some(hit) = hit {
+                                return execute_rail_hit(state, hit, cx);
+                            }
+                            return Vec::new();
+                        }
+                        _ => return Vec::new(),
+                    }
+                }
+                modes::TerminalMode::Normal => {
+                    if modes::is_prefix_key(key) {
+                        state.mode = modes::TerminalMode::Prefix;
+                        return Vec::new();
+                    }
+                }
+            }
+
+            // 6. Normal terminal mode passthrough
             if let Some(actions) = fanout_input(
                 state,
                 |parser| key_bytes(key, parser.screen().application_cursor()),
                 true,
             ) {
                 return actions;
+            }
+            if key.code == KeyCode::Esc && state.mouse_selection.take().is_some() {
+                return Vec::new();
             }
             if let Some(pane) = state.active()
                 && !pane.ended
@@ -2954,25 +3456,110 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Mouse(mouse) => {
+            // 1. Context menu captures mouse first
+            if let Some(menu) = state.context_menu.as_mut() {
+                if let Some(outcome) = menu.handle_mouse(mouse, cx.layout.area) {
+                    state.context_menu = None;
+                    if let Some(action) = outcome {
+                        return execute_context_action(state, action, cx);
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 2. Mouse-native Go To, Machines modal, and Popup scratch terminal
+            if state.goto.is_some() {
+                let entries = build_goto_entries(state);
+                if let Some(goto) = state.goto.as_mut()
+                    && let Some(outcome) = goto.handle_mouse(mouse, cx.layout.area, &entries)
+                {
+                    state.goto = None;
+                    if let Some(target) = outcome {
+                        return activate_goto_target(state, target, cx);
+                    }
+                }
+                return Vec::new();
+            }
+            if let Some(modal) = state.machines_modal.as_mut() {
+                if let Some(outcome) =
+                    modal.handle_mouse(mouse, cx.layout.area, &state.remote_machines)
+                {
+                    return handle_machines_outcome(state, outcome, cx);
+                }
+                return Vec::new();
+            }
+            if let Some(popup) = state.popup.as_mut() {
+                let popup_rect = overlays::popup_area(cx.layout.area);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && !ui::contains(popup_rect, mouse.column, mouse.row)
+                {
+                    return toggle_popup(state, cx);
+                }
+                let inner = Rect::new(
+                    popup_rect.x + 1,
+                    popup_rect.y + 1,
+                    popup_rect.width.saturating_sub(2),
+                    popup_rect.height.saturating_sub(2),
+                );
+                if ui::contains(inner, mouse.column, mouse.row)
+                    && let Some(parser) = popup.parser.as_mut()
+                {
+                    let mode = parser.screen().mouse_protocol_mode();
+                    if mode != vt100::MouseProtocolMode::None {
+                        let column = mouse.column - inner.x + 1;
+                        let row = mouse.row - inner.y + 1;
+                        if let Some(bytes) = encode_mouse_event(
+                            mouse,
+                            column,
+                            row,
+                            mode,
+                            parser.screen().mouse_protocol_encoding(),
+                        ) {
+                            return vec![effect(Operation::Write {
+                                pane: popup.id,
+                                bytes,
+                            })];
+                        }
+                    } else {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => {
+                                let offset = parser.screen().scrollback();
+                                parser.screen_mut().set_scrollback(offset.saturating_add(3));
+                            }
+                            MouseEventKind::ScrollDown => {
+                                let offset = parser.screen().scrollback();
+                                parser.screen_mut().set_scrollback(offset.saturating_sub(3));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 3. Active border / split drag
             if state.dragging || state.split_drag.is_some() {
                 match mouse.kind {
                     MouseEventKind::Drag(MouseButton::Left) => {
                         if state.dragging {
                             state.side_chat_width =
                                 Some(mouse.column.saturating_sub(cx.layout.header.x));
-                        } else if let Some(node) = state.split_drag {
-                            let left_border =
-                                has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
-                            let resized = cx.layout.terminal.is_some_and(|area| {
-                                state.tabs.get_mut(state.tab).is_some_and(|tab| {
-                                    tab.splits.resize_terminal(
-                                        area,
-                                        left_border,
-                                        node,
-                                        mouse.column,
-                                        mouse.row,
-                                    )
-                                })
+                        } else if let Some(node) = state.split_drag
+                            && let Some(area) = cx.layout.terminal
+                        {
+                            let surface = surface_layout(
+                                state,
+                                area,
+                                cx.layout.terminal_dock,
+                                cx.layout.chat_shown,
+                            );
+                            let resized = state.tabs.get_mut(state.tab).is_some_and(|tab| {
+                                tab.splits.resize_in_content(
+                                    surface.content,
+                                    node,
+                                    mouse.column,
+                                    mouse.row,
+                                )
                             });
                             if resized {
                                 return sync_layout(
@@ -2995,6 +3582,100 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return Vec::new();
             }
+
+            // 4. Active mouse text selection drag / release (auto-copy on release)
+            if let Some(mut sel) = state.mouse_selection
+                && sel.active
+            {
+                let Some(area) = cx.layout.terminal else {
+                    state.mouse_selection = None;
+                    return Vec::new();
+                };
+                let surface =
+                    surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+                let pane_rect = state.tabs.get(state.tab).and_then(|tab| {
+                    let count = tab.panes.len();
+                    terminal_regions_in_content(
+                        surface.content,
+                        &tab.splits,
+                        tab.panes[tab.active].id,
+                        tab.zoomed,
+                    )
+                    .panes
+                    .into_iter()
+                    .find(|(id, _)| *id == sel.pane)
+                    .and_then(|(id, rect)| {
+                        let pane = tab.panes.iter().find(|p| p.id == id)?;
+                        Some(pane_content(pane.kind, count, tab.zoomed, rect))
+                    })
+                });
+                match mouse.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(content) = pane_rect
+                            && !content.is_empty()
+                        {
+                            let col = mouse
+                                .column
+                                .clamp(content.x, content.right().saturating_sub(1))
+                                - content.x;
+                            let row = mouse
+                                .row
+                                .clamp(content.y, content.bottom().saturating_sub(1))
+                                - content.y;
+                            if sel.mode == selection::SelectionMode::Word
+                                && let Some(screen) = state
+                                    .by_id(sel.pane)
+                                    .and_then(|p| p.parser.as_ref())
+                                    .map(|p| p.screen())
+                            {
+                                let (ws, we) = selection::word_bounds_at(screen, row, col);
+                                sel.head = if (row, col) < (sel.anchor.1, sel.anchor.0) {
+                                    (ws, row)
+                                } else {
+                                    (we, row)
+                                };
+                            } else if sel.mode == selection::SelectionMode::Line {
+                                let last_col = content.width.saturating_sub(1);
+                                sel.head = if row < sel.anchor.1 {
+                                    (0, row)
+                                } else {
+                                    (last_col, row)
+                                };
+                            } else {
+                                sel.head = (col, row);
+                            }
+                            state.mouse_selection = Some(sel);
+                        }
+                        return Vec::new();
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        sel.active = false;
+                        if sel.is_non_empty() {
+                            let copied = state
+                                .by_id(sel.pane)
+                                .and_then(|p| p.parser.as_ref())
+                                .map(|p| selection::extract_selected_text(p.screen(), &sel))
+                                .unwrap_or_default();
+                            state.mouse_selection = None;
+                            if !copied.trim().is_empty() {
+                                return vec![
+                                    Action::Effect(Effect::CopyText(copied)),
+                                    Action::Notify(Notice {
+                                        level: NoticeLevel::Info,
+                                        text: "Copied selection to clipboard.".into(),
+                                    }),
+                                ];
+                            }
+                        } else {
+                            state.mouse_selection = None;
+                        }
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
+            }
+
+            // 5. Left border drag between Chat and Terminal
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown)
                 && cx
@@ -3005,30 +3686,134 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.dragging = true;
                 return Vec::new();
             }
-            if let Some(area) = cx.layout.terminal
-                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+
+            let Some(area) = cx.layout.terminal else {
+                return Vec::new();
+            };
+            let surface =
+                surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+
+            // 6. Left Agents + Machines rail clicks / right-clicks
+            if let Some(rail_area) = surface.rail
+                && ui::contains(rail_area, mouse.column, mouse.row)
             {
-                if let Some((_, _, cmd)) = header_buttons(area, cx.layout.chat_shown)
-                    .into_iter()
-                    .find(|(rect, _, _)| ui::contains(*rect, mouse.column, mouse.row))
-                {
-                    return vec![Action::Command(Command::new(cmd))];
+                let hits = state.last_rail_hits.borrow().clone();
+                if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                    if let Some(hit) = hits
+                        .iter()
+                        .find(|h| ui::contains(h.rect, mouse.column, mouse.row))
+                        && let Some(host) = &hit.host_context
+                    {
+                        state.context_menu = Some(overlays::ContextMenu::for_host(
+                            mouse.column,
+                            mouse.row,
+                            host,
+                        ));
+                    }
+                    return Vec::new();
                 }
-                if let Some((index, _)) = terminal_tabs(area, state.tabs.len(), state.tab)
-                    .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && let Some(hit) = hits
+                        .into_iter()
+                        .find(|h| ui::contains(h.rect, mouse.column, mouse.row))
                 {
-                    return vec![Action::Command(Command::with_arg(
-                        "terminal.selectTab",
-                        (index + 1).to_string(),
-                    ))];
+                    return execute_rail_hit(state, hit.action, cx);
                 }
+                return Vec::new();
+            }
+
+            // 7. Tab bar clicks & right-click menu
+            if ui::contains(surface.bar, mouse.column, mouse.row) {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                    state.context_menu = Some(overlays::ContextMenu::for_tab(
+                        mouse.column,
+                        mouse.row,
+                        state.tab_bar_bottom,
+                    ));
+                    return Vec::new();
+                }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Middle) {
+                    let tab_hits = state.last_tab_hits.borrow().clone();
+                    if let Some((_, TabBarHit::SelectTab(index))) = tab_hits
+                        .into_iter()
+                        .find(|(rect, _)| ui::contains(*rect, mouse.column, mouse.row))
+                        && let Some(tab) = state.tabs.get(index)
+                    {
+                        let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
+                        let mut actions = Vec::new();
+                        for id in ids {
+                            actions.extend(command(
+                                state,
+                                &Command::with_arg("terminal.close", id.0.to_string()),
+                                cx,
+                            ));
+                        }
+                        return actions;
+                    }
+                    return Vec::new();
+                }
+                if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    return vec![Action::Command(Command::new("terminal.prevTab"))];
+                }
+                if matches!(mouse.kind, MouseEventKind::ScrollDown) {
+                    return vec![Action::Command(Command::new("terminal.nextTab"))];
+                }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let hit = state
+                        .last_tab_hits
+                        .borrow()
+                        .iter()
+                        .find(|(rect, _)| ui::contains(*rect, mouse.column, mouse.row))
+                        .map(|(_, hit)| *hit);
+                    if let Some(hit) = hit {
+                        return match hit {
+                            TabBarHit::ToggleRail => {
+                                vec![Action::Command(Command::new("terminal.toggleRail"))]
+                            }
+                            TabBarHit::SelectTab(index) => {
+                                let now = Instant::now();
+                                let is_double = state.last_tab_click.is_some_and(|(prev, at)| {
+                                    prev == index && now.duration_since(at).as_millis() <= 400
+                                });
+                                state.last_tab_click = Some((index, now));
+                                if is_double && index == state.tab {
+                                    vec![Action::Command(Command::new("terminal.renameTab"))]
+                                } else {
+                                    vec![Action::Command(Command::with_arg(
+                                        "terminal.selectTab",
+                                        (index + 1).to_string(),
+                                    ))]
+                                }
+                            }
+                            TabBarHit::NewTab => {
+                                vec![Action::Command(Command::new("terminal.newShell"))]
+                            }
+                            TabBarHit::ToggleZoom => {
+                                vec![Action::Command(Command::new("terminal.zoom"))]
+                            }
+                            TabBarHit::ToggleSync => {
+                                vec![Action::Command(Command::new("terminal.broadcast"))]
+                            }
+                            TabBarHit::OpenMachines => {
+                                vec![Action::Command(Command::new("terminal.machines"))]
+                            }
+                            TabBarHit::ClosePanel => {
+                                vec![Action::Command(Command::new("terminal.toggle"))]
+                            }
+                        };
+                    }
+                }
+                return Vec::new();
+            }
+
+            // 8. Split divider drag
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 let hit = state.tabs.get(state.tab).and_then(|tab| {
-                    terminal_regions(
-                        area,
+                    terminal_regions_in_content(
+                        surface.content,
                         &tab.splits,
                         tab.panes[tab.active].id,
                         tab.zoomed,
-                        has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
                     )
                     .dividers
                     .into_iter()
@@ -3040,22 +3825,56 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return Vec::new();
                 }
             }
-            if let Some(area) = cx.layout.terminal
-                && let Some(tab) = state.tabs.get_mut(state.tab)
-                && let Some((id, rect)) = terminal_regions(
-                    area,
+
+            // 9. Pane hit: right-click menu, Ctrl+hover/click links, drag/double-click select, PTY mouse
+            if let Some(tab) = state.tabs.get_mut(state.tab)
+                && let Some((id, rect)) = terminal_regions_in_content(
+                    surface.content,
                     &tab.splits,
                     tab.panes[tab.active].id,
                     tab.zoomed,
-                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
                 )
                 .panes
                 .into_iter()
                 .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
                 && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
             {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                    tab.active = index;
+                    let zoomed = tab.zoomed;
+                    let broadcast = state.broadcast;
+                    state.context_menu = Some(overlays::ContextMenu::for_pane(
+                        mouse.column,
+                        mouse.row,
+                        id,
+                        zoomed,
+                        broadcast,
+                    ));
+                    return Vec::new();
+                }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Middle)
+                    && pane_has_header(tab.panes[index].kind, tab.panes.len(), tab.zoomed, rect)
+                    && mouse.row == rect.y
+                {
+                    return vec![Action::Command(Command::with_arg(
+                        "terminal.close",
+                        id.0.to_string(),
+                    ))];
+                }
                 let mut actions = Vec::new();
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if pane_has_header(tab.panes[index].kind, tab.panes.len(), tab.zoomed, rect)
+                        && pane_close_button(rect)
+                            .is_some_and(|btn| ui::contains(btn, mouse.column, mouse.row))
+                    {
+                        return vec![Action::Command(Command::with_arg(
+                            "terminal.close",
+                            id.0.to_string(),
+                        ))];
+                    }
+                    if let Some(agent) = tab.panes[index].agent.as_mut() {
+                        agent.mark_seen();
+                    }
                     actions.push(Action::Command(Command::with_arg(
                         "terminal.selectPane",
                         id.0.to_string(),
@@ -3064,13 +3883,38 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let content =
                     pane_content(tab.panes[index].kind, tab.panes.len(), tab.zoomed, rect);
                 if !ui::contains(content, mouse.column, mouse.row) {
+                    state.hovered_link = None;
                     return actions;
                 }
+
+                let rel_col = mouse.column - content.x;
+                let rel_row = mouse.row - content.y;
+                let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
+
+                // Ctrl+Hover underlines visible link segments; Ctrl+Click opens the URL!
+                if ctrl {
+                    if let Some(screen) = tab.panes[index].parser.as_ref().map(|p| p.screen()) {
+                        let found = selection::link_at(screen, id, rel_col, rel_row);
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                            && let Some(link) = found.as_ref()
+                        {
+                            actions.push(Action::Effect(Effect::OpenUrl(link.url.clone())));
+                            return actions;
+                        }
+                        state.hovered_link = found;
+                    }
+                    if matches!(mouse.kind, MouseEventKind::Moved) {
+                        return actions;
+                    }
+                } else if matches!(mouse.kind, MouseEventKind::Moved) {
+                    state.hovered_link = None;
+                }
+
                 if let Some(parser) = tab.panes[index].parser.as_mut() {
                     let mode = parser.screen().mouse_protocol_mode();
                     if mode != vt100::MouseProtocolMode::None {
-                        let column = mouse.column - content.x + 1;
-                        let row = mouse.row - content.y + 1;
+                        let column = rel_col + 1;
+                        let row = rel_row + 1;
                         if let Some(bytes) = encode_mouse_event(
                             mouse,
                             column,
@@ -3082,12 +3926,68 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         }
                         return actions;
                     }
-                    let screen = parser.screen_mut();
-                    let offset = screen.scrollback();
+                    if matches!(mouse.kind, MouseEventKind::Moved) {
+                        return actions;
+                    }
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => screen.set_scrollback(offset.saturating_add(3)),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let scrollback = parser.screen().scrollback();
+                            if scrollback > 0
+                                && scrollback_pill_rect(content, scrollback)
+                                    .is_some_and(|r| ui::contains(r, mouse.column, mouse.row))
+                            {
+                                parser.screen_mut().set_scrollback(0);
+                                return actions;
+                            }
+                            let now = Instant::now();
+                            let count = state
+                                .last_click
+                                .map_or(1, |lc| lc.next_count(id, rel_col, rel_row, now));
+                            state.last_click = Some(selection::LastClick {
+                                pane: id,
+                                col: rel_col,
+                                row: rel_row,
+                                count,
+                                at: now,
+                            });
+                            if count == 3 {
+                                let last_col = content.width.saturating_sub(1);
+                                state.mouse_selection = Some(selection::MouseSelection {
+                                    pane: id,
+                                    anchor: (0, rel_row),
+                                    head: (last_col, rel_row),
+                                    mode: selection::SelectionMode::Line,
+                                    active: true,
+                                });
+                            } else if count == 2 {
+                                let (ws, we) =
+                                    selection::word_bounds_at(parser.screen(), rel_row, rel_col);
+                                state.mouse_selection = Some(selection::MouseSelection {
+                                    pane: id,
+                                    anchor: (ws, rel_row),
+                                    head: (we, rel_row),
+                                    mode: selection::SelectionMode::Word,
+                                    active: true,
+                                });
+                            } else {
+                                state.mouse_selection = Some(selection::MouseSelection {
+                                    pane: id,
+                                    anchor: (rel_col, rel_row),
+                                    head: (rel_col, rel_row),
+                                    mode: selection::SelectionMode::Char,
+                                    active: true,
+                                });
+                            }
+                        }
+                        MouseEventKind::ScrollUp => {
+                            let screen = parser.screen_mut();
+                            let offset = screen.scrollback();
+                            screen.set_scrollback(offset.saturating_add(3));
+                        }
                         MouseEventKind::ScrollDown => {
-                            screen.set_scrollback(offset.saturating_sub(3))
+                            let screen = parser.screen_mut();
+                            let offset = screen.scrollback();
+                            screen.set_scrollback(offset.saturating_sub(3));
                         }
                         _ => {}
                     }
@@ -3244,6 +4144,48 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[allow(dead_code)]
+fn panel_close_button(area: Rect) -> Option<Rect> {
+    (area.height > 0 && area.width >= 6).then(|| Rect::new(area.right() - 3, area.y, 3, 1))
+}
+
+fn pane_close_button(rect: Rect) -> Option<Rect> {
+    (rect.height > 0 && rect.width >= 8).then(|| Rect::new(rect.right() - 3, rect.y, 3, 1))
+}
+
+fn clean_shell_title(title: &str, cwd: Option<&std::path::Path>) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase().replace('/', "\\");
+    let is_windows_shell_path = (lower.contains("\\windows\\system32\\")
+        || lower.contains("\\windows\\syswow64\\")
+        || lower.contains("\\powershell\\"))
+        && lower.ends_with(".exe");
+    if is_windows_shell_path {
+        let stem = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(trimmed)
+            .strip_suffix(".exe")
+            .or_else(|| {
+                trimmed
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(trimmed)
+                    .strip_suffix(".EXE")
+            })
+            .unwrap_or("shell");
+        if let Some(folder) = cwd
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+        {
+            return format!("{stem} · {folder}");
+        }
+        return stem.to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     match pane.kind {
         PaneKind::Shell => {
@@ -3253,12 +4195,16 @@ fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
                 .and_then(|parser| parser.callbacks().title.as_deref())
                 .and_then(|title| {
                     let title = String::from_utf8_lossy(title).trim().to_owned();
-                    (!title.is_empty()).then_some(title)
+                    (!title.is_empty()).then(|| clean_shell_title(&title, pane.cwd.as_deref()))
                 });
             if pane.manual_label {
                 pane.label.clone()
             } else {
-                parser_title.or_else(|| pane.label.clone())
+                parser_title.or_else(|| {
+                    pane.label
+                        .as_deref()
+                        .map(|label| clean_shell_title(label, pane.cwd.as_deref()))
+                })
             }
             .unwrap_or_else(|| format!("Shell {}", pane.id.0))
         }
@@ -3292,58 +4238,616 @@ fn terminal_color(color: vt100::Color) -> ratatui::style::Color {
     }
 }
 
+fn toggle_popup(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    if let Some(popup) = state.popup.take() {
+        return vec![effect(Operation::Close(popup.id))];
+    }
+    let bounds = cx.layout.area;
+    let rect = overlays::popup_area(bounds);
+    let rows = rect.height.saturating_sub(2).max(1);
+    let cols = rect.width.saturating_sub(2).max(1);
+    let mut pane = state.pane(cx, PaneKind::Shell);
+    pane.label = Some("Popup".into());
+    pane.parser = Some(vt100::Parser::new_with_callbacks(
+        rows,
+        cols,
+        pane.scrollback,
+        Replies::default(),
+    ));
+    let id = pane.id;
+    let cwd = pane.cwd.clone();
+    let scrollback = pane.scrollback;
+    state.popup = Some(pane);
+    state.mode = modes::TerminalMode::Normal;
+    vec![
+        Action::Focus(Focus::Terminal),
+        effect(Operation::Spawn {
+            pane: id,
+            cwd,
+            host: None,
+            requirements: Vec::new(),
+            mux_session: None,
+            mux_pane: None,
+            rows,
+            cols,
+            scrollback,
+        }),
+    ]
+}
+
+fn tab_display_name(tab: &Tab, index: usize) -> String {
+    tab.name
+        .clone()
+        .unwrap_or_else(|| format!("Tab {}", index + 1))
+}
+
+fn pane_short_label(pane: &Pane) -> String {
+    if let Some(label) = pane.label.as_deref()
+        && !label.trim().is_empty()
+    {
+        return label.to_owned();
+    }
+    if let Some(title) = pane
+        .parser
+        .as_ref()
+        .and_then(|p| p.callbacks().title.as_deref())
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+    {
+        let cleaned = agent::strip_leading_spinner(title);
+        if !cleaned.is_empty() {
+            return cleaned.to_owned();
+        }
+    }
+    match pane.kind {
+        PaneKind::Shell => format!("Shell {}", pane.id.number()),
+        PaneKind::Chat => format!("Chat {}", pane.id.number()),
+    }
+}
+
+fn build_goto_entries(state: &State) -> Vec<overlays::GotoEntry> {
+    let mut entries = Vec::new();
+    for (tab_idx, tab) in state.tabs.iter().enumerate() {
+        let tab_label = tab_display_name(tab, tab_idx);
+        for pane in &tab.panes {
+            let machine = pane
+                .host
+                .as_deref()
+                .map(|h| display_host(h).to_owned())
+                .unwrap_or_else(|| "Local".to_owned());
+            entries.push(overlays::GotoEntry {
+                machine,
+                tab_label: tab_label.clone(),
+                pane_label: pane_short_label(pane),
+                agent_name: pane.agent.as_ref().map(|a| a.display_name.clone()),
+                state: pane.agent.as_ref().map(|a| a.state),
+                cwd: pane.cwd.as_ref().map(|p| p.display().to_string()),
+                target: overlays::GotoTarget::LocalPane {
+                    tab: tab_idx,
+                    pane: pane.id,
+                },
+            });
+        }
+    }
+    for choice in &state.remote_sessions {
+        if choice.pane.is_some() {
+            continue;
+        }
+        entries.push(overlays::GotoEntry {
+            machine: choice.host.clone(),
+            tab_label: "remote mux".into(),
+            pane_label: choice
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("session {}", short_id(&choice.session))),
+            agent_name: None,
+            state: None,
+            cwd: Some(format!("{} pane(s)", choice.panes)),
+            target: overlays::GotoTarget::RemoteSession {
+                host: choice.host.clone(),
+                session: choice.session.clone(),
+            },
+        });
+    }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.state.map_or(0, |s| s.priority() + 1)));
+    entries
+}
+
+fn activate_goto_target(
+    state: &mut State,
+    target: overlays::GotoTarget,
+    cx: &UpdateCx,
+) -> Vec<Action> {
+    match target {
+        overlays::GotoTarget::LocalPane { tab, pane } => {
+            if let Some(tab_ref) = state.tabs.get_mut(tab)
+                && let Some(idx) = tab_ref.panes.iter().position(|p| p.id == pane)
+            {
+                state.tab = tab;
+                tab_ref.active = idx;
+                if let Some(agent) = tab_ref.panes[idx].agent.as_mut() {
+                    agent.mark_seen();
+                }
+                let mut actions = vec![Action::Focus(Focus::Terminal)];
+                actions.extend(sync_layout(
+                    state,
+                    cx.layout.terminal,
+                    cx.layout.terminal_dock,
+                    cx.layout.chat_shown,
+                ));
+                return actions;
+            }
+            Vec::new()
+        }
+        overlays::GotoTarget::RemoteSession { host, session } => command(
+            state,
+            &Command::with_arg("terminal.attach", format!("{host} {session}")),
+            cx,
+        ),
+    }
+}
+
+fn handle_machines_outcome(
+    state: &mut State,
+    outcome: overlays::MachinesOutcome,
+    cx: &UpdateCx,
+) -> Vec<Action> {
+    match outcome {
+        overlays::MachinesOutcome::Close => {
+            state.machines_modal = None;
+            Vec::new()
+        }
+        overlays::MachinesOutcome::SpawnLocal => {
+            state.machines_modal = None;
+            command(state, &Command::new("terminal.splitShell"), cx)
+        }
+        overlays::MachinesOutcome::SpawnOnHost(host) => {
+            state.machines_modal = None;
+            command(
+                state,
+                &Command::with_arg("terminal.spawn", format!("--node {host}")),
+                cx,
+            )
+        }
+        overlays::MachinesOutcome::Refresh => vec![
+            Action::Effect(Effect::RefreshRemoteHosts),
+            Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "Refreshing remote machines…".into(),
+            }),
+        ],
+        overlays::MachinesOutcome::AddHost {
+            name,
+            endpoint,
+            tailscale,
+        } => vec![Action::Effect(Effect::AddRemoteHost {
+            name,
+            endpoint,
+            tailscale,
+        })],
+        overlays::MachinesOutcome::RemoveHost(name) => {
+            vec![Action::Effect(Effect::RemoveRemoteHost(name))]
+        }
+    }
+}
+
+fn execute_context_action(
+    state: &mut State,
+    action: overlays::ContextAction,
+    cx: &UpdateCx,
+) -> Vec<Action> {
+    match action {
+        overlays::ContextAction::SplitRight => {
+            command(state, &Command::new("terminal.splitShell"), cx)
+        }
+        overlays::ContextAction::SplitDown => {
+            command(state, &Command::new("terminal.splitShellDown"), cx)
+        }
+        overlays::ContextAction::ZoomPane => command(state, &Command::new("terminal.zoom"), cx),
+        overlays::ContextAction::CopyMode => command(state, &Command::new("terminal.copyMode"), cx),
+        overlays::ContextAction::CopyVisible => command(state, &Command::new("terminal.copy"), cx),
+        overlays::ContextAction::RenamePane => {
+            command(state, &Command::new("terminal.renamePane"), cx)
+        }
+        overlays::ContextAction::ToggleBroadcast => {
+            command(state, &Command::new("terminal.broadcast"), cx)
+        }
+        overlays::ContextAction::ClosePane(id) => command(
+            state,
+            &Command::with_arg("terminal.close", id.0.to_string()),
+            cx,
+        ),
+        overlays::ContextAction::NewTab => command(state, &Command::new("terminal.newShell"), cx),
+        overlays::ContextAction::RenameTab => {
+            command(state, &Command::new("terminal.renameTab"), cx)
+        }
+        overlays::ContextAction::CloseTab => {
+            if let Some(tab) = state.tabs.get(state.tab) {
+                let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
+                let mut actions = Vec::new();
+                for id in ids {
+                    actions.extend(command(
+                        state,
+                        &Command::with_arg("terminal.close", id.0.to_string()),
+                        cx,
+                    ));
+                }
+                actions
+            } else {
+                Vec::new()
+            }
+        }
+        overlays::ContextAction::OpenGoto => command(state, &Command::new("terminal.goto"), cx),
+        overlays::ContextAction::OpenMachines => {
+            command(state, &Command::new("terminal.machines"), cx)
+        }
+        overlays::ContextAction::TogglePopup => command(state, &Command::new("terminal.popup"), cx),
+        overlays::ContextAction::ToggleTabBarPosition => {
+            command(state, &Command::new("terminal.toggleTabBar"), cx)
+        }
+        overlays::ContextAction::SpawnOnHost(host) => command(
+            state,
+            &Command::with_arg("terminal.spawn", format!("--node {host}")),
+            cx,
+        ),
+        overlays::ContextAction::AttachSession { host, session } => command(
+            state,
+            &Command::with_arg("terminal.attach", format!("{host} {session}")),
+            cx,
+        ),
+        overlays::ContextAction::RefreshHosts => vec![Action::Effect(Effect::RefreshRemoteHosts)],
+        overlays::ContextAction::RemoveHost(host) => {
+            vec![Action::Effect(Effect::RemoveRemoteHost(host))]
+        }
+    }
+}
+
+fn execute_rail_hit(state: &mut State, hit: rail::RailHit, cx: &UpdateCx) -> Vec<Action> {
+    match hit {
+        rail::RailHit::ToggleRail => command(state, &Command::new("terminal.toggleRail"), cx),
+        rail::RailHit::AddMachine => {
+            state.machines_modal = Some(overlays::MachinesModal {
+                selected: 0,
+                adding: Some(overlays::AddMachineForm::default()),
+            });
+            Vec::new()
+        }
+        rail::RailHit::Agent { tab, pane } => {
+            activate_goto_target(state, overlays::GotoTarget::LocalPane { tab, pane }, cx)
+        }
+        rail::RailHit::SelectTab(index) => command(
+            state,
+            &Command::with_arg("terminal.selectTab", (index + 1).to_string()),
+            cx,
+        ),
+        rail::RailHit::ToggleMachineCollapse(name) => {
+            if !state.collapsed_machines.remove(&name) {
+                state.collapsed_machines.insert(name);
+            }
+            Vec::new()
+        }
+        rail::RailHit::MachineError { name, error } => vec![Action::Notify(Notice {
+            level: NoticeLevel::Warning,
+            text: format!("{name}: {error} — run `hyperlattice hosts status {name}` to verify"),
+        })],
+        rail::RailHit::SpawnLocal => command(state, &Command::new("terminal.splitShell"), cx),
+        rail::RailHit::SpawnRemote(host) => command(
+            state,
+            &Command::with_arg("terminal.spawn", format!("--node {host}")),
+            cx,
+        ),
+        rail::RailHit::AttachRemote { host, session } => command(
+            state,
+            &Command::with_arg("terminal.attach", format!("{host} {session}")),
+            cx,
+        ),
+    }
+}
+
+fn execute_prefix_action(
+    state: &mut State,
+    action: modes::PrefixAction,
+    cx: &UpdateCx,
+) -> Vec<Action> {
+    match action {
+        modes::PrefixAction::SplitRight => command(state, &Command::new("terminal.splitShell"), cx),
+        modes::PrefixAction::SplitDown => {
+            command(state, &Command::new("terminal.splitShellDown"), cx)
+        }
+        modes::PrefixAction::NewTab => command(state, &Command::new("terminal.newShell"), cx),
+        modes::PrefixAction::NextTab => command(state, &Command::new("terminal.nextTab"), cx),
+        modes::PrefixAction::PrevTab => command(state, &Command::new("terminal.prevTab"), cx),
+        modes::PrefixAction::SelectTab(n) => command(
+            state,
+            &Command::with_arg("terminal.selectTab", n.to_string()),
+            cx,
+        ),
+        modes::PrefixAction::ClosePane => command(state, &Command::new("terminal.close"), cx),
+        modes::PrefixAction::CloseTab => {
+            execute_context_action(state, overlays::ContextAction::CloseTab, cx)
+        }
+        modes::PrefixAction::ZoomPane => command(state, &Command::new("terminal.zoom"), cx),
+        modes::PrefixAction::Focus(dir) => {
+            let cmd = match dir {
+                Direction::Left => "terminal.focusLeft",
+                Direction::Right => "terminal.focusRight",
+                Direction::Up => "terminal.focusUp",
+                Direction::Down => "terminal.focusDown",
+            };
+            command(state, &Command::new(cmd), cx)
+        }
+        modes::PrefixAction::Swap(dir) => {
+            let cmd = match dir {
+                Direction::Left => "terminal.swapLeft",
+                Direction::Right => "terminal.swapRight",
+                Direction::Up => "terminal.swapUp",
+                Direction::Down => "terminal.swapDown",
+            };
+            command(state, &Command::new(cmd), cx)
+        }
+        modes::PrefixAction::ToggleRail => command(state, &Command::new("terminal.toggleRail"), cx),
+        modes::PrefixAction::EnterResize => {
+            state.mode = modes::TerminalMode::Resize;
+            Vec::new()
+        }
+        modes::PrefixAction::EnterCopy => command(state, &Command::new("terminal.copyMode"), cx),
+        modes::PrefixAction::EnterNavigate => {
+            state.rail_open = true;
+            state.mode = modes::TerminalMode::Navigate(modes::NavigateState::default());
+            sync_layout(
+                state,
+                cx.layout.terminal,
+                cx.layout.terminal_dock,
+                cx.layout.chat_shown,
+            )
+        }
+        modes::PrefixAction::OpenGoto => command(state, &Command::new("terminal.goto"), cx),
+        modes::PrefixAction::OpenMachines => command(state, &Command::new("terminal.machines"), cx),
+        modes::PrefixAction::TogglePopup => command(state, &Command::new("terminal.popup"), cx),
+        modes::PrefixAction::RenamePane => command(state, &Command::new("terminal.renamePane"), cx),
+        modes::PrefixAction::RenameTab => command(state, &Command::new("terminal.renameTab"), cx),
+        modes::PrefixAction::ToggleBroadcast => {
+            command(state, &Command::new("terminal.broadcast"), cx)
+        }
+        modes::PrefixAction::ToggleTabBarPosition => {
+            command(state, &Command::new("terminal.toggleTabBar"), cx)
+        }
+        modes::PrefixAction::OpenHelp => vec![Action::Command(Command::new("help.open"))],
+        modes::PrefixAction::Detach => command(state, &Command::new("terminal.toggle"), cx),
+        modes::PrefixAction::SendPrefixByte => {
+            if let Some(pane) = state.active()
+                && !pane.ended
+            {
+                return vec![effect(Operation::Write {
+                    pane: pane.id,
+                    bytes: vec![0x02],
+                })];
+            }
+            Vec::new()
+        }
+        modes::PrefixAction::Cancel => Vec::new(),
+    }
+}
+
+fn build_rail_agents(state: &State) -> Vec<rail::RailAgentRow> {
+    let active_id = state
+        .tabs
+        .get(state.tab)
+        .and_then(|t| t.panes.get(t.active))
+        .map(|p| p.id);
+    let mut rows = Vec::new();
+    for (tab_idx, tab) in state.tabs.iter().enumerate() {
+        for pane in &tab.panes {
+            let Some(agent) = &pane.agent else {
+                continue;
+            };
+            rows.push(rail::RailAgentRow {
+                tab: tab_idx,
+                pane: pane.id,
+                machine: pane
+                    .host
+                    .as_deref()
+                    .map(|h| display_host(h).to_owned())
+                    .unwrap_or_else(|| "Local".to_owned()),
+                agent_name: agent.display_name.clone(),
+                pane_label: pane_short_label(pane),
+                state: agent.state,
+                active: Some(pane.id) == active_id,
+            });
+        }
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.state.priority()));
+    rows
+}
+
+fn build_rail_sessions(state: &State) -> Vec<rail::RailSessionRow> {
+    state
+        .remote_sessions
+        .iter()
+        .filter(|choice| choice.pane.is_none())
+        .map(|choice| rail::RailSessionRow {
+            host: choice.host.clone(),
+            session: choice.session.clone(),
+            label: choice
+                .label
+                .clone()
+                .unwrap_or_else(|| short_id(&choice.session).to_owned()),
+            panes: choice.panes,
+            online: choice.online,
+        })
+        .collect()
+}
+
+struct ScreenOverlay<'a> {
+    pane: PaneId,
+    selection: Option<&'a selection::MouseSelection>,
+    copy: Option<&'a modes::CopyState>,
+    link: Option<&'a selection::HoveredLink>,
+    theme: &'a crate::theme::Theme,
+}
+
+fn scrollback_pill_label(scrollback: usize) -> String {
+    format!(" ↑ {scrollback} ")
+}
+
+fn scrollback_pill_rect(content: Rect, scrollback: usize) -> Option<Rect> {
+    if scrollback == 0 || content.height == 0 || content.width < 8 {
+        return None;
+    }
+    let w = u16::try_from(scrollback_pill_label(scrollback).chars().count()).ok()?;
+    if w >= content.width {
+        return None;
+    }
+    Some(Rect::new(content.right() - w, content.y, w, 1))
+}
+
 fn render_screen(
     screen: &vt100::Screen,
     area: Rect,
     buf: &mut Buffer,
     show_cursor: bool,
     cursor_style: Style,
+    overlay: Option<ScreenOverlay<'_>>,
 ) {
-    for row in 0..area.height {
-        let Some(cells) = screen.row_cells(row) else {
-            continue;
-        };
-        for (col, screen_cell) in cells.take(usize::from(area.width)).enumerate() {
-            if !screen_cell.has_contents()
-                && screen_cell.fgcolor() == vt100::Color::Default
-                && screen_cell.bgcolor() == vt100::Color::Default
-                && !screen_cell.bold()
-                && !screen_cell.italic()
-                && !screen_cell.underline()
-                && !screen_cell.inverse()
-                && !screen_cell.dim()
-            {
+    let has_overlay = overlay
+        .as_ref()
+        .is_some_and(|o| o.selection.is_some() || o.copy.is_some() || o.link.is_some());
+    if !has_overlay {
+        let base_style = Style::reset();
+        for row in 0..area.height {
+            let Some(cells) = screen.row_cells(row) else {
                 continue;
+            };
+            let buf_y = area.y + row;
+            for (col, screen_cell) in cells.take(usize::from(area.width)).enumerate() {
+                let fg = screen_cell.fgcolor();
+                let bg = screen_cell.bgcolor();
+                let plain = fg == vt100::Color::Default
+                    && bg == vt100::Color::Default
+                    && !screen_cell.bold()
+                    && !screen_cell.italic()
+                    && !screen_cell.underline()
+                    && !screen_cell.inverse()
+                    && !screen_cell.dim();
+                if plain && !screen_cell.has_contents() {
+                    continue;
+                }
+                let cell = &mut buf[(area.x + col as u16, buf_y)];
+                cell.set_symbol(if screen_cell.has_contents() {
+                    screen_cell.contents()
+                } else {
+                    " "
+                });
+                if plain {
+                    cell.set_style(base_style);
+                } else {
+                    let mut modifier = Modifier::empty();
+                    if screen_cell.bold() {
+                        modifier |= Modifier::BOLD;
+                    }
+                    if screen_cell.italic() {
+                        modifier |= Modifier::ITALIC;
+                    }
+                    if screen_cell.underline() {
+                        modifier |= Modifier::UNDERLINED;
+                    }
+                    if screen_cell.inverse() {
+                        modifier |= Modifier::REVERSED;
+                    }
+                    if screen_cell.dim() {
+                        modifier |= Modifier::DIM;
+                    }
+                    cell.set_style(
+                        base_style
+                            .fg(terminal_color(fg))
+                            .bg(terminal_color(bg))
+                            .add_modifier(modifier),
+                    );
+                }
             }
-            let cell = &mut buf[(area.x + col as u16, area.y + row)];
-            cell.set_symbol(if screen_cell.has_contents() {
-                screen_cell.contents()
-            } else {
-                " "
-            });
-            let mut modifier = Modifier::empty();
-            if screen_cell.bold() {
-                modifier |= Modifier::BOLD;
-            }
-            if screen_cell.italic() {
-                modifier |= Modifier::ITALIC;
-            }
-            if screen_cell.underline() {
-                modifier |= Modifier::UNDERLINED;
-            }
-            if screen_cell.inverse() {
-                modifier |= Modifier::REVERSED;
-            }
-            if screen_cell.dim() {
-                modifier |= Modifier::DIM;
-            }
-            cell.set_style(
-                Style::reset()
-                    .fg(terminal_color(screen_cell.fgcolor()))
-                    .bg(terminal_color(screen_cell.bgcolor()))
-                    .add_modifier(modifier),
-            );
         }
+    } else if let Some(ov) = overlay.as_ref() {
+        for row in 0..area.height {
+            let Some(cells) = screen.row_cells(row) else {
+                continue;
+            };
+            let buf_y = area.y + row;
+            for (col, screen_cell) in cells.take(usize::from(area.width)).enumerate() {
+                let col_u16 = col as u16;
+                let in_mouse_sel = ov
+                    .selection
+                    .is_some_and(|sel| sel.contains_cell(ov.pane, col_u16, row));
+                let in_copy_sel = ov.copy.is_some_and(|c| c.contains_cell(col_u16, row));
+                let in_link = ov
+                    .link
+                    .is_some_and(|l| l.contains_cell(ov.pane, col_u16, row));
+
+                if !in_mouse_sel
+                    && !in_copy_sel
+                    && !in_link
+                    && !screen_cell.has_contents()
+                    && screen_cell.fgcolor() == vt100::Color::Default
+                    && screen_cell.bgcolor() == vt100::Color::Default
+                    && !screen_cell.bold()
+                    && !screen_cell.italic()
+                    && !screen_cell.underline()
+                    && !screen_cell.inverse()
+                    && !screen_cell.dim()
+                {
+                    continue;
+                }
+                let cell = &mut buf[(area.x + col_u16, buf_y)];
+                cell.set_symbol(if screen_cell.has_contents() {
+                    screen_cell.contents()
+                } else {
+                    " "
+                });
+                let mut modifier = Modifier::empty();
+                if screen_cell.bold() {
+                    modifier |= Modifier::BOLD;
+                }
+                if screen_cell.italic() {
+                    modifier |= Modifier::ITALIC;
+                }
+                if screen_cell.underline() || in_link {
+                    modifier |= Modifier::UNDERLINED;
+                }
+                if screen_cell.inverse() {
+                    modifier |= Modifier::REVERSED;
+                }
+                if screen_cell.dim() {
+                    modifier |= Modifier::DIM;
+                }
+                if in_mouse_sel || in_copy_sel {
+                    cell.set_style(
+                        ov.theme
+                            .pair(Role::SelectionFg, Role::SelectionBg)
+                            .add_modifier(modifier),
+                    );
+                } else if in_link {
+                    cell.set_style(
+                        Style::reset()
+                            .fg(ov.theme.color(Role::Accent))
+                            .bg(terminal_color(screen_cell.bgcolor()))
+                            .add_modifier(modifier | Modifier::UNDERLINED),
+                    );
+                } else {
+                    cell.set_style(
+                        Style::reset()
+                            .fg(terminal_color(screen_cell.fgcolor()))
+                            .bg(terminal_color(screen_cell.bgcolor()))
+                            .add_modifier(modifier),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(copy) = overlay.as_ref().and_then(|o| o.copy)
+        && copy.row < area.height
+        && copy.col < area.width
+    {
+        let cell = &mut buf[(area.x + copy.col, area.y + copy.row)];
+        cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+        return;
     }
     if !show_cursor || screen.hide_cursor() {
         return;
@@ -3385,6 +4889,257 @@ fn latency_note(pane: &Pane) -> String {
         .unwrap_or_default()
 }
 
+fn render_tab_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer, focused: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let theme = cx.theme;
+    let bar_bg = theme.pair(Role::TextMuted, Role::HeaderBg);
+    buf.set_style(area, bar_bg);
+
+    // When in a terminal modal mode (Prefix / Resize / Copy / Navigate), replace the tab bar
+    // with the contextual mode bar.
+    if state.mode != modes::TerminalMode::Normal {
+        state.last_tab_hits.borrow_mut().clear();
+        modes::render_mode_bar(&state.mode, theme, area, buf);
+        return;
+    }
+
+    let mut hits = Vec::new();
+    let mut x = area.x;
+    let right_limit = area.right();
+
+    // Left: rail toggle pill
+    let rail_label = if state.rail_open { " ◧ " } else { " ◨ " };
+    let rail_w = 3u16.min(right_limit.saturating_sub(x));
+    if rail_w > 0 {
+        let rect = Rect::new(x, area.y, rail_w, 1);
+        let pill_style = if state.rail_open {
+            theme.pair(Role::Accent, Role::HeaderBg)
+        } else {
+            bar_bg
+        };
+        buf.set_stringn(x, area.y, rail_label, usize::from(rail_w), pill_style);
+        hits.push((rect, TabBarHit::ToggleRail));
+        x = x.saturating_add(rail_w);
+    }
+
+    // Reserve right side: [ZOOM] [SYNC] [Machines N] [ × ]
+    let mut right_cursor = right_limit;
+
+    // Close panel button
+    let close_w = 3u16.min(right_cursor.saturating_sub(x));
+    if close_w > 0 {
+        right_cursor = right_cursor.saturating_sub(close_w);
+        let rect = Rect::new(right_cursor, area.y, close_w, 1);
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            " × ",
+            usize::from(close_w),
+            theme.pair(Role::TextMuted, Role::HeaderBg),
+        );
+        hits.push((rect, TabBarHit::ClosePanel));
+    }
+
+    // Machines status badge
+    let online_hosts = state
+        .remote_machines
+        .iter()
+        .filter(|m| m.status == overlays::MachineStatus::Online)
+        .count();
+    let total_hosts = state.remote_machines.len();
+    let machines_label = if total_hosts == 0 {
+        " ◉ Local ".to_owned()
+    } else {
+        format!(" ◉ {online_hosts}/{total_hosts} ")
+    };
+    let machines_w = u16::try_from(machines_label.chars().count()).unwrap_or(0);
+    if right_cursor.saturating_sub(x) > machines_w + 6 {
+        right_cursor = right_cursor.saturating_sub(machines_w);
+        let rect = Rect::new(right_cursor, area.y, machines_w, 1);
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            &machines_label,
+            usize::from(machines_w),
+            theme.pair(
+                if online_hosts > 0 {
+                    Role::Success
+                } else {
+                    Role::TextMuted
+                },
+                Role::HeaderBg,
+            ),
+        );
+        hits.push((rect, TabBarHit::OpenMachines));
+    }
+
+    // Active pane label, host, connection state, latency notes
+    let active_tab = state.tabs.get(state.tab);
+    let mut right_notes = String::new();
+    if let Some(tab) = active_tab
+        && let Some(shell) = tab.panes.get(tab.active)
+    {
+        if tab.panes.len() == 1 || tab.zoomed {
+            let label = pane_name(shell, cx);
+            if !label.is_empty() {
+                right_notes.push_str(&format!(" · {label}"));
+            }
+        }
+        if let Some(host) = shell.host.as_deref() {
+            right_notes.push_str(&format!(" [{}]", display_host(host)));
+        }
+        match shell.connection {
+            PaneConnection::Connecting => right_notes.push_str(" · connecting…"),
+            PaneConnection::Reconnecting => right_notes.push_str(" · reconnecting…"),
+            PaneConnection::Syncing => right_notes.push_str(" · resyncing…"),
+            PaneConnection::Live | PaneConnection::Local => {}
+        }
+        if shell.ended {
+            right_notes.push_str(" · Exited");
+        }
+        right_notes.push_str(&latency_note(shell));
+    }
+
+    // Middle: tabs with rolled-up agent state dots + "+" new tab button
+    for (index, tab) in state.tabs.iter().enumerate() {
+        if x >= right_cursor {
+            break;
+        }
+        let is_selected = index == state.tab;
+        let rolled = agent::rollup_state(
+            tab.panes
+                .iter()
+                .filter_map(|p| p.agent.as_ref().map(|a| a.state)),
+        );
+        let dot = rolled
+            .map(|s| format!("{} ", s.indicator(state.distinct_symbols)))
+            .unwrap_or_default();
+        let zoom_mark = if tab.zoomed { " [Z]" } else { "" };
+        let name = if let Some(custom) = &tab.name {
+            custom.clone()
+        } else if is_selected {
+            format!("Terminal {}/{}", index + 1, state.tabs.len())
+        } else {
+            format!("Tab {}", index + 1)
+        };
+        let label = format!(" {dot}{name}{zoom_mark} ");
+        let avail = right_cursor.saturating_sub(x);
+        let width = u16::try_from(label.chars().count())
+            .unwrap_or(avail)
+            .min(avail);
+        if width == 0 {
+            break;
+        }
+        let rect = Rect::new(x, area.y, width, 1);
+        let tab_style = if is_selected {
+            if focused {
+                theme
+                    .pair(Role::SelectionFg, Role::SelectionBg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme
+                    .pair(Role::Text, Role::HeaderBg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            theme.pair(Role::TextMuted, Role::HeaderBg)
+        };
+        buf.set_style(rect, tab_style);
+        buf.set_stringn(x, area.y, &label, usize::from(width), tab_style);
+        if let Some(agent_state) = rolled
+            && width >= 2
+        {
+            let dot_style = theme.fg(agent_state.role()).bg(if is_selected && focused {
+                theme.color(Role::SelectionBg)
+            } else {
+                theme.color(Role::HeaderBg)
+            });
+            buf.set_stringn(
+                x + 1,
+                area.y,
+                agent_state.indicator(state.distinct_symbols),
+                1,
+                dot_style,
+            );
+        }
+        hits.push((rect, TabBarHit::SelectTab(index)));
+        x = x.saturating_add(width);
+        if x < right_cursor {
+            buf.set_stringn(x, area.y, "│", 1, theme.pair(Role::Border, Role::HeaderBg));
+            x = x.saturating_add(1);
+        }
+    }
+
+    // "+" New tab button right after tabs
+    if right_cursor.saturating_sub(x) >= 3 {
+        let rect = Rect::new(x, area.y, 3, 1);
+        buf.set_stringn(
+            x,
+            area.y,
+            " + ",
+            3,
+            theme.pair(Role::TextMuted, Role::HeaderBg),
+        );
+        hits.push((rect, TabBarHit::NewTab));
+        x = x.saturating_add(3);
+    }
+
+    // Clickable Zoomed / SYNC pills right after "+" so top-right toasts never cover them
+    if active_tab.is_some_and(|tab| tab.zoomed) && right_cursor.saturating_sub(x) >= 8 {
+        let w = 8u16;
+        let rect = Rect::new(x, area.y, w, 1);
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            " Zoomed ",
+            usize::from(w),
+            theme
+                .pair(Role::TextInverse, Role::Accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        hits.push((rect, TabBarHit::ToggleZoom));
+        x = x.saturating_add(w);
+    }
+    if state.broadcast && right_cursor.saturating_sub(x) >= 6 {
+        let w = 6u16;
+        let rect = Rect::new(x, area.y, w, 1);
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            " SYNC ",
+            usize::from(w),
+            theme
+                .pair(Role::TextInverse, Role::Warning)
+                .add_modifier(Modifier::BOLD),
+        );
+        hits.push((rect, TabBarHit::ToggleSync));
+        x = x.saturating_add(w);
+    }
+
+    // Fill remaining space between "+" and Machines badge with active pane / mode notes
+    if !right_notes.is_empty() && right_cursor > x {
+        right_notes.push(' ');
+        let avail = right_cursor.saturating_sub(x);
+        let notes_w = u16::try_from(right_notes.chars().count())
+            .unwrap_or(avail)
+            .min(avail);
+        buf.set_stringn(
+            x,
+            area.y,
+            &right_notes,
+            usize::from(notes_w),
+            theme.pair(
+                if focused { Role::Text } else { Role::TextMuted },
+                Role::HeaderBg,
+            ),
+        );
+    }
+
+    *state.last_tab_hits.borrow_mut() = hits;
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused = cx.focus == Focus::Terminal;
     let Some(tab) = state.tabs.get(state.tab) else {
@@ -3392,87 +5147,80 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     };
     let theme = cx.theme;
     let style = theme.pair(Role::Text, Role::TerminalBg);
-    let shell = &tab.panes[tab.active];
-    let status = if shell.ended { " · Exited" } else { "" };
-    let zoom = if tab.zoomed { " · Zoomed" } else { "" };
-    let sync = if state.broadcast { " · SYNC" } else { "" };
-    let orchestrator = if tab.orchestrator == Some(shell.id) {
-        " · ORCH"
-    } else {
-        ""
-    };
-    let active_label = pane_name(shell, cx);
-    let show_local_host = tab.panes.iter().any(|pane| pane.host.is_some());
-    let host = host_badge(shell.host.as_ref(), show_local_host);
-    let connection = match shell.connection {
-        PaneConnection::Connecting => " · connecting…",
-        PaneConnection::Reconnecting => " · reconnecting…",
-        PaneConnection::Syncing => " · resyncing…",
-        PaneConnection::Live | PaneConnection::Local => "",
-    };
-    let active_latency = if tab.panes.len() > 1 && !tab.zoomed {
-        String::new()
-    } else {
-        latency_note(shell)
-    };
-    let title = format!(
-        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label}{host}{connection}{active_latency} · {} pane(s) ",
-        state.tab + 1,
-        state.tabs.len(),
-        tab.panes.len()
-    );
-    let buttons = header_buttons(area, cx.layout.chat_shown);
-    let tabs_right = buttons.first().map_or(area.right(), |(rect, _, _)| rect.x);
-    let room = usize::from(tabs_right.saturating_sub(area.x + 2));
-    let title: String = title.chars().take(room).collect();
-    let left_border = has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
-    let borders = if left_border {
-        Borders::TOP | Borders::LEFT
-    } else {
-        Borders::TOP
-    };
-    Block::new()
-        .borders(borders)
-        .title(title)
-        .border_style(theme.fg(if focused || state.dragging {
+    buf.set_style(area, style);
+
+    let surface = surface_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+
+    // Optional left border between Chat and Terminal
+    if surface.left_border && area.width > 0 {
+        let border_role = if focused || state.dragging {
             Role::BorderFocus
         } else {
             Role::Border
-        }))
-        .style(style)
-        .render(area, buf);
-    let tabs_area = Rect::new(
-        area.x,
-        area.y,
-        tabs_right.saturating_sub(area.x),
-        area.height.min(1),
-    );
-    for (index, rect) in terminal_tabs(tabs_area, state.tabs.len(), state.tab) {
-        let style = if index == state.tab {
-            theme.pair(Role::SelectionFg, Role::SelectionBg)
-        } else {
-            style
         };
-        buf.set_style(rect, style);
-        buf.set_stringn(
-            rect.x,
-            rect.y,
-            format!(" {} ", index + 1),
-            usize::from(rect.width),
-            style,
-        );
+        let border_style = theme.fg(border_role);
+        for y in area.y..area.bottom() {
+            buf.set_stringn(area.x, y, "│", 1, border_style);
+        }
     }
-    for (rect, label, _) in buttons {
-        buf.set_stringn(
-            rect.x,
-            rect.y,
-            label,
-            usize::from(rect.width),
-            theme.pair(Role::TextMuted, Role::HeaderBg),
+
+    // Terminal tab bar (or contextual mode bar) at top or bottom
+    render_tab_bar(state, cx, surface.bar, buf, focused);
+
+    // Agents + Machines left rail
+    if let Some(rail_area) = surface.rail {
+        let agents = build_rail_agents(state);
+        let local_tabs: Vec<rail::RailLocalTabRow> = state
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| rail::RailLocalTabRow {
+                tab: idx,
+                label: tab_display_name(t, idx),
+                panes: t.panes.len(),
+                state: agent::rollup_state(
+                    t.panes
+                        .iter()
+                        .filter_map(|p| p.agent.as_ref().map(|a| a.state)),
+                ),
+                active: idx == state.tab,
+            })
+            .collect();
+        let sessions = build_rail_sessions(state);
+        let local_panes = state
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .filter(|p| p.host.is_none())
+            .count();
+        let nav_cursor = match &state.mode {
+            modes::TerminalMode::Navigate(nav) => Some(nav.cursor),
+            _ => None,
+        };
+        let rendered = rail::render_rail(
+            rail_area,
+            &agents,
+            &local_tabs,
+            &state.remote_machines,
+            &sessions,
+            local_panes,
+            &state.collapsed_machines,
+            state.distinct_symbols,
+            nav_cursor,
+            theme,
+            buf,
         );
+        *state.last_rail_hits.borrow_mut() = rendered.hits;
+        *state.last_nav_actions.borrow_mut() = rendered.nav_actions;
+    } else {
+        state.last_rail_hits.borrow_mut().clear();
+        state.last_nav_actions.borrow_mut().clear();
     }
+
+    let shell = &tab.panes[tab.active];
+    let show_local_host = tab.panes.iter().any(|pane| pane.host.is_some());
     let pane_count = tab.panes.len();
-    let regions = terminal_regions(area, &tab.splits, shell.id, tab.zoomed, left_border);
+    let regions = terminal_regions_in_content(surface.content, &tab.splits, shell.id, tab.zoomed);
     for divider in regions.dividers {
         let symbol = match divider.axis {
             SplitAxis::Columns => "│",
@@ -3489,31 +5237,33 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
         }
     }
-    let positions: std::collections::HashMap<PaneId, usize> = tab
-        .panes
-        .iter()
-        .enumerate()
-        .map(|(index, pane)| (pane.id, index))
-        .collect();
     for (id, rect) in regions.panes {
         if rect.is_empty() {
             continue;
         }
-        let Some((pane_index, pane)) = positions
-            .get(&id)
-            .and_then(|index| tab.panes.get(*index).map(|pane| (*index, pane)))
+        let Some((pane_index, pane)) = tab.panes.iter().enumerate().find(|(_, p)| p.id == id)
         else {
             continue;
         };
         let is_active = id == shell.id;
         if pane_has_header(pane.kind, pane_count, tab.zoomed, rect) {
-            let mark = if pane.ended {
-                "×"
+            let (mark, mark_role) = if pane.ended {
+                ("×", Role::Error)
+            } else if let Some(agent) = &pane.agent {
+                (
+                    agent.state.indicator(state.distinct_symbols),
+                    agent.state.role(),
+                )
             } else if is_active && focused {
-                "●"
+                ("●", Role::Accent)
             } else {
-                "○"
+                ("○", Role::TextMuted)
             };
+            let agent_note = pane
+                .agent
+                .as_ref()
+                .map(|a| format!(" {}", a.display_name))
+                .unwrap_or_default();
             let name = pane_name(pane, cx);
             let host_note = host_badge(pane.host.as_ref(), show_local_host);
             let connection_note = match pane.connection {
@@ -3545,30 +5295,136 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             };
             let bar = Rect::new(rect.x, rect.y, rect.width, 1);
             buf.set_style(bar, bar_style);
+            let close_btn = pane_close_button(rect);
+            let text_width = close_btn.map_or(rect.width, |btn| btn.x.saturating_sub(rect.x));
             buf.set_stringn(
                 rect.x,
                 rect.y,
                 format!(
-                    " {mark} [{}] {name}{host_note}{connection_note}{latency_note}{ended_note}{sync_note}",
+                    " {mark}{agent_note} [{}] {name}{host_note}{connection_note}{latency_note}{ended_note}{sync_note}",
                     pane_index + 1
                 ),
-                usize::from(rect.width),
+                usize::from(text_width),
                 bar_style,
             );
+            if text_width >= 2 {
+                let bg = if is_active && focused {
+                    theme.color(Role::SelectionBg)
+                } else {
+                    theme.color(Role::HeaderBg)
+                };
+                buf.set_stringn(rect.x + 1, rect.y, mark, 1, theme.fg(mark_role).bg(bg));
+            }
+            if let Some(btn) = close_btn {
+                buf.set_stringn(btn.x, btn.y, " × ", usize::from(btn.width), bar_style);
+            }
         }
         let content = pane_content(pane.kind, pane_count, tab.zoomed, rect);
         if content.is_empty() {
             continue;
         }
         if let Some(parser) = &pane.parser {
+            let selection = state.mouse_selection.as_ref().filter(|sel| sel.pane == id);
+            let copy_overlay = if is_active {
+                match &state.mode {
+                    modes::TerminalMode::Copy(copy) => Some(copy),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let link = state.hovered_link.as_ref().filter(|l| l.pane == id);
+            let overlay = (selection.is_some() || copy_overlay.is_some() || link.is_some())
+                .then_some(ScreenOverlay {
+                    pane: id,
+                    selection,
+                    copy: copy_overlay,
+                    link,
+                    theme,
+                });
+            let scrollback = parser.screen().scrollback();
             render_screen(
                 parser.screen(),
                 content,
                 buf,
-                focused && is_active && !pane.ended && parser.screen().scrollback() == 0,
+                focused && is_active && !pane.ended && scrollback == 0,
                 cx.theme.fg(Role::TextMuted),
+                overlay,
             );
+            if let Some(pill) = scrollback_pill_rect(content, scrollback) {
+                let label = scrollback_pill_label(scrollback);
+                buf.set_stringn(
+                    pill.x,
+                    pill.y,
+                    label,
+                    usize::from(pill.width),
+                    theme
+                        .pair(Role::TextInverse, Role::Accent)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
         }
+    }
+}
+
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let theme = cx.theme;
+
+    // 1. Floating popup scratch terminal (prefix+t)
+    if let Some(popup) = &state.popup {
+        let popup_rect = overlays::popup_area(area);
+        if popup_rect.width >= 6 && popup_rect.height >= 4 {
+            Clear.render(popup_rect, buf);
+            let title = if state.mode == modes::TerminalMode::Prefix {
+                " Popup Terminal · press t/q/Esc to close "
+            } else {
+                " Popup Terminal · Ctrl+B t to close "
+            };
+            Block::new()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(theme.fg(Role::BorderFocus))
+                .style(theme.pair(Role::Text, Role::TerminalBg))
+                .render(popup_rect, buf);
+            let inner = Rect::new(
+                popup_rect.x + 1,
+                popup_rect.y + 1,
+                popup_rect.width.saturating_sub(2),
+                popup_rect.height.saturating_sub(2),
+            );
+            if let Some(parser) = &popup.parser {
+                render_screen(
+                    parser.screen(),
+                    inner,
+                    buf,
+                    !popup.ended && parser.screen().scrollback() == 0,
+                    theme.fg(Role::TextMuted),
+                    None,
+                );
+            }
+        }
+    }
+
+    // 2. Go To picker overlay (prefix+g)
+    if let Some(goto) = &state.goto {
+        let entries = build_goto_entries(state);
+        goto.render(&entries, state.distinct_symbols, area, theme, buf);
+    }
+
+    // 3. Machines & remote connections modal (prefix+m)
+    if let Some(modal) = &state.machines_modal {
+        let local_panes = state
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .filter(|p| p.host.is_none())
+            .count();
+        modal.render(&state.remote_machines, local_panes, area, theme, buf);
+    }
+
+    // 4. Right-click context menu
+    if let Some(menu) = &state.context_menu {
+        menu.render(area, theme, buf);
     }
 }
 
@@ -6601,6 +8457,7 @@ old-two
                 &mut buffer,
                 true,
                 ratatui::style::Style::default(),
+                None,
             );
         }
         let render_elapsed = start.elapsed();
@@ -6664,6 +8521,8 @@ old-two
                 manual_label: false,
                 cwd: None,
                 parser: None,
+                agent: None,
+                last_agent_scan: None,
                 defer_layout: false,
                 host: None,
                 requirements: Vec::new(),
@@ -6690,7 +8549,25 @@ old-two
             window_focused: true,
             surface_focused: false,
             remote_sessions: Vec::new(),
+            remote_machines: Vec::new(),
+            collapsed_machines: std::collections::HashSet::new(),
+            rail_open: false,
+            tab_bar_bottom: false,
+            distinct_symbols: false,
+            mode: super::modes::TerminalMode::Normal,
+            mouse_selection: None,
+            last_click: None,
+            last_tab_click: None,
+            hovered_link: None,
+            context_menu: None,
+            goto: None,
+            machines_modal: None,
+            popup: None,
+            last_rail_hits: std::cell::RefCell::new(Vec::new()),
+            last_nav_actions: std::cell::RefCell::new(Vec::new()),
+            last_tab_hits: std::cell::RefCell::new(Vec::new()),
             tabs: vec![super::Tab {
+                name: None,
                 panes,
                 active: 0,
                 splits: crate::layout::Splits::grid(&ids).unwrap(),
@@ -6756,5 +8633,847 @@ old-two
         let rendered = render(&state);
         assert!(!rendered.contains("[auto]"), "{rendered}");
         assert!(!rendered.contains("connecting"), "{rendered}");
+    }
+
+    #[test]
+    fn terminal_prefix_mode_navigates_splits_tabs_and_sends_literal_ctrl_b() {
+        let mut state = booted(160, 34);
+        let spawned = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let first_pane = spawned
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first shell did not spawn");
+
+        // Ctrl+B enters Prefix mode and replaces the tab bar with the contextual PREFIX mode bar
+        press(&mut state, "ctrl+b");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Prefix);
+        assert!(render(&state).contains("PREFIX"));
+
+        // Ctrl+B again sends literal 0x02 to the active PTY and exits Prefix mode
+        let effects = press(&mut state, "ctrl+b");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Normal);
+        assert!(effects.contains(&Effect::Terminal(Operation::Write {
+            pane: first_pane,
+            bytes: vec![0x02],
+        })));
+
+        // Prefix + v splits right; Prefix + c opens a new tab
+        press(&mut state, "ctrl+b");
+        press(&mut state, "v");
+        assert_eq!(state.terminal.tabs[0].panes.len(), 2);
+
+        press(&mut state, "ctrl+b");
+        press(&mut state, "c");
+        assert_eq!(state.terminal.tabs.len(), 2);
+        assert_eq!(state.terminal.tab, 1);
+
+        // Prefix + b toggles the left Agents + Machines rail
+        let rail_before = state.terminal.rail_open;
+        press(&mut state, "ctrl+b");
+        press(&mut state, "b");
+        assert_eq!(state.terminal.rail_open, !rail_before);
+    }
+
+    #[test]
+    fn terminal_osc_7501_updates_agent_rail_and_rolls_up_to_tabs() {
+        let mut state = booted(160, 34);
+        let spawned = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane = spawned
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell did not spawn");
+
+        // Emit OSC 7501 blocked status from Claude into the pane
+        let seq = b"\x1b]7501;state=blocked;agent=claude;name=Claude\x07".to_vec();
+        let len = seq.len();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: seq.into(),
+                len,
+            }),
+        );
+
+        let pane_ref = state.terminal.tabs[0]
+            .panes
+            .iter()
+            .find(|p| p.id == pane)
+            .expect("pane missing");
+        let agent = pane_ref.agent.as_ref().expect("agent not detected");
+        assert_eq!(agent.state, super::agent::AgentState::Blocked);
+        assert_eq!(agent.display_name, "Claude Code");
+
+        // Hide main chat so the full-width terminal renders the 26-col Agents + Machines rail
+        press(&mut state, "ctrl+shift+b");
+        let screen = render(&state);
+        assert!(screen.contains("AGENTS"), "{screen}");
+        assert!(screen.contains("Claude"), "{screen}");
+        assert!(screen.contains("MACHINES"), "{screen}");
+
+        // Verify mux ProgramState -> AgentState mapping
+        assert_eq!(
+            super::agent::AgentState::from_mux_program_state(hl_mux::model::ProgramState::Blocked),
+            super::agent::AgentState::Blocked
+        );
+        assert_eq!(
+            super::agent::AgentState::from_mux_program_state(hl_mux::model::ProgramState::Error),
+            super::agent::AgentState::Blocked
+        );
+        assert_eq!(
+            super::agent::AgentState::from_mux_program_state(hl_mux::model::ProgramState::Working),
+            super::agent::AgentState::Working
+        );
+        assert_eq!(
+            super::agent::AgentState::from_mux_program_state(hl_mux::model::ProgramState::Done),
+            super::agent::AgentState::Done
+        );
+        assert_eq!(
+            super::agent::AgentState::from_mux_program_state(hl_mux::model::ProgramState::Idle),
+            super::agent::AgentState::Idle
+        );
+    }
+
+    #[test]
+    fn terminal_goto_machines_and_popup_overlays_open_render_and_dismiss() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+
+        // 1. Go To overlay
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.goto")),
+        );
+        assert!(state.terminal.goto.is_some());
+        assert!(super::captures_input(&state.terminal));
+        let screen = render(&state);
+        assert!(screen.contains("Go To Agent / Terminal"), "{screen}");
+        press(&mut state, "esc");
+        assert!(state.terminal.goto.is_none());
+
+        // 2. Machines overlay with remote hosts
+        update(
+            &mut state,
+            Action::Terminal(Msg::RemoteMachines(vec![
+                super::overlays::RemoteMachineInfo {
+                    name: "prod-box".into(),
+                    endpoint: "ssh://dev@prod-box".into(),
+                    status: super::overlays::MachineStatus::Online,
+                    latency_ms: Some(14),
+                    sessions: 2,
+                    panes: 4,
+                    tags: vec!["gpu".into()],
+                    tailscale: true,
+                    last_error: None,
+                },
+                super::overlays::RemoteMachineInfo {
+                    name: "staging".into(),
+                    endpoint: "ssh://dev@staging".into(),
+                    status: super::overlays::MachineStatus::AuthError,
+                    latency_ms: None,
+                    sessions: 0,
+                    panes: 0,
+                    tags: Vec::new(),
+                    tailscale: false,
+                    last_error: Some("permission denied".into()),
+                },
+            ])),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.machines")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Machines & Remote Connections"), "{screen}");
+        assert!(screen.contains("prod-box"), "{screen}");
+        assert!(screen.contains("staging"), "{screen}");
+        press(&mut state, "esc");
+        assert!(state.terminal.machines_modal.is_none());
+
+        // 3. Popup scratch terminal
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.popup")),
+        );
+        let popup_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("popup terminal did not spawn");
+        assert!(render(&state).contains("Popup Terminal"));
+        let close_effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.popup")),
+        );
+        assert!(close_effects.contains(&Effect::Terminal(Operation::Close(popup_id))));
+        assert!(state.terminal.popup.is_none());
+    }
+
+    #[test]
+    fn terminal_tab_bar_bottom_distinct_symbols_and_rail_prefs_round_trip() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+
+        let before = state.prefs();
+        assert!(before.terminal_rail_open);
+        assert!(!before.terminal_tab_bar_bottom);
+        assert!(!before.terminal_distinct_symbols);
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggleRail")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggleTabBar")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggleSymbols")),
+        );
+
+        let after = state.prefs();
+        assert!(!after.terminal_rail_open);
+        assert!(after.terminal_tab_bar_bottom);
+        assert!(after.terminal_distinct_symbols);
+    }
+
+    #[test]
+    fn terminal_copy_mode_yanks_visible_text_to_clipboard() {
+        let mut state = booted(160, 34);
+        let spawned = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane = spawned
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("shell did not spawn");
+        let bytes = b"hello world\r\n".to_vec();
+        let len = bytes.len();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: bytes.into(),
+                len,
+            }),
+        );
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyMode")),
+        );
+        assert!(matches!(
+            state.terminal.mode,
+            super::modes::TerminalMode::Copy(_)
+        ));
+        // Move to row 0, start visual selection, move 4 cols right, yank
+        press(&mut state, "k");
+        press(&mut state, "0");
+        press(&mut state, "v");
+        for _ in 0..4 {
+            press(&mut state, "l");
+        }
+        let effects = press(&mut state, "y");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Normal);
+        assert!(
+            effects.contains(&Effect::CopyText("hello".into())),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_triple_click_selects_and_copies_full_line() {
+        let mut state = booted(140, 30);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane_id = state.terminal.tabs[0].panes[0].id;
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: b"alpha beta gamma\r\n".to_vec().into(),
+                len: 18,
+            }),
+        );
+        let _ = render(&state);
+        let surface = super::surface_layout(
+            &state.terminal,
+            state.layout.terminal.unwrap(),
+            state.layout.terminal_dock,
+            state.layout.chat_shown,
+        );
+        let regions = super::terminal_regions_in_content(
+            surface.content,
+            &state.terminal.tabs[0].splits,
+            pane_id,
+            false,
+        );
+        let pane_rect = regions.panes[0].1;
+        let content = super::pane_content(PaneKind::Shell, 1, false, pane_rect);
+        let col = content.x + 2;
+        let row = content.y;
+
+        let click = |kind| crossterm::event::MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        for _ in 0..3 {
+            let _ = update(
+                &mut state,
+                Action::Terminal(Msg::Mouse(click(MouseEventKind::Down(MouseButton::Left)))),
+            );
+        }
+        assert_eq!(
+            state.terminal.mouse_selection.map(|s| s.mode),
+            Some(super::selection::SelectionMode::Line)
+        );
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(click(MouseEventKind::Up(MouseButton::Left)))),
+        );
+        assert!(
+            effects.contains(&Effect::CopyText("alpha beta gamma".into())),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_scrollback_pill_renders_and_clicks_back_to_live() {
+        let mut state = booted(140, 24);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane_id = state.terminal.tabs[0].panes[0].id;
+        let mut lines = String::new();
+        for i in 0..50 {
+            lines.push_str(&format!("line {i}\r\n"));
+        }
+        let len = lines.len();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: lines.into_bytes().into(),
+                len,
+            }),
+        );
+        let surface = super::surface_layout(
+            &state.terminal,
+            state.layout.terminal.unwrap(),
+            state.layout.terminal_dock,
+            state.layout.chat_shown,
+        );
+        let regions = super::terminal_regions_in_content(
+            surface.content,
+            &state.terminal.tabs[0].splits,
+            pane_id,
+            false,
+        );
+        let pane_rect = regions.panes[0].1;
+        let content = super::pane_content(PaneKind::Shell, 1, false, pane_rect);
+
+        // Scroll up 6 lines
+        for _ in 0..2 {
+            let _ = update(
+                &mut state,
+                Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: content.x + 1,
+                    row: content.y + 1,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                })),
+            );
+        }
+        let scrollback = state.terminal.tabs[0].panes[0]
+            .parser
+            .as_ref()
+            .unwrap()
+            .screen()
+            .scrollback();
+        assert!(scrollback > 0);
+        let rendered = render(&state);
+        assert!(rendered.contains(&format!("↑ {scrollback}")), "{rendered}");
+
+        // Click the [↑ N] pill to jump back to live
+        let pill = super::scrollback_pill_rect(content, scrollback).expect("pill rect");
+        let _ = update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pill.x + 1,
+                row: pill.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+        );
+        assert_eq!(
+            state.terminal.tabs[0].panes[0]
+                .parser
+                .as_ref()
+                .unwrap()
+                .screen()
+                .scrollback(),
+            0
+        );
+    }
+
+    #[test]
+    fn terminal_fast_path_render_matches_overlay_path() {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(b"\x1b[1;32mhello\x1b[0m world\r\nsecond line");
+        let area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        let theme = crate::theme::Theme::dark();
+        let mut fast_buf = ratatui::buffer::Buffer::empty(area);
+        let mut overlay_buf = ratatui::buffer::Buffer::empty(area);
+        super::render_screen(
+            parser.screen(),
+            area,
+            &mut fast_buf,
+            false,
+            ratatui::style::Style::default(),
+            None,
+        );
+        super::render_screen(
+            parser.screen(),
+            area,
+            &mut overlay_buf,
+            false,
+            ratatui::style::Style::default(),
+            Some(super::ScreenOverlay {
+                pane: PaneId(99),
+                selection: Some(&super::selection::MouseSelection {
+                    pane: PaneId(1),
+                    anchor: (0, 0),
+                    head: (0, 0),
+                    mode: super::selection::SelectionMode::Char,
+                    active: false,
+                }),
+                copy: None,
+                link: None,
+                theme: &theme,
+            }),
+        );
+        assert_eq!(fast_buf, overlay_buf);
+    }
+
+    #[test]
+    fn qa_tab_bar_mouse_interactions_all_controls() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.zoom")),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.broadcast")),
+        );
+        let _ = render(&state);
+
+        let hit_for = |terminal: &super::State, target: super::TabBarHit| {
+            terminal
+                .last_tab_hits
+                .borrow()
+                .iter()
+                .find(|(_, h)| *h == target)
+                .map(|(r, _)| *r)
+                .expect("expected tab bar hit")
+        };
+        let mouse_at = |kind, rect: ratatui::layout::Rect| crossterm::event::MouseEvent {
+            kind,
+            column: rect.x,
+            row: rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+
+        // 1. Click "+" to add a 2nd tab
+        let new_tab = hit_for(&state.terminal, super::TabBarHit::NewTab);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                new_tab,
+            ))),
+        );
+        assert_eq!(state.terminal.tabs.len(), 2);
+        assert_eq!(state.terminal.tab, 1);
+
+        // 2. Scroll wheel up/down over tab bar cycles tabs
+        let _ = render(&state);
+        let tab0 = hit_for(&state.terminal, super::TabBarHit::SelectTab(0));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(MouseEventKind::ScrollUp, tab0))),
+        );
+        assert_eq!(state.terminal.tab, 0);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(MouseEventKind::ScrollDown, tab0))),
+        );
+        assert_eq!(state.terminal.tab, 1);
+
+        // 3. Middle-click tab 1 closes it
+        let _ = render(&state);
+        let tab1 = hit_for(&state.terminal, super::TabBarHit::SelectTab(1));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Middle),
+                tab1,
+            ))),
+        );
+        assert_eq!(state.terminal.tabs.len(), 1);
+        assert_eq!(state.terminal.tab, 0);
+
+        // 4. Click Zoomed pill unzooms, click SYNC pill disables broadcast
+        let _ = render(&state);
+        assert!(state.terminal.tabs[0].zoomed);
+        let zoom_rect = hit_for(&state.terminal, super::TabBarHit::ToggleZoom);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                zoom_rect,
+            ))),
+        );
+        assert!(!state.terminal.tabs[0].zoomed);
+
+        let _ = render(&state);
+        assert!(state.terminal.broadcast);
+        let sync_rect = hit_for(&state.terminal, super::TabBarHit::ToggleSync);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                sync_rect,
+            ))),
+        );
+        assert!(!state.terminal.broadcast);
+
+        // 5. Click rail toggle pill toggles rail
+        let _ = render(&state);
+        let rail_rect = hit_for(&state.terminal, super::TabBarHit::ToggleRail);
+        assert!(state.terminal.rail_open);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                rail_rect,
+            ))),
+        );
+        assert!(!state.terminal.rail_open);
+
+        // 6. Click Machines pill opens Machines modal
+        let _ = render(&state);
+        let machines_rect = hit_for(&state.terminal, super::TabBarHit::OpenMachines);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                machines_rect,
+            ))),
+        );
+        assert!(state.terminal.machines_modal.is_some());
+        press(&mut state, "esc");
+        assert!(state.terminal.machines_modal.is_none());
+
+        // 7. Double-click active tab triggers rename picker
+        let _ = render(&state);
+        let active_tab = hit_for(&state.terminal, super::TabBarHit::SelectTab(0));
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                active_tab,
+            ))),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                active_tab,
+            ))),
+        );
+        assert!(render(&state).contains("Rename active terminal tab"));
+        press(&mut state, "esc");
+
+        // 8. Click close panel "×" closes terminal panel
+        let _ = render(&state);
+        let close_rect = hit_for(&state.terminal, super::TabBarHit::ClosePanel);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                close_rect,
+            ))),
+        );
+        assert!(!state.terminal.open);
+    }
+
+    #[test]
+    fn qa_rail_local_tree_agent_jump_and_navigate_mode() {
+        let mut state = booted(210, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane0 = state.terminal.tabs[0].panes[0].id;
+        // Put pane0 into Done state via OSC 7501 while unfocused (on tab 1)
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.newShell")),
+        );
+        assert_eq!(state.terminal.tab, 1);
+        let osc = b"\x1b]7501;state=done;agent=claude\x07";
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane0,
+                bytes: osc.to_vec().into(),
+                len: osc.len(),
+            }),
+        );
+        let rendered = render(&state);
+        assert!(rendered.contains("AGENTS"), "{rendered}");
+        assert!(rendered.contains("Local (2)"), "{rendered}");
+
+        // Click the agent row in the rail to jump back to tab 0 / pane 0 and mark seen
+        let agent_hit = state
+            .terminal
+            .last_rail_hits
+            .borrow()
+            .iter()
+            .find(|h| matches!(h.action, super::rail::RailHit::Agent { pane, .. } if pane == pane0))
+            .map(|h| h.rect)
+            .expect("agent rail row");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: agent_hit.x + 1,
+                row: agent_hit.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+        );
+        assert_eq!(state.terminal.tab, 0);
+        assert_eq!(
+            state.terminal.tabs[0].panes[0]
+                .agent
+                .as_ref()
+                .map(|a| a.state),
+            Some(super::agent::AgentState::Idle)
+        );
+
+        // Navigate mode: Ctrl+B w -> j -> Esc
+        press(&mut state, "ctrl+b");
+        press(&mut state, "w");
+        assert!(matches!(
+            state.terminal.mode,
+            super::modes::TerminalMode::Navigate(_)
+        ));
+        press(&mut state, "j");
+        press(&mut state, "esc");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Normal);
+    }
+
+    #[test]
+    fn qa_selection_escape_clear_and_ctrl_click_hyperlink() {
+        let mut state = booted(140, 28);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane_id = state.terminal.tabs[0].panes[0].id;
+        let line = b"visit https://example.com/docs now\r\n";
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: line.to_vec().into(),
+                len: line.len(),
+            }),
+        );
+        let _ = render(&state);
+        let surface = super::surface_layout(
+            &state.terminal,
+            state.layout.terminal.unwrap(),
+            state.layout.terminal_dock,
+            state.layout.chat_shown,
+        );
+        let regions = super::terminal_regions_in_content(
+            surface.content,
+            &state.terminal.tabs[0].splits,
+            pane_id,
+            false,
+        );
+        let content = super::pane_content(PaneKind::Shell, 1, false, regions.panes[0].1);
+
+        // Ctrl+Click on the URL opens it via Effect::OpenUrl
+        let effects = update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: content.x + 10,
+                row: content.y,
+                modifiers: crossterm::event::KeyModifiers::CONTROL,
+            })),
+        );
+        assert!(
+            effects.contains(&Effect::OpenUrl("https://example.com/docs".into())),
+            "{effects:?}"
+        );
+
+        // Start a selection, then press Esc in Normal mode -> clears selection cleanly without PTY write
+        state.terminal.mouse_selection = Some(super::selection::MouseSelection {
+            pane: pane_id,
+            anchor: (0, 0),
+            head: (4, 0),
+            mode: super::selection::SelectionMode::Char,
+            active: false,
+        });
+        let esc_effects = press(&mut state, "esc");
+        assert!(state.terminal.mouse_selection.is_none());
+        assert!(
+            !esc_effects
+                .iter()
+                .any(|e| matches!(e, Effect::Terminal(Operation::Write { .. }))),
+            "{esc_effects:?}"
+        );
+    }
+
+    #[test]
+    fn qa_resize_mode_and_context_menu_lifecycle() {
+        let mut state = booted(150, 30);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        press(&mut state, "ctrl+b");
+        press(&mut state, "v");
+        assert_eq!(state.terminal.tabs[0].panes.len(), 2);
+
+        // Enter Resize mode, nudge split, exit with Esc
+        press(&mut state, "ctrl+b");
+        press(&mut state, "r");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Resize);
+        press(&mut state, "h");
+        press(&mut state, "l");
+        press(&mut state, "esc");
+        assert_eq!(state.terminal.mode, super::modes::TerminalMode::Normal);
+
+        // Right-click inside pane opens context menu; clicking outside dismisses it
+        let _ = render(&state);
+        let surface = super::surface_layout(
+            &state.terminal,
+            state.layout.terminal.unwrap(),
+            state.layout.terminal_dock,
+            state.layout.chat_shown,
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: surface.content.x + 2,
+                row: surface.content.y + 2,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+        );
+        assert!(state.terminal.context_menu.is_some());
+        update(
+            &mut state,
+            Action::Terminal(Msg::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+        );
+        assert!(state.terminal.context_menu.is_none());
+    }
+
+    #[test]
+    fn qa_agent_scan_throttles_heuristic_and_bypasses_for_osc() {
+        let mut state = booted(140, 28);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let pane_id = state.terminal.tabs[0].panes[0].id;
+
+        // First output triggers initial scan and records timestamp
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: b"hello\r\n".to_vec().into(),
+                len: 7,
+            }),
+        );
+        let first_scan = state.terminal.tabs[0].panes[0].last_agent_scan;
+        assert!(first_scan.is_some());
+
+        // Immediate second output within 120ms does NOT rescan
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: b"world\r\n".to_vec().into(),
+                len: 7,
+            }),
+        );
+        assert_eq!(state.terminal.tabs[0].panes[0].last_agent_scan, first_scan);
+
+        // Once OSC 7501 sets from_osc=true, heuristic scan is bypassed completely
+        let osc = b"\x1b]7501;state=working;agent=claude\x07";
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane: pane_id,
+                bytes: osc.to_vec().into(),
+                len: osc.len(),
+            }),
+        );
+        assert!(
+            state.terminal.tabs[0].panes[0]
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.from_osc)
+        );
     }
 }

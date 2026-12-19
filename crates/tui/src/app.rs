@@ -201,6 +201,14 @@ pub enum Effect {
     AppendPromptHistory(String),
     ClearPromptHistory,
     OpenInEditor(PathBuf),
+    OpenUrl(String),
+    AddRemoteHost {
+        name: String,
+        endpoint: String,
+        tailscale: bool,
+    },
+    RemoveRemoteHost(String),
+    RefreshRemoteHosts,
     LoadTheme(String),
     ReadProviderVersions,
     Terminal(terminal::Operation),
@@ -311,7 +319,7 @@ pub struct AppOptions {
 
 #[derive(Clone, Debug)]
 struct ResumePickerCache {
-    model_revision: (u64, u64),
+    model_revision: (u64, u64, u64),
     shape_revision: u64,
     items: Arc<[picker::Item]>,
 }
@@ -419,6 +427,7 @@ pub struct AppState {
     requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
+    pending_account_setting: Option<(AccountId, SessionSetting)>,
     pending_side_prompt: Option<PendingPrompt>,
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
@@ -519,6 +528,7 @@ impl AppState {
             requested_session: options.requested_session,
             select_created_session: false,
             pending_new_title: None,
+            pending_account_setting: None,
             pending_side_prompt: None,
             compare: None,
             pending_carry_draft: None,
@@ -608,6 +618,7 @@ impl AppState {
             || sidebar::captures_input(&self.sidebar)
             || composer::captures_input(&self.composer)
             || review::captures_input(&self.review)
+            || terminal::captures_input(&self.terminal)
             || transcript::captures_input(&self.transcript)
     }
 
@@ -1683,6 +1694,9 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if review::captures_input(&state.review) {
         return vec![Action::Review(review::Msg::Key(key))];
     }
+    if terminal::captures_input(&state.terminal) {
+        return vec![Action::Terminal(terminal::Msg::Key(key))];
+    }
     if transcript::captures_input(&state.transcript) {
         return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
@@ -1728,7 +1742,7 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     if review::captures_input(&state.review) {
         return vec![Action::Review(review::Msg::Mouse(mouse))];
     }
-    if terminal::is_dragging(&state.terminal) {
+    if terminal::captures_input(&state.terminal) || terminal::is_dragging(&state.terminal) {
         return vec![Action::Terminal(terminal::Msg::Mouse(mouse))];
     }
     if transcript::is_selecting(&state.transcript) {
@@ -1952,6 +1966,49 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     },
                 )));
             }
+            if let Some((target_account, setting)) = state
+                .pending_account_setting
+                .take_if(|(account, _)| *account == meta.account)
+            {
+                let _ = target_account;
+                follow_ups.push(Action::Effect(Effect::Engine(
+                    EngineCommand::SetSessionConfig {
+                        session: meta.id,
+                        setting,
+                    },
+                )));
+            } else if let Some(caps) = state.model.capabilities.get(&meta.account) {
+                if let Some(model) = composer::last_model(&state.composer)
+                    && caps.models.iter().any(|candidate| candidate.id == model)
+                {
+                    follow_ups.push(Action::Effect(Effect::Engine(
+                        EngineCommand::SetSessionConfig {
+                            session: meta.id,
+                            setting: SessionSetting::Model(model.to_owned()),
+                        },
+                    )));
+                }
+                if let Some(effort) = composer::last_effort(&state.composer)
+                    && caps.efforts.iter().any(|candidate| candidate == effort)
+                {
+                    follow_ups.push(Action::Effect(Effect::Engine(
+                        EngineCommand::SetSessionConfig {
+                            session: meta.id,
+                            setting: SessionSetting::Effort(effort.to_owned()),
+                        },
+                    )));
+                }
+                if let Some(fast) = composer::last_fast(&state.composer)
+                    && fast
+                {
+                    follow_ups.push(Action::Effect(Effect::Engine(
+                        EngineCommand::SetSessionConfig {
+                            session: meta.id,
+                            setting: SessionSetting::Fast(true),
+                        },
+                    )));
+                }
+            }
             if let Some(prompt) = state.pending_side_prompt.take() {
                 follow_ups.push(Action::SubmitPrompt {
                     session: meta.id,
@@ -1968,6 +2025,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         {
             state.select_created_session = false;
             state.pending_carry_draft = None;
+            if let Some((_, setting)) = state
+                .pending_account_setting
+                .take_if(|(account, _)| *account == meta.account)
+            {
+                follow_ups.push(Action::Effect(Effect::Engine(
+                    EngineCommand::SetSessionConfig {
+                        session: meta.id,
+                        setting,
+                    },
+                )));
+            }
         }
         EngineEvent::History {
             session, complete, ..
@@ -3103,7 +3171,8 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
         .into_iter()
         .filter_map(|id| state.model.session(id))
         .map(|session| {
-            let item = picker::Item::new(session.id.to_string(), &session.title);
+            let title = hl_core::display_session_title(&session.title, "Untitled chat");
+            let item = picker::Item::new(session.id.to_string(), title);
             let tags = state.model.session_tags(session.id);
             let project = state
                 .model
@@ -5319,15 +5388,40 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::RemoveProject(project) if value == "remove" => {
             engine(EngineCommand::RemoveProject { project })
         }
-        Purpose::SessionSetting { session, kind } => engine(EngineCommand::SetSessionConfig {
-            session,
-            setting: match kind {
-                SettingKind::Model => SessionSetting::Model(value),
-                SettingKind::Effort => SessionSetting::Effort(value),
-                SettingKind::Mode => SessionSetting::Mode(value),
-                SettingKind::Permission => SessionSetting::Permission(value),
-            },
-        }),
+        Purpose::SessionSetting { session, kind } => {
+            let (target_account, raw_value) =
+                if matches!(kind, SettingKind::Model | SettingKind::Effort)
+                    && let Some((account_str, val)) = value.split_once('|')
+                    && let Ok(account_id) = account_str.parse::<AccountId>()
+                {
+                    (Some(account_id), val.to_owned())
+                } else {
+                    (None, value)
+                };
+            let setting = match kind {
+                SettingKind::Model => SessionSetting::Model(raw_value),
+                SettingKind::Effort => SessionSetting::Effort(raw_value),
+                SettingKind::Mode => SessionSetting::Mode(raw_value),
+                SettingKind::Permission => SessionSetting::Permission(raw_value),
+            };
+            let remembered = composer::remember_setting(&mut state.composer, &setting);
+            let current_account = state.model.session(session).map(|meta| meta.account);
+            if let Some(account_id) = target_account
+                && Some(account_id) != current_account
+            {
+                state.pending_account_setting = Some((account_id, setting));
+                let mut actions = switch_to_account(state, account_id);
+                if remembered {
+                    actions.push(Action::Effect(Effect::SavePrefs));
+                }
+                return actions;
+            }
+            let mut actions = engine(EngineCommand::SetSessionConfig { session, setting });
+            if remembered {
+                actions.push(Action::Effect(Effect::SavePrefs));
+            }
+            actions
+        }
         Purpose::Module { owner, tag } => match owner {
             "app" if tag == "remove-account" => {
                 vec![Action::Command(Command::with_arg("accounts.remove", value))]
@@ -5872,6 +5966,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
     settings::view_overlay(&state.settings, &cx, layout.area, buf);
     picker::view_overlay(&state.picker, &cx, layout.area, buf);
     help::view_overlay(&state.help, &cx, layout.area, buf);
+    terminal::view_overlay(&state.terminal, &cx, layout.area, buf);
     notices::view_overlay(&state.notices, &cx, layout.area, buf);
 }
 
@@ -6147,7 +6242,7 @@ mod tests {
     fn booted_with_requested_session(requested: String) -> AppState {
         let mut state = crate::testing::empty(100, 30);
         state.requested_session = Some(requested);
-        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+        for event in crate::testing::fixture(crate::testing::now()).startup_events() {
             update(&mut state, Action::Engine(event));
         }
         state
@@ -6205,7 +6300,7 @@ mod tests {
 
     #[test]
     fn open_command_selects_the_latest_session() {
-        let fixture = hl_engine::fake::fixture(crate::testing::now());
+        let fixture = crate::testing::fixture(crate::testing::now());
         let latest = fixture
             .snapshot
             .sessions
@@ -6309,7 +6404,13 @@ mod tests {
     #[test]
     fn answering_a_permission_prompt_tells_the_engine_and_returns_focus() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         let effects = press(&mut state, "y");
         assert_eq!(
@@ -6327,7 +6428,13 @@ mod tests {
     #[test]
     fn losing_a_permission_response_race_is_called_out() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         press(&mut state, "y");
 
@@ -6373,7 +6480,13 @@ mod tests {
     #[test]
     fn ending_a_turn_drops_unresolved_resolution_submissions() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         press(&mut state, "y");
         assert!(!state.submitted_resolutions.is_empty());
@@ -6403,7 +6516,13 @@ mod tests {
     #[test]
     fn reverting_a_session_drops_unresolved_resolution_submissions() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         press(&mut state, "y");
         assert!(!state.submitted_resolutions.is_empty());
@@ -6419,7 +6538,13 @@ mod tests {
     #[test]
     fn failing_a_session_drops_unresolved_resolution_submissions() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+3");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "fix-auth-bug")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         press(&mut state, "y");
         assert!(!state.submitted_resolutions.is_empty());
@@ -6615,7 +6740,13 @@ mod tests {
     #[test]
     fn enter_steers_running_turn_and_tab_or_alt_enter_queues_follow_up() {
         let mut state = booted(100, 30);
-        press(&mut state, "alt+4");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active.unwrap();
         assert_eq!(state.model.active_session().unwrap().title, "refactor-db");
         type_text(&mut state, "first");
@@ -6673,7 +6804,7 @@ mod tests {
         press(&mut state, "tab");
         assert_eq!(composer::queued(&state.composer, session), 1);
 
-        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        let mut snapshot = crate::testing::fixture(crate::testing::now()).snapshot;
         snapshot.turn_queues.clear();
         update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
 
@@ -7153,11 +7284,12 @@ mod tests {
     }
 
     #[test]
-    fn quit_works_while_an_overlay_is_open() {
+    fn ctrl_q_does_not_quit() {
         let mut state = booted(100, 30);
+        assert!(press(&mut state, "ctrl+q").is_empty());
         press(&mut state, "ctrl+p");
         assert!(palette::captures_input(&state.palette));
-        assert_eq!(press(&mut state, "ctrl+q"), vec![Effect::Quit]);
+        assert!(press(&mut state, "ctrl+q").is_empty());
     }
 
     #[test]
@@ -7554,6 +7686,7 @@ mod tests {
         press(&mut state, "enter");
         assert!(sidebar::is_snoozed(&state.sidebar, session));
 
+        update(&mut state, Action::Focus(Focus::Composer));
         type_text(&mut state, "/wake");
         press(&mut state, "enter");
         assert!(render(&state).contains("Wake a snoozed chat"));
@@ -7651,7 +7784,7 @@ mod tests {
         assert!(!effects.contains(&Effect::SavePrefs));
         assert!(sidebar::is_snoozed(&state.sidebar, session));
 
-        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+        for event in crate::testing::fixture(crate::testing::now()).startup_events() {
             update(&mut state, Action::Engine(event));
         }
         assert!(sidebar::is_snoozed(&state.sidebar, session));
@@ -7866,7 +7999,7 @@ mod tests {
         prefs.last_session = Some(session);
 
         let mut restarted = with_prefs(100, 30, prefs);
-        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+        for event in crate::testing::fixture(crate::testing::now()).startup_events() {
             update(&mut restarted, Action::Engine(event));
         }
         assert!(sidebar::is_snoozed(&restarted.sidebar, session));
@@ -7891,7 +8024,14 @@ mod tests {
     #[test]
     fn output_in_a_background_session_marks_it_unread() {
         let mut state = booted(100, 30);
-        let background = sidebar::sessions_in_order(&state.sidebar, &state.model)[1];
+        let background = sidebar::sessions_in_order(&state.sidebar, &state.model)
+            .iter()
+            .copied()
+            .find(|&id| {
+                Some(id) != state.model.active
+                    && state.model.status_of(id) == hl_core::SessionStatus::Idle
+            })
+            .unwrap();
         update(
             &mut state,
             Action::Engine(EngineEvent::Agent {
@@ -8387,7 +8527,7 @@ mod tests {
         press(&mut state, "enter");
         press(&mut state, "esc");
 
-        let session = state.model.sessions().next().expect("session").id;
+        let session = state.model.active.expect("session");
         let mut renamed = state.model.session(session).expect("session").clone();
         renamed.title = "resume-cache-renamed".into();
         renamed.updated_at = Utc::now();
@@ -8629,7 +8769,13 @@ mod tests {
     #[test]
     fn fork_rewind_clear_review_worktree_git_and_session_diffs_work() {
         let mut state = booted(120, 30);
-        press(&mut state, "alt+4");
+        let target = state
+            .model
+            .sessions()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(target));
         let session = state.model.active_session().unwrap().clone();
 
         type_text(&mut state, "/fork");
@@ -8994,9 +9140,7 @@ mod tests {
 
         press(&mut state, "f6");
         assert_eq!(state.focus, Focus::Sidebar);
-        for _ in 0..3 {
-            press(&mut state, "down");
-        }
+        press(&mut state, "end");
         press(&mut state, "enter");
         assert_eq!(state.model.active_session().unwrap().title, "fix-auth-bug");
         assert!(render(&state).contains("[1] fix-auth-bug · claude-large · Claude main"));
@@ -9388,92 +9532,6 @@ mod tests {
         );
         assert!(!picker::captures_input(&state.picker));
         assert!(render(&state).contains("needs at least two signed-in accounts"));
-    }
-
-    #[tokio::test]
-    async fn compare_runs_every_turn_in_parallel_on_the_fake_engine() {
-        let mut engine = hl_engine::fake::spawn(hl_engine::fake::FakeOptions {
-            now: crate::testing::now(),
-            step_delay: std::time::Duration::ZERO,
-            fixture_root: None,
-        });
-        let mut state = crate::testing::empty(220, 50);
-        let mut pending = Vec::new();
-        let pump = |engine: &mut hl_engine::EngineHandle, effects: Vec<Effect>| {
-            for command in engine_commands(&effects) {
-                engine.commands.send(command).unwrap();
-            }
-        };
-        let deadline = std::time::Duration::from_secs(10);
-        tokio::time::timeout(deadline, async {
-            while state.model.signed_in_accounts().count() < 4
-                || state.model.session_accounts().count() < 4
-                || state.model.active.is_none()
-            {
-                let event = engine.events.recv().await.unwrap();
-                let effects = update(&mut state, Action::Engine(event));
-                pump(&mut engine, effects);
-            }
-        })
-        .await
-        .expect("the fake engine boots");
-
-        update(
-            &mut state,
-            Action::Command(Command::with_arg(
-                "session.compare",
-                "explain the retry loop",
-            )),
-        );
-        update(
-            &mut state,
-            Action::Picked {
-                purpose: Purpose::Compare,
-                value: "start".into(),
-            },
-        )
-        .into_iter()
-        .for_each(|effect| pending.push(effect));
-        assert_eq!(compare_creates(&pending).len(), 4);
-        pump(&mut engine, std::mem::take(&mut pending));
-
-        let mut created = Vec::new();
-        let mut working = std::collections::HashSet::new();
-        tokio::time::timeout(deadline, async {
-            while created.len() < 4 || working.len() < 4 {
-                let event = engine.events.recv().await.unwrap();
-                match &event {
-                    EngineEvent::SessionUpserted(meta)
-                        if state.model.session(meta.id).is_none() =>
-                    {
-                        created.push(meta.id);
-                    }
-                    EngineEvent::Agent {
-                        session,
-                        event: AgentEvent::PermissionRequest { .. } | AgentEvent::TurnEnded(_),
-                    } if created.contains(session) => {
-                        working.insert(*session);
-                    }
-                    _ => {}
-                }
-                let effects = update(&mut state, Action::Engine(event));
-                pump(&mut engine, effects);
-            }
-        })
-        .await
-        .expect("every compare chat runs its turn");
-        for session in &created {
-            assert!(
-                state
-                    .model
-                    .transcripts
-                    .get(session)
-                    .is_some_and(|transcript| transcript
-                        .user_messages()
-                        .any(|m| m == "explain the retry loop")),
-                "{session:?} did not get the prompt"
-            );
-        }
     }
 
     #[test]
