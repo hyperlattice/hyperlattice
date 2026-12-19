@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub use launch::spawn_detached;
-pub use process::{pid_alive, read_tail, scan_headless_output, scan_stderr, terminate_pid};
+pub use process::{
+    pid_alive, read_tail, read_tail_bounded, scan_headless_output, scan_stderr, terminate_pid,
+};
 pub use store::NewWorker;
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
@@ -84,6 +86,8 @@ pub fn structured_driver(
         provider_wide_account: false,
         model: model.map(SharedText::from),
         effort: effort.map(SharedText::from),
+        clear_model: false,
+        clear_effort: false,
         session_id: None,
     }
 }
@@ -332,6 +336,75 @@ mod tests {
     }
 
     #[test]
+    fn replacement_turn_output_clears_the_previous_native_provider_id() {
+        let previous = SessionId::random();
+        let replacement = SessionId::random();
+        let mut cursor = OutputCursor {
+            session_id: Some(previous),
+            native_session_id: Some("native-old".into()),
+            ..OutputCursor::default()
+        };
+        let line: HeadlessLine = serde_json::from_str(&format!(
+            "{{\"type\":\"turn_started\",\"session\":\"{replacement}\",\"worktree\":false,\"branch\":\"main\",\"cwd\":\"/tmp\",\"parent\":\"{previous}\"}}"
+        ))
+        .unwrap();
+        apply_headless_line(&mut cursor, line);
+        assert_eq!(cursor.session_id, Some(replacement));
+        assert_eq!(cursor.native_session_id, None);
+    }
+
+    #[test]
+    fn session_binding_keeps_native_id_only_for_the_same_session() {
+        let session = SessionId::random();
+        let mut cursor = OutputCursor {
+            session_id: Some(session),
+            native_session_id: Some("native".into()),
+            ..OutputCursor::default()
+        };
+        for resume_session in [session, SessionId::random()] {
+            apply_headless_line(
+                &mut cursor,
+                HeadlessLine::SessionBound {
+                    native_id: None,
+                    resume_session,
+                },
+            );
+            assert_eq!(
+                cursor.native_session_id.as_deref(),
+                (resume_session == session).then_some("native")
+            );
+        }
+    }
+
+    #[test]
+    fn output_scan_waits_for_split_utf8_and_skips_malformed_records() {
+        let temporary = tempfile::tempdir().unwrap();
+        let output = temporary.path().join("out.ndjson");
+        let record = "{\"type\":\"result\",\"success\":false,\"error\":\"界\"}\n";
+        let mut cursor = OutputCursor::default();
+        fs::write(
+            &output,
+            &record.as_bytes()[..record.find('界').unwrap() + 1],
+        )
+        .unwrap();
+        assert_eq!(scan_headless_output(&output, &mut cursor).unwrap(), 0);
+        fs::write(&output, record).unwrap();
+        assert_eq!(
+            scan_headless_output(&output, &mut cursor).unwrap(),
+            record.len() as u64
+        );
+        assert_eq!(cursor.result_error.as_deref(), Some("界"));
+        let replacement = b"\xff\n{\"type\":\"result\",\"success\":true}\n";
+        fs::write(&output, replacement).unwrap();
+        assert_eq!(
+            scan_headless_output(&output, &mut cursor).unwrap(),
+            replacement.len() as u64
+        );
+        assert_eq!(cursor.result_success, Some(true));
+        assert_eq!(scan_headless_output(&output, &mut cursor).unwrap(), 0);
+    }
+
+    #[test]
     fn incremental_output_scan_tracks_session_and_result() {
         let temporary = tempfile::tempdir().unwrap();
         let output = temporary.path().join("out.ndjson");
@@ -368,6 +441,38 @@ mod tests {
     }
 
     #[test]
+    fn bounded_tail_preserves_whole_lines_at_byte_and_chunk_boundaries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let output = temporary.path().join("out.log");
+        for text in ["a\nβ\r\n\nend", "a\nβ\r\n\nend\n", "a\n\n", "abc", ""] {
+            fs::write(&output, text).unwrap();
+            for cap in 0..=text.len() + 1 {
+                let start = text.len().saturating_sub(cap);
+                let offset = if start == 0 || text.as_bytes()[start - 1] == b'\n' {
+                    start
+                } else {
+                    text.as_bytes()[start..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(text.len(), |i| start + i + 1)
+                };
+                for n in 0..=5 {
+                    let mut expected: Vec<_> = text[offset..].lines().rev().take(n).collect();
+                    expected.reverse();
+                    assert_eq!(
+                        read_tail_bounded(fs::File::open(&output).unwrap(), n, cap as u64).unwrap(),
+                        expected,
+                        "{text:?} cap={cap} n={n}"
+                    );
+                }
+            }
+        }
+        let long = "界".repeat(5000);
+        fs::write(&output, format!("first\n{long}\r\nlast")).unwrap();
+        assert_eq!(read_tail(&output, 2).unwrap(), [long, "last".into()]);
+    }
+
+    #[test]
     fn tail_handles_multiple_chunks_without_reversing_text() {
         let temporary = tempfile::tempdir().unwrap();
         let output = temporary.path().join("out.log");
@@ -381,6 +486,28 @@ mod tests {
         assert!(tail[0].starts_with("row-1997-"));
         assert!(tail[1].starts_with("row-1998-"));
         assert!(tail[2].starts_with("row-1999-"));
+    }
+
+    #[test]
+    fn event_append_preserves_unterminated_records_and_sequence_numbers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store =
+            OrchestratorStore::init(temp.path(), None, None, temp.path().into()).unwrap();
+        let path = store.root().join("events.jsonl");
+        let event = ControlPlaneEvent::ContextUpdated { key: "test".into() };
+        let mut first = store.append_event(event.clone()).unwrap();
+        fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+        assert_eq!(store.append_event(event.clone()).unwrap().sequence, 2);
+        assert_eq!(store.events().unwrap().len(), 2);
+        let mut log = fs::read(&path).unwrap();
+        log.extend_from_slice(b"\n\n\n\n\n\n\n\n\n");
+        fs::write(&path, log).unwrap();
+        assert_eq!(store.append_event(event.clone()).unwrap().sequence, 3);
+        first.sequence = u64::MAX;
+        let exhausted = serde_json::to_vec(&first).unwrap();
+        fs::write(&path, &exhausted).unwrap();
+        assert!(store.append_event(event).is_err());
+        assert_eq!(fs::read(&path).unwrap(), exhausted);
     }
 
     #[test]

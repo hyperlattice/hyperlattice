@@ -22,6 +22,7 @@ pub enum Kind {
     List(Vec<Item>),
     Search { items: Arc<[Item]>, initial: String },
     Input { initial: String },
+    LiteralInput { initial: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +170,46 @@ pub enum Purpose {
     GitPrTitle {
         cwd: std::path::PathBuf,
     },
+    GitPrApprove {
+        cwd: std::path::PathBuf,
+        target: Option<String>,
+    },
+    GitPrMergeMethod {
+        cwd: std::path::PathBuf,
+        auto: bool,
+        target: Option<String>,
+    },
+    GitPrAutoMergeDisable {
+        cwd: std::path::PathBuf,
+        target: Option<String>,
+    },
+    PullRequestStatus {
+        cwd: std::path::PathBuf,
+        target: String,
+    },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+    },
+    MergePullRequest {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+    },
+    PullRequestReviewVerdict {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+    },
+    PullRequestReviewBody {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        number: u64,
+        head: String,
+        verdict: String,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {
@@ -265,7 +306,9 @@ struct Open {
 impl Open {
     fn new(spec: Spec) -> Self {
         let input = match &spec.kind {
-            Kind::Input { initial } | Kind::Search { initial, .. } => initial.clone(),
+            Kind::Input { initial }
+            | Kind::LiteralInput { initial }
+            | Kind::Search { initial, .. } => initial.clone(),
             Kind::List(_) => String::new(),
         };
         let mut open = Self {
@@ -289,7 +332,7 @@ impl Open {
         match &self.spec.kind {
             Kind::List(items) => items.as_slice(),
             Kind::Search { items, .. } => items.as_ref(),
-            Kind::Input { .. } => &[],
+            Kind::Input { .. } | Kind::LiteralInput { .. } => &[],
         }
     }
 
@@ -369,7 +412,7 @@ impl Open {
             let items = match &self.spec.kind {
                 Kind::List(items) => items.as_slice(),
                 Kind::Search { items, .. } => items.as_ref(),
-                Kind::Input { .. } => &[],
+                Kind::Input { .. } | Kind::LiteralInput { .. } => &[],
             };
             self.filtered
                 .retain(|index| items.get(*index).is_some_and(|item| item.matches(&query)));
@@ -418,7 +461,10 @@ impl Open {
     }
 
     fn input_row(&self) -> bool {
-        matches!(self.spec.kind, Kind::Input { .. } | Kind::Search { .. })
+        matches!(
+            self.spec.kind,
+            Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. }
+        )
     }
 
     fn list_area(&self, inner: Rect) -> Rect {
@@ -446,7 +492,7 @@ fn bounds(open: &Open, area: Rect) -> Rect {
     let rows = match &open.spec.kind {
         Kind::List(items) => items.len().max(1),
         Kind::Search { items, .. } => items.len().max(1).saturating_add(1),
-        Kind::Input { .. } => 1,
+        Kind::Input { .. } | Kind::LiteralInput { .. } => 1,
     };
     let width = if grouped { 72 } else { 64 };
     let max_rows = if grouped { 20 } else { 16 };
@@ -467,6 +513,7 @@ fn pick(state: &mut State) -> Vec<Action> {
             .filter(|item| !item.header)
             .map(|item| item.value.clone()),
         Kind::Input { .. } => Some(open.input.trim().to_owned()),
+        Kind::LiteralInput { .. } => Some(open.input.clone()),
     };
     let purpose = open.spec.purpose.clone();
     if let Some(value) = value {
@@ -567,21 +614,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     open.wrap_prev();
                 }
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char('u'))
-                    if key.modifiers == KeyModifiers::CONTROL =>
-                {
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Char('u'),
+                ) if key.modifiers == KeyModifiers::CONTROL => {
                     open.edit_input(false, String::clear);
                 }
                 (_, KeyCode::Enter) => return pick(state),
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Backspace,
+                ) => {
                     open.edit_input(false, |input| {
                         input.pop();
                     });
                 }
-                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char(c))
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                (
+                    Kind::Input { .. } | Kind::LiteralInput { .. } | Kind::Search { .. },
+                    KeyCode::Char(c),
+                ) if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     open.edit_input(true, |input| input.push(c));
                 }

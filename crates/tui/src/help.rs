@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::i18n::{self, Key, Language};
 use crate::keymap::Keymap;
 use crate::theme::Role;
 use crate::ui;
@@ -39,143 +40,143 @@ enum Line {
 
 const KEY_GAP: usize = 2;
 
-fn lines(keymap: &Keymap) -> Vec<Line> {
+fn lines(keymap: &Keymap, lang: Language) -> Vec<Line> {
+    let tr = |key: Key| i18n::t(lang, key);
     let key =
         |id: &str, fallback: &str| ui::key_label(keymap, id).unwrap_or_else(|| fallback.into());
-    let bound = |id: &str, fallback: &str, what: &'static str| Line::Key(key(id, fallback), what);
-    let both = |first: (&str, &str), second: (&str, &str), what: &'static str| {
+    let bound = |id: &str, fallback: &str, what: Key| Line::Key(key(id, fallback), tr(what));
+    let both = |first: (&str, &str), second: (&str, &str), what: Key| {
         Line::Key(
             format!("{} / {}", key(first.0, first.1), key(second.0, second.1)),
-            what,
+            tr(what),
         )
     };
-    let literal = |key: &str, what: &'static str| Line::Key(key.into(), what);
+    let literal = |key: &str, what: Key| Line::Key(key.into(), tr(what));
     vec![
-        Line::Section("Prompt"),
-        literal("Enter", "Send, or steer the running turn"),
-        literal("Tab", "Queue a follow-up while a turn runs"),
-        bound(
-            "composer.sendNext",
-            "Ctrl+Enter",
-            "Send and open the next chat",
-        ),
-        literal("Alt+Enter", "New line"),
-        literal("Alt+Up", "Edit the last queued prompt"),
-        bound(
-            "composer.queueInspect",
-            "Alt+Q",
-            "Inspect and manage queued prompts",
-        ),
-        bound("composer.stash", "Ctrl+S", "Stash or restore the prompt"),
+        Line::Section(tr(Key::HelpSectionPrompt)),
+        literal("Enter", Key::HelpSendOrSteer),
+        literal("Tab", Key::HelpQueueFollowUp),
+        bound("composer.sendNext", "Ctrl+Enter", Key::HelpSendNextChat),
+        literal("Alt+Enter", Key::HelpNewLine),
+        literal("Alt+Up", Key::HelpEditLastQueued),
+        bound("composer.queueInspect", "Alt+Q", Key::HelpInspectQueued),
+        bound("composer.stash", "Ctrl+S", Key::HelpStashPrompt),
         bound(
             "composer.pasteInline",
             "Ctrl+Shift+V",
-            "Paste large text inline",
+            Key::HelpPasteLargeInline,
         ),
         bound(
             "composer.steerQueued",
             "Ctrl+Enter",
-            "Send the oldest queued prompt now",
+            Key::HelpSteerOldestQueued,
         ),
-        literal("/", "Slash commands"),
-        literal("!", "Run a shell command"),
-        bound("composer.searchHistory", "Ctrl+R", "Search prompt history"),
+        literal("/", Key::HelpSlashCommands),
+        literal("!", Key::HelpRunShellCommand),
+        bound(
+            "composer.searchHistory",
+            "Ctrl+R",
+            Key::HelpSearchPromptHistory,
+        ),
         bound(
             "composer.externalEditor",
             "Ctrl+G",
-            "Edit the prompt in your editor",
+            Key::HelpEditInExternalEditor,
         ),
-        literal("Esc", "Close a menu or cancel the running turn"),
-        Line::Section("Chats"),
-        bound("session.new", "Ctrl+N", "New chat in this folder"),
-        bound("palette.open", "Ctrl+P", "Find chats, folders and commands"),
-        bound("sidebar.toggle", "Ctrl+B", "Show or hide the chats list"),
+        literal("Esc", Key::HelpCloseOrCancel),
+        Line::Section(tr(Key::HelpSectionChats)),
+        bound("session.new", "Ctrl+N", Key::HelpNewChatInFolder),
+        bound("palette.open", "Ctrl+P", Key::HelpFindChatsFoldersCommands),
+        bound("sidebar.toggle", "Ctrl+B", Key::HelpToggleChatsList),
+        bound("session.next", "Ctrl+Tab", Key::HelpReturnPreviousChat),
+        bound(
+            "session.unarchiveLast",
+            "Ctrl+Shift+U",
+            Key::HelpRestoreArchivedChat,
+        ),
         both(
-            ("session.next", "Ctrl+Tab"),
+            ("session.next", "Alt+Right"),
             ("session.prev", "Alt+Left"),
-            "Next / previous chat",
+            Key::HelpNextPrevChat,
         ),
-        literal("Alt+1..9", "Jump to a chat by number"),
-        bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
-        literal("/handoff", "Move chat/workspace to a node"),
-        Line::Section("Split screen"),
-        literal(
-            "/spawn [--node host]",
-            "Add a shell pane (host/auto, --require)",
+        both(
+            ("sidebar.moveSessionUp", "Alt+Up"),
+            ("sidebar.moveSessionDown", "Alt+Down"),
+            Key::HelpMoveChatUpDown,
         ),
-        bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
-        bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
+        literal("Alt+1..9", Key::HelpJumpToChatByNumber),
+        bound("session.tree", "Ctrl+Shift+T", Key::HelpConversationTree),
+        literal("/handoff", Key::HelpHandoffToNode),
+        Line::Section(tr(Key::HelpSectionSplitScreen)),
+        literal("/spawn [--node host]", Key::HelpAddShellPane),
+        bound("terminal.grid", "Ctrl+Shift+G", Key::HelpGridOfChats),
+        bound("terminal.splitShell", "Ctrl+Alt+D", Key::HelpOpenShellPane),
         bound(
             "terminal.splitShellDown",
             "Ctrl+Alt+Shift+D",
-            "Open a shell pane below",
+            Key::HelpOpenShellPaneBelow,
         ),
-        bound(
-            "chat.toggle",
-            "Ctrl+Shift+B",
-            "Collapse or show the main chat",
-        ),
-        bound("terminal.close", "Ctrl+W", "Close the focused pane"),
-        bound("terminal.toggle", "Ctrl+T", "Show or hide the side panel"),
-        bound("focus.next", "F6", "Focus the next pane"),
-        literal(
-            "Ctrl+B v/-/h/j/k/l",
-            "Split, focus (HJKL swaps), c/1..9 tabs",
-        ),
-        literal(
-            "Ctrl+B g/m/t/r/[/w",
-            "GoTo, Machines, Popup, Resize, Copy, Nav",
-        ),
-        literal(
-            "Ctrl+B b/z/s · Mouse",
-            "Rail/Zoom/Sync; menu, 2x/3x copy, URL",
-        ),
-        Line::Section("Model & modes"),
-        bound("composer.model", "Alt+P", "Choose a model"),
+        bound("chat.toggle", "Ctrl+Shift+B", Key::HelpToggleMainChat),
+        bound("terminal.close", "Ctrl+W", Key::HelpCloseFocusedPane),
+        bound("terminal.toggle", "Ctrl+T", Key::HelpShowHideSidePanel),
+        bound("focus.next", "F6", Key::HelpFocusNextPane),
+        literal("Ctrl+B v/-/h/j/k/l", Key::HelpPrefixSplitFocusTabs),
+        literal("Ctrl+B g/m/t/r/[/w", Key::HelpPrefixOverlays),
+        literal("Ctrl+B b/z/s · Mouse", Key::HelpPrefixRailZoomMouse),
+        Line::Section(tr(Key::HelpSectionModelAndModes)),
+        bound("composer.model", "Alt+P", Key::HelpChooseModel),
         both(
             ("composer.effortUp", "Alt+."),
             ("composer.effortDown", "Alt+,"),
-            "Raise / lower reasoning",
+            Key::HelpRaiseLowerReasoning,
         ),
         bound(
             "composer.cycleMode",
             "Shift+Tab",
-            "Switch build / plan mode",
+            Key::HelpCycleBuildPlanMode,
         ),
-        bound("composer.permission", "Alt+A", "Choose a permission mode"),
-        bound("composer.fast", "Alt+F", "Toggle fast mode"),
-        bound("accounts.switch", "Alt+S", "Switch account"),
-        Line::Section("Transcript"),
-        bound("transcript.search", "Ctrl+F", "Search the transcript"),
+        bound(
+            "composer.permission",
+            "Alt+A",
+            Key::HelpChoosePermissionMode,
+        ),
+        bound("composer.fast", "Alt+F", Key::HelpToggleFastMode),
+        bound("accounts.switch", "Alt+S", Key::HelpSwitchAccount),
+        Line::Section(tr(Key::HelpSectionTranscript)),
+        bound("transcript.search", "Ctrl+F", Key::HelpSearchTranscript),
         both(
             ("transcript.prevPrompt", "Ctrl+Up"),
             ("transcript.nextPrompt", "Ctrl+Down"),
-            "Previous / next prompt",
+            Key::HelpPrevNextPrompt,
         ),
-        bound("transcript.copyLast", "Ctrl+X", "Copy the last response"),
+        bound("transcript.copyLast", "Ctrl+X", Key::HelpCopyLastResponse),
         bound(
             "transcript.toggleVerbose",
             "Alt+O",
-            "Expand all tool output",
+            Key::HelpExpandAllToolOutput,
         ),
         bound(
             "transcript.toggleThinking",
             "Alt+T",
-            "Show or hide thinking",
+            Key::HelpToggleThinking,
         ),
-        bound("transcript.toggleRaw", "Alt+R", "Plain-text scrollback"),
+        bound(
+            "transcript.toggleRaw",
+            "Alt+R",
+            Key::HelpPlainTextScrollback,
+        ),
         bound(
             "transcript.clearView",
             "Ctrl+L",
-            "Clear the view, keep the history",
+            Key::HelpClearViewKeepHistory,
         ),
-        Line::Section("Workspace"),
-        bound("review.open", "Alt+G", "Review Git changes"),
-        bound("git.branch", "Alt+B", "Switch or create a branch"),
-        bound("inspector.context", "Alt+I", "Context and token use"),
-        bound("settings.open", "Ctrl+,", "Settings"),
-        literal("?", "This list"),
-        bound("app.quit", "Ctrl+D", "Quit"),
+        Line::Section(tr(Key::HelpSectionWorkspace)),
+        bound("review.open", "Alt+G", Key::HelpReviewGitChanges),
+        bound("git.branch", "Alt+B", Key::HelpSwitchOrCreateBranch),
+        bound("inspector.context", "Alt+I", Key::HelpContextAndTokenUse),
+        bound("settings.open", "Ctrl+,", Key::HelpSettings),
+        literal("?", Key::HelpThisList),
+        bound("app.quit", "Ctrl+D", Key::HelpQuit),
     ]
 }
 
@@ -195,7 +196,7 @@ fn bounds(area: Rect, count: usize) -> Rect {
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
-    let count = lines(cx.keymap).len();
+    let count = lines(cx.keymap, cx.language).len();
     let visible = usize::from(bounds(cx.layout.area, count).height.saturating_sub(3));
     let limit = count.saturating_sub(visible);
     match msg {
@@ -233,11 +234,11 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     if !state.open {
         return;
     }
-    let lines = lines(cx.keymap);
+    let lines = lines(cx.keymap, cx.language);
     let Some(inner) = ui::panel(
         bounds(area, lines.len()),
         buf,
-        "Keyboard shortcuts",
+        i18n::t(cx.language, Key::HelpTitle),
         cx.theme,
     ) else {
         return;
@@ -280,7 +281,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             inner.x + 1,
             inner.bottom() - 1,
-            "Esc close  ·  Up and Down scroll",
+            i18n::t(cx.language, Key::HelpFooter),
             width,
             cx.theme.fg(Role::TextFaint),
         );
@@ -296,11 +297,11 @@ mod tests {
 
     #[test]
     fn each_shortcut_is_listed_once_and_shown_in_full() {
-        let mut state = booted(100, 60);
+        let mut state = booted(100, 64);
         type_text(&mut state, "?");
         let screen = render(&state);
         let mut seen = HashSet::new();
-        for line in lines(&Keymap::defaults()) {
+        for line in lines(&Keymap::defaults(), super::Language::English) {
             let Line::Key(key, what) = line else {
                 continue;
             };

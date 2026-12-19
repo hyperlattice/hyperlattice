@@ -43,6 +43,7 @@ pub struct CommandSpec {
     pub id: String,
     pub title: String,
     pub(crate) listed: bool,
+    pub(crate) argument_required: bool,
 }
 
 impl CommandSpec {
@@ -51,11 +52,17 @@ impl CommandSpec {
             id: id.into(),
             title: title.into(),
             listed: true,
+            argument_required: false,
         }
     }
 
     pub(crate) fn hidden(mut self) -> Self {
         self.listed = false;
+        self
+    }
+
+    pub(crate) fn requires_argument(mut self) -> Self {
+        self.argument_required = true;
         self
     }
 }

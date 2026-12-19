@@ -1,4 +1,5 @@
 use crate::app::ViewCx;
+use crate::i18n::{self, Key, Language};
 use crate::model::Model;
 use crate::theme::{Role, Theme};
 use crate::ui;
@@ -9,11 +10,9 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-pub(super) const TITLE: &str = "Accounts & usage";
 const CARD_WIDTH: u16 = 88;
-const LABEL_WIDTH: usize = 8;
+const LABEL_WIDTH: usize = 10;
 const RESET_WIDTH: usize = 17;
-const HINT: &str = "A add  ·  Enter select  ·  X sign out  ·  D remove  ·  R refresh  ·  Esc close";
 
 pub(super) struct Row {
     item: Option<usize>,
@@ -68,7 +67,7 @@ pub(super) fn hit(
     column: u16,
     row: u16,
 ) -> Option<Option<usize>> {
-    let rows = rows(model, theme, width(area), show_remaining);
+    let rows = rows(model, theme, width(area), show_remaining, Language::English);
     let card = card(area, rows.len());
     if !ui::contains(card, column, row) {
         return None;
@@ -96,9 +95,9 @@ fn spread(left: Vec<Span<'static>>, right: Span<'static>, width: usize) -> Line<
     Line::from(spans)
 }
 
-fn status(model: &Model, account: &Account, theme: &Theme) -> Span<'static> {
+fn status(model: &Model, account: &Account, theme: &Theme, lang: Language) -> Span<'static> {
     let ago = |minutes: i64| match minutes.max(0) {
-        0 => "just now".to_owned(),
+        0 => i18n::t(lang, Key::SettingsJustNow).to_owned(),
         minutes @ 1..=59 => format!("{minutes}m ago"),
         minutes => format!("{}h ago", minutes / 60),
     };
@@ -110,7 +109,10 @@ fn status(model: &Model, account: &Account, theme: &Theme) -> Span<'static> {
         Some(UsageState::Unavailable(reason)) => {
             Span::styled(reason.clone(), theme.fg(Role::TextFaint))
         }
-        Some(UsageState::SignedOut) => Span::styled("signed out", theme.fg(Role::TextFaint)),
+        Some(UsageState::SignedOut) => Span::styled(
+            i18n::t(lang, Key::SettingsSignedOut),
+            theme.fg(Role::TextFaint),
+        ),
         _ => {
             let read = model
                 .usage_read_at
@@ -170,7 +172,25 @@ fn spend_spans(spend: TokenSpend, theme: &Theme) -> Vec<Span<'static>> {
     ]
 }
 
-pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: bool) -> Vec<Row> {
+fn reasoning_spans(spend: TokenSpend, theme: &Theme) -> Vec<Span<'static>> {
+    spend_spans(
+        TokenSpend {
+            five_hours: spend.reasoning_five_hours,
+            week: spend.reasoning_week,
+            reasoning_five_hours: 0,
+            reasoning_week: 0,
+        },
+        theme,
+    )
+}
+
+pub(super) fn rows(
+    model: &Model,
+    theme: &Theme,
+    width: usize,
+    show_remaining: bool,
+    lang: Language,
+) -> Vec<Row> {
     let row = |item, line| Row { item, line };
     let usage_mode = if show_remaining {
         "showing remaining allowance"
@@ -208,10 +228,20 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: b
         let total = TokenSpend {
             five_hours: reported.iter().map(|spend| spend.five_hours).sum(),
             week: reported.iter().map(|spend| spend.week).sum(),
+            reasoning_five_hours: reported
+                .iter()
+                .map(|spend| spend.reasoning_five_hours)
+                .sum(),
+            reasoning_week: reported.iter().map(|spend| spend.reasoning_week).sum(),
         };
         let mut spans = vec![label("All")];
         spans.extend(spend_spans(total, theme));
         rows.push(row(None, Line::from(spans)));
+        if total.reasoning_five_hours > 0 || total.reasoning_week > 0 {
+            let mut spans = vec![label("Reasoning")];
+            spans.extend(reasoning_spans(total, theme));
+            rows.push(row(None, Line::from(spans)));
+        }
         rows.push(row(None, Line::default()));
     }
     for (index, account) in accounts.into_iter().enumerate() {
@@ -230,7 +260,7 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: b
         }
         rows.push(row(
             Some(index + 2),
-            spread(name, status(model, account, theme), width),
+            spread(name, status(model, account, theme, lang), width),
         ));
         for window in model
             .usage
@@ -243,12 +273,20 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: b
                 window_line(model, window, theme, width, show_remaining),
             ));
         }
+        let spend = model.spend.get(&account.id).copied();
         let mut spans = vec![label("Tokens")];
-        match model.spend.get(&account.id) {
-            Some(spend) => spans.extend(spend_spans(*spend, theme)),
+        match spend {
+            Some(spend) => spans.extend(spend_spans(spend, theme)),
             None => spans.push(Span::styled("not reported", theme.fg(Role::TextFaint))),
         }
         rows.push(row(None, Line::from(spans)));
+        if let Some(spend) = spend
+            && (spend.reasoning_five_hours > 0 || spend.reasoning_week > 0)
+        {
+            let mut spans = vec![label("Reasoning")];
+            spans.extend(reasoning_spans(spend, theme));
+            rows.push(row(None, Line::from(spans)));
+        }
         rows.push(row(None, Line::default()));
     }
     rows.pop();
@@ -257,8 +295,13 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize, show_remaining: b
 
 pub(super) fn view(cursor: usize, show_remaining: bool, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let width = width(area);
-    let rows = rows(cx.model, cx.theme, width, show_remaining);
-    let Some(inner) = ui::panel(card(area, rows.len()), buf, TITLE, cx.theme) else {
+    let rows = rows(cx.model, cx.theme, width, show_remaining, cx.language);
+    let Some(inner) = ui::panel(
+        card(area, rows.len()),
+        buf,
+        i18n::t(cx.language, Key::SettingsAccountsTitle),
+        cx.theme,
+    ) else {
         return;
     };
     let body = body(inner);
@@ -274,7 +317,7 @@ pub(super) fn view(cursor: usize, show_remaining: bool, cx: &ViewCx, area: Rect,
         buf.set_stringn(
             body.x,
             inner.bottom() - 1,
-            HINT,
+            i18n::t(cx.language, Key::SettingsAccountsHint),
             usize::from(body.width),
             cx.theme.fg(Role::TextFaint),
         );

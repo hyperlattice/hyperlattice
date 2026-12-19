@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 const DARK: &str = include_str!("../themes/dark.toml");
 const LIGHT: &str = include_str!("../themes/light.toml");
+const NORD: &str = include_str!("../themes/nord.toml");
 
 macro_rules! roles {
     ($($variant:ident => $name:literal),+ $(,)?) => {
@@ -45,6 +46,14 @@ roles! {
     SelectionFg => "selection.fg",
     SidebarBg => "sidebar.bg",
     SidebarHeading => "sidebar.heading",
+    ProjectGray => "project.gray",
+    ProjectRed => "project.red",
+    ProjectOrange => "project.orange",
+    ProjectYellow => "project.yellow",
+    ProjectGreen => "project.green",
+    ProjectCyan => "project.cyan",
+    ProjectBlue => "project.blue",
+    ProjectViolet => "project.violet",
     HeaderBg => "header.bg",
     HeaderTitle => "header.title",
     ComposerBg => "composer.bg",
@@ -154,6 +163,7 @@ impl Theme {
         let name = match name {
             None | Some("dark") => return (theme, Vec::new()),
             Some("light") => return (Self::builtin("light", LIGHT), Vec::new()),
+            Some("nord") => return (Self::builtin("nord", NORD), Vec::new()),
             Some(name) => name,
         };
         if !valid_name(name) {
@@ -205,12 +215,12 @@ impl Theme {
                 let name = path.file_stem()?.to_str()?;
                 (path.extension()?.to_str()? == "toml"
                     && valid_name(name)
-                    && !matches!(name, "dark" | "light"))
+                    && !matches!(name, "dark" | "light" | "nord"))
                 .then(|| name.to_owned())
             })
             .collect();
         names.sort();
-        names.splice(0..0, ["dark".into(), "light".into()]);
+        names.splice(0..0, ["dark".into(), "light".into(), "nord".into()]);
         names
     }
 
@@ -351,6 +361,10 @@ mod tests {
             Theme::dark().color(Role::Bg),
             Theme::load(path, Some("light")).0.color(Role::Bg)
         );
+        let (nord, nord_warnings) = Theme::load(path, Some("nord"));
+        assert!(nord_warnings.is_empty());
+        assert_eq!(nord.name.as_ref(), "nord");
+        assert_ne!(Theme::dark().color(Role::Bg), nord.color(Role::Bg));
     }
 
     #[test]
@@ -395,7 +409,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(Theme::available(&root), ["dark", "light", "custom"]);
+        assert_eq!(Theme::available(&root), ["dark", "light", "nord", "custom"]);
         let (theme, warnings) = Theme::load(&root, Some("custom"));
         assert_eq!(theme.color(Role::HeaderTitle), Color::Rgb(0x12, 0x3a, 0xbc));
         assert_eq!(

@@ -12,7 +12,7 @@ use hl_engine::orchestrator::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn build_structured_driver(
+pub(super) fn build_structured_driver(
     context: &OrchestrateContext,
     provider: &str,
     account: Option<&str>,
@@ -179,6 +179,27 @@ fn structured_worker_account_selection(
     }
 }
 
+fn push_driver_override_args(
+    args: &mut Vec<String>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    clear_model: bool,
+    clear_effort: bool,
+) {
+    if let Some(model) = model {
+        args.push("--model".into());
+        args.push(model.to_string());
+    } else if clear_model {
+        args.push("--clear-model".into());
+    }
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    } else if clear_effort {
+        args.push("--clear-effort".into());
+    }
+}
+
 fn spawn_structured(
     context: &OrchestrateContext,
     store: &mut OrchestratorStore,
@@ -212,6 +233,8 @@ fn spawn_structured(
             provider_wide_account,
             model,
             effort,
+            clear_model,
+            clear_effort,
             ..
         } = &worker.driver
         else {
@@ -219,7 +242,7 @@ fn spawn_structured(
                 "orchestrate send currently supports structured workers only",
             ));
         };
-        let mut args = Vec::<String>::new();
+        let mut args = vec!["--engine".into(), context.engine.into()];
         if context.explicit_config {
             args.push("--config-dir".into());
             args.push(context.config.to_string_lossy().into_owned());
@@ -236,7 +259,7 @@ fn spawn_structured(
             args.push("--engine-server".into());
             args.push(endpoint.to_string());
         }
-        args.extend(["exec".into(), prompt.into(), "--json".into()]);
+        args.extend(["exec".into(), "--json".into()]);
         if let Some(session) = worker.session_id() {
             args.push("--session".into());
             args.push(session.to_string());
@@ -245,8 +268,7 @@ fn spawn_structured(
                 args.push("--worktree".into());
             }
             if let Some(branch) = &worker.branch {
-                args.push("--branch".into());
-                args.push(branch.clone());
+                args.push(format!("--branch={branch}"));
             }
         }
         let account_selection = account
@@ -263,17 +285,16 @@ fn spawn_structured(
                 (*provider != WorkerProvider::Hyperlattice).then(|| provider.slug().to_owned())
             });
         if let Some(account) = account_selection {
-            args.push("--account".into());
-            args.push(account);
+            args.push(format!("--account={account}"));
         }
-        if let Some(model) = model {
-            args.push("--model".into());
-            args.push(model.to_string());
-        }
-        if let Some(effort) = effort {
-            args.push("--effort".into());
-            args.push(effort.to_string());
-        }
+        push_driver_override_args(
+            &mut args,
+            model.as_deref(),
+            effort.as_deref(),
+            *clear_model,
+            *clear_effort,
+        );
+        args.extend(["--".into(), prompt.into()]);
         let mut env = BTreeMap::new();
         env.insert("HYPERLATTICE_RUN_ID".into(), run_id.clone());
         env.insert("HYPERLATTICE_WORKER_ID".into(), worker.id.to_string());
@@ -468,6 +489,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleared_driver_overrides_are_explicitly_reset_for_headless_runs() {
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, None, None, true, true);
+        assert_eq!(args, ["--clear-model", "--clear-effort"]);
+
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, None, None, false, false);
+        assert!(args.is_empty());
+
+        let mut args = Vec::new();
+        push_driver_override_args(&mut args, Some("model-a"), Some("high"), true, true);
+        assert_eq!(args, ["--model", "model-a", "--effort", "high"]);
+    }
+
+    #[test]
     fn automatic_placement_infers_the_explicit_worker_provider() {
         let requirements = infer_worker_provider_requirement(
             Some("auto"),
@@ -508,6 +544,7 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data: temporary.path().join("data"),
+            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,

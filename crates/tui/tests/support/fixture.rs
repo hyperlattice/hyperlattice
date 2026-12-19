@@ -64,7 +64,14 @@ impl Fixture {
                     .unwrap_or_default(),
             })
             .collect();
-        let mut events = vec![EngineEvent::Snapshot(self.snapshot)];
+        let mut snapshot = self.snapshot;
+        snapshot.archive_order = snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.archived)
+            .map(|session| session.id)
+            .collect();
+        let mut events = vec![EngineEvent::Snapshot(snapshot)];
         events.extend(configs);
         events.extend(
             self.histories
@@ -119,6 +126,7 @@ pub fn default_config(capabilities: &Capabilities) -> SessionConfig {
             .first()
             .map(|mode| mode.id.clone()),
         fast: false,
+        usage_resume_reset: None,
     }
 }
 
@@ -294,6 +302,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 output_tokens: 2_150,
                 cache_read_tokens: 42_000,
                 cache_write_tokens: 3_600,
+                reasoning_tokens: Some(850),
                 context_window: 200_000,
                 cost_usd: Some(0.18),
             },
@@ -305,6 +314,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 output_tokens: 4_800,
                 cache_read_tokens: 68_000,
                 cache_write_tokens: 5_200,
+                reasoning_tokens: Some(1_900),
                 context_window: 200_000,
                 cost_usd: Some(0.31),
             },
@@ -316,6 +326,7 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 output_tokens: 1_100,
                 cache_read_tokens: 8_400,
                 cache_write_tokens: 0,
+                reasoning_tokens: None,
                 context_window: 200_000,
                 cost_usd: Some(0.05),
             },
@@ -363,6 +374,8 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             capabilities,
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         },
         histories,
         spend: vec![
@@ -371,6 +384,8 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 TokenSpend {
                     five_hours: 1_840_000,
                     week: 21_300_000,
+                    reasoning_five_hours: 310_000,
+                    reasoning_week: 3_900_000,
                 },
             ),
             (
@@ -378,6 +393,8 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 TokenSpend {
                     five_hours: 612_000,
                     week: 38_900_000,
+                    reasoning_five_hours: 88_000,
+                    reasoning_week: 5_200_000,
                 },
             ),
             (
@@ -385,6 +402,8 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                 TokenSpend {
                     five_hours: 0,
                     week: 2_450_000,
+                    reasoning_five_hours: 0,
+                    reasoning_week: 410_000,
                 },
             ),
         ],

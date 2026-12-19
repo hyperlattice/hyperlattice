@@ -1,5 +1,6 @@
 use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
+use crate::i18n::Language;
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::{Attention, HISTORY_SYNC_CHUNK, Model};
@@ -7,15 +8,16 @@ use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::{Prefs, PromptStashEntry};
 use crate::theme::{Role, Theme};
 use crate::{
-    composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
-    terminal, transcript, tree, ui,
+    composer, dialog, header, help, inspector, notices, palette, paths, pull_request, review,
+    settings, sidebar, terminal, transcript, tree, ui,
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
     ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionMeta,
-    SessionSetting, SessionStatus, StopReason, TurnQueueId, fold_search_text, folded_search_range,
+    SessionSetting, SessionStatus, StopReason, TurnQueueChange, TurnQueueEntry, TurnQueueId,
+    TurnQueueKind, fold_search_text, folded_search_range,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -136,6 +138,7 @@ pub enum Action {
         prefs: Box<Prefs>,
     },
     SetUsageShowRemaining(bool),
+    SetLanguage(Language),
     SessionImported {
         title: String,
         cwd: PathBuf,
@@ -173,6 +176,20 @@ pub enum GitAction {
         cwd: PathBuf,
         title: String,
     },
+    ApprovePr {
+        cwd: PathBuf,
+        target: Option<String>,
+    },
+    MergePr {
+        cwd: PathBuf,
+        method: String,
+        auto: bool,
+        target: Option<String>,
+    },
+    DisableAutoMergePr {
+        cwd: PathBuf,
+        target: Option<String>,
+    },
     FinishWorktree {
         session: SessionId,
         cwd: PathBuf,
@@ -198,7 +215,7 @@ pub enum Effect {
     ReadPromptStashImages(PromptStashEntry),
     PrunePromptStashImages,
     LoadPromptHistory,
-    AppendPromptHistory(String),
+    AppendPromptHistory(String, bool),
     ClearPromptHistory,
     OpenInEditor(PathBuf),
     OpenUrl(String),
@@ -253,6 +270,51 @@ pub enum Effect {
         when: Option<String>,
     },
     Git(GitAction),
+    PullRequestStatus {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    ApprovePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    PreparePullRequestMerge {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    MergePullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        number: u64,
+        head: String,
+        method: String,
+    },
+    PreparePullRequestReview {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    ReviewPullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        number: u64,
+        head: String,
+        verdict: String,
+        body: String,
+    },
+    WatchPullRequest {
+        session: SessionId,
+        cwd: PathBuf,
+        enable: Option<bool>,
+    },
+    StopPullRequestWatch {
+        session: SessionId,
+        reason: Option<&'static str>,
+    },
+    MovePullRequestWatch {
+        old: SessionId,
+        new: SessionId,
+        cwd: PathBuf,
+    },
     ListProjectFiles {
         session: SessionId,
         cwd: PathBuf,
@@ -276,6 +338,7 @@ pub struct UpdateCx<'a> {
     pub history_complete: &'a HashSet<SessionId>,
     pub history_loading: &'a HashSet<SessionId>,
     pub usage_show_remaining: bool,
+    pub language: Language,
 }
 
 pub struct ViewCx<'a> {
@@ -288,6 +351,7 @@ pub struct ViewCx<'a> {
     pub focus: Focus,
     pub active: Option<SessionId>,
     pub usage_show_remaining: bool,
+    pub language: Language,
 }
 
 macro_rules! active_lookups {
@@ -306,6 +370,58 @@ macro_rules! active_lookups {
 
 active_lookups!(UpdateCx, ViewCx);
 
+#[derive(Clone, Debug, Default)]
+pub struct OpenCommandContext {
+    pub config_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub engine_server: Option<String>,
+    pub engine_token_unavailable: bool,
+}
+
+impl OpenCommandContext {
+    pub fn command(&self, session: SessionId) -> String {
+        let mut args = vec!["hyperlattice".to_owned()];
+        if let Some(path) = &self.config_dir {
+            args.push("--config-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(path) = &self.data_dir {
+            args.push("--data-dir".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(endpoint) = &self.engine_server {
+            args.push("--engine-server".into());
+            args.push(endpoint.clone());
+        }
+        args.push("open".into());
+        args.push(session.to_string());
+        join_command(&args)
+    }
+}
+
+#[cfg(not(windows))]
+fn join_command(args: &[String]) -> String {
+    shell_words::join(args.iter().map(String::as_str))
+}
+
+#[cfg(windows)]
+fn join_command(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|character| character.is_whitespace() || character == '"')
+            {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct AppOptions {
     pub theme: Theme,
     pub themes: Vec<String>,
@@ -315,6 +431,7 @@ pub struct AppOptions {
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
     pub requested_session: Option<String>,
+    pub open_command: OpenCommandContext,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +475,12 @@ struct PendingHandoffArchive {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionMruCycle {
+    order: Vec<SessionId>,
+    index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SubmittedResolution {
     Permission(String),
     Question(hl_core::QuestionAnswers),
@@ -393,6 +516,33 @@ fn question_race_detail(answers: &hl_core::QuestionAnswers) -> String {
     compact_resolution_text(&detail, 96)
 }
 
+const MAX_CACHED_PROMPT_SUBMISSIONS: usize = 32;
+const MAX_CACHED_PROMPT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct PromptSubmission {
+    text: String,
+    attachments: Vec<Attachment>,
+    attachments_evicted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedPromptSubmission {
+    prompt: PromptSubmission,
+    attachment_revision: u32,
+    attachment_count: usize,
+    acknowledged: bool,
+}
+
+// Queue removal does not say whether an entry was cancelled or dispatched. A
+// dispatched prompt emits Running before its user echo, so removed entries are
+// kept only across that short sequence.
+#[derive(Clone, Debug)]
+struct DequeuedPromptSubmission {
+    prompt: PromptSubmission,
+    dispatch_started: bool,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -416,6 +566,7 @@ pub struct AppState {
     pub help: help::State,
     pub tree: tree::State,
     usage_show_remaining: bool,
+    language: Language,
     target: Option<terminal::PaneId>,
     main_session: Option<SessionId>,
     idle_transcript: transcript::State,
@@ -433,7 +584,9 @@ pub struct AppState {
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
     submitted_resolutions: HashMap<(SessionId, RequestId), SubmittedResolution>,
-    last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
+    prompt_submissions: std::collections::HashMap<SessionId, Vec<PromptSubmission>>,
+    queued_prompt_submissions: HashMap<(SessionId, TurnQueueId), QueuedPromptSubmission>,
+    dequeued_prompt_submissions: HashMap<SessionId, VecDeque<DequeuedPromptSubmission>>,
     pending_prompt_echoes: HashMap<SessionId, VecDeque<String>>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
@@ -448,6 +601,10 @@ pub struct AppState {
     last_global_search: Option<String>,
     history_complete: HashSet<SessionId>,
     history_loading: HashSet<SessionId>,
+    open_command: OpenCommandContext,
+    open_at_last_layout_pending: bool,
+    session_mru: Vec<SessionId>,
+    mru_cycle: Option<SessionMruCycle>,
 }
 
 macro_rules! cx {
@@ -467,6 +624,7 @@ macro_rules! cx {
             history_complete: &$state.history_complete,
             history_loading: &$state.history_loading,
             usage_show_remaining: $state.usage_show_remaining,
+            language: $state.language,
         }
     };
 }
@@ -492,6 +650,7 @@ impl AppState {
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
         model.apply_note_prefs(&options.prefs);
+        model.apply_unread_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let status_title = options.prefs.status_title;
         let mut state = Self {
@@ -517,6 +676,7 @@ impl AppState {
             help: help::State::default(),
             tree: tree::State::default(),
             usage_show_remaining: options.prefs.usage_show_remaining,
+            language: options.prefs.language,
             target: None,
             main_session: None,
             idle_transcript,
@@ -534,7 +694,9 @@ impl AppState {
             pending_carry_draft: None,
             focus_after_permission: None,
             submitted_resolutions: HashMap::new(),
-            last_prompts: std::collections::HashMap::new(),
+            prompt_submissions: std::collections::HashMap::new(),
+            queued_prompt_submissions: HashMap::new(),
+            dequeued_prompt_submissions: HashMap::new(),
             pending_prompt_echoes: HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
@@ -549,9 +711,193 @@ impl AppState {
             last_global_search: None,
             history_complete: HashSet::new(),
             history_loading: HashSet::new(),
+            open_command: options.open_command,
+            open_at_last_layout_pending: false,
+            session_mru: Vec::new(),
+            mru_cycle: None,
         };
         state.relayout();
         state
+    }
+
+    fn cache_prompt_submission(&mut self, session: SessionId, prompt: PromptSubmission) {
+        let prompts = self.prompt_submissions.entry(session).or_default();
+        prompts.push(prompt);
+        trim_prompt_submissions(prompts);
+    }
+
+    fn note_prompt_submission(
+        &mut self,
+        session: SessionId,
+        text: &str,
+        attachments: &[Attachment],
+    ) {
+        self.cache_prompt_submission(
+            session,
+            PromptSubmission {
+                text: text.to_owned(),
+                attachments: attachments.to_vec(),
+                attachments_evicted: false,
+            },
+        );
+    }
+
+    fn note_queued_prompt_submission(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: &str,
+        attachments: &[Attachment],
+    ) {
+        let mut prompt = PromptSubmission {
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+            attachments_evicted: false,
+        };
+        let attachment_count = attachments.len();
+        bound_prompt_submission(&mut prompt);
+        self.queued_prompt_submissions.insert(
+            (session, id),
+            QueuedPromptSubmission {
+                prompt,
+                attachment_revision: 0,
+                attachment_count,
+                acknowledged: false,
+            },
+        );
+    }
+
+    fn update_queued_prompt_entry(&mut self, session: SessionId, entry: &TurnQueueEntry) {
+        if entry.kind != TurnQueueKind::Prompt {
+            return;
+        }
+        let Some(queued) = self.queued_prompt_submissions.get_mut(&(session, entry.id)) else {
+            return;
+        };
+        queued.acknowledged = true;
+        let attachments_current = entry.attachment_revision == queued.attachment_revision
+            && entry.attachment_count == queued.attachment_count
+            && entry.attachment_count == queued.prompt.attachments.len();
+        queued.prompt.text = entry.text.to_string();
+        queued.attachment_count = entry.attachment_count;
+        if !attachments_current {
+            queued.attachment_revision = entry.attachment_revision;
+            queued.prompt.attachments.clear();
+            queued.prompt.attachments_evicted = entry.attachment_count != 0;
+        }
+    }
+
+    fn dequeue_prompt_submission(&mut self, session: SessionId, id: TurnQueueId) {
+        if let Some(queued) = self.queued_prompt_submissions.remove(&(session, id)) {
+            self.dequeued_prompt_submissions
+                .entry(session)
+                .or_default()
+                .push_back(DequeuedPromptSubmission {
+                    prompt: queued.prompt,
+                    dispatch_started: false,
+                });
+        }
+    }
+
+    fn cancel_queued_prompt_submission(&mut self, session: SessionId, id: TurnQueueId) {
+        self.queued_prompt_submissions.remove(&(session, id));
+    }
+
+    fn note_prompt_dispatch_started(&mut self, session: SessionId) {
+        if let Some(dequeued) = self
+            .dequeued_prompt_submissions
+            .get_mut(&session)
+            .and_then(VecDeque::back_mut)
+        {
+            dequeued.dispatch_started = true;
+        }
+    }
+
+    fn promote_dequeued_prompt_echo(&mut self, session: SessionId, message: &str) {
+        if let Some(pending) = self.dequeued_prompt_submissions.get_mut(&session)
+            && let Some(index) = pending.iter().position(|dequeued| {
+                dequeued.dispatch_started && prompt_submission_matches(&dequeued.prompt, message)
+            })
+        {
+            let dequeued = pending.remove(index).expect("the index was just found");
+            self.cache_prompt_submission(session, dequeued.prompt);
+        }
+        self.dequeued_prompt_submissions.remove(&session);
+    }
+
+    fn expire_dequeued_prompts(&mut self, session: SessionId) {
+        self.dequeued_prompt_submissions.remove(&session);
+    }
+
+    fn edit_queued_prompt_submission(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: &str,
+        attachments: Option<&[Attachment]>,
+    ) {
+        let Some(queued) = self.queued_prompt_submissions.get_mut(&(session, id)) else {
+            return;
+        };
+        queued.prompt.text = text.to_owned();
+        if let Some(attachments) = attachments {
+            let attachments_changed =
+                queued.prompt.attachments_evicted || queued.prompt.attachments != attachments;
+            queued.prompt.attachments = attachments.to_vec();
+            queued.prompt.attachments_evicted = false;
+            if attachments_changed {
+                queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            }
+            queued.attachment_count = attachments.len();
+            bound_prompt_submission(&mut queued.prompt);
+        }
+    }
+
+    fn splice_queued_prompt_submission(
+        &mut self,
+        session: SessionId,
+        id: TurnQueueId,
+        text: Option<&str>,
+        start: usize,
+        remove: usize,
+        insert: &[Attachment],
+    ) {
+        let Some(queued) = self.queued_prompt_submissions.get_mut(&(session, id)) else {
+            return;
+        };
+        if let Some(text) = text {
+            queued.prompt.text = text.to_owned();
+        }
+        if queued.prompt.attachments_evicted {
+            if start != 0 || remove != queued.attachment_count {
+                return;
+            }
+            queued.prompt.attachments = insert.to_vec();
+            queued.prompt.attachments_evicted = false;
+            queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+            queued.attachment_count = insert.len();
+            bound_prompt_submission(&mut queued.prompt);
+            return;
+        }
+        let len = queued.prompt.attachments.len();
+        if start > len || remove > len - start {
+            return;
+        }
+        let end = start + remove;
+        let unchanged = remove == insert.len() && queued.prompt.attachments[start..end] == *insert;
+        if unchanged {
+            return;
+        }
+        drop(
+            queued
+                .prompt
+                .attachments
+                .splice(start..end, insert.iter().cloned()),
+        );
+        queued.prompt.attachments_evicted = false;
+        queued.attachment_revision = queued.attachment_revision.wrapping_add(1);
+        queued.attachment_count = len - remove + insert.len();
+        bound_prompt_submission(&mut queued.prompt);
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -566,6 +912,7 @@ impl AppState {
             status_title: self.status_title,
             auto_verify: self.auto_verify.clone(),
             usage_show_remaining: self.usage_show_remaining,
+            language: self.language,
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -576,6 +923,7 @@ impl AppState {
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
         self.model.write_note_prefs(&mut prefs);
+        self.model.write_unread_prefs(&mut prefs);
         prefs
     }
 
@@ -655,7 +1003,16 @@ impl AppState {
                 } else {
                     &self.composer
                 };
-                composer::wrapped_height(composer, chat_w)
+                composer::wrapped_height(
+                    composer,
+                    chat_w,
+                    &self.model,
+                    if self.target.is_some() {
+                        self.main_session
+                    } else {
+                        self.model.active
+                    },
+                )
             } else {
                 1
             },
@@ -693,7 +1050,12 @@ impl AppState {
             layout::surface(
                 &self.layout,
                 pane.area,
-                composer::wrapped_height(&self.composer, pane.area.width),
+                composer::wrapped_height(
+                    &self.composer,
+                    pane.area.width,
+                    &self.model,
+                    self.model.active,
+                ),
             )
         })
     }
@@ -939,7 +1301,9 @@ pub fn commands() -> Vec<CommandSpec> {
             "session.info",
             "Session: show session information and statistics",
         ),
+        ("session.nextSidebar", "Session: next in sidebar"),
         ("session.next", "Session: next"),
+        ("session.recent", "Session: return to previous"),
         (
             "session.nextAttention",
             "Session: next chat needing attention",
@@ -959,11 +1323,24 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.snooze", "Session: snooze"),
+        ("session.toggleRead", "Session: mark read or unread"),
+        (
+            "session.resumeAtReset",
+            "Session: resume a usage-limited chat at reset",
+        ),
         ("session.wake", "Session: wake a snoozed chat"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
+        (
+            "session.unarchiveLast",
+            "Session: restore the most recently archived chat",
+        ),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
+        (
+            "session.copyOpenCommand",
+            "Session: copy the command to reopen it",
+        ),
         (
             "session.openInCli",
             "Session: continue in the provider's CLI",
@@ -973,6 +1350,27 @@ pub fn commands() -> Vec<CommandSpec> {
         ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
+        ("git.prApprove", "Git: approve the linked pull request"),
+        ("git.prMerge", "Git: merge the linked pull request"),
+        ("git.prReview", "Git: review the linked pull request"),
+        (
+            "git.prAutoMerge",
+            "Git: enable auto-merge for the linked pull request",
+        ),
+        (
+            "git.prAutoMergeDisable",
+            "Git: disable auto-merge for the linked pull request",
+        ),
+        ("git.prStatus", "Git: show the linked pull request status"),
+        (
+            "git.prApproveHead",
+            "Git: approve the current pull request head",
+        ),
+        ("git.prMergePinned", "Git: merge a pinned pull request head"),
+        (
+            "git.prWatch",
+            "Git: watch the linked pull request for changes (on/off)",
+        ),
         ("project.add", "Project: add a directory"),
         ("project.select", "Project: switch"),
         ("project.remove", "Project: remove"),
@@ -1002,7 +1400,14 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
     ]
     .into_iter()
-    .map(|(id, title)| CommandSpec::new(id, title))
+    .map(|(id, title)| {
+        let spec = CommandSpec::new(id, title);
+        if matches!(id, "session.select" | "project.select") {
+            spec.requires_argument()
+        } else {
+            spec
+        }
+    })
     .collect::<Vec<_>>();
     commands
         .push(CommandSpec::new("session.start", "Session: start with an initial prompt").hidden());
@@ -1055,6 +1460,10 @@ fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
 }
 
 fn reconcile(state: &mut AppState) -> Vec<Action> {
+    if state.open_at_last_layout_pending {
+        state.open_at_last_layout_pending = false;
+        return vec![Action::Transcript(transcript::Msg::LayoutSettled)];
+    }
     let panes = terminal::panes(&state.terminal, &state.layout);
     if state.focus == Focus::Terminal
         && let Some((id, terminal::PaneKind::Chat)) = terminal::active_pane(&state.terminal)
@@ -1089,6 +1498,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
     if state.target == target {
         return Vec::new();
     }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     let mut actions = Vec::new();
     match state.target {
         None => state.main_session = state.model.active,
@@ -1098,6 +1510,7 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         })),
     }
     state.target = target;
+    state.open_at_last_layout_pending = true;
     let session = match target {
         None => state.main_session.take(),
         Some(pane) => {
@@ -1105,7 +1518,11 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
             state.target_pane().and_then(|view| view.session)
         }
     };
+    commit_mru_cycle(state);
     state.model.active = session.filter(|id| state.model.session(*id).is_some());
+    if let Some(session) = state.model.active {
+        record_session_mru(state, session);
+    }
     state.focus_after_permission = None;
     actions.extend([
         Action::Transcript(transcript::Msg::SessionChanged),
@@ -1114,7 +1531,9 @@ fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Actio
         Action::Tree(tree::Msg::SessionChanged),
     ]);
     if let Some(session) = state.model.active {
-        state.model.unread.remove(&session);
+        if state.model.mark_session_read(session) {
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
         actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
         if !state.model.transcripts.contains_key(&session) {
             if !state.model.forward_syncing(session) {
@@ -1195,7 +1614,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
     match action {
         Action::Key(key) => on_key(state, key),
         Action::Mouse(mouse) => on_mouse(state, mouse),
-        Action::Paste(text) | Action::PasteInline(text) => on_paste(state, text),
+        Action::Paste(text) | Action::PasteInline(text) => {
+            commit_mru_cycle(state);
+            on_paste(state, text)
+        }
         Action::Resize(width, height) => {
             state.size = (width, height);
             Vec::new()
@@ -1216,7 +1638,16 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Composer(msg) => {
             let layout = state.surface_layout();
-            composer::update(&mut state.composer, msg, &cx!(state, layout))
+            let mut actions = composer::update(&mut state.composer, msg, &cx!(state, layout));
+            // Submitting a prompt can move its chat to the top of the recent list.
+            if let Some(last) = actions.last_mut()
+                && matches!(last, Action::Command(command) if command.id == "session.nextSidebar")
+                && let Some(next) = next_sidebar_session(state)
+            {
+                *last = Action::SelectSession(next);
+            }
+            composer::mirror_dismissed_suggestions(&mut state.idle_composer, &state.composer);
+            actions
         }
         Action::Dialog(msg) => dialog::update(&mut state.dialog, msg, &cx!(state)),
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
@@ -1265,6 +1696,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
             select,
         } => {
+            commit_mru_cycle(state);
             let actions = start_session(state, text, attachments);
             if !select {
                 state.select_created_session = false;
@@ -1277,10 +1709,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
-            state
-                .last_prompts
-                .insert(session, (text.clone(), attachments.clone()));
+            state.note_queued_prompt_submission(session, id, &text, &attachments);
             effects.push(Effect::Engine(EngineCommand::QueuePrompt {
                 session,
                 id,
@@ -1288,9 +1719,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 attachments: attachments.clone(),
             }));
             for worker in orchestrated {
-                state
-                    .last_prompts
-                    .insert(worker, (text.clone(), attachments.clone()));
+                state.note_queued_prompt_submission(worker, id, &text, &attachments);
                 effects.push(Effect::Engine(EngineCommand::QueuePrompt {
                     session: worker,
                     id,
@@ -1305,21 +1734,37 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            commit_mru_cycle(state);
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
-            state
-                .last_prompts
-                .insert(session, (text.clone(), attachments.clone()));
+            let mut actions = vec![Action::Composer(composer::Msg::PromptSuggestion {
+                session,
+                suggestion: None,
+            })];
+            state.note_prompt_submission(session, &text, &attachments);
+            let history_text = prompt_history_text(&text, &attachments);
+            state.model.note_local_history_event(
+                session,
+                &AgentEvent::UserMessage(history_text.to_owned()),
+            );
+            state.model.prompt_suggestions.remove(&session);
+            for worker in &orchestrated {
+                state.model.prompt_suggestions.remove(worker);
+                actions.push(Action::Composer(composer::Msg::PromptSuggestion {
+                    session: *worker,
+                    suggestion: None,
+                }));
+            }
             state
                 .model
                 .transcripts
                 .entry(session)
                 .or_default()
-                .push_user(&text);
+                .push_user(history_text);
             state
                 .pending_prompt_echoes
                 .entry(session)
                 .or_default()
-                .push_back(text.clone());
+                .push_back(history_text.to_owned());
             state.model.status.insert(session, SessionStatus::Running);
             effects.push(Effect::Engine(EngineCommand::Prompt {
                 session,
@@ -1327,20 +1772,22 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 attachments: attachments.clone(),
             }));
             for worker in orchestrated {
-                state
-                    .last_prompts
-                    .insert(worker, (text.clone(), attachments.clone()));
+                state.note_prompt_submission(worker, &text, &attachments);
+                state.model.note_local_history_event(
+                    worker,
+                    &AgentEvent::UserMessage(history_text.to_owned()),
+                );
                 state
                     .model
                     .transcripts
                     .entry(worker)
                     .or_default()
-                    .push_user(&text);
+                    .push_user(history_text);
                 state
                     .pending_prompt_echoes
                     .entry(worker)
                     .or_default()
-                    .push_back(text.clone());
+                    .push_back(history_text.to_owned());
                 state.model.status.insert(worker, SessionStatus::Running);
                 effects.push(Effect::Engine(EngineCommand::Prompt {
                     session: worker,
@@ -1349,19 +1796,16 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 }));
             }
             if state.model.active == Some(session) {
-                vec![Action::Transcript(transcript::Msg::Follow)]
-            } else {
-                Vec::new()
+                actions.push(Action::Transcript(transcript::Msg::Follow));
             }
+            actions
         }
         Action::SteerTurn {
             session,
             text,
             attachments,
         } => {
-            state
-                .last_prompts
-                .insert(session, (text.clone(), attachments.clone()));
+            state.note_prompt_submission(session, &text, &attachments);
             effects.push(Effect::Engine(EngineCommand::SteerTurn {
                 session,
                 text,
@@ -1533,6 +1977,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 effects.push(Effect::LoadPromptHistory);
             }
             sidebar::apply_prefs(&mut state.sidebar, &prefs);
+            if sidebar::split_active_session_aliases(&mut state.sidebar, &state.model) {
+                effects.push(Effect::SavePrefs);
+            }
             settings::apply_prefs(&mut state.settings, &prefs);
             composer::apply_prefs(&mut state.composer, &prefs);
             composer::apply_prefs(&mut state.idle_composer, &prefs);
@@ -1544,6 +1991,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.chat_open = prefs.chat_open;
             state.status_title = prefs.status_title;
             state.usage_show_remaining = prefs.usage_show_remaining;
+            state.language = prefs.language;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
@@ -1613,10 +2061,48 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.usage_show_remaining = show_remaining;
             Vec::new()
         }
+        Action::SetLanguage(language) => {
+            state.language = language;
+            Vec::new()
+        }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
+            if let Effect::Engine(command) = &effect {
+                match command {
+                    EngineCommand::EditQueuedPrompt {
+                        session,
+                        id,
+                        text,
+                        attachments,
+                    } => state.edit_queued_prompt_submission(
+                        *session,
+                        *id,
+                        text,
+                        attachments.as_deref(),
+                    ),
+                    EngineCommand::SpliceQueuedPromptAttachments {
+                        session,
+                        id,
+                        text,
+                        start,
+                        remove,
+                        insert,
+                    } => state.splice_queued_prompt_submission(
+                        *session,
+                        *id,
+                        text.as_deref(),
+                        *start,
+                        *remove,
+                        insert,
+                    ),
+                    EngineCommand::RemoveQueuedPrompt { session, id } => {
+                        state.cancel_queued_prompt_submission(*session, *id);
+                    }
+                    _ => {}
+                }
+            }
             let history_session = match &effect {
                 Effect::Engine(
                     EngineCommand::LoadHistoryComplete { session }
@@ -1654,6 +2140,7 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if let Some(command) = &bound
         && command.id == "app.quit"
     {
+        commit_mru_cycle(state);
         return vec![Action::Command(command.clone())];
     }
     let key = if state.captures_input()
@@ -1664,44 +2151,95 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     } else {
         key
     };
+    let is_modifier = matches!(key.code, KeyCode::Modifier(_));
     if help::captures_input(&state.help) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Help(help::Msg::Key(key))];
     }
     if picker::captures_input(&state.picker) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Picker(picker::Msg::Key(key))];
     }
     if settings::captures_input(&state.settings) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Settings(settings::Msg::Key(key))];
     }
     if dialog::captures_input(&state.dialog) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Dialog(dialog::Msg::Key(key))];
     }
     if inspector::captures_input(&state.inspector) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Inspector(inspector::Msg::Key(key))];
     }
     if palette::captures_input(&state.palette) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Palette(palette::Msg::Key(key))];
     }
     if tree::captures_input(&state.tree) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Tree(tree::Msg::Key(key))];
     }
     if sidebar::captures_input(&state.sidebar) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Sidebar(sidebar::Msg::Key(key))];
     }
     if composer::captures_input(&state.composer) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Composer(composer::Msg::Key(key))];
     }
     if review::captures_input(&state.review) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Review(review::Msg::Key(key))];
     }
     if terminal::captures_input(&state.terminal) {
         return vec![Action::Terminal(terminal::Msg::Key(key))];
     }
     if transcript::captures_input(&state.transcript) {
+        if !is_modifier {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Transcript(transcript::Msg::Key(key))];
     }
+    if key.code == KeyCode::Esc && key.modifiers.is_empty() && state.focus == Focus::Composer {
+        let layout = state.surface_layout();
+        if composer::prompt_suggestion_visible(
+            &state.composer,
+            &state.model,
+            state.model.active,
+            &layout,
+        ) {
+            return vec![Action::Composer(composer::Msg::Key(key))];
+        }
+    }
     if let Some(command) = bound {
+        if !is_mru_cycle_command(&command.id) {
+            commit_mru_cycle(state);
+        }
         return vec![Action::Command(command)];
+    }
+    if !is_modifier {
+        commit_mru_cycle(state);
     }
     vec![match state.focus {
         Focus::Sidebar => Action::Sidebar(sidebar::Msg::Key(key)),
@@ -1712,6 +2250,9 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 }
 
 fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
+    if !matches!(mouse.kind, MouseEventKind::Moved) {
+        commit_mru_cycle(state);
+    }
     if help::captures_input(&state.help) {
         return vec![Action::Help(help::Msg::Mouse(mouse))];
     }
@@ -1769,10 +2310,18 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
         actions.push(Action::Retarget(surface));
     }
     let chat = chat_pane.map_or(layout, |pane| {
+        let (composer_state, active) = if state.target == Some(pane.id) {
+            (&state.composer, state.model.active)
+        } else {
+            (
+                &state.idle_composer,
+                pane.session.filter(|id| state.model.session(*id).is_some()),
+            )
+        };
         layout::surface(
             &layout,
             pane.area,
-            composer::wrapped_height(&state.composer, pane.area.width),
+            composer::wrapped_height(composer_state, pane.area.width, &state.model, active),
         )
     });
     let (focus, action) = if layout.sidebar.is_some_and(at) {
@@ -1891,7 +2440,135 @@ fn notice(level: NoticeLevel, text: impl Into<String>) -> Action {
     })
 }
 
+fn prompt_queue_event_session(event: &EngineEvent) -> Option<SessionId> {
+    match event {
+        EngineEvent::Agent { session, .. }
+        | EngineEvent::TurnQueue { session, .. }
+        | EngineEvent::TurnQueueChanges { session, .. }
+        | EngineEvent::TurnQueueCancelled { session, .. }
+        | EngineEvent::SessionCleared { session }
+        | EngineEvent::SessionReverted { session, .. }
+        | EngineEvent::SessionRemoved(session) => Some(*session),
+        EngineEvent::SessionStatus { session, status } if *status != SessionStatus::Running => {
+            Some(*session)
+        }
+        _ => None,
+    }
+}
+
+fn clear_prompt_queue_state(state: &mut AppState, session: SessionId) {
+    state
+        .queued_prompt_submissions
+        .retain(|(queued_session, _), _| *queued_session != session);
+    state.dequeued_prompt_submissions.remove(&session);
+}
+
+fn replace_prompt_queue_session(state: &mut AppState, old: SessionId, new: SessionId) {
+    let ids: Vec<_> = state
+        .queued_prompt_submissions
+        .keys()
+        .filter_map(|(session, id)| (*session == old).then_some(*id))
+        .collect();
+    for id in ids {
+        if let Some(queued) = state.queued_prompt_submissions.remove(&(old, id)) {
+            state.queued_prompt_submissions.insert((new, id), queued);
+        }
+    }
+    if let Some(pending) = state.dequeued_prompt_submissions.remove(&old) {
+        state.dequeued_prompt_submissions.insert(new, pending);
+    }
+}
+
+fn reconcile_full_prompt_queue(
+    state: &mut AppState,
+    session: SessionId,
+    entries: &[TurnQueueEntry],
+) {
+    for entry in entries {
+        state.update_queued_prompt_entry(session, entry);
+    }
+    let visible: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+    let missing: Vec<_> = state
+        .queued_prompt_submissions
+        .iter()
+        .filter_map(|((queued_session, id), queued)| {
+            (*queued_session == session && queued.acknowledged && !visible.contains(id))
+                .then_some(*id)
+        })
+        .collect();
+    for id in missing {
+        state.dequeue_prompt_submission(session, id);
+    }
+}
+
+fn reconcile_prompt_queue_event(state: &mut AppState, event: &EngineEvent) {
+    if let EngineEvent::Agent {
+        session,
+        event: AgentEvent::UserMessage(message),
+    } = event
+    {
+        let direct_echo = state
+            .pending_prompt_echoes
+            .get(session)
+            .and_then(VecDeque::front)
+            .is_some_and(|expected| prompt_echo_matches(expected, message));
+        if direct_echo {
+            state.expire_dequeued_prompts(*session);
+        } else {
+            state.promote_dequeued_prompt_echo(*session, message);
+        }
+    } else if let EngineEvent::SessionStatus {
+        session,
+        status: SessionStatus::Running,
+    } = event
+    {
+        state.note_prompt_dispatch_started(*session);
+    } else if let Some(session) = prompt_queue_event_session(event) {
+        state.expire_dequeued_prompts(session);
+    }
+
+    match event {
+        EngineEvent::Snapshot(snapshot) => {
+            for (session, entries) in &snapshot.turn_queues {
+                reconcile_full_prompt_queue(state, *session, entries);
+            }
+        }
+        EngineEvent::TurnQueue { session, entries } => {
+            reconcile_full_prompt_queue(state, *session, entries);
+        }
+        EngineEvent::TurnQueueChanges { session, changes } => {
+            for change in changes {
+                match change {
+                    TurnQueueChange::Enqueued { entry } => {
+                        state.update_queued_prompt_entry(*session, entry);
+                    }
+                    TurnQueueChange::Removed { id } | TurnQueueChange::Settled { id } => {
+                        state.dequeue_prompt_submission(*session, *id);
+                    }
+                    TurnQueueChange::Moved { .. } => {}
+                }
+            }
+        }
+        EngineEvent::TurnQueueCancelled { session, entries } => {
+            for entry in entries {
+                state.cancel_queued_prompt_submission(*session, entry.id);
+            }
+        }
+        EngineEvent::SessionCleared { session } | EngineEvent::SessionRemoved(session) => {
+            clear_prompt_queue_state(state, *session);
+        }
+        EngineEvent::SessionReverted { session, .. } => {
+            state.dequeued_prompt_submissions.remove(session);
+        }
+        EngineEvent::SessionReplaced { old, new } => {
+            replace_prompt_queue_session(state, *old, new.id);
+        }
+        _ => {}
+    }
+}
+
 fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
+    reconcile_prompt_queue_event(state, &event);
     let mut follow_ups = Vec::new();
     let active = state.model.active;
     let title = |session: SessionId| {
@@ -1914,6 +2591,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueueSnapshot {
                 entries: snapshot.turn_queues.clone(),
             }));
+        }
+        EngineEvent::SessionBound { session, .. }
+            if state.model.manual_unread.contains(session) =>
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
         }
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -2045,35 +2727,87 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if *complete {
                 state.history_complete.insert(*session);
             }
+            if touches_active {
+                follow_ups.push(Action::Transcript(transcript::Msg::HistoryLoaded));
+            }
         }
         EngineEvent::HistoryError { session, .. } => {
             state.history_loading.remove(session);
         }
         EngineEvent::SessionCleared { session } => {
+            state.prompt_submissions.remove(session);
+            clear_prompt_queue_state(state, *session);
             state.context_alerts.remove(session);
             state.history_complete.remove(session);
             state.history_loading.remove(session);
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
+            if state.model.manual_unread.contains(session) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
-        EngineEvent::SessionReverted { session, .. } => {
+        EngineEvent::SessionReverted { session, turn } => {
+            if let Some(prompts) = state.prompt_submissions.get_mut(session) {
+                let turns = state
+                    .model
+                    .transcripts
+                    .get(session)
+                    .map(|transcript| aligned_prompt_turns(transcript, prompts));
+                if let Some(turns) = turns {
+                    let mut index = 0;
+                    prompts.retain(|_| {
+                        let keep = turns[index].is_none_or(|prompt_turn| prompt_turn < *turn);
+                        index += 1;
+                        keep
+                    });
+                }
+                if prompts.is_empty() {
+                    state.prompt_submissions.remove(session);
+                }
+            }
             state
                 .submitted_resolutions
                 .retain(|(submitted_session, _), _| submitted_session != session);
         }
-        EngineEvent::SessionRemoved(session) => {
-            state.context_alerts.remove(session);
-            state.history_complete.remove(session);
-            state.history_loading.remove(session);
-            state
-                .submitted_resolutions
-                .retain(|(submitted_session, _), _| submitted_session != session);
-            if !state.model.session_tags(*session).is_empty()
-                || state.model.session_note(*session).is_some()
+        EngineEvent::SessionBound {
+            session,
+            resume_session,
+            ..
+        } => {
+            let changed =
+                sidebar::note_session_resume(&mut state.sidebar, *session, *resume_session);
+            if changed
+                && (sidebar::session_in_group(&state.sidebar, *session)
+                    || sidebar::session_in_group(&state.sidebar, *resume_session))
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+        }
+        EngineEvent::SessionRemoved(session) => {
+            state.prompt_submissions.remove(session);
+            clear_prompt_queue_state(state, *session);
+            state.context_alerts.remove(session);
+            state.history_complete.remove(session);
+            state.history_loading.remove(session);
+            state
+                .submitted_resolutions
+                .retain(|(submitted_session, _), _| submitted_session != session);
+            if sidebar::remove_session(&mut state.sidebar, *session)
+                || !state.model.session_tags(*session).is_empty()
+                || state.model.session_note(*session).is_some()
+                || state.model.manual_unread.contains(session)
+            {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: *session,
+                reason: None,
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
         EngineEvent::SessionReplaced { old, new } => {
@@ -2089,8 +2823,8 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             if state.restore_session == Some(*old) {
                 state.restore_session = Some(new.id);
             }
-            if let Some(prompt) = state.last_prompts.remove(old) {
-                state.last_prompts.insert(new.id, prompt);
+            if let Some(prompt) = state.prompt_submissions.remove(old) {
+                state.prompt_submissions.insert(new.id, prompt);
             }
             if let Some(echoes) = state.pending_prompt_echoes.remove(old) {
                 state.pending_prompt_echoes.insert(new.id, echoes);
@@ -2127,11 +2861,21 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                 })
                 .collect();
             terminal::replace_session(&mut state.terminal, *old, new.id);
+            if sidebar::replace_session_order(&mut state.sidebar, *old, new.id) {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
+            replace_session_mru(state, *old, new.id);
             if !state.model.session_tags(*old).is_empty()
                 || state.model.session_note(*old).is_some()
+                || state.model.manual_unread.contains(old)
             {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
+            follow_ups.push(Action::Effect(Effect::MovePullRequestWatch {
+                old: *old,
+                new: new.id,
+                cwd: new.cwd.clone(),
+            }));
             follow_ups.push(Action::Composer(composer::Msg::SessionReplaced {
                 old: *old,
                 new: new.id,
@@ -2161,6 +2905,24 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     ));
                 }
             }
+        }
+        EngineEvent::PromptSuggestion {
+            session,
+            suggestion,
+        } => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: suggestion.clone(),
+            }));
+        }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        } if state.model.status_of(*session) != SessionStatus::Running => {
+            follow_ups.push(Action::Composer(composer::Msg::PromptSuggestion {
+                session: *session,
+                suggestion: None,
+            }));
         }
         EngineEvent::TurnQueue { session, entries } => {
             follow_ups.push(Action::Composer(composer::Msg::TurnQueue {
@@ -2367,6 +3129,23 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         _ => None,
     };
+    if let EngineEvent::SessionUpserted(meta) = &event
+        && let Some(previous) = state.model.session(meta.id)
+    {
+        let reason = if meta.archived && !previous.archived {
+            Some("the chat was archived")
+        } else if meta.cwd != previous.cwd {
+            Some("the chat moved to another directory")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            follow_ups.push(Action::Effect(Effect::StopPullRequestWatch {
+                session: meta.id,
+                reason,
+            }));
+        }
+    }
     let check_due = is_snapshot
         || matches!(
             &event,
@@ -2395,7 +3174,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         } => {
             let mut suppress = false;
             if let Some(pending) = state.pending_prompt_echoes.get_mut(session)
-                && pending.front() == Some(text)
+                && pending
+                    .front()
+                    .is_some_and(|expected| prompt_echo_matches(expected, text))
             {
                 pending.pop_front();
                 suppress = true;
@@ -2431,8 +3212,50 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .then(|| (*session, error.clone())),
         _ => None,
     };
+    let split_alias_event = is_snapshot
+        || matches!(
+            &event,
+            EngineEvent::SessionUpserted(meta)
+                if !meta.archived
+                    && state
+                        .model
+                        .session(meta.id)
+                        .is_some_and(|previous| previous.archived)
+        );
+    let archive_replacement = match &event {
+        EngineEvent::SessionReplaced { old, new } => Some((*old, new.id)),
+        _ => None,
+    };
+    let authoritative_archive_order = match &event {
+        EngineEvent::ArchiveOrder { sessions } => Some(sessions.clone()),
+        EngineEvent::Snapshot(snapshot) => Some(snapshot.archive_order.clone()),
+        _ => None,
+    };
+    let archive_order_event = matches!(
+        &event,
+        EngineEvent::Snapshot(_)
+            | EngineEvent::SessionUpserted(_)
+            | EngineEvent::SessionRemoved(_)
+            | EngineEvent::SessionReplaced { .. }
+    );
     if !suppress_prompt_echo {
         state.model.apply(event);
+        if split_alias_event
+            && sidebar::split_active_session_aliases(&mut state.sidebar, &state.model)
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
+        }
+    }
+    if let Some(sessions) = authoritative_archive_order {
+        sidebar::set_archive_order(&mut state.sidebar, sessions);
+    } else if archive_order_event {
+        if let Some((old, new)) = archive_replacement {
+            sidebar::replace_archived_session(&mut state.sidebar, old, new);
+        }
+        sidebar::sync_archive_order(&mut state.sidebar, &state.model);
+    }
+    if check_due {
+        prune_session_mru(state);
     }
     if pending_handoff_history
         && let Some(pending) = state.pending_handoff.take()
@@ -2521,7 +3344,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                                 .first()
                                 .copied()
                         });
-                    follow_ups.extend(restored.map(Action::SelectSession));
+                    if let Some(session) = restored {
+                        follow_ups.extend(select_session_with_read(state, session, false));
+                    }
                 }
             }
         }
@@ -2595,17 +3420,291 @@ pub(crate) fn chat_session_settled(state: &AppState) -> bool {
     state.model.snapshot_loaded && !state.select_created_session
 }
 
+fn prompt_history_text<'a>(text: &'a str, attachments: &[Attachment]) -> &'a str {
+    if text.trim().is_empty() && !attachments.is_empty() {
+        "[attachment]"
+    } else {
+        text
+    }
+}
+
+fn prompt_echo_matches(expected: &str, echoed: &str) -> bool {
+    expected == echoed || (expected == "[attachment]" && echoed.trim().is_empty())
+}
+
+fn prompt_submission_matches(prompt: &PromptSubmission, message: &str) -> bool {
+    prompt.text == message
+        || prompt_history_text(&prompt.text, &prompt.attachments) == message
+        || (prompt.attachments_evicted
+            && prompt.text.trim().is_empty()
+            && message == "[attachment]")
+}
+
+fn aligned_prompt_turns(
+    transcript: &crate::transcript::Transcript,
+    prompts: &[PromptSubmission],
+) -> Vec<Option<usize>> {
+    let mut messages = transcript.user_messages().collect::<Vec<_>>();
+    messages.reverse();
+    let mut end = messages.len();
+    let mut turns = vec![None; prompts.len()];
+    for (index, prompt) in prompts.iter().enumerate().rev() {
+        let found = messages[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, message)| prompt_submission_matches(prompt, message))
+            .map(|(message_index, _)| message_index);
+        if let Some(message_index) = found {
+            turns[index] = Some(message_index);
+            end = message_index;
+        }
+    }
+    turns
+}
+
+fn prompt_submission_bytes(prompt: &PromptSubmission) -> usize {
+    prompt.text.len()
+        + prompt
+            .attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Attachment::Image { data, .. } => data.len(),
+                Attachment::File(_) => 0,
+            })
+            .sum::<usize>()
+}
+
+fn bound_prompt_submission(prompt: &mut PromptSubmission) {
+    if prompt_submission_bytes(prompt) > MAX_CACHED_PROMPT_BYTES {
+        evict_image_attachments(prompt);
+    }
+}
+
+fn evict_image_attachments(prompt: &mut PromptSubmission) {
+    if prompt
+        .attachments
+        .iter()
+        .any(|attachment| matches!(attachment, Attachment::Image { .. }))
+    {
+        prompt
+            .attachments
+            .retain(|attachment| matches!(attachment, Attachment::File(_)));
+        prompt.attachments_evicted = true;
+    }
+}
+
+fn trim_prompt_submissions(prompts: &mut Vec<PromptSubmission>) {
+    while prompts.len() > MAX_CACHED_PROMPT_SUBMISSIONS {
+        prompts.remove(0);
+    }
+    while prompts.iter().map(prompt_submission_bytes).sum::<usize>() > MAX_CACHED_PROMPT_BYTES {
+        if let Some(prompt) = prompts.iter_mut().find(|prompt| {
+            prompt
+                .attachments
+                .iter()
+                .any(|attachment| matches!(attachment, Attachment::Image { .. }))
+        }) {
+            evict_image_attachments(prompt);
+        } else if !prompts.is_empty() {
+            prompts.remove(0);
+        } else {
+            break;
+        }
+    }
+}
+fn is_mru_cycle_command(id: &str) -> bool {
+    matches!(id, "session.next" | "session.prev")
+}
+
+fn record_session_mru(state: &mut AppState, session: SessionId) {
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return;
+    }
+    state.session_mru.retain(|id| *id != session);
+    state.session_mru.insert(0, session);
+}
+
+fn commit_mru_cycle(state: &mut AppState) {
+    if state.mru_cycle.take().is_some()
+        && let Some(active) = state.model.active
+    {
+        record_session_mru(state, active);
+    }
+}
+
+fn prune_session_mru(state: &mut AppState) {
+    let is_live = |id: SessionId| state.model.session(id).is_some_and(|meta| !meta.archived);
+    state.session_mru.retain(|id| is_live(*id));
+    if let Some(cycle) = &mut state.mru_cycle {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = is_live(*id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle
+                .index
+                .saturating_sub(removed_before)
+                .min(cycle.order.len());
+        }
+    }
+}
+
+fn replace_session_mru(state: &mut AppState, old: SessionId, new: SessionId) {
+    let replace_vec = |ids: &mut Vec<SessionId>| {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.retain_mut(|id| {
+            if *id == old {
+                *id = new;
+            }
+            seen.insert(*id)
+        });
+    };
+    replace_vec(&mut state.session_mru);
+    if let Some(cycle) = &mut state.mru_cycle {
+        replace_vec(&mut cycle.order);
+        if cycle.order.is_empty() {
+            state.mru_cycle = None;
+        } else {
+            cycle.index = cycle.index.min(cycle.order.len() - 1);
+        }
+    }
+}
+
+fn mru_switch_order(state: &AppState) -> Vec<SessionId> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let mut order = Vec::with_capacity(visible.len());
+    let mut seen = HashSet::with_capacity(visible.len());
+    if let Some(active) = state.model.active
+        && visible_set.contains(&active)
+        && seen.insert(active)
+    {
+        order.push(active);
+    }
+    for &id in &state.session_mru {
+        if visible_set.contains(&id) && seen.insert(id) {
+            order.push(id);
+        }
+    }
+    for &id in visible.iter() {
+        if seen.insert(id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+fn step_mru_session(state: &mut AppState, offset: isize) -> Option<Vec<Action>> {
+    let visible = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    if visible.is_empty() {
+        state.mru_cycle = None;
+        return None;
+    }
+    let visible_set: HashSet<SessionId> = visible.iter().copied().collect();
+    let (mut order, removed_before, prev_index) = if let Some(mut cycle) = state.mru_cycle.take() {
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        cycle.order.retain(|id| {
+            let keep = visible_set.contains(id);
+            if !keep && pos < cycle.index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        let existing: HashSet<SessionId> = cycle.order.iter().copied().collect();
+        for &id in visible.iter() {
+            if !existing.contains(&id) {
+                cycle.order.push(id);
+            }
+        }
+        (cycle.order, removed_before, Some(cycle.index))
+    } else {
+        (mru_switch_order(state), 0, None)
+    };
+    if order.is_empty() {
+        return None;
+    }
+    let count = order.len() as isize;
+    let current = state
+        .model
+        .active
+        .and_then(|active| order.iter().position(|id| *id == active));
+    let next = match (current, prev_index) {
+        (Some(index), _) => (index as isize + offset).rem_euclid(count) as usize,
+        (None, Some(index)) => {
+            let base = index.saturating_sub(removed_before);
+            if offset >= 0 {
+                base % order.len()
+            } else {
+                (base as isize - 1).rem_euclid(count) as usize
+            }
+        }
+        (None, None) => {
+            if offset >= 0 {
+                0
+            } else {
+                order.len() - 1
+            }
+        }
+    };
+    let target = order[next];
+    order.shrink_to_fit();
+    state.mru_cycle = Some(SessionMruCycle { order, index: next });
+    Some(select_session_inner(state, target, false, true))
+}
+
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    select_session_with_read(state, session, true)
+}
+
+fn select_session_with_read(
+    state: &mut AppState,
+    session: SessionId,
+    mark_read: bool,
+) -> Vec<Action> {
+    select_session_inner(state, session, true, mark_read)
+}
+fn select_session_inner(
+    state: &mut AppState,
+    session: SessionId,
+    record_mru: bool,
+    mark_read: bool,
+) -> Vec<Action> {
     if state.model.session(session).is_none() {
         return Vec::new();
     }
+    if record_mru {
+        commit_mru_cycle(state);
+        record_session_mru(state, session);
+    }
+    if let Some(active) = state.model.active {
+        state.model.note_session_visit(active);
+    }
     state.model.active = Some(session);
-    state.model.unread.remove(&session);
+    state.model.note_session_visit(session);
+    if mark_read {
+        state.model.mark_session_read(session);
+    }
     state.chat_open = true;
     state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
+    state.open_at_last_layout_pending = true;
     let mut actions = vec![
         Action::Transcript(transcript::Msg::SessionChanged),
         Action::Composer(composer::Msg::SessionChanged),
@@ -2716,6 +3815,9 @@ fn start_session(state: &mut AppState, text: String, attachments: Vec<Attachment
 }
 
 fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
+    if !is_mru_cycle_command(&command.id) {
+        commit_mru_cycle(state);
+    }
     if command.id == "session.tree" {
         return vec![Action::Tree(tree::Msg::Command(command))];
     }
@@ -2733,6 +3835,109 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "help" => vec![Action::Help(help::Msg::Command(command))],
         _ => app_command(state, command),
     }
+}
+
+fn looks_like_usage_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("rate limit")
+        || message.contains("usage limit")
+        || message.contains("quota exceeded")
+        || message.contains("insufficient quota")
+        || message.contains("too many requests")
+        || message.contains("429")
+}
+
+fn usage_limit_reset(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    let meta = state.model.session(session)?;
+    let usage = state.model.usage.get(&meta.account)?;
+    usage
+        .windows()
+        .iter()
+        .filter(|window| window.used_pct >= 99.0)
+        .filter_map(|window| window.resets_at)
+        .filter(|reset| *reset > state.model.now)
+        .max()
+}
+
+fn title_session(state: &AppState, session: SessionId) -> String {
+    state
+        .model
+        .session(session)
+        .map_or_else(|| "a chat".to_owned(), |meta| meta.title.clone())
+}
+
+fn scheduled_usage_resume(state: &AppState, session: SessionId) -> Option<DateTime<Utc>> {
+    state
+        .model
+        .configs
+        .get(&session)
+        .and_then(|config| config.usage_resume_reset)
+}
+
+fn toggle_resume_at_reset(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    if scheduled_usage_resume(state, session).is_some() {
+        return vec![
+            Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            })),
+            notice(
+                NoticeLevel::Info,
+                format!(
+                    "Cancelled the scheduled reset resume for {}.",
+                    title_session(state, session)
+                ),
+            ),
+        ];
+    }
+    if state
+        .model
+        .session(session)
+        .is_none_or(|meta| meta.archived)
+    {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Choose an unarchived chat before scheduling a reset resume.",
+        )];
+    }
+    if state.model.status_of(session) != SessionStatus::Failed {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Only a failed chat can be scheduled to resume at reset.",
+        )];
+    }
+    let limited = state
+        .model
+        .transcripts
+        .get(&session)
+        .and_then(|transcript| transcript.last_error())
+        .is_some_and(|error| looks_like_usage_limit(&error.message));
+    if !limited {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "That failure does not look like a usage limit.",
+        )];
+    }
+    let Some(reset) = usage_limit_reset(state, session) else {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "The provider has not reported a future usage reset for this account.",
+        )];
+    };
+    let when = reset.format("%Y-%m-%d %H:%M UTC");
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::UsageResume(Some(reset)),
+        })),
+        notice(
+            NoticeLevel::Info,
+            format!(
+                "Will resume {} at {when}. Run /resume-at-reset again to cancel.",
+                title_session(state, session)
+            ),
+        ),
+    ]
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
@@ -3147,6 +4352,62 @@ fn compare_created(state: &mut AppState, session: SessionId, account: AccountId)
     actions
 }
 
+fn pr_merge_method_picker(cwd: PathBuf, auto: bool, target: Option<String>) -> picker::Spec {
+    picker::Spec {
+        title: if auto {
+            "Enable auto-merge for the linked pull request".into()
+        } else {
+            "Merge the linked pull request".into()
+        },
+        kind: picker::Kind::List(vec![
+            picker::Item::new("cancel", "Cancel"),
+            picker::Item::new("merge", "Create a merge commit"),
+            picker::Item::new("squash", "Squash and merge"),
+            picker::Item::new("rebase", "Rebase and merge"),
+        ]),
+        purpose: Purpose::GitPrMergeMethod { cwd, auto, target },
+    }
+}
+
+fn pull_request_status_choice(cwd: PathBuf, target: String, value: String) -> Vec<Action> {
+    match value.as_str() {
+        pull_request::ACTION_APPROVE => vec![confirm(
+            "Approve the linked pull request?".into(),
+            "approve",
+            "Approve the pull request",
+            Purpose::GitPrApprove {
+                cwd,
+                target: Some(target.clone()),
+            },
+        )],
+        pull_request::ACTION_MERGE => vec![Action::OpenPicker(pr_merge_method_picker(
+            cwd.clone(),
+            false,
+            Some(target.clone()),
+        ))],
+        pull_request::ACTION_AUTO_MERGE => {
+            vec![Action::OpenPicker(pr_merge_method_picker(
+                cwd.clone(),
+                true,
+                Some(target.clone()),
+            ))]
+        }
+        pull_request::ACTION_DISABLE_AUTO_MERGE => vec![confirm(
+            "Disable auto-merge for the linked pull request?".into(),
+            "disable-auto-merge",
+            "Disable auto-merge",
+            Purpose::GitPrAutoMergeDisable {
+                cwd,
+                target: Some(target),
+            },
+        )],
+        _ => vec![
+            Action::Effect(Effect::CopyText(value)),
+            notice(NoticeLevel::Success, "Copied to clipboard."),
+        ],
+    }
+}
+
 fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action {
     Action::OpenPicker(picker::Spec {
         title,
@@ -3477,7 +4738,9 @@ fn snooze_deadline(value: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Ut
     if seconds <= 0 {
         return None;
     }
-    Some(Some(now + chrono::Duration::seconds(seconds)))
+    Some(Some(now.checked_add_signed(
+        chrono::Duration::try_seconds(seconds)?,
+    )?))
 }
 
 fn local_datetime(date: chrono::NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
@@ -3599,7 +4862,6 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
     let mut seconds = 0i64;
     let mut digits = String::new();
     let mut unit = String::new();
-    let mut consumed = false;
     let mut flush = |digits: &mut String, unit: &mut String| -> Option<()> {
         if digits.is_empty() {
             return None;
@@ -3622,19 +4884,18 @@ fn parse_custom_snooze(input: &str, now: DateTime<Utc>) -> Option<Option<DateTim
         if c.is_ascii_digit() {
             if !unit.is_empty() && !digits.is_empty() {
                 flush(&mut digits, &mut unit)?;
-                consumed = true;
             }
             digits.push(c);
         } else if c.is_whitespace() {
             continue;
-        } else if c.is_ascii_alphabetic() {
+        } else if c.is_ascii_alphabetic() && !digits.is_empty() {
             unit.push(c);
         } else {
             return None;
         }
     }
     flush(&mut digits, &mut unit)?;
-    if !consumed && seconds == 0 || seconds <= 0 {
+    if seconds <= 0 {
         return None;
     }
     let delta = chrono::Duration::try_seconds(seconds)?;
@@ -3757,22 +5018,21 @@ fn wake_picker(state: &AppState) -> Vec<Action> {
     })]
 }
 
+fn next_sidebar_session(state: &AppState) -> Option<SessionId> {
+    let sessions = sidebar::sessions_in_order(&state.sidebar, &state.model);
+    let current = state
+        .model
+        .active
+        .and_then(|id| sessions.iter().position(|item| *item == id));
+    current
+        .and_then(|index| sessions.get(index + 1))
+        .or_else(|| sessions.first())
+        .copied()
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
-    let step_session = |offset: isize| {
-        let sessions = sessions();
-        let count = sessions.len() as isize;
-        let current = state
-            .model
-            .active
-            .and_then(|active| sessions.iter().position(|id| *id == active));
-        let next = match current {
-            Some(index) => (index as isize + offset).rem_euclid(count.max(1)) as usize,
-            None => 0,
-        };
-        sessions.get(next).copied().map(Action::SelectSession)
-    };
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
@@ -4367,25 +5627,46 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     "Wait for the current turn and queued prompts before retrying.",
                 )];
             }
-            let transcript_latest = state
-                .model
-                .transcripts
-                .get(&session)
-                .and_then(|transcript| transcript.user_messages().next());
+            let transcript = state.model.transcripts.get(&session);
+            let transcript_latest = transcript.and_then(|transcript| transcript.user_messages().next());
+            let submissions = state.prompt_submissions.get(&session);
             let Some(latest) = transcript_latest.or_else(|| {
-                state
-                    .last_prompts
-                    .get(&session)
-                    .map(|(text, _)| text.as_str())
+                submissions
+                    .and_then(|prompts| prompts.last())
+                    .map(|prompt| prompt.text.as_str())
             }) else {
                 return vec![notice(NoticeLevel::Info, "No earlier prompt to retry.")];
             };
-            let (text, attachments) = state
-                .last_prompts
-                .get(&session)
-                .filter(|(text, _)| text == latest)
-                .cloned()
+            let cached = if let Some(transcript) = transcript {
+                let latest_index = transcript.user_messages().count().checked_sub(1);
+                submissions.and_then(|prompts| {
+                    let turns = aligned_prompt_turns(transcript, prompts);
+                    prompts
+                        .iter()
+                        .zip(turns)
+                        .rev()
+                        .find(|(_, prompt_turn)| *prompt_turn == latest_index)
+                        .map(|(prompt, _)| prompt)
+                })
+            } else {
+                submissions.and_then(|prompts| prompts.last())
+            }
+            .filter(|prompt| prompt_submission_matches(prompt, latest));
+            let cache_missing = cached.is_none();
+            let attachments_evicted = cached.is_some_and(|prompt| prompt.attachments_evicted);
+            let (text, attachments) = cached
+                .map(|prompt| (prompt.text.clone(), prompt.attachments.clone()))
                 .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
+            if attachments_evicted
+                || (cache_missing
+                    && (text.trim().is_empty() || text == "[attachment]")
+                    && attachments.is_empty())
+            {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "The original attachment is no longer available; resend it before retrying.",
+                )];
+            }
             vec![Action::SubmitPrompt {
                 session,
                 text,
@@ -4469,7 +5750,92 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
-        "session.next" => step_session(1).map(|action| vec![action]),
+        "git.prApprove" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Approve the linked pull request?".into(),
+                "approve",
+                "Approve the pull request",
+                Purpose::GitPrApprove {
+                    cwd: meta.cwd.clone(),
+                    target: None,
+                },
+            )]
+        }),
+        "git.prMerge" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::OpenPicker(pr_merge_method_picker(meta.cwd.clone(), false, None))]
+        }),
+        "git.prAutoMerge" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::OpenPicker(pr_merge_method_picker(meta.cwd.clone(), true, None))]
+        }),
+        "git.prAutoMergeDisable" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Disable auto-merge for the linked pull request?".into(),
+                "disable-auto-merge",
+                "Disable auto-merge",
+                Purpose::GitPrAutoMergeDisable {
+                    cwd: meta.cwd.clone(),
+                    target: None,
+                },
+            )]
+        }),
+        "git.prStatus" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PullRequestStatus {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
+        "git.prApproveHead" => command_session_meta(state, &command).map(|meta| {
+            vec![confirm(
+                "Approve the pull request for this branch?".into(),
+                "approve",
+                "Approve pull request",
+                Purpose::ApprovePullRequest {
+                    session: meta.id,
+                    cwd: meta.cwd.clone(),
+                },
+            )]
+        }),
+        "git.prMergePinned" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PreparePullRequestMerge {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
+        "git.prReview" => command_session_meta(state, &command).map(|meta| {
+            vec![Action::Effect(Effect::PreparePullRequestReview {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+            })]
+        }),
+        "git.prWatch" => command_session_meta(state, &command).map(|meta| {
+            let enable = match command.arg.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(arg) if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("start") => {
+                    Some(true)
+                }
+                Some(arg) if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("stop") => {
+                    Some(false)
+                }
+                Some(_) => return vec![notice(NoticeLevel::Warning, "Usage: /pr-watch [on|off]")],
+            };
+            vec![Action::Effect(Effect::WatchPullRequest {
+                session: meta.id,
+                cwd: meta.cwd.clone(),
+                enable,
+            })]
+        }),
+        "session.recent" => state
+            .model
+            .previous_recent_session(|session| {
+                state.model.session(session).is_some_and(|meta| {
+                    !meta.archived
+                        && visible_project(state, meta.project)
+                        && !sidebar::is_snoozed(&state.sidebar, session)
+                })
+            })
+            .map(|session| vec![Action::SelectSession(session)]),
+        "session.next" => step_mru_session(state, 1),
+        "session.nextSidebar" => next_sidebar_session(state).map(|id| vec![Action::SelectSession(id)]),
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
@@ -4487,7 +5853,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ResumeSession,
             })],
         }),
-        "session.prev" => step_session(-1).map(|action| vec![action]),
+        "session.prev" => step_mru_session(state, -1),
         "session.search" => match command.arg.as_deref().map(str::trim) {
             Some(query) if !query.is_empty() => Some(start_global_search(state, query)),
             _ => Some(vec![Action::OpenPicker(picker::Spec {
@@ -4604,7 +5970,22 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.resumeAtReset" => target_session(state, &command)
+            .map(|session| toggle_resume_at_reset(state, session)),
         "session.snooze" => target_session(state, &command).map(|session| snooze_picker(state, session)),
+        "session.toggleRead" => target_session(state, &command).map(|session| {
+            if state.model.session(session).is_none() {
+                return vec![notice(NoticeLevel::Info, "That chat no longer exists.")];
+            }
+            let unread = state.model.toggle_session_read(session);
+            vec![
+                Action::Effect(Effect::SavePrefs),
+                notice(
+                    NoticeLevel::Success,
+                    if unread { "Marked chat unread." } else { "Marked chat read." },
+                ),
+            ]
+        }),
         "session.wake" => match &command.arg {
             Some(arg) => Some(match arg.parse::<SessionId>() {
                 Ok(session) => wake_session(state, session),
@@ -4617,6 +5998,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
+        "session.unarchiveLast" => match sidebar::most_recent_archived(&state.sidebar, &state.model) {
+            Some(session) => Some(vec![engine(EngineCommand::UnarchiveSession { session })]),
+            None => Some(vec![notice(
+                NoticeLevel::Info,
+                "No archived sessions.".to_owned(),
+            )]),
+        },
         "session.unarchive" => match &command.arg {
             Some(arg) => arg.parse::<SessionId>().ok().and_then(|session| {
                 state
@@ -4727,6 +6115,27 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 vec![Action::Effect(Effect::CopyText(
                     meta.cwd.to_string_lossy().into_owned(),
                 ))]
+            }),
+        "session.copyOpenCommand" => target_session(state, &command)
+            .and_then(|session| state.model.session(session).map(|_| session))
+            .map(|session| {
+                if let Some(reopen) = state.model.resume_sessions.get(&session).copied() {
+                    let mut actions = vec![Action::Effect(Effect::CopyText(
+                        state.open_command.command(reopen),
+                    ))];
+                    if state.open_command.engine_token_unavailable {
+                        actions.push(notice(
+                            NoticeLevel::Warning,
+                            "The pasted command needs HYPERLATTICE_ENGINE_TOKEN for this remote daemon.",
+                        ));
+                    }
+                    actions
+                } else {
+                    vec![notice(
+                        NoticeLevel::Warning,
+                        "This chat does not have a reopenable session ID yet.",
+                    )]
+                }
             }),
         "project.add" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Add a project directory".into(),
@@ -5231,6 +6640,69 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
+        Purpose::GitPrApprove { cwd, target } if value == "approve" => {
+            vec![Action::Effect(Effect::Git(GitAction::ApprovePr {
+                cwd,
+                target,
+            }))]
+        }
+        Purpose::GitPrMergeMethod { cwd, auto, target }
+            if matches!(value.as_str(), "merge" | "squash" | "rebase") =>
+        {
+            vec![Action::Effect(Effect::Git(GitAction::MergePr {
+                cwd,
+                method: value,
+                auto,
+                target,
+            }))]
+        }
+        Purpose::GitPrAutoMergeDisable { cwd, target } if value == "disable-auto-merge" => {
+            vec![Action::Effect(Effect::Git(GitAction::DisableAutoMergePr {
+                cwd,
+                target,
+            }))]
+        }
+        Purpose::PullRequestStatus { cwd, target } => {
+            pull_request_status_choice(cwd, target, value)
+        }
+        Purpose::PullRequestReviewVerdict {
+            session,
+            cwd,
+            number,
+            head,
+        } => {
+            if value == "cancel" {
+                Vec::new()
+            } else {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Review body for PR #{number} (optional)"),
+                    kind: picker::Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::PullRequestReviewBody {
+                        session,
+                        cwd,
+                        number,
+                        head,
+                        verdict: value,
+                    },
+                })]
+            }
+        }
+        Purpose::PullRequestReviewBody {
+            session,
+            cwd,
+            number,
+            head,
+            verdict,
+        } => vec![Action::Effect(Effect::ReviewPullRequest {
+            session,
+            cwd,
+            number,
+            head,
+            verdict,
+            body: value,
+        })],
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
@@ -5382,6 +6854,23 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 branch,
             }))]
         }
+        Purpose::ApprovePullRequest { session, cwd } if value == "approve" => {
+            vec![Action::Effect(Effect::ApprovePullRequest { session, cwd })]
+        }
+        Purpose::MergePullRequest {
+            session,
+            cwd,
+            number,
+            head,
+        } if value != "cancel" => {
+            vec![Action::Effect(Effect::MergePullRequest {
+                session,
+                cwd,
+                number,
+                head,
+                method: value,
+            })]
+        }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
         }),
@@ -5428,6 +6917,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }
             "composer" => vec![Action::Composer(composer::Msg::Picked { tag, value })],
             "sidebar" => vec![Action::Sidebar(sidebar::Msg::Picked { tag, value })],
+            "review" => vec![Action::Review(review::Msg::Picked { tag, value })],
             "settings" => vec![Action::Settings(settings::Msg::Picked { tag, value })],
             "tree" => vec![Action::Tree(tree::Msg::Picked { tag, value })],
             "terminal" => vec![Action::Terminal(terminal::Msg::Picked { tag, value })],
@@ -5538,6 +7028,11 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::GitNewBranch { .. }
         | Purpose::GitCommit { .. }
         | Purpose::GitPrTitle { .. }
+        | Purpose::GitPrApprove { .. }
+        | Purpose::GitPrMergeMethod { .. }
+        | Purpose::GitPrAutoMergeDisable { .. }
+        | Purpose::ApprovePullRequest { .. }
+        | Purpose::MergePullRequest { .. }
         | Purpose::SignInValue { .. }
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
@@ -5866,6 +7361,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         focus: state.focus,
         active: state.model.active,
         usage_show_remaining: state.usage_show_remaining,
+        language: state.language,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));
@@ -5928,7 +7424,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         let surface = layout::surface(
             layout,
             pane.area,
-            composer::wrapped_height(composer_state, pane.area.width),
+            composer::wrapped_height(composer_state, pane.area.width, &state.model, active),
         );
         let pane_cx = ViewCx {
             layout: &surface,
@@ -5975,7 +7471,137 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text, with_prefs};
     use chrono::Timelike;
-    use hl_core::{AgentQuestion, QuestionOption, RequestId};
+    use hl_core::{
+        AgentQuestion, QuestionOption, RequestId, SessionConfig, UsageState, UsageWindow,
+    };
+
+    #[test]
+    fn recent_command_returns_to_the_previous_chat() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        assert_eq!(state.model.active, Some(*third));
+
+        update(&mut state, Action::Command(Command::new("session.recent")));
+        assert_eq!(state.model.active, Some(*second));
+        update(&mut state, Action::Command(Command::new("session.recent")));
+        assert_eq!(state.model.active, Some(*third));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_removed_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(3)
+            .map(|session| session.id)
+            .collect();
+        let [first, second, third] = sessions.as_slice() else {
+            panic!("fixture has three sessions");
+        };
+        for session in [*first, *second, *third] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(*second)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn ctrl_tab_skips_snoozed_and_archived_chats() {
+        let mut state = booted(100, 30);
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .take(4)
+            .map(|session| session.id)
+            .collect();
+        let [first, snoozed, archived, current] = sessions.as_slice() else {
+            panic!("fixture has four sessions");
+        };
+        for session in [*first, *snoozed, *archived, *current] {
+            update(&mut state, Action::SelectSession(session));
+        }
+        sidebar::snooze(&mut state.sidebar, &state.model, *snoozed, None);
+        let mut meta = state.model.session(*archived).unwrap().clone();
+        meta.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(*first));
+    }
+
+    #[test]
+    fn retargeting_a_chat_pane_records_the_chat_it_leaves() {
+        let mut state = booted(220, 50);
+        let first = state.model.active.unwrap();
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.id != first)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat && Some(pane.id) != state.target)
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane,
+                session: Some(second),
+            }),
+        );
+
+        update(&mut state, Action::Retarget(Some(pane)));
+        assert_eq!(state.model.active, Some(second));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(first));
+    }
+
+    #[test]
+    fn retargeting_a_chat_pane_repositions_after_layout_settles() {
+        let mut state = booted(220, 50);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        assert!(state.target.is_some());
+        state.open_at_last_layout_pending = false;
+
+        let mut effects = Vec::new();
+        let actions = step(&mut state, Action::Retarget(None), &mut effects);
+        assert!(state.open_at_last_layout_pending);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Transcript(transcript::Msg::SessionChanged)
+            ))
+        );
+    }
 
     #[test]
     fn initial_history_load_begins_event_deferral() {
@@ -5995,6 +7621,214 @@ mod tests {
             })),
         );
         assert!(state.model.forward_syncing(session));
+    }
+
+    #[test]
+    fn a_synced_prompt_echo_does_not_duplicate_the_local_prompt() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("older history".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "local prompt".into(),
+                attachments: Vec::new(),
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("local prompt".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("local prompt".into())],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 20,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let count = state.model.transcripts[&session]
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "local prompt")
+            })
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn an_image_only_prompt_matches_its_attachment_history_echo() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "perf-pass")
+            .expect("codex fixture session")
+            .id;
+        state.model.active = Some(session);
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("older history".into())],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+            },
+        );
+        for event in [
+            AgentEvent::UserMessage("[attachment]".into()),
+            AgentEvent::TextDelta("image reply".into()),
+        ] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent { session, event }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("[attachment]".into()),
+                    AgentEvent::TextDelta("image reply".into()),
+                ],
+                complete: false,
+                base_seq: 1,
+                next_seq: 3,
+                cursor_hash: 30,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let transcript = &state.model.transcripts[&session];
+        let prompts = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "[attachment]")
+            })
+            .count();
+        let replies = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::Assistant(text) if text == "image reply")
+            })
+            .count();
+        assert_eq!((prompts, replies), (1, 1));
+    }
+
+    #[test]
+    fn backfilling_history_restores_tool_output_from_the_tail() {
+        let mut state = booted(100, 20);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        let tool = hl_core::ToolCallId::new("split-tool");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                        id: tool.clone(),
+                        status: Some(hl_core::ToolStatus::Completed),
+                        title: Some("finished command".into()),
+                        content: Some(vec![hl_core::ToolContent::Text("captured output".into())]),
+                    }),
+                    AgentEvent::TextDelta("tail response\n".into()),
+                ],
+                complete: false,
+                base_seq: 10,
+                next_seq: 12,
+                cursor_hash: 20,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("prompt before the tool".into()),
+                    AgentEvent::ToolCall(hl_core::ToolCall {
+                        id: tool,
+                        kind: hl_core::ToolKind::Execute,
+                        title: "run command".into(),
+                        status: hl_core::ToolStatus::InProgress,
+                        content: Vec::new(),
+                    }),
+                ],
+                complete: true,
+                base_seq: 0,
+                next_seq: 12,
+                cursor_hash: 20,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let call = state.model.transcripts[&session]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::transcript::Item::Tool(call) => Some(call),
+                _ => None,
+            })
+            .expect("prepended tool call");
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
+        assert_eq!(call.title, "finished command");
+        assert_eq!(
+            call.content,
+            vec![hl_core::ToolContent::Text("captured output".into())]
+        );
     }
 
     #[test]
@@ -6108,6 +7942,88 @@ mod tests {
             Action::Engine(EngineEvent::SessionCleared { session }),
         );
         assert!(!state.context_alerts.contains_key(&session));
+    }
+
+    #[test]
+    fn removing_a_session_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(session)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: None
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn moving_or_archiving_a_chat_stops_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("active session");
+        let mut meta = state.model.session(session).unwrap().clone();
+        meta.title = "Renamed".into();
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::StopPullRequestWatch { .. })),
+            "{effects:?}"
+        );
+        meta.cwd = meta.cwd.join("elsewhere");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta.clone())),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat moved to another directory")
+            }),
+            "{effects:?}"
+        );
+        meta.archived = true;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(meta)),
+        );
+        assert!(
+            effects.contains(&Effect::StopPullRequestWatch {
+                session,
+                reason: Some("the chat was archived")
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_moves_its_pull_request_watch() {
+        let mut state = booted(100, 30);
+        let old = state.model.active.expect("active session");
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(0x5e55);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::MovePullRequestWatch {
+                old,
+                new: replacement.id,
+                cwd: replacement.cwd,
+            }),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -6536,6 +8452,126 @@ mod tests {
     }
 
     #[test]
+    fn usage_limited_chat_schedules_an_engine_resume() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "usage limit reached; try again later".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+
+        type_text(&mut state, "/resume-at-reset");
+        let effects = press(&mut state, "enter");
+
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+    }
+
+    #[test]
+    fn resume_at_reset_toggles_off_and_rejects_other_failures() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let account = state.model.session(session).unwrap().account;
+        let reset = state.model.now + chrono::Duration::minutes(30);
+        state.model.status.insert(session, SessionStatus::Failed);
+        state.model.usage.insert(
+            account,
+            UsageState::Fresh(vec![UsageWindow {
+                label: "Weekly".into(),
+                used_pct: 100.0,
+                resets_at: Some(reset),
+            }]),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "network offline".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::UsageResume(_),
+                ..
+            })
+        )));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "rate limit exceeded".into(),
+                    retryable: true,
+                }),
+            }),
+        );
+        state.model.status.insert(session, SessionStatus::Failed);
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(Some(reset)),
+            }))
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionConfig {
+                session,
+                config: SessionConfig {
+                    usage_resume_reset: Some(reset),
+                    ..SessionConfig::default()
+                },
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.resumeAtReset")),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::UsageResume(None),
+            }))
+        );
+    }
+
+    #[test]
     fn failing_a_session_drops_unresolved_resolution_submissions() {
         let mut state = booted(100, 30);
         let target = state
@@ -6646,6 +8682,885 @@ mod tests {
         );
 
         assert!(!render(&state).contains("your response was not applied"));
+    }
+
+    #[test]
+    fn an_empty_live_echo_for_an_image_only_prompt_is_suppressed() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.transcripts.remove(&session);
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![1, 2, 3].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage(String::new()),
+            }),
+        );
+
+        let transcript = &state.model.transcripts[&session];
+        let visible = transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item, crate::transcript::Item::User(text) if text == "[attachment]")
+            })
+            .count();
+        let blank = transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, crate::transcript::Item::User(text) if text.is_empty()))
+            .count();
+        assert_eq!((visible, blank), (1, 0));
+    }
+
+    #[test]
+    fn retry_preserves_an_attachment_only_submission() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment.clone()],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::UserMessage("[attachment]".into())],
+                complete: true,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 10,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn retry_after_rewinding_an_attachment_only_prompt_uses_the_retained_attachment() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            update(
+                &mut state,
+                Action::SubmitPrompt {
+                    session,
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 2 }),
+        );
+        assert_eq!(state.model.transcripts[&session].user_messages().count(), 2);
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            })]
+        );
+    }
+
+    #[test]
+    fn retry_after_rewinding_another_clients_turn_keeps_the_retained_attachment() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        let attachment = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment.clone()],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("another client's prompt".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 2 }),
+        );
+        assert_eq!(
+            state.model.transcripts[&session].user_messages().next(),
+            Some("[attachment]")
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn an_evicted_queued_attachment_warns_instead_of_retrying_an_earlier_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8, len: usize| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte; len].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1, 1)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        let queued = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id: queued,
+                text: String::new(),
+                attachments: vec![attachment(2, MAX_CACHED_PROMPT_BYTES + 1)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![TurnQueueChange::Removed { id: queued }],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("[attachment]".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "unexpected retry effects: {effects:?}"
+        );
+        assert!(render(&state).contains("attachment is no longer available"));
+    }
+
+    #[test]
+    fn a_cancelled_queued_attachment_does_not_capture_retry() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            },
+        );
+        let queued = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id: queued,
+                text: String::new(),
+                attachments: vec![attachment(2)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(EngineCommand::RemoveQueuedPrompt {
+                session,
+                id: queued,
+            })),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![TurnQueueChange::Removed { id: queued }],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            })]
+        );
+    }
+
+    #[test]
+    fn removing_an_evicted_queued_attachment_allows_a_text_retry() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let id = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id,
+                text: "inspect".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(
+                EngineCommand::SpliceQueuedPromptAttachments {
+                    session,
+                    id,
+                    text: None,
+                    start: 0,
+                    remove: 1,
+                    insert: Vec::new(),
+                },
+            )),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![
+                    TurnQueueChange::Enqueued {
+                        entry: TurnQueueEntry {
+                            id,
+                            kind: TurnQueueKind::Prompt,
+                            text: "inspect".into(),
+                            attachment_count: 0,
+                            attachment_revision: 1,
+                        },
+                    },
+                    TurnQueueChange::Removed { id },
+                ],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("inspect".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "inspect".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn replacing_an_evicted_queued_attachment_uses_the_replacement_for_retry() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let replacement = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![7].into(),
+        };
+        let id = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id,
+                text: "inspect".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(
+                EngineCommand::SpliceQueuedPromptAttachments {
+                    session,
+                    id,
+                    text: None,
+                    start: 0,
+                    remove: 1,
+                    insert: vec![replacement.clone()],
+                },
+            )),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![
+                    TurnQueueChange::Enqueued {
+                        entry: TurnQueueEntry {
+                            id,
+                            kind: TurnQueueKind::Prompt,
+                            text: "inspect".into(),
+                            attachment_count: 1,
+                            attachment_revision: 1,
+                        },
+                    },
+                    TurnQueueChange::Removed { id },
+                ],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("inspect".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "inspect".into(),
+                attachments: vec![replacement],
+            })]
+        );
+    }
+
+    #[test]
+    fn an_edited_queued_attachment_is_used_after_it_executes() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        let id = TurnQueueId::random();
+        update(
+            &mut state,
+            Action::QueuePrompt {
+                session,
+                id,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            },
+        );
+        update(
+            &mut state,
+            Action::Effect(Effect::Engine(
+                EngineCommand::SpliceQueuedPromptAttachments {
+                    session,
+                    id,
+                    text: None,
+                    start: 0,
+                    remove: 1,
+                    insert: vec![attachment(2)],
+                },
+            )),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TurnQueueChanges {
+                session,
+                changes: vec![
+                    TurnQueueChange::Enqueued {
+                        entry: TurnQueueEntry {
+                            id,
+                            kind: TurnQueueKind::Prompt,
+                            text: "".into(),
+                            attachment_count: 1,
+                            attachment_revision: 1,
+                        },
+                    },
+                    TurnQueueChange::Removed { id },
+                ],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("[attachment]".into()),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(2)],
+            })]
+        );
+    }
+
+    #[test]
+    fn retry_after_queued_attachment_followups_uses_the_final_attachment() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            let id = TurnQueueId::random();
+            update(
+                &mut state,
+                Action::QueuePrompt {
+                    session,
+                    id,
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Removed { id }],
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Running,
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage("[attachment]".into()),
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(2)],
+            })]
+        );
+    }
+
+    #[test]
+    fn rewinding_away_a_queued_attachment_followup_retries_the_prior_attachment() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(session));
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        for byte in [1, 2] {
+            let id = TurnQueueId::random();
+            update(
+                &mut state,
+                Action::QueuePrompt {
+                    session,
+                    id,
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Removed { id }],
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Running,
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage("[attachment]".into()),
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReverted { session, turn: 2 }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            })]
+        );
+    }
+
+    #[test]
+    fn reordered_queued_attachments_retry_in_execution_order() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = |byte: u8| Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![byte].into(),
+        };
+        let first = TurnQueueId::random();
+        let second = TurnQueueId::random();
+        for (id, byte) in [(first, 1), (second, 2)] {
+            update(
+                &mut state,
+                Action::QueuePrompt {
+                    session,
+                    id,
+                    text: String::new(),
+                    attachments: vec![attachment(byte)],
+                },
+            );
+        }
+        for id in [second, first] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::TurnQueueChanges {
+                    session,
+                    changes: vec![TurnQueueChange::Removed { id }],
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Running,
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::UserMessage("[attachment]".into()),
+                }),
+            );
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                }),
+            );
+        }
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: String::new(),
+                attachments: vec![attachment(1)],
+            })]
+        );
+    }
+
+    #[test]
+    fn prompt_submission_cache_discards_old_large_images() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let large = || Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![0; MAX_CACHED_PROMPT_BYTES / 2 + 1].into(),
+        };
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::SubmitPrompt {
+                    session,
+                    text: String::new(),
+                    attachments: vec![large()],
+                },
+            );
+        }
+
+        let prompts = &state.prompt_submissions[&session];
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].attachments_evicted);
+        assert!(prompts[0].attachments.is_empty());
+        assert!(!prompts[1].attachments_evicted);
+        assert_eq!(prompts[1].attachments.len(), 1);
+        assert!(
+            prompts.iter().map(prompt_submission_bytes).sum::<usize>() <= MAX_CACHED_PROMPT_BYTES
+        );
+    }
+
+    #[test]
+    fn retry_warns_when_a_large_attachment_was_evicted() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "inspect this screenshot".into(),
+                attachments: vec![Attachment::Image {
+                    mime: "image/png".into(),
+                    data: vec![0; MAX_CACHED_PROMPT_BYTES + 1].into(),
+                }],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. }))),
+            "unexpected retry effects: {effects:?}"
+        );
+        assert!(render(&state).contains("attachment is no longer available"));
+    }
+
+    #[test]
+    fn retry_treats_attachment_marker_as_literal_text_when_it_was_not_a_placeholder() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "[attachment]".into(),
+                attachments: Vec::new(),
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "[attachment]".into(),
+                attachments: Vec::new(),
+            })]
+        );
     }
 
     #[test]
@@ -7124,6 +10039,87 @@ mod tests {
     }
 
     #[test]
+    fn copy_open_command_uses_the_bound_resume_id() {
+        let mut state = booted(100, 30);
+        let session = state.model.active_session().unwrap().id;
+        let resume = SessionId::from_u128(0xABC);
+        let missing = SessionId::from_u128(0xDEAD);
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    missing.to_string()
+                )),
+            )
+            .is_empty()
+        );
+        let mut unbound = state.model.active_session().unwrap().clone();
+        unbound.id = SessionId::from_u128(0xEEE);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(unbound)),
+        );
+        assert!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg(
+                    "session.copyOpenCommand",
+                    SessionId::from_u128(0xEEE).to_string()
+                )),
+            )
+            .is_empty()
+        );
+        assert!(render(&state).contains("does not have a reopenable session ID"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+
+        state.open_command.engine_token_unavailable = true;
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.copyOpenCommand")),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::CopyText(format!("hyperlattice open {resume}"))]
+        );
+        assert!(render(&state).contains("needs HYPERLATTICE_ENGINE_TOKEN"));
+    }
+
+    #[test]
+    fn open_command_preserves_custom_paths_and_remote_endpoint() {
+        let session = SessionId::from_u128(0xABC);
+        let context = OpenCommandContext {
+            config_dir: Some(PathBuf::from("/tmp/hyper lattice/config")),
+            data_dir: Some(PathBuf::from("/tmp/hyperlattice/data")),
+            engine_server: Some("tcp://builder.example:7331".into()),
+            engine_token_unavailable: false,
+        };
+
+        assert_eq!(
+            context.command(session),
+            format!(
+                "hyperlattice --config-dir '/tmp/hyper lattice/config' --data-dir /tmp/hyperlattice/data --engine-server tcp://builder.example:7331 open {session}"
+            )
+        );
+    }
+
+    #[test]
     fn handoff_command_loads_history_then_prepares_workspace_transfer() {
         let mut state = booted(100, 30);
         let meta = state.model.active_session().unwrap().clone();
@@ -7212,6 +10208,88 @@ mod tests {
             }))
         );
         assert_eq!(state.model.active, Some(SessionId::from_u128(0xF01)));
+    }
+
+    #[test]
+    fn handoff_aliases_survive_import_order_and_split_on_unarchive() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let source_meta = state.model.active_session().unwrap().clone();
+        let mut prefs = state.prefs();
+        prefs.session_groups.insert("release".into(), vec![source]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        let handoff_cwd = PathBuf::from("/tmp/handoff-worktree");
+        update(
+            &mut state,
+            Action::SessionImported {
+                title: source_meta.title.clone(),
+                cwd: handoff_cwd.clone(),
+                events: Vec::new(),
+                provider: Some("codex".into()),
+                native_id: Some("native-1".into()),
+                archive_source: Some(source),
+            },
+        );
+
+        let mut imported = source_meta.clone();
+        imported.id = SessionId::from_u128(0xF01);
+        imported.cwd = handoff_cwd;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(imported.clone())),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut archived_source = state.model.session(source).unwrap().clone();
+        archived_source.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived_source)),
+        );
+        assert!(sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut restored_source = state.model.session(source).unwrap().clone();
+        restored_source.archived = false;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(restored_source)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(sidebar::session_in_group(&state.sidebar, source));
+        assert!(!sidebar::session_in_group(&state.sidebar, imported.id));
+
+        let mut prefs = state.prefs();
+        prefs
+            .session_groups
+            .insert("handoff".into(), vec![imported.id]);
+        sidebar::apply_prefs(&mut state.sidebar, &prefs);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session: imported.id,
+                native_id: "native-1".into(),
+                resume_session: source,
+            }),
+        );
+        let prefs = state.prefs();
+        assert_eq!(prefs.session_groups.get("release"), Some(&vec![source]));
+        assert_eq!(
+            prefs.session_groups.get("handoff"),
+            Some(&vec![imported.id])
+        );
+        assert!(!prefs.session_resume_ids.contains_key(&imported.id));
+        assert_eq!(
+            prefs.session_split_resume_ids.get(&imported.id),
+            Some(&source)
+        );
     }
 
     #[test]
@@ -7633,6 +10711,141 @@ mod tests {
     }
 
     #[test]
+    fn toggle_read_marks_a_chat_unread_and_persists_it() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.read_state_unread(session));
+        assert!(state.model.manual_unread.contains(&session));
+        assert!(!state.model.unread.contains(&session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.read_state_unread(session));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn manual_unread_survives_background_output_and_clears_on_revisit() {
+        let mut state = booted(100, 30);
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.toggleRead",
+                background.to_string(),
+            )),
+        );
+        assert!(state.model.read_state_unread(background));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TextDelta("new output".into()),
+            }),
+        );
+        assert!(state.model.unread.contains(&background));
+        assert!(state.model.manual_unread.contains(&background));
+
+        update(&mut state, Action::SelectSession(background));
+        assert!(!state.model.read_state_unread(background));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn automatic_startup_restore_preserves_manual_unread() {
+        let session = SessionId::from_u128(0xC06);
+        let prefs = crate::prefs::Prefs {
+            save_prompt_history: false,
+            last_session: Some(session),
+            manual_unread_sessions: vec![session],
+            ..crate::prefs::Prefs::default()
+        };
+        let state = crate::testing::booted_with_prefs(100, 30, prefs);
+        assert_eq!(state.model.active, Some(session));
+        assert!(state.model.read_state_unread(session));
+        assert_eq!(state.prefs().manual_unread_sessions, vec![session]);
+    }
+
+    #[test]
+    fn manual_unread_lifecycle_changes_save_prefs() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&session));
+
+        state.model.manual_unread.insert(session);
+        let mut replacement = state.model.session(session).unwrap().clone();
+        replacement.id = SessionId::from_u128(0xD01);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: session,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(state.model.manual_unread.contains(&replacement.id));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionRemoved(replacement.id)),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.model.manual_unread.contains(&replacement.id));
+    }
+
+    #[test]
+    fn manual_unread_persists_the_bound_resume_identity() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let resume = SessionId::from_u128(0xABC);
+        state.model.manual_unread.insert(session);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionBound {
+                session,
+                native_id: "native-1".into(),
+                resume_session: resume,
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        let saved = state.prefs().manual_unread_sessions;
+        assert_eq!(saved.len(), 2);
+        assert!(saved.contains(&session));
+        assert!(saved.contains(&resume));
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.toggleRead")),
+        );
+        assert!(!state.model.manual_unread.contains(&session));
+        assert!(!state.model.manual_unread.contains(&resume));
+        assert!(state.prefs().manual_unread_sessions.is_empty());
+    }
+
+    #[test]
     fn attention_selection_reveals_a_chat_collapsed_behind_the_terminal() {
         let mut state = booted(140, 30);
         update(&mut state, Action::Command(Command::new("terminal.toggle")));
@@ -7903,6 +11116,9 @@ mod tests {
         assert_eq!(parse_custom_snooze("garbage", now), None);
         assert_eq!(parse_custom_snooze("90", now), None);
         assert_eq!(parse_custom_snooze("", now), None);
+        assert_eq!(parse_custom_snooze("h2", now), None);
+        assert_eq!(snooze_deadline("9223372036854775807", now), None);
+        assert_eq!(snooze_deadline("10000000000000", now), None);
         assert_eq!(parse_custom_snooze("0am", now), None);
         assert_eq!(parse_custom_snooze("13pm", now), None);
         assert_eq!(parse_custom_snooze("23am", now), None);
@@ -8717,6 +11933,229 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_u_restores_the_most_recently_archived_session_first() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
+        let [first, second] = ids[..2] else {
+            panic!("fixture needs two sessions");
+        };
+        for session in [first, second] {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(meta)),
+            );
+        }
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: second
+            })]
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![second, first],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn snapshot_archive_order_controls_unarchive_last() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(2).map(|meta| meta.id).collect();
+        let [first, second] = ids[..2] else {
+            panic!("fixture needs two sessions");
+        };
+        let mut snapshot = hl_engine::fake::fixture(crate::testing::now()).snapshot;
+        for meta in &mut snapshot.sessions {
+            if meta.id == first || meta.id == second {
+                meta.archived = true;
+            }
+        }
+        snapshot.archive_order = vec![second, first];
+        update(&mut state, Action::Engine(EngineEvent::Snapshot(snapshot)));
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn unarchive_last_skips_sessions_in_archived_projects() {
+        let mut state = booted(120, 30);
+        let first = state.model.sessions().next().unwrap().id;
+        let first_project = state.model.session(first).unwrap().project;
+        let second = state
+            .model
+            .sessions()
+            .find(|meta| meta.project != first_project)
+            .unwrap()
+            .id;
+        let second_project = state.model.session(second).unwrap().project;
+        for session in [first, second] {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(meta)),
+            );
+        }
+        let mut prefs = state.prefs();
+        prefs.archived_projects.push(second_project);
+        crate::sidebar::apply_prefs(&mut state.sidebar, &prefs);
+
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: first
+            })]
+        );
+    }
+
+    #[test]
+    fn archive_restore_order_moves_rearchived_sessions_to_the_end() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(3).map(|meta| meta.id).collect();
+        let [first, second, third] = ids[..3] else {
+            panic!("fixture needs three sessions");
+        };
+        let set_archived = |state: &mut crate::app::AppState, session, archived| {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = archived;
+            update(state, Action::Engine(EngineEvent::SessionUpserted(meta)));
+        };
+        set_archived(&mut state, first, true);
+        set_archived(&mut state, second, true);
+        set_archived(&mut state, third, true);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: third
+            })]
+        );
+
+        set_archived(&mut state, second, false);
+        set_archived(&mut state, second, true);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: second
+            })]
+        );
+    }
+
+    #[test]
+    fn unarchive_last_preserves_selection_across_multi_engine_and_rescan_updates() {
+        let mut state = booted(120, 30);
+        let ids: Vec<_> = state.model.sessions().take(4).map(|meta| meta.id).collect();
+        let [active, s1, s2, s3] = ids[..4] else {
+            panic!("fixture needs four sessions");
+        };
+        state.model.active = Some(active);
+        let set_archived = |state: &mut crate::app::AppState, session, archived| {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = archived;
+            update(state, Action::Engine(EngineEvent::SessionUpserted(meta)));
+        };
+
+        // Multi-engine sync: s1 unarchived elsewhere while s3 is archived locally.
+        set_archived(&mut state, s1, true);
+        set_archived(&mut state, s2, true);
+        set_archived(&mut state, s1, false);
+        set_archived(&mut state, s3, true);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+
+        // Post-startup rescan arrival in reverse order followed by authoritative ArchiveOrder.
+        set_archived(&mut state, s2, false);
+        set_archived(&mut state, s3, false);
+        set_archived(&mut state, s3, true); // unbound archived first locally
+        set_archived(&mut state, s2, true); // rescanned native arriving out of order
+        set_archived(&mut state, s1, true); // rescanned native arriving out of order
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::ArchiveOrder {
+                sessions: vec![s1, s2, s3],
+            }),
+        );
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s3
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+        set_archived(&mut state, s3, false);
+        assert_eq!(
+            press(&mut state, "ctrl+shift+u"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: s2
+            })]
+        );
+        assert_eq!(state.model.active, Some(active));
+    }
+
+    #[test]
+    fn merge_method_selection_carries_the_pinned_pull_request_head() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state.model.session(session).unwrap().cwd.clone();
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Merge PR #42 Add watcher using…".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("merge", "Create a merge commit"),
+                    picker::Item::new("squash", "Squash and merge"),
+                    picker::Item::new("rebase", "Rebase and merge"),
+                ]),
+                purpose: Purpose::MergePullRequest {
+                    session,
+                    cwd: cwd.clone(),
+                    number: 42,
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                },
+            }),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::MergePullRequest {
+                session,
+                cwd,
+                number: 42,
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+                method: "squash".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn structured_reviews_render_and_can_be_fixed() {
         let mut state = booted(120, 30);
         let session = state.model.active.unwrap();
@@ -8845,6 +12284,177 @@ mod tests {
         press(&mut state, "esc");
         press(&mut state, "esc");
 
+        type_text(&mut state, "/pr-status");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PullRequestStatus {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Approve the pull request for this branch?"));
+        assert!(press(&mut state, "enter").is_empty());
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        assert!(press(&mut state, "esc").is_empty());
+        type_text(&mut state, "/pr-approve-head");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ApprovePullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        type_text(&mut state, "/pr-merge-pinned");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PreparePullRequestMerge {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+
+        type_text(&mut state, "/pr-approve");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Approve the linked pull request?"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::ApprovePr {
+                cwd: session.cwd.clone(),
+                target: None,
+            })]
+        );
+
+        type_text(&mut state, "/pr-merge");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Merge the linked pull request"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::MergePr {
+                cwd: session.cwd.clone(),
+                method: "merge".into(),
+                auto: false,
+                target: None,
+            })]
+        );
+
+        type_text(&mut state, "/pr-auto-merge");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Enable auto-merge for the linked pull request"));
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::MergePr {
+                cwd: session.cwd.clone(),
+                method: "squash".into(),
+                auto: true,
+                target: None,
+            })]
+        );
+
+        type_text(&mut state, "/pr-auto-merge-off");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Disable auto-merge for the linked pull request?"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::DisableAutoMergePr {
+                cwd: session.cwd.clone(),
+                target: None,
+            })]
+        );
+
+        type_text(&mut state, "/pr-review");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::PreparePullRequestReview {
+                session: session.id,
+                cwd: session.cwd.clone(),
+            }]
+        );
+        let head = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Review PR #42".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("approve", "Approve"),
+                    picker::Item::new("comment", "Comment"),
+                    picker::Item::new("request-changes", "Request changes"),
+                ]),
+                purpose: Purpose::PullRequestReviewVerdict {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    number: 42,
+                    head: head.clone(),
+                },
+            }),
+        );
+        assert!(press(&mut state, "enter").is_empty());
+        update(
+            &mut state,
+            Action::OpenPicker(picker::Spec {
+                title: "Review PR #42".into(),
+                kind: picker::Kind::List(vec![
+                    picker::Item::new("cancel", "Cancel"),
+                    picker::Item::new("approve", "Approve"),
+                    picker::Item::new("comment", "Comment"),
+                    picker::Item::new("request-changes", "Request changes"),
+                ]),
+                purpose: Purpose::PullRequestReviewVerdict {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    number: 42,
+                    head: head.clone(),
+                },
+            }),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Review body for PR #42"));
+        type_text(&mut state, "Please cover the boundary case.");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::ReviewPullRequest {
+                session: session.id,
+                cwd: session.cwd.clone(),
+                number: 42,
+                head,
+                verdict: "request-changes".into(),
+                body: "Please cover the boundary case.".into(),
+            }]
+        );
+
+        for (input, enable) in [
+            ("/pr-watch", None),
+            ("/pr-watch on", Some(true)),
+            ("/pr-watch OFF", Some(false)),
+        ] {
+            type_text(&mut state, input);
+            assert_eq!(
+                press(&mut state, "enter"),
+                vec![Effect::WatchPullRequest {
+                    session: session.id,
+                    cwd: session.cwd.clone(),
+                    enable,
+                }],
+                "{input}"
+            );
+        }
+        type_text(&mut state, "/pr-watch sometimes");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Usage: /pr-watch [on|off]"));
+
         type_text(&mut state, "/pull");
         assert_eq!(
             press(&mut state, "enter"),
@@ -8860,6 +12470,63 @@ mod tests {
                 cwd: session.cwd.clone(),
             })]
         );
+    }
+
+    #[test]
+    fn pull_request_status_actions_keep_the_displayed_pull_request_target() {
+        let cwd = PathBuf::from("/tmp/repo");
+        let target = "https://github.com/acme/widgets/pull/42".to_owned();
+        let actions = pull_request_status_choice(
+            cwd.clone(),
+            target.clone(),
+            pull_request::ACTION_APPROVE.into(),
+        );
+        let [Action::OpenPicker(spec)] = actions.as_slice() else {
+            panic!("expected an approval confirmation");
+        };
+        assert_eq!(
+            spec.purpose,
+            Purpose::GitPrApprove {
+                cwd: cwd.clone(),
+                target: Some(target.clone()),
+            }
+        );
+        let mut state = booted(100, 30);
+        let effects = on_picked(&mut state, spec.purpose.clone(), "approve".into());
+        assert!(effects.iter().any(|action| matches!(
+            action,
+            Action::Effect(Effect::Git(GitAction::ApprovePr {
+                target: Some(action_target),
+                ..
+            })) if action_target == &target
+        )));
+
+        let actions = pull_request_status_choice(
+            cwd.clone(),
+            target.clone(),
+            pull_request::ACTION_AUTO_MERGE.into(),
+        );
+        let [Action::OpenPicker(spec)] = actions.as_slice() else {
+            panic!("expected a merge-method picker");
+        };
+        assert_eq!(
+            spec.purpose,
+            Purpose::GitPrMergeMethod {
+                cwd,
+                auto: true,
+                target: Some(target.clone()),
+            }
+        );
+        let effects = on_picked(&mut state, spec.purpose.clone(), "squash".into());
+        assert!(effects.iter().any(|action| matches!(
+            action,
+            Action::Effect(Effect::Git(GitAction::MergePr {
+                method,
+                auto: true,
+                target: Some(action_target),
+                ..
+            })) if method == "squash" && action_target == &target
+        )));
     }
 
     #[test]
@@ -9152,6 +12819,122 @@ mod tests {
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("paneFocus"));
         assert!(render(&state).contains("[1] fix-auth-bug · claude-large · Claude main"));
+    }
+
+    #[test]
+    fn clicking_an_inactive_split_suggestion_uses_the_inactive_composer_height() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        let main_session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != main_session)
+            .expect("a second session")
+            .id;
+        type_text(&mut state, "draft in the main chat");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let main_composer = state.layout.composer;
+        update(&mut state, click(main_composer.x + 2, main_composer.y + 1));
+        assert_eq!(state.target, None);
+        assert_eq!(state.model.active, Some(main_session));
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat)
+            .expect("a chat pane");
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane: pane.id,
+                session: Some(other),
+            }),
+        );
+        let suggestion = "Inspect the changes and run the tests, then commit the fix and open the pull request with every detail included";
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: other,
+                suggestion: Some(suggestion.into()),
+            }),
+        );
+        let correct = layout::surface(
+            &state.layout,
+            pane.area,
+            composer::wrapped_height(
+                &state.idle_composer,
+                pane.area.width,
+                &state.model,
+                Some(other),
+            ),
+        );
+        let active_draft = layout::surface(
+            &state.layout,
+            pane.area,
+            composer::wrapped_height(
+                &state.composer,
+                pane.area.width,
+                &state.model,
+                state.model.active,
+            ),
+        );
+        assert!(correct.composer.height > active_draft.composer.height);
+
+        update(
+            &mut state,
+            click(correct.composer.x + 2, correct.composer.y),
+        );
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn dismissed_suggestions_stay_hidden_in_unfocused_split_surfaces() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        let main_session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != main_session)
+            .expect("a second session")
+            .id;
+        state
+            .model
+            .status
+            .insert(main_session, SessionStatus::Running);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptSuggestion {
+                session: main_session,
+                suggestion: Some("Run tests".into()),
+            }),
+        );
+        assert!(render(&state).contains("Run tests · Tab"));
+        press(&mut state, "esc");
+        assert!(!render(&state).contains("Run tests · Tab"));
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        let pane = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .find(|pane| pane.kind == terminal::PaneKind::Chat)
+            .expect("a chat pane");
+        update(
+            &mut state,
+            Action::Terminal(terminal::Msg::Bind {
+                pane: pane.id,
+                session: Some(other),
+            }),
+        );
+        state.model.active = Some(other);
+
+        assert!(!render(&state).contains("Run tests · Tab"));
     }
 
     #[test]
@@ -9725,9 +13508,14 @@ mod tests {
         state.history_complete.insert(old);
         state.history_loading.insert(old);
         state.main_session = Some(old);
-        state
-            .last_prompts
-            .insert(old, ("last prompt".into(), Vec::new()));
+        state.prompt_submissions.insert(
+            old,
+            vec![PromptSubmission {
+                text: "last prompt".into(),
+                attachments: Vec::new(),
+                attachments_evicted: false,
+            }],
+        );
         state.context_alerts.insert(old, 2);
         let effects = update(
             &mut state,
@@ -9741,7 +13529,7 @@ mod tests {
         assert!(state.history_loading.contains(&replacement.id));
         assert_eq!(state.main_session, Some(replacement.id));
         assert_eq!(
-            state.last_prompts[&replacement.id].0.as_str(),
+            state.prompt_submissions[&replacement.id][0].text.as_str(),
             "last prompt"
         );
         assert_eq!(state.context_alerts[&replacement.id], 2);
@@ -9777,5 +13565,240 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert_eq!(state.model.session_tags(active), &["dev"]);
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_sessions_in_mru_order_and_commits_on_interaction() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(
+            sidebar_order.len() >= 4,
+            "expected at least 4 fixture sessions, got {}",
+            sidebar_order.len()
+        );
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s3));
+        assert_eq!(state.model.active, Some(s3));
+
+        // Repeated Ctrl+Tab walks MRU order [s3, s0, s2, s1, ...] without ping-ponging,
+        // even when background ticks arrive between presses.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        let later = state.model.now + chrono::Duration::seconds(1);
+        update(&mut state, Action::Tick(later));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+
+        // Ctrl+Shift+Tab steps backward within the same MRU cycle.
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Interacting in the landed chat commits it to the front of MRU,
+        // so the next Ctrl+Tab toggles back to the previous chat (s3).
+        type_text(&mut state, "hello");
+        assert!(state.mru_cycle.is_none());
+        assert_eq!(state.session_mru.first().copied(), Some(s0));
+
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+    }
+
+    #[test]
+    fn mru_updates_from_sidebar_command_and_created_sessions_while_preserving_positional_select() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 3);
+        let (s0, s1, s2) = (sidebar_order[0], sidebar_order[1], sidebar_order[2]);
+
+        // Positional session.select still uses sidebar order (1-based) and updates MRU.
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.select", "3")),
+        );
+        assert_eq!(state.model.active, Some(s2));
+        assert_eq!(state.session_mru.first().copied(), Some(s2));
+
+        // Sidebar keyboard navigation + Enter selects via sidebar path and updates MRU.
+        if state.layout.sidebar.is_none() {
+            update(&mut state, Action::Command(Command::new("sidebar.toggle")));
+        }
+        update(&mut state, Action::Command(Command::new("focus.sidebar")));
+        assert_eq!(state.focus, Focus::Sidebar);
+        update(&mut state, Action::Sidebar(sidebar::Msg::Reveal(s0)));
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(s0));
+        assert_eq!(state.session_mru[0], s0);
+        assert_eq!(state.session_mru[1], s2);
+
+        // Creating and selecting a new session places it at the front of MRU.
+        let mut created = state.model.session(s1).unwrap().clone();
+        created.id = SessionId::from_u128(4242);
+        created.title = "brand-new-chat".into();
+        state.select_created_session = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created.clone())),
+        );
+        assert_eq!(state.model.active, Some(created.id));
+        assert_eq!(state.session_mru[0], created.id);
+        assert_eq!(state.session_mru[1], s0);
+
+        // Ctrl+Tab immediately returns to s0, then s2.
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_prunes_archived_and_removed_sessions_and_remaps_replaced_sessions() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build MRU: [s3, s2, s1, s0]
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Archive s2 -> pruned from MRU; session.next from s3 skips s2 and lands on s1.
+        let mut archived = state.model.session(s2).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        assert!(!state.session_mru.contains(&s2));
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(s1));
+
+        // Replace s0 with a new SessionId mid-cycle -> remapped in MRU and cycle.
+        let mut replaced = state.model.session(s0).unwrap().clone();
+        replaced.id = SessionId::from_u128(7777);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old: s0,
+                new: replaced.clone(),
+            }),
+        );
+        assert!(!state.session_mru.contains(&s0));
+        assert!(state.session_mru.contains(&replaced.id));
+
+        // Remove currently active session s1 mid-cycle -> active becomes None,
+        // next session.next still advances cleanly to replaced s0 without panicking.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s1)));
+        assert!(!state.session_mru.contains(&s1));
+        assert_eq!(state.model.active, None);
+
+        update(&mut state, Action::Command(Command::new("session.next")));
+        assert_eq!(state.model.active, Some(replaced.id));
+    }
+
+    #[test]
+    fn send_and_advance_walks_sidebar_order_instead_of_bouncing_in_mru() {
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        // Start after the approval and streaming chats so both prompts can be submitted.
+        assert!(sidebar_order.len() >= 6);
+        let (s0, s1, s2) = (sidebar_order[3], sidebar_order[4], sidebar_order[5]);
+
+        update(&mut state, Action::SelectSession(s0));
+        type_text(&mut state, "first prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s1));
+
+        type_text(&mut state, "second prompt");
+        press(&mut state, "ctrl+enter");
+        assert_eq!(state.model.active, Some(s2));
+    }
+
+    #[test]
+    fn mru_cycle_wraps_cleanly_when_final_active_entry_is_removed_or_archived() {
+        // Forward wrap after removing the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        assert!(sidebar_order.len() >= 4);
+        let mut extra = sidebar_order[4..].to_vec();
+        for id in extra.drain(..) {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+
+        // Build exact MRU order [s3, s2, s1, s0].
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step to the final entry s0 (index 3).
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s2));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s1));
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Removing s0 at the tail must wrap forward to s3 rather than stepping back to s1.
+        update(&mut state, Action::Engine(EngineEvent::SessionRemoved(s0)));
+        assert_eq!(state.model.active, None);
+        press(&mut state, "ctrl+tab");
+        assert_eq!(state.model.active, Some(s3));
+
+        // Backward step after archiving the final entry in an active cycle.
+        let mut state = booted(120, 30);
+        let sidebar_order = sidebar::sessions_in_order(&state.sidebar, &state.model);
+        for &id in &sidebar_order[4..] {
+            update(&mut state, Action::Engine(EngineEvent::SessionRemoved(id)));
+        }
+        let (s0, s1, s2, s3) = (
+            sidebar_order[0],
+            sidebar_order[1],
+            sidebar_order[2],
+            sidebar_order[3],
+        );
+        update(&mut state, Action::SelectSession(s0));
+        update(&mut state, Action::SelectSession(s1));
+        update(&mut state, Action::SelectSession(s2));
+        update(&mut state, Action::SelectSession(s3));
+
+        // Step backward once from s3 to land on final entry s0 (index 3).
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s0));
+
+        // Archiving s0 at the tail must step backward to s1 without skipping it.
+        let mut archived = state.model.session(s0).unwrap().clone();
+        archived.archived = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(archived)),
+        );
+        press(&mut state, "ctrl+shift+tab");
+        assert_eq!(state.model.active, Some(s1));
     }
 }

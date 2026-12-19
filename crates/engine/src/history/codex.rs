@@ -73,14 +73,38 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ThreadNameEntry {
+    id: Option<String>,
+    thread_name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    payload: Option<HeaderPayload>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    role: Option<String>,
+    content: Option<Value>,
+}
+
 fn thread_names(home: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();
     scan_header(&home.join("session_index.jsonl"), |line| {
-        if let Ok(entry) = serde_json::from_str::<Value>(line)
-            && let Some(name) = entry["thread_name"].as_str().and_then(title_from)
-            && let Some(id) = entry["id"].as_str()
+        if let Ok(entry) = sonic_rs::from_slice::<ThreadNameEntry>(line.as_bytes())
+            && let Some(name) = entry.thread_name.as_deref().and_then(title_from)
+            && let Some(id) = entry.id
         {
-            names.insert(id.to_owned(), name);
+            names.insert(id, name);
         }
         true
     });
@@ -95,26 +119,29 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     scan_header(path, |line| {
         read += 1;
         let relevant = line.contains("\"session_meta\"")
-            || line.contains("\"turn_context\"")
-            || line.contains("\"response_item\"")
-            || !line.contains("\"type\"");
-        if relevant && let Ok(entry) = serde_json::from_str::<Value>(line) {
-            let payload = &entry["payload"];
-            match entry["type"].as_str() {
+            || (cwd.is_none() && line.contains("\"turn_context\""))
+            || (title.is_none() && line.contains("\"response_item\"") && line.contains("\"user\""))
+            || (id.is_none() && !line.contains("\"type\""));
+        if relevant && let Ok(entry) = sonic_rs::from_slice::<HeaderEntry>(line.as_bytes()) {
+            match entry.kind.as_deref() {
                 Some("session_meta") => {
-                    id = payload["id"].as_str().map(str::to_owned);
-                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                    if let Some(payload) = entry.payload {
+                        id = payload.id;
+                        cwd = payload.cwd.map(PathBuf::from);
+                    }
                 }
-                None if id.is_none() => id = entry["id"].as_str().map(str::to_owned),
+                None if id.is_none() => id = entry.id,
                 Some("turn_context") if cwd.is_none() => {
-                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                    cwd = entry.payload.and_then(|p| p.cwd).map(PathBuf::from);
                 }
-                Some("response_item")
-                    if title.is_none()
-                        && payload["type"] == "message"
-                        && payload["role"] == "user" =>
-                {
-                    title = title_from(&text_of(&payload["content"]));
+                Some("response_item") if title.is_none() => {
+                    if let Some(payload) = entry.payload
+                        && payload.kind.as_deref() == Some("message")
+                        && payload.role.as_deref() == Some("user")
+                        && let Some(content) = payload.content
+                    {
+                        title = title_from_shell_aware_text(&text_of(&content));
+                    }
                 }
                 _ => {}
             }
@@ -122,6 +149,20 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
         read < 400 && !(id.is_some() && cwd.is_some() && title.is_some())
     });
     Some((id?, cwd?, title))
+}
+
+fn title_from_shell_aware_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let Some(shell) = trimmed.strip_prefix("<user_shell_command>") else {
+        return title_from(text);
+    };
+    let close = "</user_shell_command>";
+    let end = shell.rfind(close)?;
+    let request = shell[end + close.len()..].trim();
+    if request.is_empty() {
+        return None;
+    }
+    title_from(request)
 }
 
 fn has_attachment(content: &Value) -> bool {
@@ -257,11 +298,8 @@ fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -
 
 pub(super) fn build_since_streaming(
     path: &Path,
-    start: u64,
-    tool_content: bool,
+    options: super::StreamOptions,
     mut builder: Builder,
-    preserve_prefix: usize,
-    event_limit: Option<usize>,
     mut flush: impl FnMut(hl_core::AgentEvent),
 ) -> Result<(Builder, u64, bool), String> {
     let markers = &["\"response_item\""];
@@ -270,15 +308,23 @@ pub(super) fn build_since_streaming(
         let before = builder.events.len();
         apply_record(&mut builder, record);
         produced += builder.events.len() - before;
-        builder.drain_committed(preserve_prefix, &mut flush);
-        event_limit.is_none_or(|limit| produced < limit)
+        builder.drain_committed(options.preserve_prefix, &mut flush);
+        options.event_limit.is_none_or(|limit| produced < limit)
     };
-    let (end, completed) = if tool_content {
-        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
+    let (end, completed) = if options.tool_content {
+        super::records_since::<Record>(
+            path,
+            options.start,
+            options.include_unterminated_eof,
+            markers,
+            |_| None,
+            &mut apply,
+        )?
     } else {
         super::records_since::<LightRecord>(
             path,
-            start,
+            options.start,
+            options.include_unterminated_eof,
             markers,
             super::strip_light_outputs,
             |record| apply(record.0),
@@ -834,6 +880,63 @@ mod tests {
                 |event| matches!(event, hl_core::AgentEvent::UserMessage(text) if text == "question 0005")
             ));
         }
+    }
+
+    #[test]
+    fn scan_titles_shell_command_and_image_sessions_after_their_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        let shell_path = day.join("rollout-2026-11-29T10-00-00-shell.jsonl");
+        std::fs::write(
+            &shell_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"shell","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_shell_command>\n<command>\ncat notes.md\n</command>\n<result>\nExit code: 0\nOutput:\n</user_shell_command> ends the envelope\n</result>\n</user_shell_command>"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the failing login test"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let image_path = day.join("rollout-2026-11-29T10-01-00-image.jsonl");
+        std::fs::write(
+            &image_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"image","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/shot.png\">"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"Why is this button red?"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mixed_path = day.join("rollout-2026-11-29T10-02-00-mixed.jsonl");
+        std::fs::write(
+            &mixed_path,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"mixed","cwd":"/code/api"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_shell_command>\n<command>\ncat notes.md\n</command>\n<result>\nExit code: 1\nOutput:\nmissing\n</result>\n</user_shell_command>\nWhy did this fail?"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let found = scan(
+            &AccountRef::from_slot(hl_core::AccountSlot::CodexMain),
+            home.path(),
+            10,
+            None,
+        );
+        let titles: HashMap<_, _> = found
+            .iter()
+            .map(|session| (session.native_id.as_str(), session.title.as_str()))
+            .collect();
+        assert_eq!(titles.get("shell"), Some(&"Fix the failing login test"));
+        assert_eq!(titles.get("image"), Some(&"Why is this button red?"));
+        assert_eq!(titles.get("mixed"), Some(&"Why did this fail?"));
     }
 
     #[test]

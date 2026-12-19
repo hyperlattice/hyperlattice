@@ -204,6 +204,7 @@ pub struct Model {
     pub status: StatusMap,
     pub turn_queues: HashMap<SessionId, Vec<hl_core::TurnQueueEntry>>,
     pub unread: HashSet<SessionId>,
+    pub manual_unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
     pub acknowledged_failures: HashSet<SessionId>,
     pub usage: HashMap<AccountId, UsageState>,
@@ -215,6 +216,7 @@ pub struct Model {
     pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub native_ids: HashMap<SessionId, String>,
+    pub resume_sessions: HashMap<SessionId, SessionId>,
     history_cursors: HashMap<SessionId, hl_core::HistoryCursor>,
     history_base_seqs: HashMap<SessionId, u64>,
     pending_history_events: HashMap<SessionId, VecDeque<PendingHistoryEvent>>,
@@ -223,10 +225,12 @@ pub struct Model {
     deferred_history_events: HashMap<SessionId, VecDeque<AgentEvent>>,
     journaled_text_tails: HashMap<(SessionId, bool), JournaledTextTail>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
+    pub prompt_suggestions: HashMap<SessionId, String>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
+    recent_sessions: Vec<SessionId>,
     pub workspace: Option<ProjectId>,
     pub local_device_name: String,
     pub remote_node: Option<RemoteNode>,
@@ -282,6 +286,7 @@ struct SessionOrder {
     revision: u64,
     projects: Vec<usize>,
     groups: Vec<(usize, Vec<usize>)>,
+    project_pos: Vec<usize>,
 }
 
 fn history_durable(event: &AgentEvent) -> bool {
@@ -514,6 +519,7 @@ impl Model {
             status: StatusMap::default(),
             turn_queues: HashMap::new(),
             unread: HashSet::new(),
+            manual_unread: HashSet::new(),
             attention_pending: HashSet::new(),
             acknowledged_failures: HashSet::new(),
             usage: HashMap::new(),
@@ -525,6 +531,7 @@ impl Model {
             notes: HashMap::new(),
             transcripts: HashMap::new(),
             native_ids: HashMap::new(),
+            resume_sessions: HashMap::new(),
             history_cursors: HashMap::new(),
             history_base_seqs: HashMap::new(),
             pending_history_events: HashMap::new(),
@@ -533,10 +540,12 @@ impl Model {
             deferred_history_events: HashMap::new(),
             journaled_text_tails: HashMap::new(),
             prompt_commands: HashMap::new(),
+            prompt_suggestions: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
             mcp: HashMap::new(),
             active: None,
+            recent_sessions: Vec::new(),
             workspace: None,
             local_device_name: default_env_device_name(),
             remote_node: None,
@@ -666,6 +675,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.turn_queues = snapshot.turn_queues.into_iter().collect();
+                self.configs = snapshot.configs.into_iter().collect();
                 self.workspace = snapshot.workspace;
                 self.status.clear();
                 self.snapshot_loaded = true;
@@ -697,13 +707,29 @@ impl Model {
             EngineEvent::PromptCommands { session, commands } => {
                 self.prompt_commands.insert(session, commands);
             }
+            EngineEvent::PromptSuggestion {
+                session,
+                suggestion,
+            } => match suggestion {
+                Some(suggestion) => {
+                    self.prompt_suggestions.insert(session, suggestion);
+                }
+                None => {
+                    self.prompt_suggestions.remove(&session);
+                }
+            },
             EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
+                let manual_identities = self.manual_unread_identity(session);
                 self.sessions.retain(|known| known.id != session);
                 self.turn_queues.remove(&session);
                 self.native_ids.remove(&session);
+                self.resume_sessions.remove(&session);
                 self.tags.remove(&session);
                 self.notes.remove(&session);
+                for identity in manual_identities {
+                    self.manual_unread.remove(&identity);
+                }
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -728,6 +754,9 @@ impl Model {
                 self.turn_queues.remove(&session);
             }
             EngineEvent::SessionStatus { session, status } => {
+                if matches!(status, SessionStatus::Running) {
+                    self.prompt_suggestions.remove(&session);
+                }
                 let was = self.status_of(session);
                 if status != was {
                     self.acknowledged_failures.remove(&session);
@@ -765,6 +794,9 @@ impl Model {
                 if let Some(native_id) = self.native_ids.remove(&old) {
                     self.native_ids.insert(id, native_id);
                 }
+                if let Some(resume_session) = self.resume_sessions.remove(&old) {
+                    self.resume_sessions.insert(id, resume_session);
+                }
                 if let Some(cursor) = self.history_cursors.remove(&old) {
                     self.history_cursors.insert(id, cursor);
                 }
@@ -792,6 +824,9 @@ impl Model {
                 if self.unread.remove(&old) {
                     self.unread.insert(id);
                 }
+                if self.manual_unread.remove(&old) {
+                    self.manual_unread.insert(id);
+                }
                 if self.attention_pending.remove(&old) {
                     self.attention_pending.insert(id);
                 }
@@ -810,6 +845,9 @@ impl Model {
                 if let Some(commands) = self.prompt_commands.remove(&old) {
                     self.prompt_commands.insert(id, commands);
                 }
+                if let Some(suggestion) = self.prompt_suggestions.remove(&old) {
+                    self.prompt_suggestions.insert(id, suggestion);
+                }
                 if let Some(usage) = self.token_usage.remove(&old) {
                     self.token_usage.insert(id, usage);
                 }
@@ -822,6 +860,13 @@ impl Model {
                 if self.active == Some(old) {
                     self.active = Some(id);
                 }
+                for recent in &mut self.recent_sessions {
+                    if *recent == old {
+                        *recent = id;
+                    }
+                }
+                let mut seen = HashSet::new();
+                self.recent_sessions.retain(|session| seen.insert(*session));
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionReverted { session, turn } => {
@@ -831,6 +876,7 @@ impl Model {
                 self.refresh_attention(session);
             }
             EngineEvent::SessionCleared { session } => {
+                self.prompt_suggestions.remove(&session);
                 self.transcripts.insert(session, Transcript::default());
                 self.history_cursors.remove(&session);
                 self.history_base_seqs.remove(&session);
@@ -844,6 +890,9 @@ impl Model {
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
                 self.unread.remove(&session);
+                for identity in self.manual_unread_identity(session) {
+                    self.manual_unread.remove(&identity);
+                }
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History {
@@ -891,7 +940,11 @@ impl Model {
                         transcript.apply_owned(event);
                     }
                     let count = transcript.items.len();
+                    let pending_tool_updates = transcript.take_pending_tool_updates();
                     if let Some(existing) = self.transcripts.get_mut(&session) {
+                        for update in pending_tool_updates.into_values() {
+                            existing.prepend_pending_tool_update(update);
+                        }
                         self.history_prepend = Some((session, count));
                         existing.prepend_items(transcript.items);
                     }
@@ -1179,6 +1232,9 @@ impl Model {
             | EngineEvent::LoginLink { .. }
             | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
+                if matches!(event, AgentEvent::UserMessage(_)) {
+                    self.prompt_suggestions.remove(&session);
+                }
                 let Some(event) =
                     filter_journaled_text_tail(&mut self.journaled_text_tails, session, event)
                 else {
@@ -1261,13 +1317,23 @@ impl Model {
                 self.spend.insert(account, spend);
             }
             EngineEvent::SessionBound {
-                session, native_id, ..
+                session,
+                native_id,
+                resume_session,
             } => {
                 self.native_ids.insert(session, native_id);
+                self.resume_sessions.insert(session, resume_session);
+                if self.manual_unread.contains(&session)
+                    || self.manual_unread.contains(&resume_session)
+                {
+                    self.manual_unread.insert(session);
+                    self.manual_unread.insert(resume_session);
+                }
             }
             EngineEvent::TokenSpendComplete
             | EngineEvent::ContextUpdated(_)
             | EngineEvent::Notice(_)
+            | EngineEvent::ArchiveOrder { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }
@@ -1285,6 +1351,8 @@ impl Model {
         self.transcripts
             .retain(|session, _| known.contains(session));
         self.native_ids.retain(|session, _| known.contains(session));
+        self.resume_sessions
+            .retain(|session, _| known.contains(session));
         self.history_cursors
             .retain(|session, _| known.contains(session));
         self.history_base_seqs
@@ -1299,9 +1367,28 @@ impl Model {
             .retain(|session, _| known.contains(session));
         self.token_usage
             .retain(|session, _| known.contains(session));
+        self.prompt_suggestions
+            .retain(|session, _| known.contains(session));
+        self.recent_sessions
+            .retain(|session| known.contains(session));
         if self.active.is_some_and(|active| !known.contains(&active)) {
             self.active = None;
         }
+    }
+
+    pub fn note_session_visit(&mut self, session: SessionId) {
+        self.recent_sessions.retain(|known| *known != session);
+        self.recent_sessions.insert(0, session);
+        self.recent_sessions.truncate(64);
+    }
+
+    pub fn previous_recent_session(
+        &self,
+        mut available: impl FnMut(SessionId) -> bool,
+    ) -> Option<SessionId> {
+        self.recent_sessions.iter().copied().find(|session| {
+            Some(*session) != self.active && self.session(*session).is_some() && available(*session)
+        })
     }
 
     pub fn account(&self, id: AccountId) -> Option<&Account> {
@@ -1393,6 +1480,17 @@ impl Model {
         {
             transcript.items.pop();
         }
+    }
+
+    pub fn note_local_history_event(&mut self, session: SessionId, event: &AgentEvent) {
+        if !history_durable(event) {
+            return;
+        }
+        let pending = self.pending_history_events.entry(session).or_default();
+        if pending_text_kind(event).is_none() {
+            close_pending_text(pending);
+        }
+        push_pending_history_event(pending, event);
     }
 
     pub fn history_base_seq(&self, session: SessionId) -> Option<u64> {
@@ -1607,12 +1705,70 @@ impl Model {
         )
     }
 
+    pub fn read_state_unread(&self, session: SessionId) -> bool {
+        self.unread.contains(&session) || self.manual_unread.contains(&session)
+    }
+
+    fn manual_unread_identity(&self, session: SessionId) -> Vec<SessionId> {
+        let mut identity = vec![session];
+        if let Some(resume_session) = self.resume_sessions.get(&session) {
+            identity.push(*resume_session);
+        }
+        identity.extend(
+            self.resume_sessions
+                .iter()
+                .filter_map(|(bound, resume_session)| {
+                    (*resume_session == session).then_some(*bound)
+                }),
+        );
+        identity
+    }
+
+    pub fn mark_session_read(&mut self, session: SessionId) -> bool {
+        self.unread.remove(&session);
+        let mut removed = false;
+        for identity in self.manual_unread_identity(session) {
+            removed |= self.manual_unread.remove(&identity);
+        }
+        removed
+    }
+
+    pub fn toggle_session_read(&mut self, session: SessionId) -> bool {
+        if self.read_state_unread(session) {
+            self.unread.remove(&session);
+            for identity in self.manual_unread_identity(session) {
+                self.manual_unread.remove(&identity);
+            }
+            false
+        } else {
+            for identity in self.manual_unread_identity(session) {
+                self.manual_unread.insert(identity);
+            }
+            true
+        }
+    }
+
+    pub fn apply_unread_prefs(&mut self, prefs: &crate::prefs::Prefs) {
+        self.manual_unread = prefs.manual_unread_sessions.iter().copied().collect();
+    }
+
+    pub fn write_unread_prefs(&self, prefs: &mut crate::prefs::Prefs) {
+        let mut sessions: HashSet<SessionId> = self.manual_unread.iter().copied().collect();
+        for session in &self.manual_unread {
+            if let Some(resume_session) = self.resume_sessions.get(session) {
+                sessions.insert(*resume_session);
+            }
+        }
+        prefs.manual_unread_sessions = sessions.into_iter().collect();
+        prefs.manual_unread_sessions.sort_unstable();
+    }
+
     pub fn mark(&self, session: SessionId) -> StatusMark {
         match self.status_of(session) {
             SessionStatus::WaitingPermission => StatusMark::Waiting,
             SessionStatus::Failed => StatusMark::Failed,
             SessionStatus::Running => StatusMark::Running,
-            SessionStatus::Idle if self.unread.contains(&session) => StatusMark::Unread,
+            SessionStatus::Idle if self.read_state_unread(session) => StatusMark::Unread,
             SessionStatus::Idle => StatusMark::Idle,
         }
     }
@@ -1628,7 +1784,7 @@ impl Model {
         {
             return Some(Attention::Failed);
         }
-        if self.status_of(session) == SessionStatus::Idle && self.unread.contains(&session) {
+        if self.status_of(session) == SessionStatus::Idle && self.read_state_unread(session) {
             return Some(Attention::Unread);
         }
         None
@@ -1652,10 +1808,17 @@ impl Model {
             .filter(|&&session| counts(session))
             .count();
         count += self
+            .manual_unread
+            .iter()
+            .filter(|session| !self.unread.contains(*session))
+            .filter(|session| !self.status.is_attentional(session))
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
             .attention_pending
             .iter()
-            .filter(|session| {
-                !self.unread.contains(*session) && !self.status.is_attentional(session)
+            .filter(|&&session| {
+                !self.read_state_unread(session) && !self.status.is_attentional(&session)
             })
             .filter(|&&session| counts(session))
             .count();
@@ -1729,55 +1892,65 @@ impl Model {
         {
             let order_mut = Rc::make_mut(&mut order);
             order_mut.revision = self.session_order_revision;
-            self.move_in_order(order_mut, index, old.as_ref());
+            let lookup = self.lookup();
+            self.move_in_order(order_mut, &lookup, index, old.as_ref());
             *self.session_order_cache.0.borrow_mut() = Some(order);
         }
     }
 
-    fn move_in_order(&self, order: &mut SessionOrder, index: usize, old: Option<&SessionMeta>) {
-        let group_of = |order: &SessionOrder, project: ProjectId| {
-            let project = self.projects.iter().position(|known| known.id == project)?;
-            order
-                .groups
-                .iter()
-                .position(|&(candidate, _)| candidate == project)
-        };
+    fn move_in_order(
+        &self,
+        order: &mut SessionOrder,
+        lookup: &Lookup,
+        index: usize,
+        old: Option<&SessionMeta>,
+    ) {
         let mut touched = Vec::with_capacity(2);
         if let Some(old) = old.filter(|old| !old.archived)
-            && let Some(group) = group_of(order, old.project)
+            && let Some(&project_idx) = lookup.projects.get(&old.project)
+            && let Some(&group) = order.project_pos.get(project_idx)
         {
             order.groups[group].1.retain(|&known| known != index);
-            touched.push(order.groups[group].0);
+            touched.push(project_idx);
         }
         let session = &self.sessions[index];
         if !session.archived
-            && let Some(group) = group_of(order, session.project)
+            && let Some(&project_idx) = lookup.projects.get(&session.project)
+            && let Some(&group) = order.project_pos.get(project_idx)
         {
             let sessions = &mut order.groups[group].1;
             let at = sessions.partition_point(|&other| {
                 self.session_cmp(other, index) == std::cmp::Ordering::Less
             });
             sessions.insert(at, index);
-            touched.push(order.groups[group].0);
+            touched.push(project_idx);
         }
         touched.dedup();
         let mut moved = Vec::with_capacity(touched.len());
         for project in touched {
-            if let Some(from) = order
-                .groups
-                .iter()
-                .position(|&(candidate, _)| candidate == project)
+            if let Some(&from) = order.project_pos.get(project)
+                && from < order.groups.len()
+                && order.groups[from].0 == project
             {
-                moved.push(order.groups.remove(from));
+                let group = order.groups.remove(from);
+                order.projects.remove(from);
+                for (pos, &(proj, _)) in order.groups[from..].iter().enumerate() {
+                    order.project_pos[proj] = from + pos;
+                }
+                moved.push(group);
             }
         }
         for group in moved {
             let at = order.groups.partition_point(|other| {
                 self.project_cmp(other, &group) == std::cmp::Ordering::Less
             });
+            let proj = group.0;
             order.groups.insert(at, group);
+            order.projects.insert(at, proj);
+            for (pos, &(p, _)) in order.groups[at..].iter().enumerate() {
+                order.project_pos[p] = at + pos;
+            }
         }
-        order.projects = order.groups.iter().map(|&(project, _)| project).collect();
     }
 
     fn session_cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
@@ -1849,11 +2022,16 @@ impl Model {
             })
             .collect();
         groups.sort_unstable_by(|a, b| self.project_cmp(a, b));
-        let projects = groups.iter().map(|&(project, _)| project).collect();
+        let projects: Vec<usize> = groups.iter().map(|&(project, _)| project).collect();
+        let mut project_pos = vec![0; self.projects.len()];
+        for (pos, &project) in projects.iter().enumerate() {
+            project_pos[project] = pos;
+        }
         let order = Rc::new(SessionOrder {
             revision: self.session_order_revision,
             projects,
             groups,
+            project_pos,
         });
         *self.session_order_cache.0.borrow_mut() = Some(Rc::clone(&order));
         order
@@ -1869,6 +2047,24 @@ impl Model {
 
     pub fn sessions_by_project_newest_first(&self) -> Vec<(&Project, Vec<&SessionMeta>)> {
         self.session_groups_matching(|_| true)
+    }
+
+    pub(crate) fn session_at(&self, index: usize) -> &SessionMeta {
+        &self.sessions[index]
+    }
+
+    pub(crate) fn visit_session_groups_matching(
+        &self,
+        include: impl Fn(ProjectId) -> bool,
+        mut visit: impl FnMut(&Project, &[usize]),
+    ) {
+        let order = self.session_order();
+        for &(project, ref sessions) in &order.groups {
+            let project = &self.projects[project];
+            if include(project.id) {
+                visit(project, sessions);
+            }
+        }
     }
 
     pub fn session_groups_matching(
@@ -1968,6 +2164,8 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
 
         assert_eq!(
@@ -2008,6 +2206,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
+                archive_order: Vec::new(),
             })
         };
         let mut model = Model::new(Utc::now());
@@ -2051,6 +2251,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
+                archive_order: Vec::new(),
             })
         };
         let mut model = Model::new(base);
@@ -2125,6 +2327,8 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
         assert_eq!(model.session(session_id).unwrap().title, "session-2");
         assert_eq!(model.project(project_id).unwrap().name, "first");
@@ -2141,6 +2345,29 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn manual_unread_survives_engine_switch_but_not_explicit_removal() {
+        let session = SessionId::from_u128(77);
+        let mut model = Model::new(Utc::now());
+        model.manual_unread.insert(session);
+
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            archive_order: vec![],
+            configs: vec![],
+            accounts: Vec::new(),
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+        }));
+        assert!(model.manual_unread.contains(&session));
+
+        model.apply(EngineEvent::SessionRemoved(session));
+        assert!(!model.manual_unread.contains(&session));
     }
 
     #[test]
@@ -2196,7 +2423,12 @@ mod tests {
             |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")
         ));
 
+        model.apply(EngineEvent::PromptSuggestion {
+            session: id,
+            suggestion: Some("stale follow-up".into()),
+        });
         model.apply(EngineEvent::SessionCleared { session: id });
+        assert!(!model.prompt_suggestions.contains_key(&id));
         model.apply(history(vec![AgentEvent::UserMessage("fresh".into())]));
         assert!(
             model.transcripts[&id]
@@ -3303,6 +3535,78 @@ mod tests {
     }
 
     #[test]
+    fn backward_history_pages_carry_split_tool_updates() {
+        let id = SessionId::from_u128(1);
+        let tool = hl_core::ToolCallId::new("split-across-pages");
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::TextDelta("latest output".into())],
+            complete: false,
+            base_seq: 10,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: true,
+            speculative_tail: true,
+            has_more: false,
+        });
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: tool.clone(),
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished".into()),
+                content: Some(vec![hl_core::ToolContent::Text("output".into())]),
+            })],
+            complete: false,
+            base_seq: 5,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+        assert!(
+            !model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::Tool(_)))
+        );
+        model.apply(EngineEvent::History {
+            session: id,
+            events: vec![AgentEvent::ToolCall(hl_core::ToolCall {
+                id: tool,
+                kind: hl_core::ToolKind::Execute,
+                title: "command".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            })],
+            complete: false,
+            base_seq: 0,
+            next_seq: 12,
+            cursor_hash: 22,
+            reset: false,
+            speculative_tail: false,
+            has_more: false,
+        });
+
+        let call = model.transcripts[&id]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::transcript::Item::Tool(call) => Some(call),
+                _ => None,
+            })
+            .expect("missing prepended tool call");
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
+        assert_eq!(call.title, "finished");
+        assert_eq!(
+            call.content,
+            vec![hl_core::ToolContent::Text("output".into())]
+        );
+    }
+
+    #[test]
     fn history_delta_does_not_duplicate_the_virtual_terminal_turn_end() {
         let id = SessionId::from_u128(1);
         let mut model = Model::new(Utc::now());
@@ -3620,6 +3924,8 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
 
         model
@@ -3631,6 +3937,38 @@ mod tests {
         model.attention_pending.insert(unread.id);
 
         assert_eq!(model.attention_count(), 2);
+    }
+
+    #[test]
+    fn snapshot_loads_session_configs() {
+        let proj = project(1, "app");
+        let configured = session(2, proj.id, 5, false);
+        let config = SessionConfig {
+            fast: true,
+            ..SessionConfig::default()
+        };
+        let mut model = Model::new(Utc::now());
+        model.configs.insert(
+            configured.id,
+            SessionConfig {
+                model: Some("stale".into()),
+                ..SessionConfig::default()
+            },
+        );
+
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            archive_order: vec![],
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![configured.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            turn_queues: Vec::new(),
+            workspace: None,
+            configs: vec![(configured.id, config.clone())],
+        }));
+
+        assert_eq!(model.configs.get(&configured.id), Some(&config));
     }
 
     #[test]
@@ -3647,6 +3985,8 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
         model.status.insert(first.id, SessionStatus::Running);
         model.unread.insert(first.id);
@@ -3715,6 +4055,8 @@ mod tests {
             capabilities: Vec::new(),
             turn_queues: Vec::new(),
             workspace: None,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
 
         assert!(model.add_tag(first.id, "#Urgent".into()));

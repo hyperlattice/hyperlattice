@@ -601,6 +601,22 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 ),
                 (
                     format!(
+                        "  Reasoning output  {:>10}",
+                        usage
+                            .reasoning_tokens
+                            .map_or_else(|| "—".into(), format_tokens)
+                    ),
+                    Role::TextMuted,
+                ),
+                (
+                    format!(
+                        "  Other output      {:>10}",
+                        format_tokens(usage.other_output_tokens())
+                    ),
+                    Role::TextMuted,
+                ),
+                (
+                    format!(
                         "  Cache read        {:>10}",
                         format_tokens(usage.cache_read_tokens)
                     ),
@@ -648,9 +664,28 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 format!("  Session           {} ({})", session.title, session.id),
                 Role::TextMuted,
             ));
+            let project_root = model
+                .project(session.project)
+                .map(|project| project.root.clone())
+                .filter(|root| root != &session.cwd);
+            let distinct_project_root = project_root.is_some();
+            if let Some(root) = project_root {
+                out.push((
+                    format!("  Project root      {}", crate::paths::display(&root)),
+                    Role::TextMuted,
+                ));
+            }
+            let directory_label = if session.worktree {
+                "Worktree"
+            } else if distinct_project_root {
+                "Working directory"
+            } else {
+                "Directory"
+            };
             out.push((
                 format!(
-                    "  Directory         {}{}",
+                    "  {:<17} {}{}",
+                    directory_label,
                     crate::paths::display(&session.cwd),
                     session
                         .branch
@@ -1022,6 +1057,44 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Context & Cost") && screen.contains("33%"));
         assert!(screen.contains("$0.18"));
+        assert!(screen.contains("Reasoning output") && screen.contains("850"));
+        assert!(screen.contains("Other output") && screen.contains("1.3k"));
+        assert!(screen.contains("Directory"));
+        assert!(!screen.contains("Project root"));
+        let project = state.model.active_session().unwrap().project;
+        let root = state.model.project(project).unwrap().root.clone();
+        let worktree = root.join("linked-worktree");
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = worktree.clone();
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .worktree = true;
+        let screen = render(&state);
+        assert!(screen.contains("Project root"));
+        assert!(screen.contains("Worktree"));
+        assert!(screen.contains("linked-worktree"));
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = root.clone();
+        let screen = render(&state);
+        assert!(!screen.contains("Project root"));
+        assert!(screen.contains("Worktree"));
+        state
+            .model
+            .sessions_mut()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd = worktree.clone();
         assert_eq!(
             press(&mut state, "c"),
             vec![Effect::Engine(EngineCommand::CompactSession {

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use hl_core::{Attachment, fold_search_text};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -78,9 +78,9 @@ pub fn load_history(path: &Path) -> Vec<ClipboardEntry> {
         return Vec::new();
     };
     BufReader::new(file)
-        .lines()
+        .split(b'\n')
         .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+        .filter_map(|line| serde_json::from_slice(&line).ok())
         .collect()
 }
 
@@ -118,13 +118,26 @@ fn append_history(path: &Path, entry: &ClipboardEntry) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "clipboard history path has no parent".to_owned())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let mut bytes = serde_json::to_vec(entry).map_err(|error| error.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    if file.metadata().map_err(|error| error.to_string())?.len() > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last))
+            .map_err(|error| error.to_string())?;
+        if last[0] != b'\n' {
+            bytes.push(b'\n');
+        }
+    }
+    serde_json::to_writer(&mut bytes, entry).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| error.to_string())?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_data())
         .map_err(|error| error.to_string())
@@ -165,15 +178,20 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
 
 pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
     let entries = load_history(&history_path(data));
-    let file = if force {
-        std::fs::File::create(output)
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output)
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .create_new(!force)
+        .truncate(force);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    let file = options
+        .open(output)
+        .map_err(|error| format!("could not create {}: {error}", output.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     for entry in &entries {
         serde_json::to_writer(&mut writer, entry).map_err(|error| error.to_string())?;
@@ -236,7 +254,20 @@ fn plan_import(
     }
     let mut replacement_originals = std::collections::BTreeMap::new();
     let mut replacement_ids = std::collections::BTreeSet::new();
+    // Resolve duplicate IDs before counting replacements. An imported entry
+    // must satisfy the same limits as a paste before it can displace history.
+    let mut incoming = std::collections::BTreeMap::new();
     for entry in imported {
+        if entry.text.is_empty() || entry.text.len() > MAX_HISTORY_ENTRY_BYTES {
+            continue;
+        }
+        if replace {
+            incoming.insert(entry.id.clone(), entry);
+        } else {
+            incoming.entry(entry.id.clone()).or_insert(entry);
+        }
+    }
+    for entry in incoming.into_values() {
         if replace {
             if let Some(original) = by_id.get(&entry.id) {
                 if *original != entry {
@@ -385,7 +416,7 @@ pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
     if seconds <= 0 {
         return Err("age must be greater than zero".to_owned());
     }
-    Ok(chrono::Duration::seconds(seconds))
+    chrono::Duration::try_seconds(seconds).ok_or_else(|| format!("age {value} is too large"))
 }
 
 pub fn clear_history_before(
@@ -774,6 +805,55 @@ mod tests {
         )
         .unwrap();
         assert!(remove_matching(&data, "creer l'atelier").unwrap().is_some());
+    }
+
+    #[test]
+    fn import_counts_unique_new_ids_once_and_skips_oversized_entries() {
+        let entry = ClipboardEntry {
+            id: "a".into(),
+            created_at: Utc::now(),
+            text: "one".into(),
+        };
+        let mut updated = entry.clone();
+        updated.text = "two".into();
+        let huge = ClipboardEntry {
+            id: "b".into(),
+            created_at: Utc::now(),
+            text: "x".repeat(MAX_HISTORY_ENTRY_BYTES + 1),
+        };
+        let (entries, added, skipped, replaced) =
+            plan_import(vec![], vec![entry, updated.clone(), huge], true);
+        assert_eq!((added, skipped, replaced), (1, 2, 0));
+        assert_eq!(entries, [updated]);
+    }
+
+    #[test]
+    fn clipboard_append_recovers_after_invalid_bytes_and_missing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = history_path(dir.path());
+        let first = record_text(dir.path(), "first").unwrap().unwrap();
+        let mut bytes = b"\xff\n".to_vec();
+        bytes.extend(serde_json::to_vec(&first).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let second = record_text(dir.path(), "second").unwrap().unwrap();
+        assert_eq!(load_history(&path), [first, second]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_history_and_export_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        record_text(dir.path(), "private").unwrap();
+        let output = dir.path().join("export");
+        export_history(dir.path(), &output, false).unwrap();
+        assert!(export_history(dir.path(), &output, false).is_err());
+        for file in [history_path(dir.path()), output] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 
     #[test]

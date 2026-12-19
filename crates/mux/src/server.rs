@@ -2327,6 +2327,58 @@ impl OutputJournal {
     }
 }
 
+struct PaneInput {
+    sender: std::sync::mpsc::SyncSender<bytes::Bytes>,
+    receiver: Option<std::sync::mpsc::Receiver<bytes::Bytes>>,
+    writer: Option<Box<dyn std::io::Write + Send>>,
+}
+
+impl PaneInput {
+    fn new(writer: Box<dyn std::io::Write + Send>) -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+        Self {
+            sender,
+            receiver: Some(receiver),
+            writer: Some(writer),
+        }
+    }
+
+    fn send(&mut self, bytes: bytes::Bytes) -> std::result::Result<(), ()> {
+        if self.receiver.is_some() {
+            let receiver = self.receiver.take().unwrap();
+            let writer = self.writer.take().unwrap();
+            let pending = Arc::new(Mutex::new(Some((receiver, writer))));
+            let thread_pending = Arc::clone(&pending);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let Some((receiver, mut writer)) = thread_pending.lock().unwrap().take() else {
+                        return;
+                    };
+                    drop(thread_pending);
+                    for bytes in receiver {
+                        if writer
+                            .write_all(&bytes)
+                            .and_then(|()| writer.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let Some((receiver, writer)) = pending.lock().unwrap().take() else {
+                    return Err(());
+                };
+                self.receiver = Some(receiver);
+                self.writer = Some(writer);
+                return Err(());
+            }
+        }
+        self.sender.try_send(bytes).map_err(|_| ())
+    }
+}
+
 struct PaneHandle {
     id: PaneId,
     session: PaneMutex<SessionId>,
@@ -2338,7 +2390,7 @@ struct PaneHandle {
     resume: bool,
     scrollback: Option<usize>,
     core: PaneMutex<PaneCore>,
-    input: PaneMutex<Option<std::sync::mpsc::SyncSender<bytes::Bytes>>>,
+    input: PaneMutex<Option<PaneInput>>,
     master: PaneMutex<Option<Box<dyn MasterPty + Send>>>,
     killer: PaneMutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     input_locked: AtomicBool,
@@ -2351,7 +2403,7 @@ struct PaneHandle {
     output_subscriber_count: AtomicUsize,
     output_batch_pending: AtomicBool,
     output_flush_scheduled: AtomicBool,
-    output_pooled: bool,
+    output_pooled: AtomicBool,
     stream_journal: PaneMutex<StreamJournal>,
     output_journal: Mutex<OutputJournal>,
     output_offset: AtomicU64,
@@ -2612,17 +2664,25 @@ impl PaneHandle {
         }
     }
 
+    fn queue_input(&self, bytes: bytes::Bytes) -> Result<()> {
+        let mut input = self.input.lock().unwrap();
+        let Some(input) = input.as_mut() else {
+            bail!("pane {} is closed", self.id);
+        };
+        input
+            .send(bytes)
+            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+    }
+
     fn write_input(&self, bytes: bytes::Bytes) -> Result<()> {
         if self.input_locked.load(Ordering::Relaxed) {
             bail!("pane {} input is locked", self.id);
         }
-        let input = self.input.lock().unwrap().clone();
-        let Some(input) = input else {
-            bail!("pane {} is closed", self.id);
-        };
-        input
-            .try_send(bytes)
-            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
+        self.queue_input(bytes)
+    }
+
+    fn write_terminal_reply(&self, bytes: bytes::Bytes) -> Result<()> {
+        self.queue_input(bytes)
     }
 
     fn queue_output_locked(&self, bytes: &[u8], output: &mut OutputSerialization) {
@@ -3442,7 +3502,6 @@ struct PaneOutputRegistration {
     pane: PaneId,
     handle: Arc<PaneHandle>,
     state: Arc<ServerState>,
-    input: std::sync::mpsc::SyncSender<bytes::Bytes>,
 }
 
 #[cfg(unix)]
@@ -3469,6 +3528,15 @@ impl PaneOutputHub {
 }
 
 #[cfg(unix)]
+fn output_batch_flush_wait(batch: &OutputBatchState, now: Instant) -> (bool, Option<Duration>) {
+    match batch.flush_at {
+        Some(deadline) if deadline <= now => (true, None),
+        Some(deadline) => (false, Some(deadline.saturating_duration_since(now))),
+        None => (false, None),
+    }
+}
+
+#[cfg(unix)]
 fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<Duration> {
     let mut wait = None;
     for registration in registrations {
@@ -3488,16 +3556,7 @@ fn flush_due_output_batches(registrations: &[PaneOutputRegistration]) -> Option<
                     .store(false, Ordering::Release);
                 continue;
             };
-            if let Some(last_write) = batch.last_write {
-                let elapsed = last_write.elapsed();
-                if elapsed >= OUTPUT_BATCH_IDLE {
-                    (true, None)
-                } else {
-                    (false, Some(OUTPUT_BATCH_IDLE - elapsed))
-                }
-            } else {
-                (false, None)
-            }
+            output_batch_flush_wait(batch, Instant::now())
         };
         if flush {
             registration.handle.flush_output_batch_locked(&mut output);
@@ -3572,9 +3631,12 @@ fn spawn_pane_output_lane(
                     continue;
                 }
                 let registration_index = index - 1;
-                let count = {
+                let count = loop {
                     let registration = &registrations[registration_index];
-                    rustix::io::read(&registration.reader, &mut bytes)
+                    match rustix::io::read(&registration.reader, &mut bytes) {
+                        Err(rustix::io::Errno::INTR) => continue,
+                        result => break result,
+                    }
                 };
                 match count {
                     Ok(count) if count > 0 => {
@@ -3583,7 +3645,6 @@ fn spawn_pane_output_lane(
                             &registration.state,
                             &registration.handle,
                             &registration.pane,
-                            &registration.input,
                             &bytes[..count],
                         );
                     }
@@ -3633,12 +3694,13 @@ fn process_pane_output(
     state: &Arc<ServerState>,
     handle: &Arc<PaneHandle>,
     pane: &PaneId,
-    input: &std::sync::mpsc::SyncSender<bytes::Bytes>,
     bytes: &[u8],
 ) {
     let mut output = handle.output_lock.lock().unwrap();
     handle.queue_output_locked(bytes, &mut output);
-    if !handle.output_pooled && handle.output_batch_pending.load(Ordering::Acquire) {
+    if !handle.output_pooled.load(Ordering::Acquire)
+        && handle.output_batch_pending.load(Ordering::Acquire)
+    {
         schedule_output_flush(state, handle);
     }
     let (replies, title, clipboard_copy, program_records, detect) = {
@@ -3684,7 +3746,7 @@ fn process_pane_output(
         schedule_pane_detection(state, handle, delay);
     }
     for reply in replies {
-        if input.try_send(reply).is_err() {
+        if handle.write_terminal_reply(reply).is_err() {
             tracingless_eprintln(format_args!(
                 "dropped terminal reply for pane {pane}: input queue is full or closed\n"
             ));
@@ -6372,6 +6434,16 @@ fn spawn_process(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn duplicate_pty_master_for_output(master: &dyn MasterPty) -> Option<std::fs::File> {
+    // Duplicate the existing PTY with F_DUPFD_CLOEXEC. Reopening /dev/fd
+    // would allocate a new master, and pidfd_getfd can be denied in containers.
+    filedescriptor::FileDescriptor::dup(&master.as_raw_fd()?)
+        .ok()?
+        .as_file()
+        .ok()
+}
+
 fn spawn_process_with_id(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -6389,13 +6461,14 @@ fn spawn_process_with_id(
             pixel_height: 0,
         })
         .map_err(|err| eyre!(err.to_string()))?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    let output_file = duplicate_pty_master_for_output(pty.master.as_ref());
+    #[cfg(target_os = "macos")]
     let output_file = pty
         .master
         .as_raw_fd()
-        .filter(|_| cfg!(target_os = "macos"))
         .and_then(|fd| std::fs::File::open(format!("/dev/fd/{fd}")).ok());
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let output_file: Option<std::fs::File> = None;
     let output_pooled = output_file.is_some();
     let reader = if output_pooled {
@@ -6407,7 +6480,7 @@ fn spawn_process_with_id(
                 .map_err(|err| eyre!(err.to_string()))?,
         )
     };
-    let mut writer = pty
+    let writer = pty
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
@@ -6452,19 +6525,7 @@ fn spawn_process_with_id(
     drop(pty.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(64);
-    std::thread::spawn(move || {
-        for bytes in input_rx {
-            if writer
-                .write_all(&bytes)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    let read_input = input.clone();
+    let input = PaneInput::new(writer);
     let journal_output = stream_output.is_some();
     let output_subscribers: Vec<_> = stream_output.into_iter().collect();
     let output_subscriber_count = output_subscribers.len();
@@ -6512,7 +6573,7 @@ fn spawn_process_with_id(
         output_subscriber_count: AtomicUsize::new(output_subscriber_count),
         output_batch_pending: AtomicBool::new(false),
         output_flush_scheduled: AtomicBool::new(false),
-        output_pooled,
+        output_pooled: AtomicBool::new(output_pooled),
         stream_journal: PaneMutex::new(StreamJournal::default()),
         output_journal: Mutex::new(OutputJournal::new()),
         output_offset: AtomicU64::new(0),
@@ -6534,13 +6595,13 @@ fn spawn_process_with_id(
             pane: id.clone(),
             handle: Arc::clone(&handle),
             state: Arc::clone(state),
-            input: read_input.clone(),
         };
         match state.output_queue.register(registration) {
             Ok(()) => {
                 reader = None;
             }
             Err(registration) => {
+                handle.output_pooled.store(false, Ordering::Release);
                 reader = Some(Box::new(registration.0.reader));
             }
         }
@@ -6552,7 +6613,13 @@ fn spawn_process_with_id(
         std::thread::spawn(move || {
             let mut bytes = vec![0_u8; PTY_READ_BYTES];
             loop {
-                let count = match reader.read(&mut bytes) {
+                let count = loop {
+                    match reader.read(&mut bytes) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => break result,
+                    }
+                };
+                let count = match count {
                     Ok(0) | Err(_) => break,
                     Ok(count) => count,
                 };
@@ -6560,7 +6627,6 @@ fn spawn_process_with_id(
                     &state_for_read,
                     &handle_for_read,
                     &pane_for_read,
-                    &read_input,
                     &bytes[..count],
                 );
             }
@@ -10470,6 +10536,102 @@ mod tests {
         let negotiated =
             json_capture_for_capabilities(&[wire::CAPABILITY_STREAM_METADATA.into()]).await;
         assert_eq!(negotiated.scrollback_generation, Some(1_234));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pooled_output_batch_uses_original_flush_deadline() {
+        let start = Instant::now();
+        let batch = OutputBatchState {
+            flush_at: Some(start),
+            last_write: Some(start + OUTPUT_BATCH_IDLE),
+            ..OutputBatchState::default()
+        };
+        assert_eq!(output_batch_flush_wait(&batch, start), (true, None));
+
+        let batch = OutputBatchState {
+            flush_at: Some(start + OUTPUT_BATCH_IDLE),
+            last_write: Some(start + OUTPUT_BATCH_IDLE),
+            ..OutputBatchState::default()
+        };
+        let (flush, wait) = output_batch_flush_wait(&batch, start);
+        assert!(!flush);
+        assert_eq!(wait, Some(OUTPUT_BATCH_IDLE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_output_duplicate_reads_existing_pty_master() {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        command.arg("printf pooled");
+        let mut child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let mut output = duplicate_pty_master_for_output(pty.master.as_ref()).unwrap();
+        let timeout = rustix::event::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let mut poll_fds = [rustix::event::PollFd::new(
+            &output,
+            rustix::event::PollFlags::IN,
+        )];
+        assert_eq!(rustix::event::poll(&mut poll_fds, Some(&timeout)), Ok(1));
+        let mut bytes = [0_u8; 6];
+        output.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pooled");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    struct SharedTestWriter {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for SharedTestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pane_input_starts_writer_on_first_send_and_preserves_order() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut input = PaneInput::new(Box::new(SharedTestWriter {
+            bytes: Arc::clone(&written),
+        }));
+        assert!(input.receiver.is_some());
+        assert!(input.writer.is_some());
+
+        input.send(bytes::Bytes::from_static(b"first")).unwrap();
+        input.send(bytes::Bytes::from_static(b"second")).unwrap();
+        assert!(input.receiver.is_none());
+        assert!(input.writer.is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if written.lock().unwrap().as_slice() == b"firstsecond" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!(
+            "input writer did not receive ordered bytes: {:?}",
+            written.lock().unwrap()
+        );
     }
 
     #[test]

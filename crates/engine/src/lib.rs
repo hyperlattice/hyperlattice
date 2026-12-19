@@ -4,6 +4,7 @@ mod agent;
 pub mod cloud;
 mod codex_app;
 pub mod context;
+pub mod fake;
 pub mod handoff;
 pub mod history;
 pub mod live;

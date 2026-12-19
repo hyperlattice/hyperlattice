@@ -1,4 +1,6 @@
-use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
+use crate::app::{
+    self, Action, ActionSender, AppOptions, AppState, Effect, GitAction, OpenCommandContext,
+};
 use crate::clipboard;
 use crate::hosts;
 use crate::keymap::Keymap;
@@ -7,6 +9,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::prompt_history;
+use crate::pull_request;
 use crate::remote_shell::{RemoteShell, ShellHost, open_remote_shell};
 use crate::shell_flow::{IO_CHUNK_BYTES, ShellFlow};
 use crate::theme::{ColorDepth, Theme};
@@ -266,13 +269,15 @@ pub fn install_panic_hook() {
 pub async fn run(
     engine: EngineHandle,
     paths: Paths,
+    live_usage: bool,
     launch: Launch,
     requested_session: Option<String>,
+    open_command: OpenCommandContext,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
     let mut prefs = Prefs::load(&prefs_path);
-    if !prefs_path.exists() {
+    if live_usage && !prefs_path.exists() {
         prefs.sidebar_open = true;
     }
     let save_prompt_history = prefs.save_prompt_history;
@@ -292,6 +297,7 @@ pub async fn run(
         now: Utc::now(),
         actions: actions.clone(),
         requested_session,
+        open_command,
     });
     state.model.local_device_name = hl_mux::server::default_node_name();
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
@@ -600,6 +606,7 @@ async fn event_loop(
         }
     });
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut pull_request_watches = pull_request::Watches::default();
     if !direct_local_shell() {
         // Warm the local mux daemon in the background so the first shell
         // pane opens without waiting for server autostart.
@@ -609,7 +616,8 @@ async fn event_loop(
         });
     }
     let mut pending_restore = read_shell_layout(paths);
-    let mut last_layout = pending_restore.as_ref().map(|saved| saved.bytes.clone());
+    let mut layout_persister =
+        ShellLayoutPersister::new(pending_restore.as_ref().map(|saved| saved.bytes.clone()));
     let mut redraw = true;
     let mut last_title = "Hyperlattice".to_owned();
     let mut last_draw = None::<Instant>;
@@ -648,7 +656,12 @@ async fn event_loop(
             if pending.is_empty() {
                 match timeout(wait, inbox.recv()).await {
                     Ok(Some(action)) => pending.push_back(action),
-                    Ok(None) => return Ok(()),
+                    Ok(None) => {
+                        if pending_restore.is_none() {
+                            layout_persister.flush_sync(paths, state).await;
+                        }
+                        return Ok(());
+                    }
                     Err(_) => {}
                 }
             }
@@ -677,12 +690,18 @@ async fn event_loop(
             action
         } else {
             let Some(action) = inbox.recv().await else {
+                if pending_restore.is_none() {
+                    layout_persister.flush_sync(paths, state).await;
+                }
                 return Ok(());
             };
             action
         };
+        let mut layout_urgent = false;
+        let prev_terminal_focus = state.focus == crate::app::Focus::Terminal;
         let input_action = input_driven(&action);
         let echo_action = echo_driven(&action);
+        layout_urgent |= is_urgent_layout_action(&action);
         retire_shell_action(&mut shells, &action);
         let action = prepare_large_paste(state, action, paths, actions);
         let needed = apply_action(state, action, &mut effects);
@@ -690,10 +709,11 @@ async fn event_loop(
         immediate_redraw |= needed && input_action;
         immediate_echo |= needed && echo_action;
         for _ in 0..MAX_BATCH {
-            match inbox.try_recv() {
-                Ok(action) => {
+            match pending.pop_front().or_else(|| inbox.try_recv().ok()) {
+                Some(action) => {
                     let input_action = input_driven(&action);
                     let echo_action = echo_driven(&action);
+                    layout_urgent |= is_urgent_layout_action(&action);
                     retire_shell_action(&mut shells, &action);
                     let action = prepare_large_paste(state, action, paths, actions);
                     let needed = apply_action(state, action, &mut effects);
@@ -701,49 +721,13 @@ async fn event_loop(
                     immediate_redraw |= needed && input_action;
                     immediate_echo |= needed && echo_action;
                 }
-                Err(_) => break,
+                None => break,
             }
         }
-        if pending_restore.is_none() {
-            write_shell_layout(paths, state, &mut last_layout);
-        } else if app::chat_session_settled(state)
-            && let Some(saved_layout) = pending_restore.take()
-        {
-            let restored_shells = saved_layout.shells;
-            let restored_splits = saved_layout.splits;
-            let terminal_focus = saved_layout.terminal_focus;
-            let restore_tab_base = shell::tab_count(&state.terminal);
-            let split_tabs = restored_splits
-                .iter()
-                .map(|(tab, _)| *tab)
-                .collect::<std::collections::HashSet<_>>();
-            let has_split_layout = !split_tabs.is_empty();
-            let mut restored_shells = restored_shells;
-            for shell in &mut restored_shells {
-                shell.defer_layout = shell.tab.is_some_and(|tab| split_tabs.contains(&tab));
-            }
-            let (ordered, active_tab) = order_restored_shells(restored_shells);
-            let restored = mark_restore_tab_boundaries(ordered);
-            let restored_splits = restore_tab_splits(&restored, restored_splits, restore_tab_base);
-            for restored in restored {
-                let _ = actions.send(Action::Terminal(shell::Msg::RestoreShell(restored)));
-            }
-            if has_split_layout {
-                let _ = actions.send(Action::Terminal(shell::Msg::RestoreTabSplits(
-                    restored_splits,
-                )));
-            }
-            if let Some(active_tab) = active_tab {
-                let _ = actions.send(Action::Command(crate::commands::Command::with_arg(
-                    "terminal.selectTab",
-                    (restore_tab_base + active_tab + 1).to_string(),
-                )));
-            }
-            let _ = actions.send(Action::Focus(if terminal_focus {
-                crate::app::Focus::Terminal
-            } else {
-                crate::app::Focus::Composer
-            }));
+        layout_urgent |= (state.focus == crate::app::Focus::Terminal) != prev_terminal_focus;
+        let layout_ready = prepare_shell_restore(state, &mut pending_restore, &mut pending);
+        if layout_ready {
+            layout_persister.maybe_persist(paths, state, layout_urgent);
         }
         for effect in effects {
             let failure = match effect {
@@ -753,6 +737,9 @@ async fn event_loop(
                     .err()
                     .map(|error| error.to_string()),
                 Effect::Quit => {
+                    if layout_ready {
+                        layout_persister.flush_sync(paths, state).await;
+                    }
                     let _ = engine.send(EngineCommand::Shutdown);
                     return Ok(());
                 }
@@ -1157,6 +1144,406 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::PullRequestStatus { session, cwd } => {
+                    let actions = actions.clone();
+                    let watching = pull_request_watches.is_watching_dir(session, &cwd);
+                    tokio::spawn(async move {
+                        let lookup = pull_request::Client::new(executable("gh"))
+                            .lookup(&cwd)
+                            .await;
+                        let _ =
+                            actions.send(match pull_request::status_view(lookup, watching, cwd) {
+                                Ok(spec) => Action::OpenPicker(spec),
+                                Err(notice) => Action::Notify(notice),
+                            });
+                    });
+                    None
+                }
+                Effect::PreparePullRequestReview { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let lookup = pull_request::Client::new(executable("gh"))
+                            .lookup(&cwd)
+                            .await;
+                        let action = match lookup {
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.state != "OPEN" =>
+                            {
+                                Action::Notify(Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is {}; only an open pull request can be reviewed.",
+                                        pull_request.number,
+                                        pull_request.state_label()
+                                    ),
+                                })
+                            }
+                            pull_request::Lookup::Found(pull_request) => {
+                                match pull_request::review_view(&pull_request, session, cwd) {
+                                    Ok(spec) => Action::OpenPicker(spec),
+                                    Err(notice) => Action::Notify(notice),
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            }),
+                            pull_request::Lookup::Unavailable(problem) => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            }),
+                        };
+                        let _ = actions.send(action);
+                    });
+                    None
+                }
+                Effect::ApprovePullRequest { cwd, .. } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request)
+                                if pull_request.state != "OPEN" =>
+                            {
+                                Notice {
+                                    level: NoticeLevel::Info,
+                                    text: format!(
+                                        "PR #{} is {}; only an open pull request can be approved.",
+                                        pull_request.number,
+                                        pull_request.state_label()
+                                    ),
+                                }
+                            }
+                            pull_request::Lookup::Found(pull_request) => {
+                                match client.viewer_login(&cwd, &pull_request.url).await {
+                                    Ok(login) => {
+                                        match client
+                                            .approved_at_head(&cwd, &pull_request, &login)
+                                            .await
+                                        {
+                                            Ok(true) => Notice {
+                                                level: NoticeLevel::Info,
+                                                text: format!(
+                                                    "You already approved PR #{}.",
+                                                    pull_request.number
+                                                ),
+                                            },
+                                            Ok(false) => {
+                                                match client.approve(&cwd, &pull_request).await {
+                                                    Ok(()) => Notice {
+                                                        level: NoticeLevel::Success,
+                                                        text: format!(
+                                                            "Approved PR #{}.",
+                                                            pull_request.number
+                                                        ),
+                                                    },
+                                                    Err(problem) => Notice {
+                                                        level: NoticeLevel::Warning,
+                                                        text: format!(
+                                                            "Could not approve PR #{}: {}",
+                                                            pull_request.number,
+                                                            problem.message()
+                                                        ),
+                                                    },
+                                                }
+                                            }
+                                            Err(problem) => Notice {
+                                                level: NoticeLevel::Warning,
+                                                text: format!(
+                                                    "Could not inspect pull request reviews: {}",
+                                                    problem.message()
+                                                ),
+                                            },
+                                        }
+                                    }
+                                    Err(problem) => Notice {
+                                        level: NoticeLevel::Warning,
+                                        text: format!(
+                                            "Could not determine the signed-in reviewer: {}",
+                                            problem.message()
+                                        ),
+                                    },
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
+                Effect::PreparePullRequestMerge { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let action = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Action::Notify(Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    })
+                                } else {
+                                    match pull_request::merge_view(&pull_request, session, cwd) {
+                                        Ok(spec) => Action::OpenPicker(spec),
+                                        Err(notice) => Action::Notify(notice),
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            }),
+                            pull_request::Lookup::Unavailable(problem) => Action::Notify(Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            }),
+                        };
+                        let _ = actions.send(action);
+                    });
+                    None
+                }
+                Effect::MergePullRequest {
+                    session,
+                    cwd,
+                    number,
+                    head,
+                    method,
+                } => {
+                    let Some(method) = pull_request::MergeMethod::parse(&method) else {
+                        let _ = actions.send(Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Unknown pull request merge method.".into(),
+                        }));
+                        continue;
+                    };
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match client.lookup(&cwd).await {
+                            pull_request::Lookup::Found(pull_request) => {
+                                if let Some(text) = pull_request::merge_blocker(&pull_request) {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    }
+                                } else if let Some(text) = pull_request::merge_identity_blocker(
+                                    &pull_request,
+                                    number,
+                                    &head,
+                                ) {
+                                    Notice {
+                                        level: NoticeLevel::Warning,
+                                        text,
+                                    }
+                                } else {
+                                    match client.merge(&cwd, &pull_request, method).await {
+                                        Ok(pull_request::MergeOutcome::Merged) => {
+                                            let _ = actions.send(Action::Effect(
+                                                Effect::StopPullRequestWatch {
+                                                    session,
+                                                    reason: None,
+                                                },
+                                            ));
+                                            Notice {
+                                                level: NoticeLevel::Success,
+                                                text: format!(
+                                                    "Merged PR #{} using {}.",
+                                                    pull_request.number,
+                                                    method.label()
+                                                ),
+                                            }
+                                        }
+                                        Ok(pull_request::MergeOutcome::MergeQueue) => Notice {
+                                            level: NoticeLevel::Info,
+                                            text: format!(
+                                                "GitHub accepted PR #{} for the merge queue; the queue controls the merge method.",
+                                                pull_request.number
+                                            ),
+                                        },
+                                        Err(problem) => Notice {
+                                            level: NoticeLevel::Warning,
+                                            text: format!(
+                                                "Could not merge PR #{}: {}",
+                                                pull_request.number,
+                                                problem.message()
+                                            ),
+                                        },
+                                    }
+                                }
+                            }
+                            pull_request::Lookup::Missing { branch } => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "No pull request is linked to branch {branch}; create one first."
+                                ),
+                            },
+                            pull_request::Lookup::Unavailable(problem) => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!(
+                                    "Could not inspect the pull request: {}",
+                                    problem.message()
+                                ),
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
+                Effect::ReviewPullRequest {
+                    cwd,
+                    number,
+                    head,
+                    verdict,
+                    body,
+                    ..
+                } => {
+                    let actions = actions.clone();
+                    tokio::spawn(async move {
+                        let client = pull_request::Client::new(executable("gh"));
+                        let notice = match pull_request::ReviewVerdict::parse(&verdict) {
+                            None => Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("Unknown pull request review verdict {verdict:?}."),
+                            },
+                            Some(verdict) => match client.lookup(&cwd).await {
+                                pull_request::Lookup::Found(pull_request)
+                                    if pull_request.state != "OPEN" =>
+                                {
+                                    Notice {
+                                        level: NoticeLevel::Info,
+                                        text: format!(
+                                            "PR #{} is {}; only an open pull request can be reviewed.",
+                                            pull_request.number,
+                                            pull_request.state_label()
+                                        ),
+                                    }
+                                }
+                                pull_request::Lookup::Found(pull_request) => {
+                                    if let Some(text) = pull_request::review_identity_blocker(
+                                        &pull_request,
+                                        number,
+                                        &head,
+                                    ) {
+                                        Notice {
+                                            level: NoticeLevel::Warning,
+                                            text,
+                                        }
+                                    } else {
+                                        match client
+                                            .review(&cwd, &pull_request, verdict, &body)
+                                            .await
+                                        {
+                                            Ok(()) => Notice {
+                                                level: NoticeLevel::Success,
+                                                text: format!(
+                                                    "{} PR #{}.",
+                                                    verdict.success(),
+                                                    pull_request.number
+                                                ),
+                                            },
+                                            Err(problem) => Notice {
+                                                level: NoticeLevel::Warning,
+                                                text: format!(
+                                                    "Could not submit a review on PR #{}: {}",
+                                                    pull_request.number,
+                                                    problem.message()
+                                                ),
+                                            },
+                                        }
+                                    }
+                                }
+                                pull_request::Lookup::Missing { branch } => Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!(
+                                        "No pull request is linked to branch {branch}; create one first."
+                                    ),
+                                },
+                                pull_request::Lookup::Unavailable(problem) => Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!(
+                                        "Could not inspect the pull request: {}",
+                                        problem.message()
+                                    ),
+                                },
+                            },
+                        };
+                        let _ = actions.send(Action::Notify(notice));
+                    });
+                    None
+                }
+                Effect::WatchPullRequest {
+                    session,
+                    cwd,
+                    enable,
+                } => {
+                    let watching = pull_request_watches.is_watching(session);
+                    let current = pull_request_watches.is_watching_dir(session, &cwd);
+                    let text = match enable.unwrap_or(!watching) {
+                        true if current => "Already watching this chat's pull request.",
+                        true => {
+                            let notify_actions = actions.clone();
+                            pull_request_watches.start(
+                                session,
+                                cwd,
+                                pull_request::Client::new(executable("gh")),
+                                pull_request::WATCH_INTERVAL,
+                                move |notice| {
+                                    let _ = notify_actions.send(Action::Notify(notice));
+                                },
+                            );
+                            "Watching the pull request every 2 minutes; /pr-watch off stops."
+                        }
+                        false if pull_request_watches.stop(session) => {
+                            "Stopped watching the pull request."
+                        }
+                        false => "Not watching a pull request for this chat.",
+                    };
+                    let _ = actions.send(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: text.into(),
+                    }));
+                    None
+                }
+                Effect::StopPullRequestWatch { session, reason } => {
+                    if pull_request_watches.stop(session)
+                        && let Some(reason) = reason
+                    {
+                        notify_watch_stopped(actions, reason);
+                    }
+                    None
+                }
+                Effect::MovePullRequestWatch { old, new, cwd } => {
+                    pull_request_watches.rename(old, new);
+                    if pull_request_watches.is_watching(new)
+                        && !pull_request_watches.is_watching_dir(new, &cwd)
+                        && pull_request_watches.stop(new)
+                    {
+                        notify_watch_stopped(actions, "the chat moved to another directory");
+                    }
+                    None
+                }
                 Effect::CopyText(text) => {
                     let actions = actions.clone();
                     let data = paths.data.clone();
@@ -1258,8 +1645,8 @@ async fn event_loop(
                     load_prompt_history(paths.prompt_history(), actions.clone());
                     None
                 }
-                Effect::AppendPromptHistory(text) => {
-                    prompt_history::append(&paths.prompt_history(), &text)
+                Effect::AppendPromptHistory(text, literal) => {
+                    prompt_history::append(&paths.prompt_history(), &text, literal)
                         .err()
                         .map(|error| format!("Could not save prompt history: {error}"))
                 }
@@ -1606,36 +1993,125 @@ fn mark_restore_tab_boundaries(shells: Vec<shell::RestoredShell>) -> Vec<shell::
         .collect()
 }
 
-fn write_shell_layout(paths: &Paths, state: &AppState, last: &mut Option<Vec<u8>>) {
-    if shell::layout_restore_pending(&state.terminal) {
-        return;
+const LAYOUT_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+
+struct ShellLayoutPersister {
+    last_queued: Option<Vec<u8>>,
+    last_write_ok: tokio::sync::watch::Receiver<bool>,
+    last_check: Option<Instant>,
+    tx: tokio::sync::watch::Sender<Option<(PathBuf, Vec<u8>)>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl ShellLayoutPersister {
+    fn new(initial: Option<Vec<u8>>) -> Self {
+        let (tx, mut rx) = tokio::sync::watch::channel::<Option<(PathBuf, Vec<u8>)>>(None);
+        let (result, last_write_ok) = tokio::sync::watch::channel(true);
+        let worker = tokio::spawn(async move {
+            // changed() drains the final unseen value before reporting closure.
+            while rx.changed().await.is_ok() {
+                let next = rx.borrow_and_update().clone();
+                if let Some((path, bytes)) = next {
+                    let written = tokio::task::spawn_blocking(move || {
+                        persist_shell_layout_bytes(&path, &bytes)
+                    })
+                    .await;
+                    result.send_replace(matches!(written, Ok(Ok(()))));
+                }
+            }
+        });
+        Self {
+            last_queued: initial,
+            last_write_ok,
+            last_check: None,
+            tx,
+            worker,
+        }
     }
+
+    fn maybe_persist(&mut self, paths: &Paths, state: &AppState, urgent: bool) {
+        if shell::layout_restore_pending(&state.terminal) {
+            return;
+        }
+        if !urgent
+            && self
+                .last_check
+                .is_some_and(|at| at.elapsed() < LAYOUT_PERSIST_INTERVAL)
+        {
+            return;
+        }
+        self.last_check = Some(Instant::now());
+        let Some(bytes) = encode_current_shell_layout(state) else {
+            return;
+        };
+        if self.last_queued.as_deref() == Some(bytes.as_slice()) && *self.last_write_ok.borrow() {
+            return;
+        }
+        let Some(path) = shell_layout_path(paths) else {
+            return;
+        };
+        self.last_queued = Some(bytes.clone());
+        let _ = self.tx.send(Some((path, bytes)));
+    }
+
+    async fn flush_sync(self, paths: &Paths, state: &AppState) {
+        let Self {
+            last_queued,
+            last_write_ok,
+            tx,
+            worker,
+            ..
+        } = self;
+        drop(tx);
+        let drained = worker.await.is_ok();
+        if shell::layout_restore_pending(&state.terminal) {
+            return;
+        }
+        let Some(bytes) = encode_current_shell_layout(state) else {
+            return;
+        };
+        if drained && *last_write_ok.borrow() && last_queued.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        let Some(path) = shell_layout_path(paths) else {
+            return;
+        };
+        let _ = persist_shell_layout_bytes(&path, &bytes);
+    }
+}
+
+fn is_urgent_layout_action(action: &Action) -> bool {
+    match action {
+        Action::Command(_) | Action::Focus(_) => true,
+        Action::Terminal(msg) => !matches!(
+            msg,
+            shell::Msg::Output { .. }
+                | shell::Msg::Key(_)
+                | shell::Msg::Mouse(_)
+                | shell::Msg::Paste(_)
+        ),
+        _ => false,
+    }
+}
+
+fn encode_current_shell_layout(state: &AppState) -> Option<Vec<u8>> {
     let shells = restorable_shells(shell::shell_tasks(&state.terminal));
     let splits = shell::shell_split_layouts(&state.terminal);
     let terminal_focus = state.focus == crate::app::Focus::Terminal;
-    let Some(bytes) = encode_shell_layout(&shells, &splits, terminal_focus) else {
-        return;
-    };
-    if last.as_deref() == Some(bytes.as_slice()) {
-        return;
-    }
-    let Some(path) = shell_layout_path(paths) else {
-        return;
-    };
+    encode_shell_layout(&shells, &splits, terminal_focus)
+}
+
+fn persist_shell_layout_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some(parent) = path.parent() else {
-        return;
+        return Ok(());
     };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let persisted = tempfile::NamedTempFile::new_in(parent).and_then(|mut temporary| {
-        temporary.write_all(&bytes)?;
+    std::fs::create_dir_all(parent)?;
+    tempfile::NamedTempFile::new_in(parent).and_then(|mut temporary| {
+        temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|error| error.error)
-    });
-    if persisted.is_ok() {
-        *last = Some(bytes);
-    }
+        temporary.persist(path).map_err(|error| error.error)
+    })?;
+    Ok(())
 }
 
 fn layout_string(value: &serde_json::Value, key: &str, max_len: usize) -> Option<String> {
@@ -1784,6 +2260,58 @@ struct SavedShellLayout {
     splits: Vec<(usize, shell::RestoredSplit)>,
     terminal_focus: bool,
     bytes: Vec<u8>,
+}
+
+// Restore actions run first in subsequent batches. Keep the saved layout intact
+// through the batch that queues them, even if it also contains Quit.
+fn prepare_shell_restore(
+    state: &AppState,
+    pending_restore: &mut Option<SavedShellLayout>,
+    pending: &mut VecDeque<Action>,
+) -> bool {
+    if pending_restore.is_none() {
+        return pending.is_empty();
+    }
+    if app::chat_session_settled(state)
+        && let Some(saved_layout) = pending_restore.take()
+    {
+        let restored_shells = saved_layout.shells;
+        let restored_splits = saved_layout.splits;
+        let terminal_focus = saved_layout.terminal_focus;
+        let restore_tab_base = shell::tab_count(&state.terminal);
+        let split_tabs = restored_splits
+            .iter()
+            .map(|(tab, _)| *tab)
+            .collect::<std::collections::HashSet<_>>();
+        let has_split_layout = !split_tabs.is_empty();
+        let mut restored_shells = restored_shells;
+        for shell in &mut restored_shells {
+            shell.defer_layout = shell.tab.is_some_and(|tab| split_tabs.contains(&tab));
+        }
+        let (ordered, active_tab) = order_restored_shells(restored_shells);
+        let restored = mark_restore_tab_boundaries(ordered);
+        let restored_splits = restore_tab_splits(&restored, restored_splits, restore_tab_base);
+        for restored in restored {
+            pending.push_back(Action::Terminal(shell::Msg::RestoreShell(restored)));
+        }
+        if has_split_layout {
+            pending.push_back(Action::Terminal(shell::Msg::RestoreTabSplits(
+                restored_splits,
+            )));
+        }
+        if let Some(active_tab) = active_tab {
+            pending.push_back(Action::Command(crate::commands::Command::with_arg(
+                "terminal.selectTab",
+                (restore_tab_base + active_tab + 1).to_string(),
+            )));
+        }
+        pending.push_back(Action::Focus(if terminal_focus {
+            crate::app::Focus::Terminal
+        } else {
+            crate::app::Focus::Composer
+        }));
+    }
+    false
 }
 
 fn read_shell_layout(paths: &Paths) -> Option<SavedShellLayout> {
@@ -2429,7 +2957,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
             for line in lines.by_ref().take(10_000) {
                 for c in line.chars() {
                     match c {
-                        '\t' => text.push_str("    "),
+                        '\t' => text.push('\t'),
                         c if c.is_control() => text.extend(c.escape_default()),
                         c => text.push(c),
                     }
@@ -3337,6 +3865,71 @@ async fn edit_in_external_editor(
     }
 }
 
+fn notify_watch_stopped(actions: &ActionSender, reason: &str) {
+    let _ = actions.send(Action::Notify(Notice {
+        level: NoticeLevel::Info,
+        text: format!("Stopped watching the pull request: {reason}."),
+    }));
+}
+
+fn run_pull_request_action(
+    gh: &Path,
+    cwd: &Path,
+    args: &[&str],
+    success: &str,
+    actions: &ActionSender,
+) {
+    if !cwd.is_dir() {
+        let _ = actions.send(Action::Notify(Notice {
+            level: NoticeLevel::Warning,
+            text: format!("Working directory does not exist: {}", cwd.display()),
+        }));
+        return;
+    }
+    let mut command = hl_engine::process::blocking_command(gh);
+    command
+        .current_dir(cwd)
+        .arg("pr")
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null());
+    match command.output() {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let text = stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or(success)
+                .to_owned();
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text,
+            }));
+        }
+        Ok(output) => {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("GitHub rejected the pull request action");
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text: message.to_owned(),
+            }));
+        }
+        Err(error) => {
+            let _ = actions.send(Action::Notify(Notice {
+                level: NoticeLevel::Error,
+                text: format!("Could not run gh: {error}"),
+            }));
+        }
+    }
+}
+
 fn run_git_action(git_action: GitAction, actions: &ActionSender) {
     let notify = |level, text: String| {
         let _ = actions.send(Action::Notify(Notice { level, text }));
@@ -3430,7 +4023,9 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
             root,
             branch,
         } => {
-            let status = git_command(&cwd).args(["status", "--porcelain"]).output();
+            let status = git_command(&cwd)
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .output();
             match status {
                 Ok(out) if out.status.success() && out.stdout.is_empty() => {}
                 Ok(out) if out.status.success() => {
@@ -3498,10 +4093,44 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
-            let removed = git_command(&root)
-                .args(["worktree", "remove"])
-                .arg(&cwd)
+            let force_after_submodule_validation =
+                match hl_engine::worktree::prepare_for_removal(&cwd) {
+                    Ok(force) => force,
+                    Err(error) => {
+                        notify(NoticeLevel::Warning, error);
+                        return;
+                    }
+                };
+            let final_status = git_command(&cwd)
+                .args(["status", "--porcelain", "--untracked-files=all"])
                 .output();
+            match final_status {
+                Ok(out) if out.status.success() && out.stdout.is_empty() => {}
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree changed while cleanup was being prepared; commit, stash, or remove the new files first.".into(),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not reinspect the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let mut remove = git_command(&root);
+            remove.args(["worktree", "remove"]);
+            if force_after_submodule_validation {
+                remove.arg("--force");
+            }
+            let removed = remove.arg(&cwd).output();
             match removed {
                 Ok(out) if out.status.success() => {}
                 Ok(out) => {
@@ -3537,6 +4166,53 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 ),
             }
             let _ = actions.send(Action::WorktreeFinished { session });
+        }
+        GitAction::ApprovePr { cwd, target } => {
+            let gh = executable("gh");
+            let mut args = vec!["review"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push("--approve");
+            run_pull_request_action(&gh, &cwd, &args, "Pull request approved.", actions);
+        }
+        GitAction::MergePr {
+            cwd,
+            method,
+            auto,
+            target,
+        } => {
+            let gh = executable("gh");
+            let method = format!("--{method}");
+            let mut args = vec!["merge"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push(method.as_str());
+            if auto {
+                args.push("--auto");
+            }
+            let success = if auto {
+                "Pull request merge action completed."
+            } else {
+                "Pull request merge command completed."
+            };
+            run_pull_request_action(&gh, &cwd, &args, success, actions);
+        }
+        GitAction::DisableAutoMergePr { cwd, target } => {
+            let gh = executable("gh");
+            let mut args = vec!["merge"];
+            if let Some(target) = target.as_deref() {
+                args.push(target);
+            }
+            args.push("--disable-auto");
+            run_pull_request_action(
+                &gh,
+                &cwd,
+                &args,
+                "Auto-merge disable requested; a pull request already in the merge queue must be removed there.",
+                actions,
+            );
         }
         GitAction::CreatePr { cwd, title } => {
             let gh = executable("gh");
@@ -4118,6 +4794,60 @@ mod tests {
         );
         assert_eq!(restored[1].host.as_deref(), Some("builder"));
         assert_eq!(restored[2].host.as_deref(), Some("builder@7f3a"));
+    }
+
+    #[test]
+    fn quit_cannot_save_over_queued_shell_restoration() {
+        let mut state = testing::booted(80, 24);
+        let mut saved = Some(SavedShellLayout {
+            shells: Vec::new(),
+            splits: Vec::new(),
+            terminal_focus: true,
+            bytes: Vec::new(),
+        });
+        let mut pending = VecDeque::new();
+        assert!(!prepare_shell_restore(&state, &mut saved, &mut pending));
+        assert!(saved.is_none());
+        assert!(!pending.is_empty());
+        assert!(!prepare_shell_restore(&state, &mut saved, &mut pending));
+        while let Some(action) = pending.pop_front() {
+            app::update(&mut state, action);
+        }
+        assert!(prepare_shell_restore(&state, &mut saved, &mut pending));
+    }
+
+    #[tokio::test]
+    async fn unchanged_layout_retries_after_a_failed_write() {
+        let state = testing::booted(80, 24);
+        let expected = encode_current_shell_layout(&state).unwrap();
+        for retry_before_exit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                config: dir.path().join("config"),
+                data: dir.path().join("data"),
+            };
+            let path = shell_layout_path(&paths).unwrap();
+            std::fs::write(&paths.data, b"block directory creation").unwrap();
+            let mut persister = ShellLayoutPersister::new(None);
+            persister.maybe_persist(&paths, &state, true);
+            persister.last_write_ok.changed().await.unwrap();
+            assert!(!*persister.last_write_ok.borrow());
+            std::fs::remove_file(&paths.data).unwrap();
+
+            if retry_before_exit {
+                persister.maybe_persist(&paths, &state, true);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    persister.last_write_ok.changed(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+            }
+            persister.flush_sync(&paths, &state).await;
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -4920,6 +5650,114 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_request_actions_call_gh_noninteractively() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let args_file = dir.path().join("args");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n[ \"$GH_PROMPT_DISABLED\" = 1 ] || exit 9\nprintf '%s\\n' \"$@\" > {}\nif [ \"$2\" = merge ]; then echo 'Pull request #42 will be added to the merge queue'; fi\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["review", "--approve"],
+            "Pull request approved.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nreview\n--approve\n"
+        );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                ..
+            })
+        ));
+
+        std::fs::remove_file(&args_file).unwrap();
+        let method = "--squash".to_owned();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", "https://github.com/acme/widgets/pull/42", &method],
+            "Pull request merge command completed.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\nhttps://github.com/acme/widgets/pull/42\n--squash\n"
+        );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text,
+            }) if text == "Pull request #42 will be added to the merge queue"
+        ));
+
+        std::fs::remove_file(&args_file).unwrap();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", &method, "--auto"],
+            "Pull request merge request completed.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\n--squash\n--auto\n"
+        );
+
+        std::fs::remove_file(&args_file).unwrap();
+        run_pull_request_action(
+            &gh,
+            dir.path(),
+            &["merge", "--disable-auto"],
+            "Pull request auto-merge disabled.",
+            &actions,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "pr\nmerge\n--disable-auto\n"
+        );
+    }
+
+    #[test]
+    fn pull_request_actions_report_a_missing_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pull_request_action(
+            Path::new("gh"),
+            &missing,
+            &["review", "--approve"],
+            "Pull request approved.",
+            &actions,
+        );
+        let action = rx.try_recv().unwrap();
+        assert!(matches!(
+            action,
+            Action::Notify(Notice {
+                level: NoticeLevel::Warning,
+                text,
+            }) if text.contains("Working directory does not exist")
+        ));
     }
 
     #[cfg(unix)]

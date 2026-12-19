@@ -14,7 +14,6 @@ use hl_mux::server::{ListenOptions as MuxListenOptions, NodeOptions, ResizePolic
 use hl_mux::wire::{Request, Response, ServerStatus};
 use serde::Serialize;
 use serde_json::json;
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -915,12 +914,20 @@ async fn choose_node_endpoint_inner(
 }
 
 pub async fn connect_or_start(paths: &Paths, adopt: bool) -> Result<String> {
-    if let Ok(file) = read_file(paths)
-        && remote::probe_remote_capacity(&file.endpoint, &file.token)
-            .await
-            .is_ok()
-    {
-        return Ok(file.endpoint);
+    if let Ok(file) = read_file(paths) {
+        match remote::probe_remote_capacity(&file.endpoint, &file.token).await {
+            Ok(_) => return Ok(file.endpoint),
+            Err(error) if error.to_string().contains("remote engine protocol") => {
+                if file.protocol != remote::REMOTE_ENGINE_PROTOCOL {
+                    bail!(
+                        "the running Hyperlattice daemon uses remote engine protocol {}; stop it with `hyperlattice daemon stop` before connecting with this client",
+                        file.protocol
+                    );
+                }
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
     let pid = start_detached(
         paths,
@@ -1682,7 +1689,7 @@ pub async fn run(paths: &Paths, adopt: bool, command: DaemonCommand) -> Result<(
         DaemonCommand::Mux(command) => run_mux(paths, command).await,
         DaemonCommand::Stop => {
             let file = read_file(paths)?;
-            remote::stop_remote(&file.endpoint, &file.token).await?;
+            remote::stop_remote_with_protocol(&file.endpoint, &file.token, file.protocol).await?;
             println!("stopped Hyperlattice daemon pid {}", file.pid);
             Ok(())
         }
@@ -2181,26 +2188,10 @@ async fn status(paths: &Paths, json: bool) -> Result<()> {
 
 fn tail_text(path: &Path, lines: usize) -> Result<String> {
     const MAX_TAIL_READ: u64 = 256 * 1024;
-    let mut file =
+    let file =
         std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(MAX_TAIL_READ);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut rows: Vec<&str> = text.lines().collect();
-    if start != 0 && !rows.is_empty() {
-        rows.remove(0);
-    }
-    let rows = rows
-        .into_iter()
-        .rev()
-        .take(lines.clamp(1, 10_000))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>();
+    let rows =
+        hl_engine::orchestrator::read_tail_bounded(file, lines.clamp(1, 10_000), MAX_TAIL_READ)?;
     Ok(rows.join("\n"))
 }
 
@@ -2310,12 +2301,7 @@ fn private_file_check(path: &Path, fix: bool) -> DoctorCheck {
 
 #[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+    hl_engine::orchestrator::pid_alive(pid)
 }
 
 #[cfg(not(unix))]

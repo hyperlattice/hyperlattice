@@ -4,8 +4,8 @@ use eyre::{Context as _, Result, bail, eyre};
 use hl_core::{
     Account, AccountId, AgentEvent, EngineCommand, EngineEvent, NodeCapabilities, NodeId, NodeLoad,
     NodeSessionSummary, NodeStatus, Notice, NoticeLevel, Project, ProjectId, ProviderId, RequestId,
-    SessionId, SessionMeta, SessionStatus, TurnQueueChange, TurnQueueEntry, TurnQueueId,
-    UsageState, apply_turn_queue_changes,
+    SessionConfig, SessionId, SessionMeta, SessionStatus, TurnQueueChange, TurnQueueEntry,
+    TurnQueueId, UsageState, apply_turn_queue_changes,
 };
 use hl_transport::{Transport, open_transport, ssh_command, ssh_remote_address};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use uuid::Uuid;
 
-pub const REMOTE_ENGINE_PROTOCOL: u16 = 18;
+pub const REMOTE_ENGINE_PROTOCOL: u16 = 20;
 pub const MAX_REMOTE_FRAME: usize = 96 * 1024 * 1024;
 pub const DEFAULT_REMOTE_ENGINE_PORT: u16 = 7412;
 pub const DEFAULT_MUX_PROXY_ADDRESS: &str = "127.0.0.1:7411";
@@ -68,6 +68,7 @@ fn default_include_sessions() -> bool {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HelloOptions {
+    protocol: Option<u16>,
     after_seq: Option<u64>,
     skip_replay: bool,
     control_snapshot: bool,
@@ -129,6 +130,7 @@ enum EngineClientFrameRef<'a> {
     Stop,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EngineServerFrame {
     HelloOk {
@@ -139,7 +141,7 @@ pub enum EngineServerFrame {
         capabilities: NodeCapabilities,
         load: NodeLoad,
         sessions: Vec<NodeSessionSummary>,
-        snapshot: Option<hl_core::Snapshot>,
+        snapshot: Option<Box<hl_core::Snapshot>>,
         epoch: Option<u64>,
         session_summary_version: u64,
     },
@@ -337,8 +339,7 @@ fn load_or_create_identity(root: &Path) -> Result<DaemonIdentity> {
     Ok(identity)
 }
 
-fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
-    let payload = bincode::serialize(frame)?;
+fn encode_payload_frame(payload: Vec<u8>) -> bincode::Result<Vec<u8>> {
     if payload.len() > MAX_REMOTE_FRAME {
         return Err(Box::new(bincode::ErrorKind::SizeLimit));
     }
@@ -367,6 +368,10 @@ fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
     bytes.extend_from_slice(&(flags | body.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&body);
     Ok(bytes)
+}
+
+fn encode_frame(frame: &impl Serialize) -> bincode::Result<Vec<u8>> {
+    encode_payload_frame(bincode::serialize(frame)?)
 }
 
 async fn write_frame<W>(writer: &mut W, frame: &impl Serialize) -> Result<()>
@@ -415,10 +420,7 @@ fn decompress_frame_payload(compression: u32, payload: Vec<u8>) -> Result<Vec<u8
     decompress_frame_payload_with_limit(compression, payload, MAX_REMOTE_FRAME)
 }
 
-fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
-where
-    T: for<'de> Deserialize<'de>,
-{
+fn decode_encoded_payload(wire: &[u8]) -> Result<Vec<u8>> {
     if wire.len() < 4 {
         bail!("encoded remote engine frame is truncated");
     }
@@ -428,8 +430,73 @@ where
     if wire.len() != length + 4 {
         bail!("encoded remote engine frame length does not match its payload");
     }
-    let payload = decompress_frame_payload(compression, wire[4..].to_vec())?;
-    decode_frame(&payload)
+    decompress_frame_payload(compression, wire[4..].to_vec())
+}
+
+fn decode_encoded_frame<T>(wire: &[u8]) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    decode_frame(&decode_encoded_payload(wire)?)
+}
+
+fn migrate_legacy_encoded_frame(frame: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    if decode_encoded_frame::<EngineServerFrame>(frame).is_ok() {
+        return Arc::clone(frame);
+    }
+    let Ok(payload) = decode_encoded_payload(frame) else {
+        return Arc::clone(frame);
+    };
+    // Older usage records have no reasoning field. The remaining fields are
+    // a u64 context window and an optional f64 cost. Accept only exact encodings.
+    for tail in [9, 17] {
+        if let Some(at) = payload.len().checked_sub(tail) {
+            let mut candidate = payload.clone();
+            candidate.insert(at, 0);
+            if let Ok(
+                decoded @ EngineServerFrame::Event {
+                    event: EngineEvent::TokenUsage { .. },
+                    ..
+                },
+            ) = decode_frame::<EngineServerFrame>(&candidate)
+                && bincode::serialize(&decoded).is_ok_and(|bytes| bytes == candidate)
+                && let Ok(encoded) = encode_frame(&decoded)
+            {
+                return Arc::new(encoded);
+            }
+        }
+    }
+    let upgrade = |suffix: &[u8], legacy_config: bool| {
+        let mut upgraded = payload.clone();
+        upgraded.extend_from_slice(suffix);
+        let decoded = decode_frame::<EngineServerFrame>(&upgraded).ok()?;
+        let matches = match (&decoded, legacy_config) {
+            (
+                EngineServerFrame::Event {
+                    event: EngineEvent::SessionConfig { config, .. },
+                    ..
+                },
+                true,
+            ) => config.usage_resume_reset.is_none(),
+            (
+                EngineServerFrame::Event {
+                    event: EngineEvent::Snapshot(snapshot),
+                    ..
+                },
+                false,
+            ) => snapshot.configs.is_empty(),
+            _ => false,
+        };
+        matches.then_some(decoded)
+    };
+    for (suffix, legacy_config) in [(vec![0], true), (vec![0; 8], false)] {
+        if let Some(decoded) = upgrade(&suffix, legacy_config)
+            && let Ok(encoded) = encode_frame(&decoded)
+        {
+            return Arc::new(encoded);
+        }
+    }
+    Arc::clone(frame)
 }
 
 async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
@@ -459,6 +526,31 @@ where
     T: for<'de> Deserialize<'de>,
 {
     Ok(bincode::deserialize(payload)?)
+}
+
+fn upgrade_legacy_snapshot_frame(wire: &[u8]) -> Option<Vec<u8>> {
+    let payload = decode_encoded_payload(wire).ok()?;
+    if decode_frame::<EngineServerFrame>(&payload).is_ok() || payload.len() < 16 {
+        return None;
+    }
+    let server_event = bincode::serialize(&EngineServerFrame::Event {
+        seq: 0,
+        event: EngineEvent::Snapshot(hl_core::Snapshot::default()),
+    })
+    .ok()?;
+    let snapshot_event =
+        bincode::serialize(&EngineEvent::Snapshot(hl_core::Snapshot::default())).ok()?;
+    if payload[..4] != server_event[..4] || payload[12..16] != snapshot_event[..4] {
+        return None;
+    }
+    let mut upgraded = payload;
+    // Trailing compatibility-sensitive Snapshot fields are empty in their
+    // default encoding: a one-byte absent workspace plus three empty vectors.
+    // bincode's legacy decoder permits additional trailing bytes, so this also
+    // upgrades snapshots that already have some of those fields.
+    upgraded.extend_from_slice(&[0_u8; 25]);
+    decode_frame::<EngineServerFrame>(&upgraded).ok()?;
+    encode_payload_frame(upgraded).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1062,12 +1154,23 @@ impl Journal {
                 return Err(error.into());
             }
 
+            let legacy_snapshot = storage.format == JournalStorageFormat::V2
+                || (storage.format == JournalStorageFormat::V3
+                    && stored_flags & JOURNAL_RECORD_BASE != 0)
+                || (storage.format == JournalStorageFormat::V4 && stored_tag == 1);
+            let frame = if legacy_snapshot {
+                upgrade_legacy_snapshot_frame(&frame).unwrap_or(frame)
+            } else {
+                frame
+            };
+
             if storage.format == JournalStorageFormat::V2 {
                 last_seq = seq;
                 valid_len += header_bytes as u64 + len as u64;
                 loaded_bytes += len;
                 loaded_decompressed_bytes += frame_decompressed_len(&frame).unwrap_or(len);
-                loaded.push((seq, Arc::new(frame)));
+                let frame = migrate_legacy_encoded_frame(&Arc::new(frame));
+                loaded.push((seq, frame));
                 if loaded_bytes >= JOURNAL_LOAD_BATCH_BYTES
                     || loaded_decompressed_bytes >= JOURNAL_LOAD_BATCH_DECOMPRESSED_BYTES
                 {
@@ -1078,7 +1181,7 @@ impl Journal {
                 continue;
             }
 
-            let frame = Arc::new(frame);
+            let frame = migrate_legacy_encoded_frame(&Arc::new(frame));
             let entry = if storage.format == JournalStorageFormat::V4 && stored_tag == 0 {
                 Arc::new(JournalEntry::with_critical_action(
                     seq,
@@ -1528,7 +1631,7 @@ fn system_cpu_load() -> Option<f32> {
 
 #[cfg(all(not(target_os = "linux"), target_family = "unix"))]
 fn system_cpu_load() -> Option<f32> {
-    let load = sysinfo::System::load_average();
+    let load = sysinfo::System::load_average().ok()?;
     normalized_load_average(
         load.one,
         std::thread::available_parallelism()
@@ -1561,7 +1664,7 @@ fn system_memory() -> Option<(u64, f32)> {
 
 #[cfg(not(target_os = "linux"))]
 fn system_memory() -> Option<(u64, f32)> {
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_memory();
     let total = system.total_memory();
     let available = system.available_memory();
@@ -1625,6 +1728,7 @@ fn project_repository_labels(project: &Project) -> BTreeSet<String> {
     if !project.name.trim().is_empty() {
         labels.insert(project.name.clone());
     }
+    // Git resolves worktree and global settings, including URL rewrites.
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(&project.root)
@@ -2078,7 +2182,9 @@ struct Hub {
     restart_requests: Mutex<Vec<Arc<JournalEntry>>>,
     capabilities: RwLock<NodeCapabilities>,
     session_status: RwLock<HashMap<SessionId, SessionStatus>>,
+    session_configs: RwLock<HashMap<SessionId, SessionConfig>>,
     turn_queues: RwLock<HashMap<SessionId, Vec<TurnQueueEntry>>>,
+    archive_order: RwLock<Vec<SessionId>>,
     sessions: RwLock<HashSet<SessionId>>,
     session_meta: RwLock<HashMap<SessionId, SessionMeta>>,
     session_native: RwLock<HashMap<SessionId, String>>,
@@ -2171,6 +2277,8 @@ impl Hub {
                     .collect();
                 *self.usage.write().unwrap() = snapshot.usage.iter().cloned().collect();
                 *self.turn_queues.write().unwrap() = snapshot.turn_queues.iter().cloned().collect();
+                *self.session_configs.write().unwrap() = snapshot.configs.iter().cloned().collect();
+                *self.archive_order.write().unwrap() = snapshot.archive_order.clone();
                 *self.workspace.write().unwrap() = snapshot.workspace;
                 self.snapshot_ready.store(true, Ordering::Relaxed);
                 self.refresh_capabilities();
@@ -2223,6 +2331,9 @@ impl Hub {
                     .unwrap()
                     .insert(session.id, session.clone());
             }
+            EngineEvent::ArchiveOrder { sessions } => {
+                *self.archive_order.write().unwrap() = sessions.clone();
+            }
             EngineEvent::SessionBound {
                 session, native_id, ..
             } => {
@@ -2236,6 +2347,12 @@ impl Hub {
                     .write()
                     .unwrap()
                     .insert(*session, *status);
+            }
+            EngineEvent::SessionConfig { session, config } => {
+                self.session_configs
+                    .write()
+                    .unwrap()
+                    .insert(*session, config.clone());
             }
             EngineEvent::TurnQueue { session, entries } => {
                 if entries.is_empty() {
@@ -2263,6 +2380,7 @@ impl Hub {
             }
             EngineEvent::SessionRemoved(session) => {
                 self.session_status.write().unwrap().remove(session);
+                self.session_configs.write().unwrap().remove(session);
                 self.turn_queues.write().unwrap().remove(session);
                 self.sessions.write().unwrap().remove(session);
                 self.session_meta.write().unwrap().remove(session);
@@ -2272,6 +2390,10 @@ impl Hub {
                     .write()
                     .unwrap()
                     .clear_session(*session);
+                self.archive_order
+                    .write()
+                    .unwrap()
+                    .retain(|known| known != session);
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let mut statuses = self.session_status.write().unwrap();
@@ -2292,8 +2414,23 @@ impl Hub {
                     queues.insert(new.id, entries);
                 }
                 drop(queues);
+                let mut configs = self.session_configs.write().unwrap();
+                if let Some(config) = configs.remove(old) {
+                    configs.insert(new.id, config);
+                }
+                drop(configs);
                 self.pending_handoffs.write().unwrap().remove(old);
                 self.pending_requests.write().unwrap().clear_session(*old);
+                let mut order = self.archive_order.write().unwrap();
+                if new.archived {
+                    if let Some(position) = order.iter().position(|known| known == old) {
+                        order[position] = new.id;
+                    }
+                    let mut seen = HashSet::new();
+                    order.retain(|known| seen.insert(*known));
+                } else {
+                    order.retain(|known| known != old);
+                }
             }
             _ => {}
         }
@@ -2382,11 +2519,9 @@ impl Hub {
 
     fn refresh_capabilities(&self) {
         self.refresh_providers();
-        let mut repositories: Vec<_> = self
-            .projects
-            .read()
-            .unwrap()
-            .values()
+        let projects: Vec<_> = self.projects.read().unwrap().values().cloned().collect();
+        let mut repositories: Vec<_> = projects
+            .iter()
             .flat_map(project_repository_labels)
             .collect();
         repositories.sort();
@@ -2480,6 +2615,14 @@ impl Hub {
             .map(|(session, entries)| (*session, entries.clone()))
             .collect();
         turn_queues.sort_by_key(|(session, _)| *session);
+        let mut configs: Vec<_> = self
+            .session_configs
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(session, config)| (*session, config.clone()))
+            .collect();
+        configs.sort_by_key(|(session, _)| *session);
         hl_core::Snapshot {
             accounts,
             projects,
@@ -2488,6 +2631,8 @@ impl Hub {
             capabilities,
             turn_queues,
             workspace: *self.workspace.read().unwrap(),
+            configs,
+            archive_order: self.archive_order.read().unwrap().clone(),
         }
     }
 
@@ -2681,7 +2826,9 @@ async fn serve_remote_engine_inner(
         restart_requests: Mutex::new(restart_requests),
         capabilities: RwLock::new(capabilities),
         session_status: RwLock::new(HashMap::new()),
+        session_configs: RwLock::new(HashMap::new()),
         turn_queues: RwLock::new(HashMap::new()),
+        archive_order: RwLock::new(Vec::new()),
         sessions: RwLock::new(HashSet::new()),
         session_meta: RwLock::new(HashMap::new()),
         session_native: RwLock::new(HashMap::new()),
@@ -3943,7 +4090,7 @@ async fn handle_client_with_first_payload(
         } else {
             Vec::new()
         };
-        let snapshot = control_snapshot.then(|| hub.snapshot());
+        let snapshot = control_snapshot.then(|| Box::new(hub.snapshot()));
         write_frame(
             &mut writer,
             &EngineServerFrame::HelloOk {
@@ -4326,7 +4473,9 @@ async fn write_client(
             capabilities: hub.capabilities.read().unwrap().clone(),
             load,
             sessions,
-            snapshot: hello_options.control_snapshot.then(|| hub.snapshot()),
+            snapshot: hello_options
+                .control_snapshot
+                .then(|| Box::new(hub.snapshot())),
             epoch: Some(hub.epoch),
             session_summary_version,
         },
@@ -4396,6 +4545,41 @@ async fn write_client(
     }
 }
 
+fn lock_daemon_root(root: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(root)?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                bail!(
+                    "another Hyperlattice daemon is already using {}",
+                    root.display()
+                )
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(root.join(".daemon.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!(
+                    "another Hyperlattice daemon is already using {}",
+                    root.display()
+                )
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
 pub async fn run_daemon(
     root: PathBuf,
     listen: ListenOptions,
@@ -4407,6 +4591,7 @@ pub async fn run_daemon(
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
+    let _daemon_lock = lock_daemon_root(&root)?;
     let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let identity = load_or_create_identity(&root)?;
@@ -4552,7 +4737,7 @@ async fn connect_and_hello_inner(
         &mut stream,
         &EngineClientFrame::Hello {
             token: token.to_owned(),
-            protocol: REMOTE_ENGINE_PROTOCOL,
+            protocol: hello_options.protocol.unwrap_or(REMOTE_ENGINE_PROTOCOL),
             client: client.to_owned(),
             client_id: client_id.to_owned(),
             after_seq: hello_options.after_seq,
@@ -4727,12 +4912,19 @@ pub async fn probe_remote_capacity(endpoint: &str, token: &str) -> Result<Engine
 }
 
 pub async fn stop_remote(endpoint: &str, token: &str) -> Result<()> {
-    let (mut stream, _) = connect_and_hello(
+    stop_remote_with_protocol(endpoint, token, REMOTE_ENGINE_PROTOCOL).await
+}
+
+pub async fn stop_remote_with_protocol(endpoint: &str, token: &str, protocol: u16) -> Result<()> {
+    let (mut stream, _) = connect_and_hello_inner(
         endpoint,
         token,
         "hyperlattice-cli",
         "hyperlattice-cli",
-        None,
+        HelloOptions {
+            protocol: Some(protocol),
+            ..HelloOptions::default()
+        },
     )
     .await?;
     write_frame(&mut stream, &EngineClientFrame::Stop).await
@@ -5018,7 +5210,9 @@ mod tests {
             restart_requests: Mutex::new(Vec::new()),
             capabilities: RwLock::new(local_capabilities()),
             session_status: RwLock::new(HashMap::new()),
+            session_configs: RwLock::new(HashMap::new()),
             turn_queues: RwLock::new(HashMap::new()),
+            archive_order: RwLock::new(Vec::new()),
             sessions: RwLock::new(HashSet::new()),
             session_meta: RwLock::new(HashMap::new()),
             session_native: RwLock::new(HashMap::new()),
@@ -5064,6 +5258,14 @@ mod tests {
             entries: vec![entry.clone()],
         })
         .unwrap();
+        hub.append_ordered_event(&EngineEvent::SessionConfig {
+            session: old,
+            config: SessionConfig {
+                fast: true,
+                ..SessionConfig::default()
+            },
+        })
+        .unwrap();
 
         hub.append_ordered_event(&EngineEvent::SessionReplaced {
             old,
@@ -5090,6 +5292,14 @@ mod tests {
             hub.turn_queues.read().unwrap().get(&new.id),
             Some(&vec![entry.clone()])
         );
+        assert!(!hub.session_configs.read().unwrap().contains_key(&old));
+        assert!(
+            hub.session_configs
+                .read()
+                .unwrap()
+                .get(&new.id)
+                .is_some_and(|config| config.fast)
+        );
         let snapshot = hub.snapshot();
         assert!(
             snapshot
@@ -5099,6 +5309,107 @@ mod tests {
                     && entries.len() == 1
                     && entries[0] == entry)
         );
+        assert!(
+            snapshot
+                .configs
+                .iter()
+                .any(|(session, config)| *session == new.id && config.fast)
+        );
+    }
+
+    #[test]
+    fn snapshot_events_replace_and_recover_session_configs() {
+        let hub = test_hub();
+        let session = SessionId::from_u128(8120);
+        let config = SessionConfig {
+            fast: true,
+            ..SessionConfig::default()
+        };
+        hub.append_ordered_event(&EngineEvent::Snapshot(Snapshot {
+            sessions: vec![SessionMeta {
+                id: session,
+                account: AccountId::from_u128(8121),
+                project: ProjectId::from_u128(8122),
+                title: "configured".into(),
+                cwd: "/tmp/configured".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: false,
+                worktree: false,
+                parent: None,
+            }],
+            configs: vec![(session, config.clone())],
+            ..Snapshot::default()
+        }))
+        .unwrap();
+
+        assert_eq!(
+            hub.session_configs.read().unwrap().get(&session),
+            Some(&config)
+        );
+        assert_eq!(hub.snapshot().configs, vec![(session, config)]);
+
+        hub.append_ordered_event(&EngineEvent::SessionRemoved(session))
+            .unwrap();
+        assert!(!hub.session_configs.read().unwrap().contains_key(&session));
+        assert!(hub.snapshot().configs.is_empty());
+    }
+
+    #[test]
+    fn session_removal_and_replacement_prune_hub_archive_order() {
+        let hub = test_hub();
+        let s1 = SessionId::from_u128(8201);
+        let s2 = SessionId::from_u128(8202);
+        let s3 = SessionId::from_u128(8203);
+        let s4 = SessionId::from_u128(8204);
+        let account = AccountId::from_u128(8205);
+        let project = ProjectId::from_u128(8206);
+
+        hub.append_ordered_event(&EngineEvent::ArchiveOrder {
+            sessions: vec![s1, s2],
+        })
+        .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s1, s2]);
+
+        hub.append_ordered_event(&EngineEvent::SessionRemoved(s2))
+            .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s1]);
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old: s1,
+            new: SessionMeta {
+                id: s3,
+                account,
+                project,
+                title: "archived replacement".into(),
+                cwd: "/tmp/replacement".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: true,
+                worktree: false,
+                parent: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(hub.snapshot().archive_order, vec![s3]);
+
+        hub.append_ordered_event(&EngineEvent::SessionReplaced {
+            old: s3,
+            new: SessionMeta {
+                id: s4,
+                account,
+                project,
+                title: "active replacement".into(),
+                cwd: "/tmp/replacement".into(),
+                branch: None,
+                updated_at: chrono::Utc::now(),
+                archived: false,
+                worktree: false,
+                parent: None,
+            },
+        })
+        .unwrap();
+        assert!(hub.snapshot().archive_order.is_empty());
     }
 
     async fn read_replay_server_event<R>(
@@ -5852,6 +6163,166 @@ mod tests {
         assert_eq!(journal.replay(Some(1)).len(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn daemon_root_lock_rejects_a_second_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let _first = lock_daemon_root(temp.path()).unwrap();
+        assert!(lock_daemon_root(temp.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_token_usage_journal_frames_are_repaired_on_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let session = SessionId::from_u128(9101);
+        let usage_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 1,
+            event: EngineEvent::TokenUsage {
+                session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    cache_read_tokens: 30,
+                    cache_write_tokens: 40,
+                    context_window: 50,
+                    cost_usd: None,
+                    reasoning_tokens: None,
+                },
+            },
+        })
+        .unwrap();
+        let mut legacy_usage_frame = usage_frame.clone();
+        let header = u32::from_le_bytes(legacy_usage_frame[..4].try_into().unwrap());
+        assert_eq!(header & FRAME_FLAGS, 0);
+        let legacy_len = (header - 1).to_le_bytes();
+        legacy_usage_frame[..4].copy_from_slice(&legacy_len);
+        legacy_usage_frame.remove(legacy_usage_frame.len() - 10);
+        assert!(decode_encoded_frame::<EngineServerFrame>(&legacy_usage_frame).is_err());
+        let modern_session = SessionId::from_u128(9102);
+        let modern_usage_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 2,
+            event: EngineEvent::TokenUsage {
+                session: modern_session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 15,
+                    output_tokens: 25,
+                    cache_read_tokens: 35,
+                    cache_write_tokens: 45,
+                    context_window: 55,
+                    cost_usd: Some(0.12),
+                    reasoning_tokens: Some(7),
+                },
+            },
+        })
+        .unwrap();
+        let snapshot_frame = encode_frame(&EngineServerFrame::Event {
+            seq: 3,
+            event: EngineEvent::Snapshot(Snapshot::default()),
+        })
+        .unwrap();
+
+        let mut bytes = JOURNAL_MAGIC.to_vec();
+        for (seq, frame) in [
+            (1u64, legacy_usage_frame),
+            (2u64, modern_usage_frame),
+            (3u64, snapshot_frame),
+        ] {
+            bytes.extend_from_slice(&seq.to_le_bytes());
+            bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            bytes.push(JOURNAL_RECORD_ORDINARY);
+            bytes.push(0);
+            bytes.extend_from_slice(&[0; 2]);
+            bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.latest_seq(), 3);
+        let replay = journal.replay(None);
+        assert_eq!(replay.len(), 3);
+        let Ok(EngineServerFrame::Event {
+            event: EngineEvent::TokenUsage { usage, .. },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&replay[0].frame)
+        else {
+            panic!("expected a repaired token usage frame");
+        };
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 30);
+        assert_eq!(usage.cache_write_tokens, 40);
+        assert_eq!(usage.context_window, 50);
+        assert_eq!(usage.reasoning_tokens, None);
+
+        let Ok(EngineServerFrame::Event {
+            event: EngineEvent::TokenUsage { usage: modern, .. },
+            ..
+        }) = decode_encoded_frame::<EngineServerFrame>(&replay[1].frame)
+        else {
+            panic!("expected a modern token usage frame");
+        };
+        assert_eq!(modern.output_tokens, 25);
+        assert_eq!(modern.reasoning_tokens, Some(7));
+        assert_eq!(modern.other_output_tokens(), 18);
+    }
+
+    #[test]
+    fn legacy_protocol_journal_frames_migrate_instead_of_truncating_replay() {
+        fn legacy_frame(seq: u64, event: EngineEvent, strip: usize) -> Vec<u8> {
+            let mut encoded = encode_frame(&EngineServerFrame::Event { seq, event }).unwrap();
+            let header = u32::from_le_bytes(encoded[..4].try_into().unwrap());
+            assert_eq!(
+                header & FRAME_FLAGS,
+                0,
+                "test frames should be uncompressed"
+            );
+            let length = (header & !FRAME_FLAGS) as usize - strip;
+            encoded.truncate(4 + length);
+            encoded[..4].copy_from_slice(&(length as u32).to_le_bytes());
+            assert!(decode_encoded_frame::<EngineServerFrame>(&encoded).is_err());
+            encoded
+        }
+
+        let session = SessionId::from_u128(9201);
+        let snapshot = legacy_frame(1, EngineEvent::Snapshot(Snapshot::default()), 8);
+        let config = legacy_frame(
+            2,
+            EngineEvent::SessionConfig {
+                session,
+                config: SessionConfig::default(),
+            },
+            1,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let mut bytes = JOURNAL_MAGIC.to_vec();
+        for (seq, frame, flags, tag) in [
+            (
+                1_u64,
+                &snapshot,
+                JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE,
+                1,
+            ),
+            (2_u64, &config, JOURNAL_RECORD_ORDINARY, 0),
+        ] {
+            bytes.extend_from_slice(&seq.to_le_bytes());
+            bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[flags, tag, 0, 0]);
+            bytes.extend_from_slice(frame);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let journal = Journal::load(&path).unwrap();
+
+        assert!(journal.starts_with_snapshot());
+        assert_eq!(journal.latest_seq(), 2);
+        assert_eq!(journal.replay(None).len(), 2);
+        for entry in journal.replay(None) {
+            assert!(decode_encoded_frame::<EngineServerFrame>(&entry.frame).is_ok());
+        }
+    }
+
     #[test]
     fn request_resolver_rebuilds_pending_requests_from_the_journal() {
         let temp = tempfile::tempdir().unwrap();
@@ -6303,6 +6774,151 @@ mod tests {
             &RequestId::new("compaction-question"),
             &answers,
         ));
+    }
+
+    #[test]
+    fn legacy_snapshot_journal_entries_upgrade_without_truncating_later_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.journal");
+        let snapshot = hl_core::Snapshot {
+            projects: vec![Project {
+                id: ProjectId::from_u128(960),
+                root: "/tmp/project".into(),
+                name: "project".into(),
+            }],
+            ..hl_core::Snapshot::default()
+        };
+        let current = encode_frame(&EngineServerFrame::Event {
+            seq: 1,
+            event: EngineEvent::Snapshot(snapshot.clone()),
+        })
+        .unwrap();
+        let payload = decode_encoded_payload(&current).unwrap();
+        let legacy_payload = payload[..payload.len() - 8].to_vec();
+        let legacy = encode_payload_frame(legacy_payload).unwrap();
+        assert!(decode_encoded_frame::<EngineServerFrame>(&legacy).is_err());
+        let session = SessionId::from_u128(961);
+        let question =
+            journal_test_frame(2, journal_test_question(session, "after-legacy-snapshot"));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(JOURNAL_MAGIC).unwrap();
+            for (seq, frame, flags, tag) in [
+                (
+                    1_u64,
+                    legacy.as_slice(),
+                    JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE,
+                    1,
+                ),
+                (
+                    2_u64,
+                    question.frame.as_slice(),
+                    JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL,
+                    2,
+                ),
+            ] {
+                file.write_all(&seq.to_le_bytes()).unwrap();
+                file.write_all(&(frame.len() as u32).to_le_bytes()).unwrap();
+                file.write_all(&[flags, tag, 0, 0]).unwrap();
+                file.write_all(frame).unwrap();
+            }
+        }
+
+        let journal = Journal::load(&path).unwrap();
+
+        assert!(journal.starts_with_snapshot());
+        assert!(journal.get(1).is_some());
+        assert!(journal.get(2).is_some());
+        assert!(
+            journal
+                .critical_entries
+                .iter()
+                .any(|critical| critical.entry.seq == 2)
+        );
+        let upgraded =
+            decode_encoded_frame::<EngineServerFrame>(&journal.get(1).unwrap().frame).unwrap();
+        let EngineServerFrame::Event {
+            event: EngineEvent::Snapshot(recovered),
+            ..
+        } = upgraded
+        else {
+            panic!("expected the recovered base snapshot");
+        };
+        assert_eq!(recovered.projects, snapshot.projects);
+        assert!(recovered.archive_order.is_empty());
+    }
+
+    #[test]
+    fn legacy_snapshot_journal_entries_upgrade_in_version_two_and_three_journals() {
+        for format in [JournalStorageFormat::V2, JournalStorageFormat::V3] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("events.journal");
+            let snapshot = hl_core::Snapshot {
+                projects: vec![Project {
+                    id: ProjectId::from_u128(962),
+                    root: "/tmp/project".into(),
+                    name: "project".into(),
+                }],
+                ..hl_core::Snapshot::default()
+            };
+            let current = encode_frame(&EngineServerFrame::Event {
+                seq: 1,
+                event: EngineEvent::Snapshot(snapshot),
+            })
+            .unwrap();
+            let payload = decode_encoded_payload(&current).unwrap();
+            let missing = if format == JournalStorageFormat::V2 {
+                17
+            } else {
+                8
+            };
+            let legacy_payload = payload[..payload.len() - missing].to_vec();
+            let legacy = encode_payload_frame(legacy_payload).unwrap();
+            let session = SessionId::from_u128(963);
+            let question =
+                journal_test_frame(2, journal_test_question(session, "after-legacy-snapshot"));
+            {
+                let mut file = std::fs::File::create(&path).unwrap();
+                file.write_all(match format {
+                    JournalStorageFormat::V2 => JOURNAL_MAGIC_V2,
+                    JournalStorageFormat::V3 => JOURNAL_MAGIC_V3,
+                    JournalStorageFormat::V4 => JOURNAL_MAGIC,
+                })
+                .unwrap();
+                file.write_all(&1_u64.to_le_bytes()).unwrap();
+                file.write_all(&(legacy.len() as u32).to_le_bytes())
+                    .unwrap();
+                if format == JournalStorageFormat::V3 {
+                    file.write_all(&[JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_BASE, 0, 0, 0])
+                        .unwrap();
+                }
+                file.write_all(&legacy).unwrap();
+                file.write_all(&2_u64.to_le_bytes()).unwrap();
+                file.write_all(&(question.frame.len() as u32).to_le_bytes())
+                    .unwrap();
+                if format == JournalStorageFormat::V3 {
+                    file.write_all(&[JOURNAL_RECORD_ORDINARY | JOURNAL_RECORD_CRITICAL, 0, 0, 0])
+                        .unwrap();
+                }
+                file.write_all(&question.frame).unwrap();
+            }
+
+            let journal = Journal::load(&path).unwrap();
+
+            assert!(journal.starts_with_snapshot(), "{format:?} lost its base");
+            assert!(journal.get(1).is_some(), "{format:?} lost the snapshot");
+            assert!(
+                journal.get(2).is_some(),
+                "{format:?} truncated later records"
+            );
+            assert!(
+                journal
+                    .critical_entries
+                    .iter()
+                    .any(|critical| critical.entry.seq == 2),
+                "{format:?} lost the later critical record"
+            );
+        }
     }
 
     #[test]
@@ -6832,7 +7448,7 @@ mod tests {
             cwd: "/tmp/project".into(),
             branch: None,
             updated_at: chrono::Utc::now(),
-            archived: false,
+            archived: true,
             worktree: false,
             parent: None,
         };
@@ -6845,6 +7461,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: Some(project.id),
+                configs: Vec::new(),
+                archive_order: vec![session.id],
             }))
             .unwrap();
         engine_outbox
@@ -6919,6 +7537,7 @@ mod tests {
         assert_eq!(snapshot.projects, vec![project]);
         assert_eq!(snapshot.sessions, vec![session.clone()]);
         assert_eq!(snapshot.turn_queues, vec![(session.id, vec![queue_entry])]);
+        assert_eq!(snapshot.archive_order, vec![session.id]);
         let (seq, event) = read_replay_server_event(&mut stream, &mut replay_events).await;
         assert_eq!(seq, 3);
         assert!(matches!(
@@ -7700,6 +8319,59 @@ mod tests {
     }
 
     #[test]
+    fn repository_labels_use_effective_git_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .arg(root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let git_dir = root.join(".git");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            config,
+            r#"
+[extensions]
+    worktreeConfig = true
+[remote "upstream"] # fetch
+    url = https://example.org/team/alpha.git
+[remote "mirror"] url = https://example.org/team/mirror.git"#
+        )
+        .unwrap();
+        drop(config);
+        std::fs::write(
+            git_dir.join("config.worktree"),
+            r#"[remote "local"]
+    url = https://example.org/team/local.git
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let real = root.join("git-data");
+            std::fs::rename(&git_dir, &real).unwrap();
+            std::os::unix::fs::symlink(real, git_dir).unwrap();
+        }
+        let labels = project_repository_labels(&Project {
+            id: ProjectId::from_u128(99),
+            root: root.to_path_buf(),
+            name: "checkout".into(),
+        });
+        for name in ["team/alpha", "team/mirror", "team/local"] {
+            assert!(labels.contains(name), "{labels:?}");
+        }
+    }
+
+    #[test]
     fn project_repository_labels_include_git_remotes() {
         let temp = tempfile::tempdir().unwrap();
         let init = std::process::Command::new("git")
@@ -7721,6 +8393,19 @@ mod tests {
             .output()
             .unwrap();
         assert!(remote.status.success());
+        let push = std::process::Command::new("git")
+            .arg("-C")
+            .arg(temp.path())
+            .args([
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://example.org/fork/beta.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(push.status.success());
         let labels = project_repository_labels(&Project {
             id: ProjectId::from_u128(99),
             root: temp.path().to_path_buf(),
@@ -7729,6 +8414,8 @@ mod tests {
         assert!(labels.contains("worktree-random"));
         assert!(labels.contains("hyperlattice/hyperlattice"));
         assert!(labels.contains("hyperlattice"));
+        assert!(labels.contains("fork/beta"));
+        assert!(labels.contains("beta"));
     }
 
     #[test]
@@ -7864,6 +8551,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
+                archive_order: Vec::new(),
             }))
             .unwrap();
         engine_outbox
@@ -8143,6 +8832,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
+                archive_order: Vec::new(),
             }))
             .unwrap();
         let (imported_sender, mut imported) = mpsc::unbounded_channel();
@@ -8253,6 +8944,8 @@ mod tests {
                 capabilities: Vec::new(),
                 turn_queues: Vec::new(),
                 workspace: None,
+                configs: Vec::new(),
+                archive_order: Vec::new(),
             }))
             .unwrap();
         source_outbox

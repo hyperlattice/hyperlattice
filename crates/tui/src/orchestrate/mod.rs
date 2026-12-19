@@ -1,7 +1,10 @@
 mod attach;
+mod configure;
 mod print;
 mod spawn;
 mod wait;
+
+pub(crate) use wait::{parse_duration, wait_workers};
 
 use crate::daemon;
 use crate::paths::Paths;
@@ -80,6 +83,26 @@ pub enum OrchestrateCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Configure a structured worker for future prompts")]
+    Configure {
+        label: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, conflicts_with = "clear_model")]
+        model: Option<String>,
+        #[arg(long, help = "Use the provider default model for future prompts")]
+        clear_model: bool,
+        #[arg(long, conflicts_with = "clear_effort")]
+        effort: Option<String>,
+        #[arg(long, help = "Use the provider default effort for future prompts")]
+        clear_effort: bool,
+        #[command(flatten)]
+        selector: RunSelector,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(visible_alias = "list", about = "List workers in an orchestration run")]
     Ls {
         #[command(flatten)]
@@ -154,6 +177,7 @@ pub enum OrchestrateCommand {
 pub struct OrchestrateContext {
     pub config: PathBuf,
     pub data: PathBuf,
+    pub engine: &'static str,
     pub explicit_config: bool,
     pub explicit_data: bool,
     pub adopt: bool,
@@ -207,6 +231,30 @@ pub async fn run(context: OrchestrateContext, command: OrchestrateCommand) -> Re
             )
             .await?
         }
+        OrchestrateCommand::Configure {
+            label,
+            provider,
+            account,
+            model,
+            clear_model,
+            effort,
+            clear_effort,
+            selector,
+            json,
+        } => configure::configure_worker(
+            &context,
+            label,
+            configure::ConfigureChanges {
+                provider,
+                account,
+                model,
+                clear_model,
+                effort,
+                clear_effort,
+            },
+            selector,
+            json,
+        )?,
         OrchestrateCommand::Ls { selector, json } => print::list_workers(&context, selector, json)?,
         OrchestrateCommand::Status {
             label,
@@ -331,6 +379,7 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data: temporary.path().join("data"),
+            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,
@@ -385,6 +434,7 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data,
+            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,
@@ -416,6 +466,7 @@ mod tests {
         let context = OrchestrateContext {
             config: temporary.path().join("config"),
             data,
+            engine: "fake",
             explicit_config: true,
             explicit_data: true,
             adopt: false,

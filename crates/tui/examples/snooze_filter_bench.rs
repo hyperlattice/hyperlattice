@@ -42,6 +42,8 @@ fn build_state(snoozed: usize) -> (hyperlattice::app::AppState, Vec<SessionMeta>
             capabilities: state.model.capabilities.clone().into_iter().collect(),
             turn_queues: Vec::new(),
             workspace: state.model.workspace,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
     snooze_sessions(
         &mut state,

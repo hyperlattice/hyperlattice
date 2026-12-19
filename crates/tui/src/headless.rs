@@ -26,11 +26,14 @@ pub struct ExecOptions {
     pub session: Option<SessionId>,
     pub last: bool,
     pub fork: Option<SessionId>,
+    pub require_local_session_cwd: bool,
     pub worktree: bool,
     pub branch: Option<String>,
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub clear_model: bool,
+    pub clear_effort: bool,
     pub permission: Permission,
     pub timeout_seconds: Option<u64>,
     pub output_last_message: Option<PathBuf>,
@@ -187,11 +190,15 @@ async fn wait_for_launch_commit() -> Result<()> {
     std::process::exit(2);
 }
 
-pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+pub async fn run(
+    engine: EngineHandle,
+    options: ExecOptions,
+    shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+) -> Result<i32> {
     wait_for_launch_commit().await?;
     let json = options.json;
     let mut outcome = Outcome::default();
-    let result = execute(engine, options, &mut outcome).await;
+    let result = execute(engine, options, &mut outcome, shutdown_completion).await;
     if !json {
         return result;
     }
@@ -236,6 +243,7 @@ async fn execute(
     mut engine: EngineHandle,
     mut options: ExecOptions,
     outcome: &mut Outcome,
+    mut shutdown_completion: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
 ) -> Result<i32> {
     let mut remote_node = None;
     let snapshot = timeout(Duration::from_secs(30), async {
@@ -296,9 +304,6 @@ async fn execute(
         if meta.archived {
             bail!("that session is archived; unarchive it before continuing");
         }
-        if !account_matches_session(&meta) {
-            bail!("session {session} belongs to a different account");
-        }
         Some(meta)
     } else if options.last {
         let meta = snapshot
@@ -332,6 +337,16 @@ async fn execute(
     };
     let default_account = Prefs::load(&options.prefs_path).default_account;
     let source = resume.as_ref().or(fork.as_ref());
+    if options.require_local_session_cwd
+        && let Some(meta) = source
+        && !meta.cwd.is_dir()
+    {
+        bail!(
+            "session {session} working directory {} does not exist",
+            meta.cwd.display(),
+            session = meta.id
+        );
+    }
     let account = if let Some(meta) = source {
         let slug = snapshot
             .accounts
@@ -339,10 +354,15 @@ async fn execute(
             .find(|account| account.id == meta.account)
             .map(|account| account.slug())
             .ok_or_else(|| eyre::eyre!("the session's account is not available"))?;
+        let keeps_account = wanted.as_ref().is_none() || account_matches_session(meta);
         select_account(
             &mut engine,
             &snapshot,
-            Some(&slug),
+            if keeps_account {
+                Some(&slug)
+            } else {
+                options.account.as_deref()
+            },
             None,
             options.permission,
         )
@@ -386,9 +406,21 @@ async fn execute(
         }
         let existing: std::collections::HashSet<SessionId> =
             snapshot.sessions.iter().map(|session| session.id).collect();
-        let meta =
-            wait_for_session(&mut engine, account, project, &existing, options.worktree).await?;
+        let meta = wait_for_session(
+            &mut engine,
+            account,
+            project,
+            &existing,
+            options.worktree,
+            options.json,
+        )
+        .await?;
         (meta.id, meta)
+    };
+    let (session, session_meta) = if session_meta.account == account {
+        (session, session_meta)
+    } else {
+        switch_account(&mut engine, session, account).await?
     };
     outcome.session = Some(session);
     let capabilities = snapshot
@@ -409,10 +441,22 @@ async fn execute(
         session,
         setting: SessionSetting::Permission(permission),
     })?;
+    if options.clear_model {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::ClearModel,
+        })?;
+    }
     if let Some(model) = options.model {
         engine.commands.send(EngineCommand::SetSessionConfig {
             session,
             setting: SessionSetting::Model(model),
+        })?;
+    }
+    if options.clear_effort {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::ClearEffort,
         })?;
     }
     if let Some(effort) = options.effort {
@@ -563,12 +607,14 @@ async fn execute(
                 }
                 break;
             }
-            EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+            EngineEvent::Notice(notice)
+                if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+            {
                 if options.json {
                     emit(&JsonLine::Notice { notice: &notice })?;
                 }
                 eprintln!("{}", notice.text);
-                if failed.is_none() {
+                if notice.level == NoticeLevel::Error && failed.is_none() {
                     *failed = Some(notice.text);
                 }
             }
@@ -576,6 +622,9 @@ async fn execute(
         }
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
+    if let Some(mut completion) = shutdown_completion.take() {
+        wait_for_shutdown_completion(&engine, session, &mut completion, deadline).await?;
+    }
     if !options.json && !ends_with_newline {
         println!();
     }
@@ -585,6 +634,29 @@ async fn execute(
         std::fs::write(path, &*answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+async fn wait_for_shutdown_completion(
+    engine: &EngineHandle,
+    session: SessionId,
+    completion: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let expired = if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        timeout(remaining, completion.recv()).await.is_err()
+    } else {
+        let _ = completion.recv().await;
+        false
+    };
+    if expired {
+        let _ = engine
+            .commands
+            .send(EngineCommand::CancelWorktreeSetup { session });
+        let _ = timeout(Duration::from_secs(2), completion.recv()).await;
+        bail!("headless run timed out");
+    }
+    Ok(())
 }
 
 async fn wait_for_fork(
@@ -608,12 +680,45 @@ async fn wait_for_fork(
     bail!("session fork timed out")
 }
 
+async fn switch_account(
+    engine: &mut EngineHandle,
+    session: SessionId,
+    account: AccountId,
+) -> Result<(SessionId, hl_core::SessionMeta)> {
+    engine
+        .commands
+        .send(EngineCommand::SwitchAccount { session, account })?;
+    let started = Instant::now();
+    loop {
+        if started.elapsed() >= Duration::from_secs(5) {
+            bail!("account switch timed out");
+        }
+        match timeout(Duration::from_secs(1), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionUpserted(meta)))
+                if meta.account == account
+                    && (meta.id == session || meta.parent == Some(session)) =>
+            {
+                return Ok((meta.id, meta));
+            }
+            Ok(Some(EngineEvent::Notice(notice)))
+                if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) =>
+            {
+                bail!(notice.text);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while switching accounts"),
+            Err(_) => {}
+        }
+    }
+}
+
 async fn wait_for_session(
     engine: &mut EngineHandle,
     account: AccountId,
     project: ProjectId,
     existing: &std::collections::HashSet<SessionId>,
     worktree: bool,
+    json: bool,
 ) -> Result<hl_core::SessionMeta> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(10) {
@@ -628,9 +733,20 @@ async fn wait_for_session(
             Ok(Some(EngineEvent::Notice(notice)))
                 if worktree
                     && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error)
-                    && notice.text.contains("worktree") =>
+                    && (notice.text.starts_with("Could not create worktree:")
+                        || (notice.level == NoticeLevel::Error
+                            && notice.text.contains("worktree"))) =>
             {
                 bail!(notice.text);
+            }
+            Ok(Some(EngineEvent::Notice(notice)))
+                if worktree && notice.level == NoticeLevel::Warning =>
+            {
+                if json {
+                    emit(&JsonLine::Notice { notice: &notice })?;
+                } else {
+                    eprintln!("{}", notice.text);
+                }
             }
             Ok(Some(_)) => {}
             Ok(None) => bail!("engine stopped while creating the session"),
@@ -819,6 +935,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_resume_rejects_a_missing_session_working_directory() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let session = hl_core::SessionId::from_u128(91);
+        let missing = PathBuf::from("/definitely/missing/hyperlattice-automation-worktree");
+        events_out
+            .send(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+                sessions: vec![hl_core::SessionMeta {
+                    id: session,
+                    account: hl_core::AccountId::from_u128(1),
+                    project: hl_core::ProjectId::from_u128(2),
+                    title: "automation".into(),
+                    cwd: missing.clone(),
+                    branch: None,
+                    updated_at: chrono::Utc::now(),
+                    archived: false,
+                    worktree: true,
+                    parent: None,
+                }],
+                ..hl_core::Snapshot::default()
+            }))
+            .unwrap();
+        drop(events_out);
+        let mut outcome = super::Outcome::default();
+        let error = super::execute(
+            hl_engine::EngineHandle { commands, events },
+            super::ExecOptions {
+                cwd: PathBuf::from("."),
+                prompt: "test".into(),
+                attachments: Vec::new(),
+                session: Some(session),
+                last: false,
+                fork: None,
+                require_local_session_cwd: true,
+                worktree: false,
+                branch: None,
+                account: None,
+                model: None,
+                effort: None,
+                clear_model: false,
+                clear_effort: false,
+                permission: super::Permission::Auto,
+                timeout_seconds: Some(1),
+                output_last_message: None,
+                json: true,
+                prefs_path: PathBuf::from("prefs.json"),
+                remote_repository: None,
+            },
+            &mut outcome,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("working directory")
+                && error.to_string().contains("does not exist"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn execute_accepts_remote_metadata_before_the_snapshot() {
         let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
         let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
@@ -843,11 +1020,14 @@ mod tests {
                 session: None,
                 last: false,
                 fork: None,
+                require_local_session_cwd: false,
                 worktree: false,
                 branch: None,
                 account: None,
                 model: None,
                 effort: None,
+                clear_model: false,
+                clear_effort: false,
                 permission: super::Permission::Auto,
                 timeout_seconds: Some(1),
                 output_last_message: None,
@@ -856,6 +1036,7 @@ mod tests {
                 remote_repository: None,
             },
             &mut outcome,
+            None,
         )
         .await
         .unwrap_err();
@@ -863,6 +1044,100 @@ mod tests {
             !error.to_string().contains("startup"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_creation_warnings_do_not_fail_session_wait() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let account = hl_core::AccountId::from_u128(11);
+        let project = hl_core::ProjectId::from_u128(12);
+        let meta = hl_core::SessionMeta {
+            id: hl_core::SessionId::from_u128(13),
+            account,
+            project,
+            title: "worktree:test".into(),
+            cwd: PathBuf::from("/tmp/worktree"),
+            branch: Some("test".into()),
+            updated_at: chrono::Utc::now(),
+            archived: false,
+            worktree: true,
+            parent: None,
+        };
+        events_out
+            .send(hl_core::EngineEvent::Notice(hl_core::Notice {
+                level: hl_core::NoticeLevel::Warning,
+                text: ".hyperlattice.toml is invalid; using the default worktree checkout".into(),
+            }))
+            .unwrap();
+        events_out
+            .send(hl_core::EngineEvent::SessionUpserted(meta.clone()))
+            .unwrap();
+        let mut engine = hl_engine::EngineHandle { commands, events };
+        let found = super::wait_for_session(
+            &mut engine,
+            account,
+            project,
+            &std::collections::HashSet::new(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, meta);
+    }
+
+    #[tokio::test]
+    async fn fatal_worktree_creation_warnings_fail_session_wait() {
+        let (commands, _commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        events_out
+            .send(hl_core::EngineEvent::Notice(hl_core::Notice {
+                level: hl_core::NoticeLevel::Warning,
+                text: "Could not create worktree: target exists".into(),
+            }))
+            .unwrap();
+        let mut engine = hl_engine::EngineHandle { commands, events };
+        let error = super::wait_for_session(
+            &mut engine,
+            hl_core::AccountId::from_u128(11),
+            hl_core::ProjectId::from_u128(12),
+            &std::collections::HashSet::new(),
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not create worktree: target exists"
+        );
+    }
+    #[tokio::test]
+    async fn shutdown_deadline_cancels_worktree_setup_drain() {
+        let (commands, mut commands_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (_events_out, events) = tokio::sync::mpsc::unbounded_channel();
+        let (completion_out, completion) = tokio::sync::mpsc::unbounded_channel();
+        let session = hl_core::SessionId::from_u128(77);
+        let engine = hl_engine::EngineHandle { commands, events };
+        let task = tokio::spawn(async move {
+            let mut completion = completion;
+            super::wait_for_shutdown_completion(
+                &engine,
+                session,
+                &mut completion,
+                Some(tokio::time::Instant::now()),
+            )
+            .await
+        });
+
+        assert!(matches!(
+            commands_inbox.recv().await,
+            Some(hl_core::EngineCommand::CancelWorktreeSetup { session: id }) if id == session
+        ));
+        completion_out.send(()).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 
     #[test]

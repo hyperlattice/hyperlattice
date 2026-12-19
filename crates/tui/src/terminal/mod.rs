@@ -601,6 +601,8 @@ pub fn commands() -> Vec<CommandSpec> {
             "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask" | "terminal.prefix"
         ) {
             spec.hidden()
+        } else if id == "terminal.focusPane" {
+            spec.requires_argument()
         } else {
             spec
         }
@@ -1266,12 +1268,13 @@ fn search_scrollback_before(
     let mut row_positions = Vec::with_capacity(physical_rows);
     let mut physical_index = 0;
     {
-        let mut clipped_rows = screen.scrollback_rows_exceed(cols);
-        for (contents, wrapped) in screen.scrollback_rows_detailed(0, cols) {
+        let mut contents = String::new();
+        for row in screen.scrollback_row_views() {
+            contents.clear();
+            row.write_contents(&mut contents, 0, cols);
             row_positions.push((normalized.len(), physical_index));
             normalized.push_str(&search_normalized(&contents));
-            let clipped = clipped_rows.next().unwrap_or(false);
-            if !wrapped || clipped {
+            if !row.wrapped() || row.exceeds(cols) {
                 normalized.push('\n');
             }
             physical_index += 1;
@@ -1662,19 +1665,13 @@ fn replacement_parser_preserving_scrollback(
     cols: u16,
     scrollback: usize,
 ) -> vt100::Parser<Replies> {
-    let preserved = existing
-        .filter(|_| scrollback > 0)
-        .map(|parser| copyable_text(parser, cols, true))
-        .unwrap_or_default();
     let mut parser = vt100::Parser::new_with_callbacks(rows, cols, scrollback, Replies::default());
-    if !preserved.trim().is_empty() {
-        let mut bytes = preserved.replace('\n', "\r\n").into_bytes();
-        if !bytes.ends_with(b"\n") {
-            bytes.extend_from_slice(b"\r\n");
-        }
-        bytes.resize(bytes.len() + usize::from(rows) + 2, b'\n');
-        parser.process(&bytes);
-        parser.process(b"\x1b[H");
+    if scrollback > 0
+        && let Some(existing) = existing
+    {
+        existing
+            .screen_mut()
+            .take_scrollback_into(parser.screen_mut());
     }
     parser
 }
@@ -9474,6 +9471,54 @@ old-two
                 .agent
                 .as_ref()
                 .is_some_and(|a| a.from_osc)
+        );
+    }
+
+    #[test]
+    fn scrollback_search_decodes_archived_blocks_once_and_respects_clipped_wraps() {
+        let mut parser = vt100::Parser::new_with_callbacks(6, 20, 400, Replies::default());
+        // Write a wrapped 20-col row pair whose first row will be clipped when resized to 10 cols:
+        // "0123456789EXTRA12345" wraps into "AFTER_CLIP".
+        parser.process(b"0123456789EXTRA12345AFTER_CLIP\r\n");
+        for i in 0..320usize {
+            let line = format!("hist-row-{i:04}\r\n");
+            parser.process(line.as_bytes());
+        }
+        // Narrow width so the earlier 20-col wrapped row exceeds 10 cols.
+        parser.screen_mut().set_size(6, 10);
+        // Also write a fresh wrapped pair at 10 cols that does NOT exceed 10 cols.
+        parser.process(b"WRAP_LEFT_WRAP_RIGHT\r\n");
+        for i in 0..20usize {
+            let line = format!("tail-{i:02}\r\n");
+            parser.process(line.as_bytes());
+        }
+
+        let archived_blocks = parser.screen().scrollback_archived_blocks();
+        assert!(
+            archived_blocks >= 4,
+            "expected multiple archived blocks, got {archived_blocks}"
+        );
+
+        // Non-matching search at offset 0 must decode each archived block exactly once.
+        let before = vt100::scrollback_block_decode_count();
+        assert_eq!(
+            super::search_scrollback_before(&mut parser, "no-such-needle-xyz", None),
+            None
+        );
+        let decodes = vt100::scrollback_block_decode_count() - before;
+        assert_eq!(
+            decodes, archived_blocks as u64,
+            "scrollback search should decode each archived block once"
+        );
+
+        // Soft-wrapped row that fits within `cols` matches across the wrap boundary.
+        assert!(super::search_scrollback_before(&mut parser, "left_wrap_right", None).is_some());
+        parser.screen_mut().set_scrollback(0);
+
+        // Soft-wrapped row that exceeds `cols` (clipped) must NOT join across the clipped tail.
+        assert_eq!(
+            super::search_scrollback_before(&mut parser, "0123456789after_clip", None),
+            None
         );
     }
 }

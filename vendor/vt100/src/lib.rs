@@ -55,6 +55,7 @@ mod parser;
 mod perform;
 mod row;
 mod screen;
+mod scrollback;
 mod term;
 
 pub use attrs::Color;
@@ -62,3 +63,10 @@ pub use callbacks::Callbacks;
 pub use cell::Cell;
 pub use parser::Parser;
 pub use screen::{MouseProtocolEncoding, MouseProtocolMode, Screen, ScrollbackRow};
+
+/// Returns the thread-local count of archived scrollback block decodes.
+#[doc(hidden)]
+#[must_use]
+pub fn scrollback_block_decode_count() -> u64 {
+    scrollback::block_decode_count()
+}

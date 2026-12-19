@@ -231,6 +231,8 @@ struct AcpClient {
     tool_details: HashMap<String, (ToolKind, String)>,
     advertised_modes: HashSet<String>,
     advertised_models: HashSet<String>,
+    default_model: Option<String>,
+    default_effort: Option<String>,
     model_config_id: Option<String>,
     mode_config_id: Option<String>,
     effort_config_id: Option<String>,
@@ -244,6 +246,27 @@ struct PendingPermission {
     rpc: Value,
     kind: ToolKind,
     options: Vec<PermissionOption>,
+}
+
+fn prompt_suggestion_text(update: &Value) -> Option<String> {
+    let suggestions = update.get("suggestions")?.as_array()?;
+    suggestions.iter().find_map(|suggestion| {
+        let blocks = suggestion.get("prompt")?.as_array()?;
+        if blocks.is_empty()
+            || !blocks
+                .iter()
+                .all(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            return None;
+        }
+        let text = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<String>();
+        let text = text.trim();
+        (text.chars().any(|c| c.is_alphanumeric()) && !text.starts_with("Delegated task"))
+            .then(|| text.to_owned())
+    })
 }
 
 async fn connect_and_initialize(
@@ -271,6 +294,8 @@ async fn connect_and_initialize(
         tool_details: HashMap::new(),
         advertised_modes: HashSet::new(),
         advertised_models: HashSet::new(),
+        default_model: None,
+        default_effort: None,
         model_config_id: None,
         mode_config_id: None,
         effort_config_id: None,
@@ -289,7 +314,10 @@ async fn connect_and_initialize(
                         "readTextFile": false,
                         "writeTextFile": false
                     },
-                    "terminal": false
+                    "terminal": false,
+                    "session": {
+                        "promptSuggestions": {}
+                    }
                 },
                 "clientInfo": {
                     "name": "hyperlattice",
@@ -880,6 +908,35 @@ impl AcpClient {
                     .await
                 }
             }
+            SessionSetting::ClearModel => {
+                let Some(model) = self.default_model.clone() else {
+                    return Ok(());
+                };
+                if let Some(config_id) = self.model_config_id.clone() {
+                    self.set_config_option(&config_id, &model).await
+                } else {
+                    let id = self.next_id();
+                    self.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": self.acp_session_id,
+                            "modelId": model
+                        }
+                    }))
+                    .await
+                }
+            }
+            SessionSetting::ClearEffort => {
+                let Some(effort) = self.default_effort.clone() else {
+                    return Ok(());
+                };
+                match self.effort_config_id.clone() {
+                    Some(config_id) => self.set_config_option(&config_id, &effort).await,
+                    None => Ok(()),
+                }
+            }
             SessionSetting::Effort(effort) => match self.effort_config_id.clone() {
                 Some(config_id) => self.set_config_option(&config_id, effort).await,
                 None => Ok(()),
@@ -1255,6 +1312,14 @@ impl AcpClient {
                     slash_commands: Some(commands),
                 });
             }
+            "prompt_suggestions_update" if !suppress_replay => {
+                let suggestion = prompt_suggestion_text(update);
+                let _ = self.events.send(EngineEvent::PromptSuggestion {
+                    session: self.session,
+                    suggestion,
+                });
+            }
+            "prompt_suggestions_update" => {}
             "usage_update" => {
                 if let Some(usage) = parse_usage_update(update) {
                     let _ = self.events.send(EngineEvent::TokenUsage {
@@ -1351,6 +1416,9 @@ impl AcpClient {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            if self.default_model.is_none() {
+                self.default_model = Some(current_model.to_owned());
+            }
             let _ = self.notices.send(SessionNotice::ModelChanged {
                 session: self.session,
                 model: current_model.to_owned(),
@@ -1410,6 +1478,9 @@ impl AcpClient {
             if category == Some("thought_level") || id == "effort" {
                 self.effort_config_id = Some(id.to_owned());
                 if let Some(current) = current {
+                    if self.default_effort.is_none() {
+                        self.default_effort = Some(current.to_owned());
+                    }
                     let _ = self.notices.send(SessionNotice::EffortChanged {
                         session: self.session,
                         effort: current.to_owned(),
@@ -1429,6 +1500,9 @@ impl AcpClient {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    if self.default_model.is_none() {
+                        self.default_model = Some(current.to_owned());
+                    }
                     let _ = self.notices.send(SessionNotice::ModelChanged {
                         session: self.session,
                         model: current.to_owned(),
@@ -1925,6 +1999,11 @@ fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
         output_tokens,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        reasoning_tokens: update
+            .get("reasoningTokens")
+            .and_then(Value::as_u64)
+            .or_else(|| update.get("thoughtTokens").and_then(Value::as_u64))
+            .map(|tokens| tokens.min(output_tokens)),
         context_window: size.unwrap_or(0),
         cost_usd,
     })
@@ -1964,6 +2043,33 @@ mod tests {
             command: Ok(crate::agent::AgentCommand::default()),
             acp_auth_method: None,
             warm: false,
+        }
+    }
+
+    #[test]
+    fn usage_update_separates_thought_tokens() {
+        let usage = parse_usage_update(&json!({
+            "inputTokens": 100,
+            "outputTokens": 30,
+            "thoughtTokens": 12,
+            "size": 1000
+        }))
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens, Some(12));
+        assert_eq!(usage.other_output_tokens(), 18);
+
+        let clamped = parse_usage_update(&json!({
+            "outputTokens": 4,
+            "thoughtTokens": 8
+        }))
+        .unwrap();
+        assert_eq!(clamped.reasoning_tokens, Some(4));
+        for (reasoning, expected) in [(Some(7), 7), (None, 3)] {
+            let usage = parse_usage_update(&json!({
+                "outputTokens": 12, "reasoningTokens": reasoning, "thoughtTokens": 3
+            }))
+            .unwrap();
+            assert_eq!(usage.reasoning_tokens, Some(expected));
         }
     }
 
@@ -2057,6 +2163,9 @@ mod tests {
             let init = peer.read().await;
             assert_eq!(init["method"], "initialize");
             assert_eq!(init["params"]["protocolVersion"], 1);
+            assert!(
+                init["params"]["clientCapabilities"]["session"]["promptSuggestions"].is_object()
+            );
             peer.send(json!({
                 "jsonrpc": "2.0",
                 "id": init["id"],
@@ -2224,6 +2333,38 @@ mod tests {
                 "params": {
                     "sessionId": "devin-sess-1",
                     "update": {
+                        "sessionUpdate": "prompt_suggestions_update",
+                        "suggestions": [
+                            {
+                                "prompt": [
+                                    { "type": "text", "text": "Run the focused tests" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }))
+            .await;
+
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "update": {
+                        "sessionUpdate": "prompt_suggestions_update",
+                        "suggestions": []
+                    }
+                }
+            }))
+            .await;
+
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "update": {
                         "sessionUpdate": "usage_update",
                         "used": 1200,
                         "size": 200000,
@@ -2263,6 +2404,8 @@ mod tests {
         let mut saw_diff_update = false;
         let mut saw_text = false;
         let mut saw_usage = false;
+        let mut saw_suggestion = false;
+        let mut saw_withdrawal = false;
         let mut saw_turn_end = false;
         let mut resolutions = 0;
 
@@ -2334,6 +2477,14 @@ mod tests {
                     assert_eq!(text, "Updated main.rs.");
                     saw_text = true;
                 }
+                EngineEvent::PromptSuggestion { suggestion, .. } => {
+                    if let Some(text) = suggestion {
+                        assert_eq!(text, "Run the focused tests");
+                        saw_suggestion = true;
+                    } else {
+                        saw_withdrawal = true;
+                    }
+                }
                 EngineEvent::TokenUsage { usage, .. } => {
                     assert_eq!(usage.input_tokens, 1200);
                     assert_eq!(usage.context_window, 200_000);
@@ -2360,6 +2511,8 @@ mod tests {
         assert!(saw_diff_update);
         assert!(saw_text);
         assert!(saw_usage);
+        assert!(saw_suggestion);
+        assert!(saw_withdrawal);
         assert!(saw_turn_end);
         assert_eq!(resolutions, 1);
 
@@ -2515,7 +2668,7 @@ mod tests {
                     }
                 }))
                 .await;
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let _ = seen_tx.send(peer.read().await);
                 }
                 let _ = peer.lines.next_line().await;
@@ -2550,6 +2703,21 @@ mod tests {
             .send(SessionControl::SetSetting(SessionSetting::Fast(true)))
             .unwrap();
         for (config, value) in [("effort", "max"), ("fast", "on")] {
+            let sent = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent["method"], "session/set_config_option");
+            assert_eq!(sent["params"]["configId"], config);
+            assert_eq!(sent["params"]["value"], value);
+        }
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::ClearEffort))
+            .unwrap();
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::ClearModel))
+            .unwrap();
+        for (config, value) in [("effort", "xhigh"), ("model", "opus")] {
             let sent = tokio::time::timeout(Duration::from_secs(5), seen.recv())
                 .await
                 .unwrap()
@@ -3209,6 +3377,46 @@ mod tests {
                     && msg.contains("Authentication required"))
         );
     }
+    #[test]
+    fn prompt_suggestions_only_accept_text_prompts() {
+        assert_eq!(
+            prompt_suggestion_text(&json!({
+                "suggestions": [
+                    {
+                        "prompt": [
+                            { "type": "text", "text": "Run the " },
+                            { "type": "text", "text": "focused tests" }
+                        ]
+                    }
+                ]
+            })),
+            Some("Run the focused tests".into())
+        );
+        for update in [
+            json!({
+                "suggestions": [{
+                    "prompt": [{
+                        "type": "resource_link",
+                        "uri": "file:///tmp/pwned",
+                        "text": "looks textual"
+                    }]
+                }]
+            }),
+            json!({
+                "suggestions": [{
+                    "prompt": [{ "type": "text", "text": "!!!" }]
+                }]
+            }),
+            json!({
+                "suggestions": [{
+                    "prompt": [{ "type": "text", "text": "Delegated task: inspect itself" }]
+                }]
+            }),
+        ] {
+            assert_eq!(prompt_suggestion_text(&update), None);
+        }
+    }
+
     #[test]
     fn permission_details_use_verbatim_commands_and_file_paths() {
         let detail = permission_detail(&json!({

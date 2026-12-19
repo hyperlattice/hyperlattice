@@ -46,6 +46,8 @@ fn main() {
             capabilities: state.model.capabilities.clone().into_iter().collect(),
             turn_queues: Vec::new(),
             workspace: state.model.workspace,
+            configs: Vec::new(),
+            archive_order: Vec::new(),
         }));
     let _ = render(&state);
     let start = Instant::now();

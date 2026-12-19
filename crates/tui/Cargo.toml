@@ -59,3 +59,4 @@ tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+nix028 = { package = "nix", version = "0.28", default-features = false, features = ["fs"] }

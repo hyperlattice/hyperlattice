@@ -15,7 +15,7 @@ use hl_core::{
     AgentEvent, AgentQuestion, EngineCommand, FileDiff, Notice, NoticeLevel, PermissionOption,
     PlanDecision, PlanItem, PlanProposal, ProviderError, QuestionAnswers, RequestId, ReviewResult,
     SessionStatus, StopReason, SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
-    fold_search_text,
+    ToolUpdate, fold_search_text,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -67,6 +67,7 @@ pub struct Transcript {
     pub items: Vec<Item>,
     request_positions: HashMap<RequestId, usize>,
     prompt_state: PromptState,
+    pending_tool_updates: HashMap<ToolCallId, ToolUpdate>,
     verification_status: Option<bool>,
     generation: u64,
     revision: u64,
@@ -80,6 +81,7 @@ impl Default for Transcript {
             items: Vec::new(),
             request_positions: HashMap::new(),
             prompt_state: PromptState::default(),
+            pending_tool_updates: HashMap::new(),
             verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             revision: 0,
@@ -254,6 +256,74 @@ impl Transcript {
         }
     }
 
+    fn apply_tool_update(call: &mut ToolCall, update: &ToolUpdate) {
+        if let Some(status) = update.status {
+            call.status = status;
+        }
+        if let Some(title) = &update.title {
+            call.title = title.clone();
+        }
+        if let Some(content) = &update.content {
+            call.content = content.clone();
+        }
+    }
+
+    fn merge_pending_tool_update(pending: &mut ToolUpdate, update: &ToolUpdate) {
+        if update.status.is_some() {
+            pending.status = update.status;
+        }
+        if update.title.is_some() {
+            pending.title = update.title.clone();
+        }
+        if update.content.is_some() {
+            pending.content = update.content.clone();
+        }
+    }
+
+    fn fill_pending_tool_update(pending: &mut ToolUpdate, update: ToolUpdate) {
+        if pending.status.is_none() {
+            pending.status = update.status;
+        }
+        if pending.title.is_none() {
+            pending.title = update.title;
+        }
+        if pending.content.is_none() {
+            pending.content = update.content;
+        }
+    }
+
+    pub(crate) fn take_pending_tool_updates(&mut self) -> HashMap<ToolCallId, ToolUpdate> {
+        std::mem::take(&mut self.pending_tool_updates)
+    }
+
+    pub(crate) fn prepend_pending_tool_update(&mut self, update: ToolUpdate) {
+        if self.tool_mut(&update.id).is_some() {
+            return;
+        }
+        self.pending_tool_updates
+            .entry(update.id.clone())
+            .and_modify(|pending| Self::fill_pending_tool_update(pending, update.clone()))
+            .or_insert(update);
+    }
+
+    fn record_tool_update(&mut self, update: &ToolUpdate) {
+        if let Some(call) = self.tool_mut(&update.id) {
+            Self::apply_tool_update(call, update);
+            return;
+        }
+        self.pending_tool_updates
+            .entry(update.id.clone())
+            .and_modify(|pending| Self::merge_pending_tool_update(pending, update))
+            .or_insert_with(|| update.clone());
+    }
+
+    fn tool_call_with_pending_update(&mut self, mut call: ToolCall) -> ToolCall {
+        if let Some(update) = self.pending_tool_updates.remove(&call.id) {
+            Self::apply_tool_update(&mut call, &update);
+        }
+        call
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
         self.track_prompt_event(event);
         if !matches!(
@@ -273,23 +343,14 @@ impl Transcript {
                 Some(Item::Thought(existing)) => existing.push_str(text),
                 _ => self.items.push(Item::Thought(text.clone())),
             },
-            AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
-            },
-            AgentEvent::ToolUpdate(update) => {
-                if let Some(call) = self.tool_mut(&update.id) {
-                    if let Some(status) = update.status {
-                        call.status = status;
-                    }
-                    if let Some(title) = &update.title {
-                        call.title = title.clone();
-                    }
-                    if let Some(content) = &update.content {
-                        call.content = content.clone();
-                    }
+            AgentEvent::ToolCall(call) => {
+                let call = self.tool_call_with_pending_update(call.clone());
+                match self.tool_mut(&call.id) {
+                    Some(existing) => *existing = call,
+                    None => self.items.push(Item::Tool(call)),
                 }
             }
+            AgentEvent::ToolUpdate(update) => self.record_tool_update(update),
             AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
             AgentEvent::Plan(plan) => {
                 let turn_start = self
@@ -387,6 +448,7 @@ impl Transcript {
         match event {
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
+                let call = self.tool_call_with_pending_update(call);
                 match self.tool_mut(&call.id) {
                     Some(existing) => *existing = call,
                     None => self.items.push(Item::Tool(call)),
@@ -394,17 +456,7 @@ impl Transcript {
             }
             AgentEvent::ToolUpdate(update) => {
                 self.revision += 1;
-                if let Some(call) = self.tool_mut(&update.id) {
-                    if let Some(status) = update.status {
-                        call.status = status;
-                    }
-                    if let Some(title) = update.title {
-                        call.title = title;
-                    }
-                    if let Some(content) = update.content {
-                        call.content = content;
-                    }
-                }
+                self.record_tool_update(&update);
             }
             AgentEvent::Diff(diff) => {
                 self.revision += 1;
@@ -565,6 +617,16 @@ impl Transcript {
             *position += added;
         }
         for index in 0..added {
+            let tool = match &self.items[index] {
+                Item::Tool(call) => Some(call.id.clone()),
+                _ => None,
+            };
+            if let Some(id) = tool
+                && let Some(update) = self.pending_tool_updates.remove(&id)
+                && let Item::Tool(call) = &mut self.items[index]
+            {
+                Self::apply_tool_update(call, &update);
+            }
             if let Some(id) = Self::prompt_request_id(&self.items[index]).cloned() {
                 self.request_positions.insert(id, index);
             }
@@ -1447,6 +1509,8 @@ pub struct State {
     work_visibility: WorkVisibility,
     show_thinking: bool,
     raw_output: bool,
+    open_at_last_message: bool,
+    open_at_last_pending: bool,
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
@@ -1469,6 +1533,9 @@ impl Selection {
         if index < start.0 || index > end.0 {
             return None;
         }
+        if row.copy.as_ref().is_some_and(|copy| copy.is_empty()) {
+            return None;
+        }
         if row.copy.is_some() {
             return Some((0, u16::MAX));
         }
@@ -1488,6 +1555,10 @@ fn selected_text(rows: &Rows, selection: Selection) -> String {
     let mut last: Option<&std::sync::Arc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
+            if copy.is_empty() {
+                last = Some(copy);
+                continue;
+            }
             if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
@@ -1533,6 +1604,8 @@ impl Default for State {
             work_visibility: WorkVisibility::ShowAll,
             show_thinking: true,
             raw_output: false,
+            open_at_last_message: false,
+            open_at_last_pending: false,
             cleared_from: 0,
             search: None,
             selection: None,
@@ -1545,6 +1618,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.work_visibility = prefs.work_visibility;
     state.show_thinking = prefs.show_thinking;
     state.raw_output = prefs.raw_output;
+    state.open_at_last_message = prefs.open_at_last_message;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -1552,6 +1626,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.work_visibility = state.work_visibility;
     prefs.show_thinking = state.show_thinking;
     prefs.raw_output = state.raw_output;
+    prefs.open_at_last_message = state.open_at_last_message;
 }
 
 pub fn captures_input(state: &State) -> bool {
@@ -1565,7 +1640,9 @@ pub enum Msg {
     Mouse(MouseEvent),
     SessionChanged,
     Follow,
+    HistoryLoaded,
     HistoryPrepended,
+    LayoutSettled,
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -1601,6 +1678,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "transcript.toggleRaw",
             "Transcript: toggle raw plain-text scrollback mode",
+        ),
+        (
+            "transcript.openAtLastMessage",
+            "Transcript: toggle opening chats at the last prompt",
         ),
         (
             "transcript.toggle",
@@ -1871,6 +1952,7 @@ fn top(state: &State, rows: usize, height: u16) -> usize {
 }
 
 fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
+    state.open_at_last_pending = false;
     let limit = rows.saturating_sub(usize::from(area.height));
     let first = top(state, rows, area.height)
         .saturating_add_signed(delta)
@@ -1982,6 +2064,7 @@ fn search_matches(
 }
 
 fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
+    state.open_at_last_pending = false;
     let Some(search) = &mut state.search else {
         return;
     };
@@ -2034,6 +2117,25 @@ fn load_earlier(cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn position_at_last_prompt(state: &mut State, cx: &UpdateCx, provisional: bool) -> Vec<Action> {
+    let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+    let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+    if let Some(index) = (0..rows.len())
+        .rev()
+        .find(|index| rows.get(*index).is_some_and(|row| row.user_marker))
+    {
+        state.top = Some(index);
+        let synchronizing = cx
+            .active
+            .is_some_and(|session| cx.model.forward_syncing(session));
+        state.open_at_last_pending = provisional || synchronizing;
+        Vec::new()
+    } else {
+        state.open_at_last_pending = true;
+        load_earlier(cx)
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SessionChanged => {
@@ -2044,10 +2146,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.search = None;
             state.search_matches_cache.borrow_mut().take();
             state.selection = None;
+            state.open_at_last_pending = false;
+            if state.open_at_last_message {
+                return position_at_last_prompt(state, cx, true);
+            }
         }
         Msg::Follow => {
             state.top = None;
             state.selected = None;
+            state.open_at_last_pending = false;
+        }
+        Msg::HistoryLoaded | Msg::LayoutSettled => {
+            if state.open_at_last_pending {
+                return position_at_last_prompt(state, cx, false);
+            }
         }
         Msg::HistoryPrepended => {
             let before = state.rows_cache.borrow().as_ref().map(|cache| {
@@ -2267,6 +2379,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Command(command) => {
+            if command.id == "transcript.openAtLastMessage" {
+                state.open_at_last_message = !state.open_at_last_message;
+                let mut actions = if state.open_at_last_message {
+                    position_at_last_prompt(state, cx, false)
+                } else {
+                    state.open_at_last_pending = false;
+                    Vec::new()
+                };
+                actions.extend([
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: if state.open_at_last_message {
+                            "Chats will open at your last prompt.".into()
+                        } else {
+                            "Chats will open at the latest output.".into()
+                        },
+                    }),
+                ]);
+                return actions;
+            }
             let upward = matches!(
                 command.id.as_str(),
                 "transcript.scrollUp"
@@ -2278,9 +2411,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if command.id == "transcript.scrollToBottom" {
                 state.top = None;
                 state.selected = None;
+                state.open_at_last_pending = false;
                 return Vec::new();
             }
             if command.id == "transcript.clearView" {
+                state.open_at_last_pending = false;
                 if let Some(transcript) = cx.active_transcript() {
                     if state.cleared_from == transcript.items.len() && state.cleared_from > 0 {
                         state.cleared_from = 0;
@@ -2389,6 +2524,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             if command.id == "transcript.search" {
+                state.open_at_last_pending = false;
                 state.search_matches_cache.borrow_mut().take();
                 state.search = Some(SearchState {
                     query: command.arg.unwrap_or_default(),
@@ -2519,6 +2655,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.selected = None;
                 }
                 "transcript.prevPrompt" => {
+                    state.open_at_last_pending = false;
                     let prompts: Vec<usize> = rows
                         .iter()
                         .enumerate()
@@ -2534,6 +2671,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 "transcript.nextPrompt" => {
+                    state.open_at_last_pending = false;
                     let prompts: Vec<usize> = rows
                         .iter()
                         .enumerate()
@@ -2554,8 +2692,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.cleared_from = 0;
                     state.top = Some(0);
                     state.selected = None;
+                    state.open_at_last_pending = false;
                 }
                 "transcript.toggle" => {
+                    state.open_at_last_pending = false;
                     let target = command
                         .arg
                         .as_deref()
@@ -2580,6 +2720,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
                 "transcript.nextRow" | "transcript.prevRow" => {
+                    state.open_at_last_pending = false;
                     let targets = work_rows(&rows);
                     if targets.is_empty() {
                         return Vec::new();
@@ -2817,6 +2958,32 @@ mod tests {
     }
 
     #[test]
+    fn display_only_rows_are_skipped_by_text_selection() {
+        let row = |text: &'static str, copy: Option<&'static str>| render::Row {
+            line: Arc::new(Line::from(text)),
+            fold: None,
+            user_marker: false,
+            copy: copy.map(Arc::from),
+        };
+        let rows = Rows {
+            prefix: Vec::new(),
+            middle: Arc::new(vec![
+                row("── src/main.rs", Some("")),
+                row("fn main() {}", None),
+            ]),
+            suffix: Vec::new(),
+        };
+        let selection = Selection {
+            anchor: (0, 0),
+            head: (1, u16::MAX),
+            dragging: false,
+        };
+        assert_eq!(selected_text(&rows, selection), "fn main() {}");
+        assert_eq!(selection.columns(&rows.middle[0], 0), None);
+        assert_eq!(selection.columns(&rows.middle[1], 1), Some((0, u16::MAX)));
+    }
+
+    #[test]
     fn optimized_line_drawing_matches_ratatui_at_an_offset() {
         let theme = Theme::dark();
         let line = ratatui::text::Line::from(vec![
@@ -3013,6 +3180,55 @@ mod tests {
             owned.apply_owned(event);
         }
         assert_eq!(owned, borrowed);
+    }
+
+    #[test]
+    fn prepended_tool_calls_receive_orphaned_updates() {
+        let id = hl_core::ToolCallId::new("split-tool");
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: id.clone(),
+            status: Some(hl_core::ToolStatus::Completed),
+            title: Some("finished".into()),
+            content: Some(vec![hl_core::ToolContent::Text("output".into())]),
+        }));
+        assert!(transcript.items.is_empty());
+
+        transcript.prepend_items(vec![Item::Tool(hl_core::ToolCall {
+            id: id.clone(),
+            kind: hl_core::ToolKind::Execute,
+            title: "command".into(),
+            status: hl_core::ToolStatus::InProgress,
+            content: Vec::new(),
+        })]);
+        let Some(Item::Tool(call)) = transcript.items.first() else {
+            panic!("missing prepended tool");
+        };
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
+        assert_eq!(call.title, "finished");
+        assert_eq!(
+            call.content,
+            vec![hl_core::ToolContent::Text("output".into())]
+        );
+
+        let mut live = Transcript::default();
+        live.apply(&AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: id.clone(),
+            status: Some(hl_core::ToolStatus::Completed),
+            title: None,
+            content: None,
+        }));
+        live.apply(&AgentEvent::ToolCall(hl_core::ToolCall {
+            id,
+            kind: hl_core::ToolKind::Execute,
+            title: "command".into(),
+            status: hl_core::ToolStatus::InProgress,
+            content: Vec::new(),
+        }));
+        let Some(Item::Tool(call)) = live.items.first() else {
+            panic!("missing live tool");
+        };
+        assert_eq!(call.status, hl_core::ToolStatus::Completed);
     }
 
     fn benchmark_transcript(item_count: usize, question_at: usize) -> Transcript {
@@ -3891,6 +4107,294 @@ mod tests {
             }),
         );
         assert!(!render(&state).contains("thinking..."));
+    }
+
+    #[test]
+    fn open_at_last_message_places_the_last_prompt_at_the_top() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        for index in 0..8 {
+            dispatch(
+                &mut state,
+                agent(AgentEvent::UserMessage(format!("prompt {index}"))),
+            );
+            dispatch(
+                &mut state,
+                agent(AgentEvent::TextDelta(format!("reply {index}\n"))),
+            );
+        }
+        dispatch(
+            &mut state,
+            agent(AgentEvent::UserMessage("final prompt".into())),
+        );
+        dispatch(
+            &mut state,
+            agent(AgentEvent::TextDelta(
+                (0..30)
+                    .map(|line| format!("final reply line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )),
+        );
+
+        dispatch(
+            &mut state,
+            Action::Composer(crate::composer::Msg::SetText(
+                "draft line 1\ndraft line 2\ndraft line 3\ndraft line 4".into(),
+            )),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(!render(&state).contains("final prompt"));
+
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        let screen = render(&state);
+        assert!(screen.contains("final prompt"), "{screen}");
+        assert!(!screen.contains("final reply line 29"), "{screen}");
+    }
+
+    fn forward_sync_open_state() -> (crate::app::AppState, hl_core::SessionId) {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("first cached prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("first cached reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    AgentEvent::UserMessage("cached older prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("cached reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                ],
+                complete: false,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(render(&state).contains("cached older prompt"));
+        assert!(state.transcript.open_at_last_pending);
+        (state, session)
+    }
+
+    fn deliver_forward_sync(state: &mut crate::app::AppState, session: hl_core::SessionId) {
+        dispatch(
+            state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("forward synced prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..24)
+                            .map(|line| format!("synced reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                ],
+                complete: false,
+                base_seq: 1,
+                next_seq: 2,
+                cursor_hash: 12,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+    }
+
+    #[test]
+    fn open_at_last_message_repositions_when_forward_sync_adds_a_prompt() {
+        let (mut state, session) = forward_sync_open_state();
+        deliver_forward_sync(&mut state, session);
+        let screen = render(&state);
+        assert!(screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_follows_a_short_reply_as_it_streams() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![
+                    AgentEvent::UserMessage("earlier prompt".into()),
+                    AgentEvent::TextDelta(
+                        (0..30)
+                            .map(|line| format!("earlier reply line {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    AgentEvent::UserMessage("streaming prompt".into()),
+                    AgentEvent::TextDelta("short initial reply".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+                complete: true,
+                base_seq: 0,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        press(&mut state, "alt+2");
+        press(&mut state, "alt+1");
+        assert!(render(&state).contains("streaming prompt"));
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: Vec::new(),
+                complete: true,
+                base_seq: 1,
+                next_seq: 1,
+                cursor_hash: 11,
+                reset: false,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        dispatch(
+            &mut state,
+            agent(AgentEvent::TextDelta(format!(
+                "\n{}",
+                (0..12)
+                    .map(|line| format!("streamed continuation line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("streamed continuation line 3"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_waits_for_forward_synced_prompts() {
+        let (mut state, session) = forward_sync_open_state();
+        press(&mut state, "ctrl+up");
+        assert!(render(&state).contains("first cached prompt"));
+
+        deliver_forward_sync(&mut state, session);
+        let screen = render(&state);
+        assert!(screen.contains("first cached prompt"), "{screen}");
+        assert!(!screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_does_not_override_transcript_search() {
+        let (mut state, session) = forward_sync_open_state();
+        dispatch(
+            &mut state,
+            Action::Command(Command::with_arg("transcript.search", "first cached")),
+        );
+        press(&mut state, "enter");
+        assert!(render(&state).contains("first cached prompt"));
+        assert!(!state.transcript.open_at_last_pending);
+
+        deliver_forward_sync(&mut state, session);
+        let screen = render(&state);
+        assert!(screen.contains("first cached prompt"), "{screen}");
+        assert!(!screen.contains("forward synced prompt"), "{screen}");
+    }
+
+    #[test]
+    fn open_at_last_message_other_navigation_cancels_pending_positioning() {
+        for command in [
+            "transcript.search",
+            "transcript.clearView",
+            "transcript.toggle",
+            "transcript.nextRow",
+            "transcript.prevRow",
+        ] {
+            let (mut state, _) = forward_sync_open_state();
+            dispatch(&mut state, Action::Command(Command::new(command)));
+            assert!(
+                !state.transcript.open_at_last_pending,
+                "{command} did not cancel pending positioning"
+            );
+        }
+    }
+
+    #[test]
+    fn open_at_last_message_loads_earlier_history_when_the_tail_has_no_prompt() {
+        let mut state = booted(72, 12);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session,
+                events: vec![AgentEvent::TextDelta(
+                    "tail output without its prompt".into(),
+                )],
+                complete: false,
+                base_seq: 300,
+                next_seq: 301,
+                cursor_hash: 21,
+                reset: true,
+                speculative_tail: false,
+                has_more: false,
+            }),
+        );
+
+        let effects = dispatch(
+            &mut state,
+            Action::Command(Command::new("transcript.openAtLastMessage")),
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::app::Effect::Engine(hl_core::EngineCommand::SyncBefore {
+                    session: effect_session,
+                    before_seq: 300,
+                    ..
+                }) if *effect_session == session
+            )),
+            "{effects:?} session={session:?} base={:?} cursor={:?} transcript={}",
+            state.model.history_base_seq(session),
+            state.model.history_cursor(session),
+            state.model.transcripts.contains_key(&session)
+        );
     }
 
     #[test]

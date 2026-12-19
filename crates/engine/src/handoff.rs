@@ -2461,13 +2461,14 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
         std::fs::create_dir_all(parent).map_err(err)?;
     }
     let branch = choose_branch(&manifest);
-    crate::worktree::create_at_commit_and_snapshot_cache(
+    let created = crate::worktree::create_at_commit_and_snapshot_cache(
         &repository,
         &branch,
         &options.target,
         &manifest.workspace.head,
     )?;
     let mut warnings = manifest.warnings.clone();
+    warnings.extend(created.warnings);
     let transcript_section = section_info(&sections, SECTION_TRANSCRIPT);
     let transcript_output = transcript_section.as_ref().map(|_| {
         options
@@ -2904,6 +2905,59 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "title\ntranscript\n");
+    }
+
+    #[test]
+    fn handoff_restore_uses_a_full_checkout_for_sparse_source_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path());
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/catalog.txt"), "before\n").unwrap();
+        std::fs::write(root.join("sparse.txt"), "/*\n!/assets/\n").unwrap();
+        std::fs::write(
+            root.join(".hyperlattice.toml"),
+            "[worktree]\nsparse_patterns_path = \"sparse.txt\"\nsubmodules = \"recursive\"\n",
+        )
+        .unwrap();
+        run(
+            &root,
+            &[
+                "add",
+                "assets/catalog.txt",
+                "sparse.txt",
+                ".hyperlattice.toml",
+            ],
+        );
+        commit(&root, "committed sparse checkout settings");
+        std::fs::write(root.join("assets/catalog.txt"), "before\nchanged\n").unwrap();
+
+        let package = temp.path().join("sparse.hlhandoff");
+        create(
+            &root,
+            &package,
+            CreateOptions {
+                full_history: true,
+                include_ignored: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let target = temp.path().join("restored-sparse");
+        restore(
+            &package,
+            &RestoreOptions {
+                target: target.clone(),
+                repository: None,
+                cache_dir: temp.path().join("sparse-cache"),
+                transcript_dir: temp.path().join("transcripts"),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("assets/catalog.txt")).unwrap(),
+            "before\nchanged\n"
+        );
     }
 
     #[test]

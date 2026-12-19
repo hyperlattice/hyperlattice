@@ -1,3 +1,4 @@
+use crate::i18n::Language;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,55 @@ pub struct Template {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTint {
+    Gray,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Violet,
+}
+
+impl ProjectTint {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gray" | "grey" => Some(Self::Gray),
+            "red" => Some(Self::Red),
+            "orange" => Some(Self::Orange),
+            "yellow" | "amber" => Some(Self::Yellow),
+            "green" | "lime" | "emerald" => Some(Self::Green),
+            "cyan" | "teal" | "sky" => Some(Self::Cyan),
+            "blue" | "indigo" => Some(Self::Blue),
+            "violet" | "purple" | "fuchsia" | "pink" | "rose" | "magenta" => Some(Self::Violet),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gray => "gray",
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectAppearance {
+    pub icon: Option<String>,
+    pub color: Option<ProjectTint>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -100,13 +150,23 @@ pub struct Prefs {
     pub terminal_distinct_symbols: bool,
     pub collapsed_projects: Vec<ProjectId>,
     pub pinned_projects: Vec<ProjectId>,
+    pub project_order: Vec<ProjectId>,
+    pub session_order: Vec<SessionId>,
+    pub session_groups: BTreeMap<String, Vec<SessionId>>,
+    pub session_resume_ids: BTreeMap<SessionId, SessionId>,
+    pub session_split_resume_ids: BTreeMap<SessionId, SessionId>,
+    pub session_group_order: Vec<String>,
+    pub collapsed_session_groups: Vec<String>,
     pub archived_projects: Vec<ProjectId>,
+    pub project_appearances: BTreeMap<ProjectId, ProjectAppearance>,
     pub pinned_sessions: Vec<SessionId>,
+    pub manual_unread_sessions: Vec<SessionId>,
     pub snoozed_sessions: BTreeMap<SessionId, SnoozedSession>,
     pub sidebar_by_account: bool,
     pub recent_chat_filters: Vec<String>,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
+    pub language: Language,
     pub default_account: Option<AccountId>,
     pub last_model: Option<String>,
     pub last_effort: Option<String>,
@@ -116,6 +176,7 @@ pub struct Prefs {
     pub verbose_transcript: bool,
     pub work_visibility: WorkVisibility,
     pub raw_output: bool,
+    pub open_at_last_message: bool,
     pub usage_show_remaining: bool,
     pub auto_verify: Vec<PathBuf>,
     pub scoped_models: Vec<String>,
@@ -141,13 +202,23 @@ impl Default for Prefs {
             terminal_distinct_symbols: false,
             collapsed_projects: Vec::new(),
             pinned_projects: Vec::new(),
+            project_order: Vec::new(),
+            session_order: Vec::new(),
+            session_groups: BTreeMap::new(),
+            session_resume_ids: BTreeMap::new(),
+            session_split_resume_ids: BTreeMap::new(),
+            session_group_order: Vec::new(),
+            collapsed_session_groups: Vec::new(),
             archived_projects: Vec::new(),
+            project_appearances: BTreeMap::new(),
             pinned_sessions: Vec::new(),
+            manual_unread_sessions: Vec::new(),
             snoozed_sessions: BTreeMap::new(),
             sidebar_by_account: false,
             recent_chat_filters: Vec::new(),
             last_session: None,
             theme: None,
+            language: Language::default(),
             default_account: None,
             last_model: None,
             last_effort: None,
@@ -157,6 +228,7 @@ impl Default for Prefs {
             verbose_transcript: false,
             work_visibility: WorkVisibility::ShowAll,
             raw_output: false,
+            open_at_last_message: false,
             usage_show_remaining: false,
             auto_verify: Vec::new(),
             scoped_models: Vec::new(),
@@ -227,8 +299,32 @@ mod tests {
             terminal_distinct_symbols: true,
             collapsed_projects: vec![ProjectId::from_u128(7)],
             pinned_projects: vec![ProjectId::from_u128(8)],
+            project_order: vec![ProjectId::from_u128(8), ProjectId::from_u128(7)],
+            session_order: vec![SessionId::from_u128(11), SessionId::from_u128(10)],
+            session_groups: BTreeMap::from([(
+                "migration push".into(),
+                vec![SessionId::from_u128(11), SessionId::from_u128(10)],
+            )]),
+            session_resume_ids: BTreeMap::from([(
+                SessionId::from_u128(10),
+                SessionId::from_u128(11),
+            )]),
+            session_split_resume_ids: BTreeMap::from([(
+                SessionId::from_u128(12),
+                SessionId::from_u128(13),
+            )]),
+            session_group_order: vec!["migration push".into()],
+            collapsed_session_groups: vec!["migration push".into()],
             archived_projects: vec![ProjectId::from_u128(12)],
+            project_appearances: BTreeMap::from([(
+                ProjectId::from_u128(8),
+                ProjectAppearance {
+                    icon: Some("🚀".into()),
+                    color: Some(ProjectTint::Cyan),
+                },
+            )]),
             pinned_sessions: vec![SessionId::from_u128(11)],
+            manual_unread_sessions: vec![SessionId::from_u128(12)],
             snoozed_sessions: BTreeMap::from([
                 (
                     SessionId::from_u128(11),
@@ -257,6 +353,7 @@ mod tests {
             recent_chat_filters: vec!["pricing".into(), "deploy".into()],
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
+            language: Language::Japanese,
             default_account: Some(AccountId::from_u128(3)),
             last_model: Some("claude-large".into()),
             last_effort: Some("high".into()),
@@ -266,6 +363,7 @@ mod tests {
             verbose_transcript: true,
             work_visibility: WorkVisibility::HideSuccessful,
             raw_output: true,
+            open_at_last_message: true,
             usage_show_remaining: true,
             auto_verify: vec![PathBuf::from("/project")],
             scoped_models: vec!["codex-large".into(), "claude-large".into()],

@@ -44,6 +44,31 @@ impl Cell {
         Self::empty()
     }
 
+    pub(crate) fn from_parts(
+        attrs: crate::attrs::Attrs,
+        bytes: &[u8],
+        wide: bool,
+        wide_continuation: bool,
+    ) -> Self {
+        let len = bytes.len().min(CONTENT_BYTES);
+        let mut cell = Self {
+            attrs,
+            contents: [0; INLINE_CONTENT_BYTES],
+            len: u8::try_from(len).unwrap(),
+            overflow: None,
+        };
+        if len <= INLINE_CONTENT_BYTES {
+            cell.contents[..len].copy_from_slice(&bytes[..len]);
+        } else {
+            let mut overflow = Box::new([0; CONTENT_BYTES]);
+            overflow[..len].copy_from_slice(&bytes[..len]);
+            cell.overflow = Some(overflow);
+        }
+        cell.set_wide(wide);
+        cell.set_wide_continuation(wide_continuation);
+        cell
+    }
+
     fn len(&self) -> usize {
         usize::from(self.len & LEN_BITS)
     }

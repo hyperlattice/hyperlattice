@@ -3,9 +3,11 @@ use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
-    SessionId, SessionMeta, UsageState, fold_search_text, folded_search_range,
+    SessionConfig, SessionId, SessionMeta, SessionSetting, UsageState, fold_search_text,
+    folded_search_range,
 };
 use hl_engine::accounts;
+use hl_engine::fake::{self, FakeOptions};
 use hl_engine::history;
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::automation::{self, AutomationCommand};
@@ -15,6 +17,7 @@ use hyperlattice::daemon::{self, DaemonCommand};
 use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::hosts;
+use hyperlattice::mcp_server::McpServerOptions;
 use hyperlattice::orchestrate::{OrchestrateCommand, OrchestrateContext};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -48,6 +51,13 @@ fn project_id_matches(project: &hl_core::Project, wanted: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum EngineKind {
+    #[value(alias = "live-usage")]
+    Live,
+    Fake,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliLoginMethod {
     Browser,
     Acp,
@@ -77,6 +87,8 @@ impl From<CliLoginMethod> for LoginMethod {
     about = "Interactive terminal for coding agents"
 )]
 struct Args {
+    #[arg(long, value_enum, default_value_t = EngineKind::Live)]
+    engine: EngineKind,
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -90,7 +102,7 @@ struct Args {
     #[arg(
         long,
         value_name = "tcp://host:port",
-        help = "Connect the interactive UI to a remote Hyperlattice daemon"
+        help = "Connect to a remote Hyperlattice daemon"
     )]
     engine_server: Option<String>,
     #[arg(
@@ -353,6 +365,25 @@ enum CliCommand {
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
     },
+    #[command(about = "Show or change a session's model, effort, mode, and permission")]
+    Configure {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(long, help = "Model slug")]
+        model: Option<String>,
+        #[arg(long, help = "Model effort")]
+        effort: Option<String>,
+        #[arg(long, help = "Interaction mode")]
+        mode: Option<String>,
+        #[arg(long, help = "Permission mode")]
+        permission: Option<String>,
+        #[arg(long, conflicts_with = "no_fast", help = "Enable fast mode")]
+        fast: bool,
+        #[arg(long, help = "Disable fast mode")]
+        no_fast: bool,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
     #[command(about = "Summarize session activity across accounts and projects")]
     Stats {
         #[arg(long, help = "Print machine-readable JSON")]
@@ -375,6 +406,11 @@ enum CliCommand {
             help = "Fail unless an agent CLI and signed-in account are ready"
         )]
         strict: bool,
+    },
+    #[command(about = "Trust the exact worktree setup script configured in a repository")]
+    TrustWorktreeSetup {
+        #[arg(help = "Repository or project folder (defaults to the current directory)")]
+        path: Option<PathBuf>,
     },
     #[command(about = "List imported projects and session counts")]
     Projects {
@@ -411,6 +447,8 @@ enum CliCommand {
         #[arg(long, help = "Only print MCP status for an account or provider")]
         account: Option<String>,
     },
+    #[command(about = "Serve Hyperlattice control tools over stdio MCP")]
+    McpServer,
     #[command(about = "Export an imported session transcript")]
     Export {
         #[arg(help = "Session id, or @last for the most recently updated session")]
@@ -482,6 +520,18 @@ enum CliCommand {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "model",
+            help = "Use the provider default model"
+        )]
+        clear_model: bool,
+        #[arg(
+            long,
+            conflicts_with = "effort",
+            help = "Use the provider default effort"
+        )]
+        clear_effort: bool,
         #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
         permission: ExecPermission,
         #[arg(long)]
@@ -522,6 +572,12 @@ enum CliCommand {
         last: bool,
         #[arg(long, help = "Fork an existing session instead of creating one")]
         fork: Option<String>,
+        #[arg(
+            long,
+            hide = true,
+            help = "Require an existing session's working directory to exist locally"
+        )]
+        require_local_session_cwd: bool,
         #[arg(long, help = "Run the prompt in a new Git worktree")]
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
@@ -534,6 +590,18 @@ enum CliCommand {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "model",
+            help = "Use the provider default model"
+        )]
+        clear_model: bool,
+        #[arg(
+            long,
+            conflicts_with = "effort",
+            help = "Use the provider default effort"
+        )]
+        clear_effort: bool,
         #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
         permission: ExecPermission,
         #[arg(long)]
@@ -550,6 +618,8 @@ enum CliCommand {
         image: Vec<PathBuf>,
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
+        #[arg(long, hide = true)]
+        inherited_pool_slot_fd: Option<i32>,
     },
     #[command(about = "Manage recurring prompt automations")]
     Automation {
@@ -705,6 +775,13 @@ fn main() -> Result<()> {
     }
 }
 
+fn engine_name(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Live => "live",
+        EngineKind::Fake => "fake",
+    }
+}
+
 fn is_broken_pipe(error: &eyre::Report) -> bool {
     error.chain().any(|cause| {
         cause
@@ -740,30 +817,199 @@ async fn remote_client_options(
     })
 }
 
-async fn start_cli_engine(
-    paths: &Paths,
-    adopt: bool,
-    scan_history: bool,
-) -> Result<(hl_engine::EngineHandle, hl_core::Snapshot)> {
-    let workspace = std::env::current_dir().ok();
-    let mut engine = live::spawn(LiveOptions {
-        data: paths.data.clone(),
-        adopt,
-        workspace,
-        scan_history,
-        startup_usage: false,
-        startup_spend: false,
-    });
-    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-        Ok(None) => bail!("engine stopped before startup completed"),
-        Err(_) => bail!("engine startup timed out"),
-    };
-    Ok((engine, snapshot))
+struct ConfigureSessionRequest {
+    target: String,
+    engine_server: Option<String>,
+    engine_token: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    permission: Option<String>,
+    fast: bool,
+    no_fast: bool,
+    json: bool,
 }
 
-async fn delete_session(paths: Paths, adopt_defaults: bool, session: &str) -> Result<()> {
+fn configure_text(value: Option<String>, flag: &str) -> Result<Option<String>> {
+    match value {
+        Some(value) if value.trim().is_empty() => bail!("{flag} cannot be empty"),
+        Some(value) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+async fn configure_session(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    request: ConfigureSessionRequest,
+) -> Result<()> {
+    let last = request.target == "@last";
+    let wanted = (!last)
+        .then(|| {
+            request
+                .target
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {}", request.target))
+        })
+        .transpose()?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = if let Some(endpoint) = request.engine_server.clone() {
+        if !matches!(engine_kind, EngineKind::Live) {
+            bail!("--engine-server requires the live engine");
+        }
+        hl_engine::remote::connect_remote(
+            remote_client_options(
+                &paths,
+                endpoint,
+                request.engine_token.clone(),
+                "hyperlattice-configure".into(),
+            )
+            .await?,
+        )
+    } else {
+        match engine_kind {
+            EngineKind::Live => live::spawn(LiveOptions {
+                data: paths.data.clone(),
+                adopt: adopt_defaults,
+                workspace,
+                scan_history: true,
+                startup_usage: false,
+                startup_spend: false,
+            }),
+            EngineKind::Fake => fake::spawn(FakeOptions {
+                fixture_root: workspace,
+                ..FakeOptions::default()
+            }),
+        }
+    };
+    let snapshot = loop {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::Snapshot(snapshot))) => break snapshot,
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped before startup completed"),
+            Err(_) => bail!("engine startup timed out"),
+        }
+    };
+    let meta = if last {
+        snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| Some(meta.id) == wanted)
+    };
+    let Some(meta) = meta.cloned() else {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        if last {
+            bail!("no sessions are available to configure");
+        }
+        bail!("no session matches {}", request.target);
+    };
+    let session = meta.id;
+    let mut config = SessionConfig::default();
+    while let Ok(event) = engine.events.try_recv() {
+        if let EngineEvent::SessionConfig {
+            session: configured,
+            config: current,
+        } = event
+            && configured == session
+        {
+            config = current;
+        }
+    }
+
+    let mut settings = Vec::new();
+    if let Some(value) = configure_text(request.model, "--model")? {
+        settings.push(SessionSetting::Model(value));
+    }
+    if let Some(value) = configure_text(request.effort, "--effort")? {
+        settings.push(SessionSetting::Effort(value));
+    }
+    if let Some(value) = configure_text(request.mode, "--mode")? {
+        settings.push(SessionSetting::Mode(value));
+    }
+    if let Some(value) = configure_text(request.permission, "--permission")? {
+        settings.push(SessionSetting::Permission(value));
+    }
+    if request.fast {
+        settings.push(SessionSetting::Fast(true));
+    }
+    if request.no_fast {
+        settings.push(SessionSetting::Fast(false));
+    }
+    let matches = |config: &SessionConfig| {
+        settings.iter().all(|setting| match setting {
+            SessionSetting::Model(value) => config.model.as_ref() == Some(value),
+            SessionSetting::Effort(value) => config.effort.as_ref() == Some(value),
+            SessionSetting::Mode(value) => config.mode.as_ref() == Some(value),
+            SessionSetting::Permission(value) => config.permission.as_ref() == Some(value),
+            SessionSetting::Fast(value) => config.fast == *value,
+            SessionSetting::ClearModel => config.model.is_none(),
+            SessionSetting::ClearEffort => config.effort.is_none(),
+            SessionSetting::UsageResume(reset) => config.usage_resume_reset == *reset,
+        })
+    };
+    for setting in settings.iter().cloned() {
+        engine
+            .commands
+            .send(EngineCommand::SetSessionConfig { session, setting })?;
+    }
+    while !matches(&config) {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionConfig {
+                session: configured,
+                config: current,
+            })) if configured == session => {
+                config = current;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while configuring the session"),
+            Err(_) => bail!("configuring the session timed out"),
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+
+    let account = snapshot
+        .accounts
+        .iter()
+        .find(|account| account.id == meta.account);
+    if request.json {
+        let row = serde_json::json!({
+            "session": session,
+            "title": meta.title,
+            "account": account.map(|account| account.slug()),
+            "provider": account.map(|account| account.provider.slug()),
+            "model": config.model,
+            "effort": config.effort,
+            "mode": config.mode,
+            "permission": config.permission,
+            "fast": config.fast,
+        });
+        println!("{}", serde_json::to_string(&row)?);
+    } else {
+        let account_slug = account.map(|account| account.slug());
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            session,
+            account_slug.as_deref().unwrap_or("-"),
+            account.map_or("-", |account| account.provider.slug()),
+            config.model.as_deref().unwrap_or("-"),
+            config.effort.as_deref().unwrap_or("-"),
+            config.mode.as_deref().unwrap_or("-"),
+            config.permission.as_deref().unwrap_or("-"),
+            config.fast,
+        );
+    }
+    Ok(())
+}
+
+async fn delete_session(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    session: &str,
+) -> Result<()> {
     let last = session == "@last";
     let wanted = (!last)
         .then(|| {
@@ -772,7 +1018,27 @@ async fn delete_session(paths: Paths, adopt_defaults: bool, session: &str) -> Re
                 .map_err(|_| eyre!("invalid session id {session}"))
         })
         .transpose()?;
-    let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: workspace,
+            ..FakeOptions::default()
+        }),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
     let meta = if last {
         snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
     } else {
@@ -806,6 +1072,7 @@ async fn delete_session(paths: Paths, adopt_defaults: bool, session: &str) -> Re
     Ok(())
 }
 async fn run_set_archived(
+    engine_kind: EngineKind,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -822,7 +1089,27 @@ async fn run_set_archived(
         })
         .transpose()?;
     let paths = Paths::resolve(config_dir, data_dir, home)?;
-    let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: workspace,
+            ..FakeOptions::default()
+        }),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
     let meta = if last {
         snapshot
             .sessions
@@ -894,6 +1181,40 @@ async fn run_set_archived(
     Ok(())
 }
 
+fn absolute_cli_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn copied_path_flags(
+    config_arg: bool,
+    data_arg: bool,
+    home_arg: bool,
+    config_env: bool,
+    data_env: bool,
+    home_env: bool,
+) -> (bool, bool) {
+    (
+        config_arg || home_arg || config_env || home_env,
+        data_arg || home_arg || data_env || home_env,
+    )
+}
+
+fn engine_token_unavailable(
+    endpoint: &str,
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    stored: Option<&str>,
+) -> bool {
+    !endpoint.starts_with("ssh://")
+        && explicit.is_some_and(|token| environment != Some(token) && stored != Some(token))
+}
+
 async fn run_cli(mut args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -905,8 +1226,11 @@ async fn run_cli(mut args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
-    let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
-    let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
+    let config_arg = args.config_dir.is_some();
+    let data_arg = args.data_dir.is_some();
+    let home_arg = args.home.is_some();
+    let explicit_config_path = config_arg || home_arg;
+    let explicit_data_path = data_arg || home_arg;
     let daemon_connect = match &args.command {
         Some(CliCommand::Daemon {
             command:
@@ -929,12 +1253,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
         );
         args.command = session.map(|session| CliCommand::Open { session });
     }
-    let local_engine = args.engine_server.is_none();
+    let live_engine = matches!(args.engine, EngineKind::Live) && args.engine_server.is_none();
     let requested_session = match &args.command {
         Some(CliCommand::Open { session }) => Some(session.clone()),
         _ => None,
     };
     match args.command {
+        Some(CliCommand::McpServer) => {
+            let engine = engine_name(args.engine);
+            let engine_server = args.engine_server.clone();
+            let engine_token = args.engine_token.clone();
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hyperlattice::mcp_server::run(McpServerOptions {
+                paths,
+                engine,
+                engine_server,
+                engine_token,
+                explicit_config_path,
+                explicit_data_path,
+            })
+            .await;
+        }
         Some(CliCommand::Daemon { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return daemon::run(&paths, adopt_defaults, command).await;
@@ -1078,6 +1417,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 OrchestrateContext {
                     config: paths.config,
                     data: paths.data,
+                    engine: engine_name(args.engine),
                     explicit_config: explicit_config_path,
                     explicit_data: explicit_data_path,
                     adopt: adopt_defaults,
@@ -1088,7 +1428,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return automation::run(paths, command, explicit_config_path, explicit_data_path).await;
+            return automation::run(
+                paths,
+                command,
+                engine_name(args.engine),
+                explicit_config_path,
+                explicit_data_path,
+            )
+            .await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
@@ -1147,6 +1494,36 @@ async fn run_cli(mut args: Args) -> Result<()> {
             )
             .await;
         }
+        Some(CliCommand::Configure {
+            session,
+            model,
+            effort,
+            mode,
+            permission,
+            fast,
+            no_fast,
+            json,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return configure_session(
+                paths,
+                args.engine,
+                adopt_defaults,
+                ConfigureSessionRequest {
+                    target: session,
+                    engine_server: args.engine_server.clone(),
+                    engine_token: args.engine_token.clone(),
+                    model,
+                    effort,
+                    mode,
+                    permission,
+                    fast,
+                    no_fast,
+                    json,
+                },
+            )
+            .await;
+        }
         Some(CliCommand::Sessions {
             json,
             archived,
@@ -1175,7 +1552,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 bail!("--limit must be at least 1");
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
@@ -1272,7 +1669,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let cache_key = session_search_cache_key(query, &sessions);
+                let cache_key = session_search_cache_key(query, &sessions, args.engine);
                 if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
                     match_counts = cached;
                 } else {
@@ -1421,7 +1818,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let wanted = account
                 .as_deref()
                 .map(str::trim)
@@ -1598,9 +2015,47 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 },
             )?);
         }
+        Some(CliCommand::TrustWorktreeSetup { path }) => {
+            let path = match path {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            match live::trust_worktree_setup(&path) {
+                Ok(Some(key)) => {
+                    println!(
+                        "Trusted the current worktree setup script for {} ({})",
+                        path.display(),
+                        &key[..12]
+                    );
+                    return Ok(());
+                }
+                Ok(None) => bail!("no run_on_worktree_create script is configured there"),
+                Err(error) => bail!("could not trust worktree setup script: {error}"),
+            }
+        }
         Some(CliCommand::Projects { json }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let mut projects = snapshot.projects;
             projects.sort_by_key(|project| (project.name.to_lowercase(), project.id));
@@ -1658,39 +2113,65 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     || account.provider.slug() == wanted
             };
             let mut rows: Vec<(usize, hl_core::Account)> = Vec::new();
-            let candidates: Vec<_> = profiles
-                .accounts()
-                .iter()
-                .filter_map(|record| profiles.account(record.id, None))
-                .filter(|account| {
-                    wanted
-                        .as_ref()
-                        .is_none_or(|wanted| matches(account, wanted))
-                })
-                .collect();
-            let mut inspections = tokio::task::JoinSet::new();
-            for (index, account) in candidates.into_iter().enumerate() {
-                let profiles = profiles.clone();
-                inspections.spawn(async move {
-                    let inspection = accounts::inspect(&profiles, account.id).await;
-                    (index, account, inspection)
+            if matches!(args.engine, EngineKind::Fake) {
+                let workspace = std::env::current_dir().ok();
+                let mut engine = fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
                 });
-            }
-            while let Some(result) = inspections.join_next().await {
-                let (index, mut account, inspection) = result?;
-                match inspection {
-                    accounts::AccountInspection::SignedIn { identity } => {
-                        account.identity = identity;
-                        rows.push((index, account));
+                let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                    Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                    Ok(None) => bail!("engine stopped before startup completed"),
+                    Err(_) => bail!("engine startup timed out"),
+                };
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                rows = snapshot
+                    .accounts
+                    .into_iter()
+                    .filter(|account| account.identity.is_some())
+                    .filter(|account| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| matches(account, wanted))
+                    })
+                    .enumerate()
+                    .collect();
+            } else {
+                let candidates: Vec<_> = profiles
+                    .accounts()
+                    .iter()
+                    .filter_map(|record| profiles.account(record.id, None))
+                    .filter(|account| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| matches(account, wanted))
+                    })
+                    .collect();
+                let mut inspections = tokio::task::JoinSet::new();
+                for (index, account) in candidates.into_iter().enumerate() {
+                    let profiles = profiles.clone();
+                    inspections.spawn(async move {
+                        let inspection = accounts::inspect(&profiles, account.id).await;
+                        (index, account, inspection)
+                    });
+                }
+                while let Some(result) = inspections.join_next().await {
+                    let (index, mut account, inspection) = result?;
+                    match inspection {
+                        accounts::AccountInspection::SignedIn { identity } => {
+                            account.identity = identity;
+                            rows.push((index, account));
+                        }
+                        accounts::AccountInspection::SignedOut => {}
+                        accounts::AccountInspection::Unavailable(
+                            "Codex CLI not found"
+                            | "Claude CLI not found"
+                            | "Devin CLI not found"
+                            | "Cursor CLI not found",
+                        ) => {}
+                        accounts::AccountInspection::Unavailable(_) => rows.push((index, account)),
                     }
-                    accounts::AccountInspection::SignedOut => {}
-                    accounts::AccountInspection::Unavailable(
-                        "Codex CLI not found"
-                        | "Claude CLI not found"
-                        | "Devin CLI not found"
-                        | "Cursor CLI not found",
-                    ) => {}
-                    accounts::AccountInspection::Unavailable(_) => rows.push((index, account)),
                 }
             }
             if let Some(wanted) = &wanted
@@ -1752,7 +2233,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Models { json, account }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (engine, snapshot) = start_cli_engine(&paths, adopt_defaults, false).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let wanted = account
                 .as_deref()
@@ -1823,7 +2324,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Mcp { json, account }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, false).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let wanted = account
                 .as_deref()
                 .map(str::trim)
@@ -1936,7 +2457,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
             spend: include_spend,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, false).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let wanted = account
                 .as_deref()
                 .map(str::trim)
@@ -2132,6 +2673,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Archive { session }) => {
             return run_set_archived(
+                args.engine,
                 args.config_dir,
                 args.data_dir,
                 args.home,
@@ -2143,6 +2685,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Unarchive { session }) => {
             return run_set_archived(
+                args.engine,
                 args.config_dir,
                 args.data_dir,
                 args.home,
@@ -2176,7 +2719,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 bail!("--limit must be at least 1");
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let wanted_accounts: std::collections::HashSet<hl_core::AccountId> = account
                 .as_deref()
                 .map(|wanted| {
@@ -2433,7 +2996,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         }
         Some(CliCommand::Delete { session }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return delete_session(paths, adopt_defaults, &session).await;
+            return delete_session(paths, args.engine, adopt_defaults, &session).await;
         }
         Some(CliCommand::Export {
             session,
@@ -2449,7 +3012,27 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 })
                 .transpose()?;
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let (mut engine, snapshot) = start_cli_engine(&paths, adopt_defaults, true).await?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
             let meta = if last {
                 snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
             } else {
@@ -2524,6 +3107,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
             account,
             model,
             effort,
+            clear_model,
+            clear_effort,
             permission,
             timeout,
             json,
@@ -2545,14 +3130,20 @@ async fn run_cli(mut args: Args) -> Result<()> {
             loop {
                 let changed = watcher.wait_for_change(debounce).await?;
                 let prompt = watch::prompt_with_paths(&prompt, &changed);
-                let engine = live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace: Some(cwd.clone()),
-                    scan_history: session.is_some(),
-                    startup_usage: false,
-                    startup_spend: false,
-                });
+                let engine = match args.engine {
+                    EngineKind::Live => live::spawn(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace: Some(cwd.clone()),
+                        scan_history: session.is_some(),
+                        startup_usage: false,
+                        startup_spend: false,
+                    }),
+                    EngineKind::Fake => fake::spawn(FakeOptions {
+                        fixture_root: Some(cwd.clone()),
+                        ..FakeOptions::default()
+                    }),
+                };
                 let result = headless::run(
                     engine,
                     headless::ExecOptions {
@@ -2562,11 +3153,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         session,
                         last: false,
                         fork: None,
+                        require_local_session_cwd: false,
                         worktree: false,
                         branch: None,
                         account: account.clone(),
                         model: model.clone(),
                         effort: effort.clone(),
+                        clear_model,
+                        clear_effort,
                         permission,
                         timeout_seconds: timeout,
                         output_last_message: None,
@@ -2574,6 +3168,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
                         prefs_path: paths.prefs(),
                         remote_repository: None,
                     },
+                    None,
                 )
                 .await;
                 match result {
@@ -2595,12 +3190,15 @@ async fn run_cli(mut args: Args) -> Result<()> {
             jobs,
             last,
             fork,
+            require_local_session_cwd,
             worktree,
             branch,
             account,
             cwd,
             model,
             effort,
+            clear_model,
+            clear_effort,
             permission,
             timeout,
             output_last_message,
@@ -2609,7 +3207,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
             mut placement,
             image,
             file,
+            inherited_pool_slot_fd,
         }) => {
+            #[cfg(not(unix))]
+            let _ = inherited_pool_slot_fd;
+            #[cfg(unix)]
+            if let Some(descriptor) = inherited_pool_slot_fd {
+                automation::adopt_pool_slot_fd(descriptor);
+            }
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
                 let prompt = if prompt == "-" {
@@ -2644,6 +3249,9 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }
                 if fork.is_some() && (!sessions.is_empty() || last) {
                     bail!("--fork cannot be used with --session or --last");
+                }
+                if require_local_session_cwd && sessions.is_empty() && !last && fork.is_none() {
+                    bail!("--require-local-session-cwd requires --session, --last, or --fork");
                 }
                 if worktree && (!sessions.is_empty() || last || fork.is_some()) {
                     bail!("--worktree cannot be used with --session, --last, or --fork");
@@ -2699,6 +3307,9 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 None => args.engine_server.clone(),
             };
             let remote_engine = if let Some(endpoint) = engine_server {
+                if !matches!(args.engine, EngineKind::Live) {
+                    bail!("remote execution requires the live engine");
+                }
                 Some(
                     remote_client_options(
                         &paths,
@@ -2713,16 +3324,28 @@ async fn run_cli(mut args: Args) -> Result<()> {
             };
             let spawn_engine = || {
                 if let Some(options) = remote_engine.clone() {
-                    return hl_engine::remote::connect_remote(options);
+                    return (hl_engine::remote::connect_remote(options), None);
                 }
-                live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace: Some(cwd.clone()),
-                    scan_history,
-                    startup_usage: false,
-                    startup_spend: false,
-                })
+                match args.engine {
+                    EngineKind::Live => {
+                        let (engine, completion) = live::spawn_headless(LiveOptions {
+                            data: paths.data.clone(),
+                            adopt: adopt_defaults,
+                            workspace: Some(cwd.clone()),
+                            scan_history,
+                            startup_usage: false,
+                            startup_spend: false,
+                        });
+                        (engine, Some(completion))
+                    }
+                    EngineKind::Fake => (
+                        fake::spawn(FakeOptions {
+                            fixture_root: Some(cwd.clone()),
+                            ..FakeOptions::default()
+                        }),
+                        None,
+                    ),
+                }
             };
             let options_for = |session| headless::ExecOptions {
                 cwd: cwd.clone(),
@@ -2731,11 +3354,14 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 session,
                 last,
                 fork,
+                require_local_session_cwd,
                 worktree,
                 branch: branch.clone(),
                 account: account.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
+                clear_model,
+                clear_effort,
                 permission,
                 timeout_seconds: timeout,
                 output_last_message: output_last_message.clone(),
@@ -2750,8 +3376,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 }),
             };
             if sessions.len() <= 1 {
+                let (engine, completion) = spawn_engine();
                 let code =
-                    headless::run(spawn_engine(), options_for(sessions.first().copied())).await?;
+                    headless::run(engine, options_for(sessions.first().copied()), completion)
+                        .await?;
                 std::process::exit(code);
             }
             let mut worst_code = 0;
@@ -2760,7 +3388,8 @@ async fn run_cli(mut args: Args) -> Result<()> {
                     if !json {
                         println!("==> {session} <==");
                     }
-                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                    let (engine, completion) = spawn_engine();
+                    match headless::run(engine, options_for(Some(session)), completion).await {
                         Ok(code) => worst_code = worst_code.max(code),
                         Err(error) => {
                             worst_code = worst_code.max(1);
@@ -2773,10 +3402,10 @@ async fn run_cli(mut args: Args) -> Result<()> {
                 for chunk in sessions.chunks(jobs) {
                     runs.extend(
                         futures_util::future::join_all(chunk.iter().map(|session| async {
-                            (
-                                *session,
-                                headless::run(spawn_engine(), options_for(Some(*session))).await,
-                            )
+                            (*session, {
+                                let (engine, completion) = spawn_engine();
+                                headless::run(engine, options_for(Some(*session)), completion).await
+                            })
                         }))
                         .await,
                     );
@@ -2803,7 +3432,7 @@ async fn run_cli(mut args: Args) -> Result<()> {
         eprintln!("Could not recover the interrupted settings import: {error}");
     }
     if default_paths
-        && local_engine
+        && live_engine
         && let Some(report) = guided_setup_report(&paths, adopt_defaults)
     {
         eprintln!("No signed-in agent accounts were found. Starting guided setup first.");
@@ -2830,27 +3459,66 @@ async fn run_cli(mut args: Args) -> Result<()> {
         std::env::set_current_dir(home)?;
     }
     let workspace = launch.dir().map(PathBuf::from);
-    let engine = if let Some(endpoint) = args.engine_server {
-        hl_engine::remote::connect_remote(
-            remote_client_options(
-                &paths,
-                endpoint,
-                args.engine_token,
-                "hyperlattice-tui".into(),
-            )
-            .await?,
+    let engine_server = args.engine_server.clone();
+    let engine_token = args.engine_token.clone();
+    let engine_token_unavailable = engine_server.as_deref().is_some_and(|endpoint| {
+        engine_token_unavailable(
+            endpoint,
+            engine_token.as_deref(),
+            std::env::var("HYPERLATTICE_ENGINE_TOKEN").ok().as_deref(),
+            daemon::token_for_endpoint(&paths, endpoint).as_deref(),
         )
+    });
+    let remote_engine = if let Some(endpoint) = args.engine_server {
+        if !matches!(args.engine, EngineKind::Live) {
+            bail!("--engine-server requires the live engine");
+        }
+        Some(hl_engine::remote::connect_remote(
+            remote_client_options(&paths, endpoint, engine_token, "hyperlattice-tui".into())
+                .await?,
+        ))
     } else {
-        live::spawn(LiveOptions {
-            data: paths.data.clone(),
-            adopt: adopt_defaults,
-            workspace,
-            scan_history: true,
-            startup_usage: true,
-            startup_spend: true,
-        })
+        None
     };
-    runtime::run(engine, paths, launch, requested_session).await
+    let (engine, live) = if let Some(engine) = remote_engine {
+        (engine, true)
+    } else {
+        match args.engine {
+            EngineKind::Live => (
+                live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: true,
+                    startup_spend: true,
+                }),
+                true,
+            ),
+            EngineKind::Fake => (
+                fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+                false,
+            ),
+        }
+    };
+    let (copy_config_path, copy_data_path) = copied_path_flags(
+        config_arg,
+        data_arg,
+        home_arg,
+        std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_DATA_DIR").is_some(),
+        std::env::var_os("HYPERLATTICE_HOME").is_some(),
+    );
+    let open_command = hyperlattice::app::OpenCommandContext {
+        config_dir: copy_config_path.then(|| absolute_cli_path(&paths.config)),
+        data_dir: copy_data_path.then(|| absolute_cli_path(&paths.data)),
+        engine_server,
+        engine_token_unavailable,
+    };
+    runtime::run(engine, paths, live, launch, requested_session, open_command).await
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2901,10 +3569,13 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
     })
 }
 
-fn session_search_cache_key(query: &str, sessions: &[&SessionMeta]) -> String {
+fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-session-search-v3\0");
-    hash.update(b"live\0");
+    hash.update(match engine {
+        EngineKind::Live => b"live\0".as_slice(),
+        EngineKind::Fake => b"fake\0".as_slice(),
+    });
     hash.update(query.as_bytes());
     hash.update([0]);
     let mut sessions = sessions.to_vec();
@@ -2962,9 +3633,11 @@ fn write_session_search_cache(
     let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
         return;
     };
-    if serde_json::to_writer(&mut file, &cache).is_err()
-        || file.persist(session_search_cache_path(data, key)).is_err()
-    {
+    let written = {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+        serde_json::to_writer(&mut writer, &cache).is_ok() && writer.flush().is_ok()
+    };
+    if !written || file.persist(session_search_cache_path(data, key)).is_err() {
         return;
     }
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
@@ -3591,7 +4264,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let count = if let Some(age) = older_than {
                 let age = clipboard::parse_age(&age)
                     .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
-                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
+                let cutoff = Utc::now().checked_sub_signed(age).ok_or_else(|| {
+                    eyre!("invalid --older-than value: age exceeds the supported date range")
+                })?;
+                clipboard::clear_history_before(&data, cutoff, keep.unwrap_or(usize::MAX))
                     .map_err(|error| eyre!("could not update clipboard history: {error}"))?
             } else {
                 clipboard::clear_history(&data, keep.unwrap_or(0))
@@ -4000,5 +4676,78 @@ mod tests {
             assert!(parse_since(value).is_err(), "{value} should be invalid");
         }
         assert!(parse_since("24h").is_ok());
+    }
+
+    #[test]
+    fn copied_path_flags_track_config_and_data_overrides_independently() {
+        assert_eq!(
+            copied_path_flags(true, false, false, false, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, true, false, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, true, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, true, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            copied_path_flags(false, false, false, false, false, true),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn copied_paths_are_absolute_before_being_written_to_the_clipboard() {
+        let relative = PathBuf::from("state");
+        assert_eq!(
+            absolute_cli_path(&relative),
+            std::env::current_dir().unwrap().join("state")
+        );
+        let absolute = PathBuf::from("/tmp/hyperlattice-state");
+        assert_eq!(absolute_cli_path(&absolute), absolute);
+    }
+
+    #[test]
+    fn copied_remote_commands_only_warn_for_unrecoverable_explicit_tokens() {
+        assert!(engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            Some("token"),
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            Some("token"),
+            None,
+            Some("token")
+        ));
+        assert!(!engine_token_unavailable(
+            "ssh://builder.example",
+            Some("token"),
+            None,
+            None
+        ));
+        assert!(!engine_token_unavailable(
+            "tcp://builder.example:7331",
+            None,
+            None,
+            None
+        ));
     }
 }

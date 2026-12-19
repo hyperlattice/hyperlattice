@@ -56,6 +56,27 @@ pub(super) fn scan(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct HeaderEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    cwd: Option<String>,
+    #[serde(rename = "customTitle")]
+    custom_title: Option<String>,
+    #[serde(rename = "aiTitle")]
+    ai_title: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<bool>,
+    #[serde(rename = "isMeta")]
+    is_meta: Option<bool>,
+    message: Option<HeaderMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderMessage {
+    content: Option<Value>,
+}
+
 fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut cwd = None;
     let mut custom = None;
@@ -65,23 +86,25 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         let wanted = (cwd.is_none() && line.contains("\"cwd\""))
             || contains_any_marker(line, &["\"custom-title\"", "\"ai-title\""])
             || (first.is_none() && line.contains("\"user\""));
-        if wanted && let Ok(entry) = serde_json::from_str::<Value>(line) {
+        if wanted && let Ok(entry) = sonic_rs::from_slice::<HeaderEntry>(line.as_bytes()) {
             if cwd.is_none() {
-                cwd = entry["cwd"].as_str().map(PathBuf::from);
+                cwd = entry.cwd.map(PathBuf::from);
             }
-            match entry["type"].as_str() {
+            match entry.kind.as_deref() {
                 Some("custom-title") => {
-                    custom = entry["customTitle"].as_str().and_then(title_from);
+                    custom = entry.custom_title.as_deref().and_then(title_from);
                 }
                 Some("ai-title") => {
-                    generated = entry["aiTitle"].as_str().and_then(title_from);
+                    generated = entry.ai_title.as_deref().and_then(title_from);
                 }
                 Some("user")
                     if first.is_none()
-                        && entry["isSidechain"] != true
-                        && entry["isMeta"] != true =>
+                        && entry.is_sidechain != Some(true)
+                        && entry.is_meta != Some(true) =>
                 {
-                    first = title_from(&user_blocks(&entry["message"]["content"]));
+                    if let Some(content) = entry.message.and_then(|message| message.content) {
+                        first = title_from(&user_blocks(&content));
+                    }
                 }
                 _ => {}
             }
@@ -228,11 +251,8 @@ fn build_with(entries: impl IntoIterator<Item = Record>, mut builder: Builder) -
 
 pub(super) fn build_since_streaming(
     path: &Path,
-    start: u64,
-    tool_content: bool,
+    options: super::StreamOptions,
     mut builder: Builder,
-    preserve_prefix: usize,
-    event_limit: Option<usize>,
     mut flush: impl FnMut(hl_core::AgentEvent),
 ) -> Result<(Builder, u64, bool), String> {
     let markers = &["\"user\"", "\"assistant\""];
@@ -241,15 +261,23 @@ pub(super) fn build_since_streaming(
         let before = builder.events.len();
         apply_record(&mut builder, record);
         produced += builder.events.len() - before;
-        builder.drain_committed(preserve_prefix, &mut flush);
-        event_limit.is_none_or(|limit| produced < limit)
+        builder.drain_committed(options.preserve_prefix, &mut flush);
+        options.event_limit.is_none_or(|limit| produced < limit)
     };
-    let (end, completed) = if tool_content {
-        super::records_since::<Record>(path, start, markers, |_| None, &mut apply)?
+    let (end, completed) = if options.tool_content {
+        super::records_since::<Record>(
+            path,
+            options.start,
+            options.include_unterminated_eof,
+            markers,
+            |_| None,
+            &mut apply,
+        )?
     } else {
         super::records_since::<LightRecord>(
             path,
-            start,
+            options.start,
+            options.include_unterminated_eof,
             markers,
             super::strip_light_outputs,
             |record| apply(record.0),
