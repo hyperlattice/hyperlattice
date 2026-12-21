@@ -2,14 +2,12 @@
 
 use crate::protocol::{Call, Endpoint, Greeting, Message, Request, VERSION};
 use crate::server::Home;
-use futures_util::{SinkExt as _, StreamExt as _};
+use crate::wire::Wire;
 use serde::de::DeserializeOwned;
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,7 +45,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub struct Client {
-    socket: WebSocketStream<TcpStream>,
+    wire: Wire,
     next: u64,
     /// Events and resets that arrived while waiting for a reply.
     waiting: VecDeque<Message>,
@@ -86,17 +84,23 @@ impl Client {
         )
         .await
         .map_err(|_| Error::NotRunning)?;
-        let mut client = Self {
-            socket,
+        Self::greet(Wire::over(socket), endpoint.token).await
+    }
+
+    /// Talks over an open connection. Also returns the other side's protocol version.
+    pub async fn greet(wire: Wire, token: String) -> Result<(Self, u32), Error> {
+        let mut client = Self::over(wire);
+        let greeting: Greeting = client.call(Call::Hello { token }).await?;
+        Ok((client, greeting.protocol))
+    }
+
+    /// A client that has not said who it is.
+    pub fn over(wire: Wire) -> Self {
+        Self {
+            wire,
             next: 1,
             waiting: VecDeque::new(),
-        };
-        let greeting: Greeting = client
-            .call(Call::Hello {
-                token: endpoint.token,
-            })
-            .await?;
-        Ok((client, greeting.protocol))
+        }
     }
 
     /// Sends one request and waits for its reply. `Call` documents each reply's type.
@@ -105,8 +109,9 @@ impl Client {
         self.next += 1;
         let text = serde_json::to_string(&Request { id, call })
             .map_err(|error| Error::Refused(error.to_string()))?;
-        self.socket
-            .send(Frame::text(text))
+        self.wire
+            .outgoing
+            .send(text)
             .await
             .map_err(|_| Error::Closed)?;
         loop {
@@ -139,15 +144,8 @@ impl Client {
     }
 
     async fn receive(&mut self) -> Result<Message, Error> {
-        loop {
-            match self.socket.next().await {
-                Some(Ok(Frame::Text(text))) => {
-                    return serde_json::from_str(&text)
-                        .map_err(|error| Error::Refused(format!("unexpected message: {error}")));
-                }
-                Some(Ok(Frame::Close(_)) | Err(_)) | None => return Err(Error::Closed),
-                Some(Ok(_)) => {}
-            }
-        }
+        let text = self.wire.incoming.recv().await.ok_or(Error::Closed)?;
+        serde_json::from_str(&text)
+            .map_err(|error| Error::Refused(format!("unexpected message: {error}")))
     }
 }

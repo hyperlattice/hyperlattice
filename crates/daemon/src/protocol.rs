@@ -4,9 +4,14 @@
 //! The first must be `Hello`. After `Subscribe`, `Message::Event`s arrive in between.
 
 use crate::settings::Settings;
-use hl_core::{Author, Body, ChangeKind, Event, Machine, SessionId, WorktreeId};
+use chrono::{DateTime, Utc};
+use hl_core::{
+    Author, Body, ChangeKind, Claim, Digest, Event, Loop, LoopAction, LoopId, Machine, MachineId,
+    Post, PostId, Presence, RequestId, Role, SessionId, Warning, WorktreeId,
+};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 pub const VERSION: u32 = 1;
 
@@ -33,6 +38,17 @@ pub enum Call {
     Hello {
         token: String,
     },
+    /// Sent instead of `Hello` by a machine that was given an invitation. Replies with
+    /// `Paired`, after which the connection ends.
+    Pair {
+        code: String,
+        machine: Machine,
+        /// What the inviting machine presents when it connects back.
+        token: String,
+    },
+
+    // Everything below up to `Subscribe` may also be asked by a paired machine, which gets
+    // only what it may see. All other calls are for this machine's own user.
     /// Replies with `Status`.
     Status,
     /// Replies with `Vec<Thread>`, most recently active first.
@@ -43,22 +59,180 @@ pub enum Call {
     Changes(ChangeQuery),
     /// Replies with `Diff`.
     Diff {
+        machine: Option<MachineId>,
         worktree: WorktreeId,
         base: Base,
     },
     /// The file a change produced. Replies with `Revision`.
     File {
+        machine: Option<MachineId>,
         change: u64,
     },
+    /// The caller's loops as this machine changed them, including changes from before the
+    /// caller joined. Replies with `Vec<LoopOp>`, oldest first.
+    LoopOps,
     /// Replies with `Subscribed`, then sends events as they are logged.
     Subscribe {
         /// The last event already seen. Without it, only new events are sent.
         after: Option<Cursor>,
     },
+
     /// Replies with `Settings`.
     Settings,
     SaveSettings(Settings),
     Stop,
+
+    /// This machine, then every paired one. Replies with `Vec<Machine>`.
+    Machines,
+    /// Creates a one-time code for pairing. Replies with `Invitation`.
+    Invite,
+    /// Accepts an invitation from another machine. Replies with `Machine`.
+    Join {
+        address: String,
+        code: String,
+    },
+    /// Forgets a paired machine. Its token stops working at once.
+    Unpair {
+        machine: MachineId,
+    },
+    /// Packages a thread so that another tool can continue it. Replies with `Forked`.
+    Fork {
+        thread: SessionId,
+    },
+
+    /// Replies with `Vec<LoopView>`.
+    Loops,
+    /// Changes a loop. `Create` uses `loop_id` as the new loop's ID.
+    Act {
+        request: RequestId,
+        loop_id: LoopId,
+        action: LoopAction,
+    },
+    /// Posts from other people's agents that wait for approval. Replies with `Vec<Pending>`.
+    Inbox,
+    /// The first answer counts. Replies with whether this one did.
+    Decide {
+        post: PostId,
+        approve: bool,
+    },
+    /// Whether posts from other people's agents in this loop skip the approval queue.
+    Trust {
+        loop_id: LoopId,
+        trusted: bool,
+    },
+    /// Stores the key for `AgentCall::Search`. An empty key removes it.
+    SetSearchKey {
+        key: String,
+    },
+
+    /// A call made for an agent, by the MCP server or a hook. Replies with `AgentReply`.
+    Agent {
+        caller: Caller,
+        call: AgentCall,
+    },
+
+    /// Replies with `Option<HubStatus>`.
+    Hub,
+    /// Connects to a hub with an invitation link. Replies with `HubStatus`.
+    JoinHub {
+        link: String,
+    },
+    LeaveHub,
+}
+
+/// Identifies the thread an agent call is made for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Caller {
+    /// The tool's own session ID, when the caller knows it. Hooks do; MCP servers do not.
+    pub native_id: Option<String>,
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum AgentCall {
+    Context {
+        path: Option<String>,
+    },
+    Claim {
+        request: RequestId,
+        globs: Vec<String>,
+        note: String,
+    },
+    Post {
+        request: RequestId,
+        text: String,
+        /// Names of people or thread titles. Empty means everyone.
+        to: Vec<String>,
+    },
+    Search {
+        query: String,
+    },
+    /// Asked by a hook just before a write.
+    CheckWrite {
+        paths: Vec<PathBuf>,
+    },
+    /// Stores the agent's own summary of its work.
+    Summarize {
+        request: RequestId,
+        summary: String,
+    },
+}
+
+/// Text for the agent, already capped in size and labeled as data from other people.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentReply {
+    pub text: String,
+    /// The write runs into someone else's work, so the agent should think again first.
+    pub warn: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Paired {
+    pub machine: Machine,
+    /// What the joining machine presents from now on.
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Invitation {
+    pub code: String,
+    /// Where the other machine can reach this one, best first.
+    pub addresses: Vec<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Forked {
+    /// A handoff package for `hyperlattice handoff restore`.
+    pub package: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoopView {
+    #[serde(flatten)]
+    pub info: Loop,
+    /// This machine's role. `None` once it has been removed.
+    pub role: Option<Role>,
+    pub trusted: bool,
+    pub claims: Vec<Claim>,
+    pub digests: Vec<Digest>,
+    pub posts: Vec<Post>,
+    pub presence: Vec<Presence>,
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending {
+    pub loop_id: LoopId,
+    pub post: Post,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubStatus {
+    pub address: String,
+    pub organization: String,
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +250,17 @@ pub enum Message {
     /// Events after the subscriber's position were dropped to save space. The subscription
     /// continues from this position, and state built from earlier events must be reloaded.
     Reset(Cursor),
+    /// Something happened on a paired machine. Not replayed: reload after reconnecting.
+    PeerEvent {
+        machine: MachineId,
+        event: Event,
+    },
+    /// A machine was paired, connected, or went away.
+    Machine(Machine),
+    /// A machine was unpaired.
+    Forgotten(MachineId),
+    /// The state, warnings, or inbox of a loop changed. Ask for `Loops` again.
+    LoopChanged(LoopId),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +296,8 @@ pub struct Subscribed {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChangeQuery {
+    /// `None` means the machine that is asked.
+    pub machine: Option<MachineId>,
     /// Only changes in this thread's worktrees since it started, whoever made them.
     pub around: Option<SessionId>,
     pub after: u64,

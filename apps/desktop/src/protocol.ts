@@ -1,8 +1,10 @@
 /** The daemon's wire format. Mirrors `hl_core::observe` and `hl_daemon::protocol`. */
 import * as v from "valibot";
 
+const MachineId = v.pipe(v.string(), v.brand("MachineId"));
 const ThreadId = v.pipe(v.string(), v.brand("ThreadId"));
 const WorktreeId = v.pipe(v.string(), v.brand("WorktreeId"));
+export type MachineId = v.InferOutput<typeof MachineId>;
 export type ThreadId = v.InferOutput<typeof ThreadId>;
 export type WorktreeId = v.InferOutput<typeof WorktreeId>;
 
@@ -11,10 +13,12 @@ export type Tool = v.InferOutput<typeof Tool>;
 
 export const Thread = v.object({
   id: ThreadId,
+  machine: MachineId,
   tool: Tool,
   title: v.string(),
-  state: v.picklist(["working", "idle"]),
-  cwd: v.string(),
+  state: v.picklist(["working", "blocked", "idle"]),
+  /** `null` on another person's machine. */
+  cwd: v.nullable(v.string()),
   worktrees: v.array(WorktreeId),
   updated_at: v.string(),
 });
@@ -22,8 +26,9 @@ export type Thread = v.InferOutput<typeof Thread>;
 
 export const Worktree = v.object({
   id: WorktreeId,
+  machine: MachineId,
   repo: v.object({ name: v.string() }),
-  path: v.string(),
+  path: v.nullable(v.string()),
   branch: v.nullable(v.string()),
 });
 export type Worktree = v.InferOutput<typeof Worktree>;
@@ -79,6 +84,7 @@ const Event = v.variant("type", [
     change: v.number(),
     author: Author,
   }),
+  v.object({ ...stamp, type: v.literal("loop"), op: v.unknown() }),
 ]);
 export type Event = v.InferOutput<typeof Event>;
 
@@ -129,6 +135,8 @@ export const Settings = v.looseObject({
   paused: v.boolean(),
   deny: v.array(v.string()),
   sharing: v.record(v.string(), Sharing),
+  environments: v.record(v.string(), v.string()),
+  t3_code_url: v.string(),
 });
 export type Settings = v.InferOutput<typeof Settings>;
 

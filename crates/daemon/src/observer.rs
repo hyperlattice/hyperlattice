@@ -11,7 +11,7 @@ use crate::store::Observed;
 use chrono::{DateTime, Utc};
 use hl_core::{Author, FileChange, Repo, Worktree};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Beyond this many differing files a worktree is most likely missing a `.gitignore` entry.
@@ -43,6 +43,7 @@ pub struct Report {
 }
 
 pub struct Observer {
+    root: PathBuf,
     tree: Worktree,
     tracked: HashMap<String, Tracked>,
     /// False until the first look, which adopts existing differences without reporting them.
@@ -56,8 +57,9 @@ pub struct Observer {
 
 impl Observer {
     /// Starts watching a worktree the daemon has not seen before.
-    pub fn new(tree: Worktree, deny: DenyList) -> Self {
+    pub fn new(root: PathBuf, tree: Worktree, deny: DenyList) -> Self {
         Self {
+            root,
             tree,
             tracked: HashMap::new(),
             known: false,
@@ -70,6 +72,7 @@ impl Observer {
     /// Continues from stored state. The first look then reports what changed in between.
     /// `repo` is the project's current identity, which moves when a remote is added.
     pub fn resume(
+        root: PathBuf,
         tree: Worktree,
         repo: Repo,
         tracked: HashMap<String, Option<Content>>,
@@ -77,6 +80,7 @@ impl Observer {
     ) -> Self {
         let announce = tree.repo != repo;
         Self {
+            root,
             tree: Worktree { repo, ..tree },
             tracked: tracked
                 .into_iter()
@@ -93,12 +97,16 @@ impl Observer {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn tree(&self) -> &Worktree {
         &self.tree
     }
 
     pub fn look(&mut self, scope: &Scope) -> Result<Report, String> {
-        let root = self.tree.path.clone();
+        let root = self.root.clone();
         let started = Utc::now();
         let mut paths = match scope {
             Scope::Paths(paths) if self.known && paths.len() <= MAX_PATHSPECS => {
@@ -339,13 +347,13 @@ mod tests {
     use super::*;
     use crate::git::testing::{repository, run, write};
     use hl_core::{Body, ChangeKind, WorktreeId};
-    use std::path::PathBuf;
 
     fn tree(root: &Path) -> Worktree {
         Worktree {
             id: WorktreeId::from_u128(1),
             repo: git::repo(root),
-            path: root.to_owned(),
+            machine: hl_core::MachineId::from_u128(1),
+            path: Some(root.to_owned()),
             branch: None,
             head: None,
         }
@@ -359,7 +367,7 @@ mod tests {
     fn observed(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Observer) {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path(), files);
-        let mut observer = Observer::new(tree(&root), deny());
+        let mut observer = Observer::new(root.clone(), tree(&root), deny());
         let first = observer.look(&Scope::Everything).unwrap();
         assert!(first.moved.is_some());
         assert!(first.files.iter().all(|file| file.change.is_none()));
@@ -402,7 +410,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = repository(temp.path(), &[("a.txt", "one\n")]);
         write(&root, &[("a.txt", "dirty\n"), ("new.txt", "x\n")]);
-        let mut observer = Observer::new(tree(&root), deny());
+        let mut observer = Observer::new(root.clone(), tree(&root), deny());
         let report = observer.look(&Scope::Everything).unwrap();
         assert_eq!(changes(&report), []);
         assert_eq!(report.files.len(), 2);
@@ -424,7 +432,7 @@ mod tests {
         let tree = observer.tree().clone();
         drop(observer);
         write(&root, &[("b.txt", "2\n")]);
-        let mut resumed = Observer::resume(tree.clone(), tree.repo, stored, deny());
+        let mut resumed = Observer::resume(root.clone(), tree.clone(), tree.repo, stored, deny());
         let report = resumed.look(&Scope::Everything).unwrap();
         assert_eq!(changes(&report), [("b.txt", ChangeKind::Modified)]);
         assert!(report.moved.is_none());

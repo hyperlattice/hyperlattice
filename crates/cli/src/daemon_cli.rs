@@ -166,11 +166,18 @@ pub async fn threads(paths: &Paths, args: ThreadsArgs) -> Result<()> {
             thread.tool,
             match thread.state {
                 ThreadState::Working => "working",
+                ThreadState::Blocked => "blocked",
                 ThreadState::Idle => "idle",
             },
             age(now - thread.updated_at),
             fit(
-                &place.map_or_else(|| thread.cwd.display().to_string(), describe),
+                &place.map_or_else(
+                    || {
+                        let cwd = thread.cwd.as_ref();
+                        cwd.map_or_else(String::new, |cwd| cwd.display().to_string())
+                    },
+                    describe
+                ),
                 24
             ),
             visible(&thread.title),
@@ -330,7 +337,7 @@ impl View {
             EventBody::Change(change) => self.concerns(change),
             EventBody::Attribution { change, .. } => self.shown.contains_key(change),
             EventBody::Thread(thread) => thread.id == self.thread,
-            EventBody::Worktree(_) => false,
+            EventBody::Worktree(_) | EventBody::Loop { .. } => false,
         };
         if self.json && wanted {
             writeln!(stdout().lock(), "{}", serde_json::to_string(&event)?)?;
@@ -364,6 +371,7 @@ impl View {
                 self.trees.insert(tree.id, tree);
                 return Ok(());
             }
+            EventBody::Loop { .. } => return Ok(()),
         };
         if !self.json {
             let mut out = stdout().lock();
@@ -511,11 +519,12 @@ mod tests {
     fn thread(id: u128, native_id: &str, title: &str) -> Thread {
         Thread {
             id: SessionId::from_u128(id),
+            machine: hl_core::MachineId::from_u128(1),
             tool: Tool::Codex,
             native_id: native_id.into(),
             title: title.into(),
             state: ThreadState::Idle,
-            cwd: "x".into(),
+            cwd: Some("x".into()),
             worktrees: Vec::new(),
             updated_at: Utc::now(),
         }

@@ -231,7 +231,7 @@ async fn settle(client: &mut Client, count: usize, repos: &[&Path]) -> Vec<Threa
         let watched = repos.iter().all(|repo| {
             trees
                 .iter()
-                .any(|tree| hl_core::paths::equivalent(&tree.path, repo))
+                .any(|tree| hl_core::paths::equivalent(tree.path.as_ref().unwrap(), repo))
         });
         if threads.len() == count && watched {
             return threads;
@@ -510,6 +510,7 @@ async fn diffs_and_line_authors_come_from_the_recorded_history() {
 
     let revision: Revision = client
         .call(Call::File {
+            machine: None,
             change: changes[1].0,
         })
         .await
@@ -524,8 +525,16 @@ async fn diffs_and_line_authors_come_from_the_recorded_history() {
     assert_eq!(writers, [Some(first.id), None, Some(second.id)]);
 
     let worktree = second.worktrees[0];
-    let mut diff =
-        async |base| -> Diff { client.call(Call::Diff { worktree, base }).await.unwrap() };
+    let mut diff = async |base| -> Diff {
+        client
+            .call(Call::Diff {
+                machine: None,
+                worktree,
+                base,
+            })
+            .await
+            .unwrap()
+    };
     let authors = |diff: &Diff| -> Vec<_> {
         diff.files[0]
             .authors
@@ -591,6 +600,7 @@ async fn pausing_and_the_deny_list_take_effect_at_once() {
     let changes = certain_changes(&mut client, 2).await;
     let revision: Revision = client
         .call(Call::File {
+            machine: None,
             change: changes[1].0,
         })
         .await

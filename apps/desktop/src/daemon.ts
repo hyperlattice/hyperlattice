@@ -133,6 +133,7 @@ class Daemon {
       }
       case "change":
       case "attribution":
+      case "loop":
         break;
       default: {
         const _exhaustive: never = event;

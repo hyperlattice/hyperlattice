@@ -11,8 +11,8 @@ use crate::watcher::{Outcome, Timing, Watcher, relative};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::paths::identity_text;
 use hl_core::{
-    Author, EventBody, MachineId, ProviderId, SessionId, Thread, ThreadState, Tool, Worktree,
-    WorktreeId,
+    Author, Event, EventBody, LoopOp, MachineId, ProviderId, SessionId, Thread, ThreadState, Tool,
+    Worktree, WorktreeId,
 };
 use hl_engine::history::activity::{Access, Activity, Follower, origin, subagent_logs};
 use hl_engine::history::{Found, Source, Stores};
@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Instant;
+use tokio::sync::oneshot;
 
 /// A turn with no log activity for this long is over, whatever its log says. Agents can
 /// crash or be closed without writing an ending.
@@ -39,6 +40,12 @@ pub enum Message {
     /// A session store changed on disk.
     Log(PathBuf),
     Settings(Box<Settings>),
+    /// Logs events from another part of the daemon and answers with what was logged.
+    Record(Vec<EventBody>, oneshot::Sender<Vec<Event>>),
+    /// Stores loop operations made on other machines and answers with the new ones.
+    Import(Vec<LoopOp>, oneshot::Sender<Vec<LoopOp>>),
+    /// The threads that wait for a person, as seen in their terminals.
+    Blocked(BTreeSet<SessionId>),
     Stop,
 }
 
@@ -57,9 +64,12 @@ struct Turn {
 
 struct Track {
     thread: Thread,
+    cwd: PathBuf,
     followers: Vec<Follower>,
     turns: Vec<Turn>,
     active: DateTime<Utc>,
+    /// Its terminal shows a question for a person.
+    blocked: bool,
     /// Set when the stored thread is out of date even if its log has nothing new.
     stale: bool,
 }
@@ -77,7 +87,11 @@ impl Track {
     fn state(&self, now: DateTime<Utc>) -> ThreadState {
         let open = self.turns.last().is_some_and(|turn| turn.ended.is_none());
         if open && now - self.active < TURN_TIMEOUT {
-            ThreadState::Working
+            if self.blocked {
+                ThreadState::Blocked
+            } else {
+                ThreadState::Working
+            }
         } else {
             ThreadState::Idle
         }
@@ -185,6 +199,14 @@ impl Core {
                         logs.insert(path);
                     }
                     Message::Settings(settings) => self.apply(*settings)?,
+                    // Whoever asked may have gone away since.
+                    Message::Record(bodies, reply) => {
+                        let _ = reply.send(self.store.record(bodies).map_err(storage)?);
+                    }
+                    Message::Import(ops, reply) => {
+                        let _ = reply.send(self.store.import_ops(ops).map_err(storage)?);
+                    }
+                    Message::Blocked(threads) => self.set_blocked(&threads)?,
                     Message::Stop => return Ok(()),
                 }
                 next = incoming.try_recv().ok();
@@ -229,8 +251,7 @@ impl Core {
             .iter()
             .filter(|(_, track)| {
                 // Includes a thread whose turn just timed out, so that it is saved as idle.
-                track.state(now) == ThreadState::Working
-                    || track.thread.state == ThreadState::Working
+                track.state(now) != ThreadState::Idle || track.thread.state != ThreadState::Idle
             })
             .map(|(id, _)| *id)
             .collect();
@@ -247,10 +268,24 @@ impl Core {
     /// Threads from before a restart are idle until their log says otherwise.
     fn restore_threads(&mut self) -> Result<(), String> {
         for mut thread in self.store.threads().map_err(storage)? {
-            if thread.state == ThreadState::Working {
+            if thread.state != ThreadState::Idle {
                 thread.state = ThreadState::Idle;
                 self.store.save_thread(&thread).map_err(storage)?;
             }
+        }
+        Ok(())
+    }
+
+    fn set_blocked(&mut self, blocked: &BTreeSet<SessionId>) -> Result<(), String> {
+        let mut changed = Vec::new();
+        for (id, track) in &mut self.threads {
+            if track.blocked != blocked.contains(id) {
+                track.blocked = !track.blocked;
+                changed.push(*id);
+            }
+        }
+        for id in changed {
+            self.poll(id)?;
         }
         Ok(())
     }
@@ -280,19 +315,22 @@ impl Core {
             } else {
                 let thread = Thread {
                     id,
+                    machine: self.machine,
                     tool: tool(&found),
                     native_id: found.native_id,
                     title: found.title,
                     state: ThreadState::Idle,
-                    cwd: found.cwd.clone(),
+                    cwd: Some(found.cwd.clone()),
                     worktrees: Vec::new(),
                     updated_at: found.updated_at,
                 };
-                let follower = self.follower(found.source, found.cwd)?;
+                let follower = self.follower(found.source, found.cwd.clone())?;
                 self.threads.insert(
                     id,
                     Track {
                         thread,
+                        cwd: found.cwd.clone(),
+                        blocked: false,
                         followers: vec![follower],
                         turns: Vec::new(),
                         active: found.updated_at,
@@ -376,7 +414,7 @@ impl Core {
                 .iter()
                 .any(|follower| *follower.source() == source)
             {
-                let cwd = track.thread.cwd.clone();
+                let cwd = track.cwd.clone();
                 track.followers.push(Follower::recent(source, cwd));
             }
         }
@@ -476,7 +514,7 @@ impl Core {
             return Ok(());
         }
         let active = track.active;
-        let cwd = resolve(&track.thread.cwd);
+        let cwd = resolve(&track.cwd);
         let mut worktrees: Vec<WorktreeId> = self.watch(&cwd, active)?.into_iter().collect();
         // Agents usually read a file before editing it. Watching from then on means the first
         // edit in another worktree is not mistaken for a difference that was already there.
@@ -543,20 +581,22 @@ impl Core {
         let deny = self.settings.deny_list()?;
         let messages = self.messages.clone();
         let path = root.clone();
+        let machine = self.machine;
         let watcher = Watcher::start(
             move || {
                 let repo = git::repo(&path);
                 match stored {
-                    Some(tree) => Observer::resume(tree, repo, tracked, deny),
+                    Some(tree) => Observer::resume(path, tree, repo, tracked, deny),
                     None => {
                         let tree = Worktree {
                             id,
+                            machine,
                             repo,
-                            path,
+                            path: Some(path.clone()),
                             branch: None,
                             head: None,
                         };
-                        Observer::new(tree, deny)
+                        Observer::new(path, tree, deny)
                     }
                 }
             },
@@ -602,7 +642,7 @@ impl Core {
             watched.problem = problem;
         }
         match outcome {
-            Outcome::Report(report) => self.record(worktree, report),
+            Outcome::Report(report) => self.record(worktree, *report),
             Outcome::Failed(_) => Ok(()),
             Outcome::Gone => {
                 self.watched.remove(&worktree);

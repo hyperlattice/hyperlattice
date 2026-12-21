@@ -3,6 +3,7 @@
 //! These types cross the daemon's local API, so their JSON form is the wire format.
 
 use crate::ids::{MachineId, RepoId, SessionId, WorktreeId};
+use crate::loops::LoopOp;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -12,7 +13,11 @@ use std::path::PathBuf;
 pub struct Machine {
     pub id: MachineId,
     pub name: String,
+    /// The person who uses it, if they gave a name.
+    pub owner: Option<String>,
     pub online: bool,
+    /// When its daemon was last heard from. `None` for this machine.
+    pub last_seen: Option<DateTime<Utc>>,
 }
 
 /// One project, wherever it is cloned. Two clones share an id when their normalized remote
@@ -29,9 +34,10 @@ pub struct Repo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
     pub id: WorktreeId,
+    pub machine: MachineId,
     pub repo: Repo,
-    /// Local to this machine. Peers only see paths relative to it.
-    pub path: PathBuf,
+    /// `None` on another person's machine. Its folders are not shared.
+    pub path: Option<PathBuf>,
     pub branch: Option<String>,
     pub head: Option<String>,
 }
@@ -64,18 +70,21 @@ impl fmt::Display for Tool {
 #[serde(rename_all = "snake_case")]
 pub enum ThreadState {
     Working,
+    /// Waiting for a person to answer a question or allow something.
+    Blocked,
     Idle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: SessionId,
+    pub machine: MachineId,
     pub tool: Tool,
     pub native_id: String,
     pub title: String,
     pub state: ThreadState,
-    /// Where the thread was started. Local to this machine.
-    pub cwd: PathBuf,
+    /// Where the thread was started. `None` on another person's machine.
+    pub cwd: Option<PathBuf>,
     /// The worktree the thread runs in, then any others it has written to.
     pub worktrees: Vec<WorktreeId>,
     pub updated_at: DateTime<Utc>,
@@ -173,6 +182,9 @@ pub enum EventBody {
     Attribution {
         change: u64,
         author: Author,
+    },
+    Loop {
+        op: LoopOp,
     },
 }
 

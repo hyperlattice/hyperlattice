@@ -121,9 +121,9 @@ function ThreadView({ thread, snapshot }: { thread: Thread; snapshot: Snapshot }
     <>
       <header>
         <h1 title={thread.title}>{thread.title}</h1>
-        <p className="detail" title={thread.cwd}>
+        <p className="detail" title={thread.cwd ?? undefined}>
           {TOOL_NAMES[thread.tool]} · {places.join(", ") || thread.cwd} ·{" "}
-          {thread.state === "working" ? "working" : "idle"}
+          {thread.state}
         </p>
         <div className="tabs" role="tablist" aria-label="Thread views">
           {TABS.map(({ id, name }) => (

@@ -1,16 +1,19 @@
 //! Runs the daemon: one process per data folder, answering clients on the loopback interface.
 
 use crate::core::{self, Message as CoreMessage, Options};
+use crate::hub::{self, Hub};
 use crate::log::{self, note};
+use crate::loops::{self, Loops};
+use crate::peers::{self, Peers};
 use crate::policy::BUILT_IN;
 use crate::protocol::{
-    Call, Cursor, Endpoint, Greeting, Message, Request, Status, Subscribed, VERSION,
+    Call, ChangeQuery, Cursor, Endpoint, Greeting, Message, Request, Status, Subscribed, VERSION,
 };
-use crate::query;
 use crate::settings::Settings;
 use crate::store::Store;
-use futures_util::{SinkExt as _, StreamExt as _};
-use hl_core::Machine;
+use crate::wire::Wire;
+use crate::{fork, panes, query, share};
+use hl_core::{Event, EventBody, LoopOp, Machine, MachineId};
 use hl_engine::history::Stores;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -20,14 +23,14 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const EVENT_BATCH: usize = 200;
+/// Pushed messages a slow client may fall behind.
+const PUSHES: usize = 1024;
 
 /// Where one daemon keeps its files.
 #[derive(Clone, Debug)]
@@ -74,12 +77,85 @@ impl Home {
     }
 }
 
-struct Shared {
-    home: Home,
+/// What every part of the daemon can reach.
+pub(crate) struct Shared {
+    pub home: Home,
+    pub machine: MachineId,
     token: String,
     settings: Mutex<Settings>,
-    core: Sender<CoreMessage>,
-    latest: watch::Receiver<u64>,
+    /// The core is the only writer of the event log.
+    pub core: Sender<CoreMessage>,
+    /// The last event in the log.
+    pub latest: watch::Receiver<u64>,
+    /// Messages for this machine's own clients that are not in its event log.
+    pub pushes: broadcast::Sender<Message>,
+    pub peers: Peers,
+    pub loops: Loops,
+    pub hub: Hub,
+}
+
+impl Shared {
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
+        settings.validate()?;
+        let mut current = self
+            .settings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        settings.save(&self.home.config)?;
+        *current = settings.clone();
+        let _ = self.core.send(CoreMessage::Settings(Box::new(settings)));
+        Ok(())
+    }
+
+    /// This machine, as others see it.
+    pub fn machine(&self) -> Machine {
+        let settings = self.settings();
+        Machine {
+            id: self.machine,
+            name: settings.machine_name.unwrap_or_else(host_name),
+            owner: settings.person,
+            online: true,
+            last_seen: None,
+        }
+    }
+
+    pub fn reader(&self) -> Result<Store, String> {
+        Store::reader(&self.home.database()).map_err(storage)
+    }
+
+    pub fn push(&self, message: Message) {
+        // Nobody may be listening.
+        let _ = self.pushes.send(message);
+    }
+
+    /// Adds events to the log and returns them once they are safe on disk.
+    pub async fn record(&self, bodies: Vec<EventBody>) -> Result<Vec<Event>, String> {
+        let (reply, recorded) = oneshot::channel();
+        let _ = self.core.send(CoreMessage::Record(bodies, reply));
+        recorded.await.map_err(|_| "the daemon is stopping".into())
+    }
+
+    /// Stores loop operations from other machines and returns the new ones.
+    pub async fn import(&self, ops: Vec<LoopOp>) -> Result<Vec<LoopOp>, String> {
+        let (reply, imported) = oneshot::channel();
+        let _ = self.core.send(CoreMessage::Import(ops, reply));
+        imported.await.map_err(|_| "the daemon is stopping".into())
+    }
+}
+
+/// Who is on the other end of a connection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Access {
+    /// This machine's own user.
+    Owner,
+    Peer(MachineId),
 }
 
 /// Runs until a client asks it to stop or the process is interrupted.
@@ -122,10 +198,15 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
     let (core, messages) = channel();
     let (latest, seen) = watch::channel(0);
     let shared = Arc::new(Shared {
+        machine: store.machine_id().map_err(storage)?,
         token: endpoint.token.clone(),
         settings: Mutex::new(settings.clone()),
         core: core.clone(),
         latest: seen,
+        pushes: broadcast::Sender::new(PUSHES),
+        peers: Peers::load(&home)?,
+        loops: Loops::load(&home)?,
+        hub: Hub::load(&home)?,
         home: home.clone(),
     });
     let options = Options {
@@ -143,6 +224,10 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         &serde_json::to_vec(&endpoint).unwrap_or_default(),
     )
     .map_err(|error| format!("{}: {error}", home.endpoint().display()))?;
+    loops::start(&shared);
+    peers::start(&shared);
+    hub::start(&shared);
+    panes::start(&shared);
     note(format!(
         "started version {} on {address}",
         env!("CARGO_PKG_VERSION")
@@ -155,8 +240,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
                 Ok((stream, _)) => {
                     let shared = shared.clone();
                     tokio::spawn(async move {
-                        // A client that goes away mid-message is not worth a note.
-                        let _ = connection(stream, shared).await;
+                        connection(stream, shared).await;
                     });
                 }
                 Err(error) => {
@@ -206,44 +290,50 @@ async fn interruption() {
     }
 }
 
-type Socket = WebSocketStream<TcpStream>;
-type SocketResult<T> = Result<T, tokio_tungstenite::tungstenite::Error>;
-
-async fn connection(stream: TcpStream, shared: Arc<Shared>) -> SocketResult<()> {
+async fn connection(stream: TcpStream, shared: Arc<Shared>) {
     // Events are small and are wanted right away.
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_REQUEST_BYTES))
         .max_frame_size(Some(MAX_REQUEST_BYTES));
-    let greeting = async {
-        let mut socket = tokio_tungstenite::accept_async_with_config(stream, Some(config)).await?;
-        let allowed = greet(&mut socket, &shared).await?;
-        SocketResult::Ok(allowed.then_some(socket))
-    };
-    let Ok(greeted) = tokio::time::timeout(HELLO_TIMEOUT, greeting).await else {
-        return Ok(());
-    };
-    let Some(mut socket) = greeted? else {
-        return Ok(());
-    };
-    let store = match Store::reader(&shared.home.database()) {
-        Ok(store) => Arc::new(Mutex::new(store)),
-        Err(error) => {
-            note(format!("cannot read the event log: {error}"));
-            return socket.close(None).await;
-        }
-    };
+    let greeting = tokio_tungstenite::accept_async_with_config(stream, Some(config));
+    if let Ok(Ok(socket)) = tokio::time::timeout(HELLO_TIMEOUT, greeting).await {
+        session(Wire::over(socket), shared, Origin::Local).await;
+    }
+}
 
+/// Where a connection comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The loopback listener, which only accepts this machine's own token.
+    Local,
+    /// Another machine, which only a pairing lets in.
+    Remote,
+    /// A member of this machine's organization. The encrypted channel through the hub has
+    /// already proven which one, so its token is not checked.
+    Member(MachineId),
+}
+
+/// Serves one connection until it ends. Returning drops the wire, which closes it.
+pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin) {
+    let greeting = greet(&mut wire, &shared, origin);
+    let Ok(Some(access)) = tokio::time::timeout(HELLO_TIMEOUT, greeting).await else {
+        return;
+    };
+    let store = match shared.reader() {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(error) => return note(error),
+    };
     let mut latest = shared.latest.clone();
+    let mut pushes = shared.pushes.subscribe();
     let mut subscription: Option<u64> = None;
     loop {
         tokio::select! {
-            frame = socket.next() => {
-                let Some(frame) = frame else { return Ok(()) };
-                let Some(request) = parse(&mut socket, frame?).await? else { continue };
-                let id = request.id;
-                let stop = matches!(request.call, Call::Stop);
-                let result = match request.call {
+            text = wire.incoming.recv() => {
+                let Some(text) = text else { return };
+                let Some(Request { id, call }) = parse(&wire, &text).await else { continue };
+                let stop = matches!((&call, access), (Call::Stop, Access::Owner));
+                let result = match call {
                     Call::Subscribe { after } => {
                         read(&store, move |store| subscribe(store, after)).await.map(|subscribed| {
                             subscription = Some(subscribed.cursor.seq);
@@ -251,104 +341,154 @@ async fn connection(stream: TcpStream, shared: Arc<Shared>) -> SocketResult<()> 
                             json(&subscribed)
                         })
                     }
-                    call => {
+                    call if is_quick(&call, access, shared.machine) => {
                         let shared = shared.clone();
-                        read(&store, move |store| answer(store, &shared, call)).await
+                        read(&store, move |store| match access {
+                            Access::Owner => answer(store, &shared, call),
+                            Access::Peer(peer) => share::answer(store, &shared, peer, call),
+                        }).await
+                    }
+                    call => {
+                        // May wait for another machine. Events must not wait with it.
+                        let shared = shared.clone();
+                        let outgoing = wire.outgoing.clone();
+                        tokio::spawn(async move {
+                            let result = answer_slowly(&shared, call).await;
+                            let _ = outgoing.send(text_of(&reply(id, result))).await;
+                        });
+                        continue;
                     }
                 };
-                send(&mut socket, &match result {
-                    Ok(result) => Message::Reply { id, result },
-                    Err(message) => Message::Error { id, message },
-                }).await?;
+                if wire.outgoing.send(text_of(&reply(id, result))).await.is_err() {
+                    return;
+                }
                 if stop {
                     let _ = shared.core.send(CoreMessage::Stop);
                 }
             }
             changed = latest.changed(), if subscription.is_some() => {
                 if changed.is_err() {
-                    return socket.close(None).await;
+                    return;
                 }
                 while let Some(seq) = subscription {
-                    let batch = read(&store, move |store| next_batch(store, seq)).await;
-                    let Ok(batch) = batch else {
-                        return socket.close(None).await;
-                    };
+                    let filter = shared.clone();
+                    let batch = read(&store, move |store| {
+                        let Some((mut messages, seq)) = next_batch(store, seq)? else {
+                            return Ok(None);
+                        };
+                        if let Access::Peer(peer) = access {
+                            messages = messages
+                                .into_iter()
+                                .filter_map(|message| match message {
+                                    Message::Event(event) => {
+                                        share::outgoing(store, &filter, peer, event)
+                                            .map(Message::Event)
+                                    }
+                                    message => Some(message),
+                                })
+                                .collect();
+                        }
+                        Ok(Some((messages, seq)))
+                    })
+                    .await;
+                    let Ok(batch) = batch else { return };
                     let Some((messages, seq)) = batch else { break };
                     subscription = Some(seq);
                     for message in messages {
-                        socket.feed(frame(&message)).await?;
+                        if wire.outgoing.send(text_of(&message)).await.is_err() {
+                            return;
+                        }
                     }
-                    socket.flush().await?;
+                }
+            }
+            pushed = pushes.recv() => {
+                let message = match pushed {
+                    Ok(message) => message,
+                    // A client this far behind has to reload anyway.
+                    Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                if subscription.is_some()
+                    && matches!(access, Access::Owner)
+                    && wire.outgoing.send(text_of(&message)).await.is_err()
+                {
+                    return;
                 }
             }
         }
     }
 }
 
-/// Whether the client proved that it may connect.
-async fn greet(socket: &mut Socket, shared: &Shared) -> SocketResult<bool> {
-    while let Some(frame) = socket.next().await {
-        let Some(request) = parse(socket, frame?).await? else {
+/// Who the client proved to be, or `None` if the connection should end.
+async fn greet(wire: &mut Wire, shared: &Arc<Shared>, origin: Origin) -> Option<Access> {
+    loop {
+        let text = wire.incoming.recv().await?;
+        let Some(Request { id, call }) = parse(wire, &text).await else {
             continue;
         };
-        let refusal = match request.call {
-            // Hashing makes the comparison take the same time wherever they differ.
-            Call::Hello { token } if Sha256::digest(&token) != Sha256::digest(&shared.token) => {
-                "wrong token"
-            }
-            Call::Hello { .. } => {
-                let message = Message::Reply {
-                    id: request.id,
-                    result: json(&Greeting { protocol: VERSION }),
+        let (result, access) = match call {
+            Call::Hello { token } => {
+                let access = match origin {
+                    // Hashing makes the comparison take the same time wherever they differ.
+                    Origin::Local => (Sha256::digest(&token) == Sha256::digest(&shared.token))
+                        .then_some(Access::Owner),
+                    Origin::Remote => peers::authenticate(shared, &token).map(Access::Peer),
+                    Origin::Member(machine) => Some(Access::Peer(machine)),
                 };
-                send(socket, &message).await?;
-                return Ok(true);
+                let result = match access {
+                    Some(_) => Ok(json(&Greeting { protocol: VERSION })),
+                    None => Err("wrong token".into()),
+                };
+                (result, access)
             }
-            _ => "the first message must be `hello`",
+            Call::Pair {
+                code,
+                machine,
+                token,
+            } if origin == Origin::Remote => {
+                let paired = peers::pair(shared, &code, machine, token);
+                (paired.map(|paired| json(&paired)), None)
+            }
+            _ => (Err("the first message must be `hello`".into()), None),
         };
-        let message = Message::Error {
-            id: request.id,
-            message: refusal.into(),
-        };
-        send(socket, &message).await?;
-        break;
+        let sent = wire.outgoing.send(text_of(&reply(id, result))).await;
+        return access.filter(|_| sent.is_ok());
     }
-    socket.close(None).await?;
-    Ok(false)
 }
 
-async fn parse(socket: &mut Socket, frame: Frame) -> SocketResult<Option<Request>> {
-    let Frame::Text(text) = frame else {
-        return Ok(None);
-    };
-    match serde_json::from_str(&text) {
-        Ok(request) => Ok(Some(request)),
+async fn parse(wire: &Wire, text: &str) -> Option<Request> {
+    match serde_json::from_str(text) {
+        Ok(request) => Some(request),
         Err(error) => {
-            let id = serde_json::from_str::<Value>(&text)
+            let id = serde_json::from_str::<Value>(text)
                 .ok()
                 .and_then(|value| value["id"].as_u64())
                 .unwrap_or(0);
-            let message = Message::Error {
-                id,
-                message: format!("bad request: {error}"),
-            };
-            send(socket, &message).await?;
-            Ok(None)
+            let result = Err(format!("bad request: {error}"));
+            let _ = wire.outgoing.send(text_of(&reply(id, result))).await;
+            None
         }
     }
 }
 
-fn json(value: &impl serde::Serialize) -> Value {
+pub(crate) fn json(value: &impl serde::Serialize) -> Value {
     // The wire types have string keys and no custom serializers, so this cannot fail.
     serde_json::to_value(value).unwrap_or_default()
 }
 
-fn frame(message: &Message) -> Frame {
-    Frame::text(serde_json::to_string(message).unwrap_or_default())
+fn text_of(message: &Message) -> String {
+    serde_json::to_string(message).unwrap_or_default()
 }
 
-async fn send(socket: &mut Socket, message: &Message) -> SocketResult<()> {
-    socket.send(frame(message)).await
+fn reply(id: u64, result: Result<Value, String>) -> Message {
+    match result {
+        Ok(result) => Message::Reply { id, result },
+        Err(message) => Message::Error { id, message },
+    }
+}
+
+fn storage(error: rusqlite::Error) -> String {
+    format!("event log: {error}")
 }
 
 async fn read<T: Send + 'static>(
@@ -409,51 +549,91 @@ fn next_batch(store: &Store, seq: u64) -> Result<Option<(Vec<Message>, u64)>, St
     }
 }
 
+/// Whether the event log on this machine is enough to answer the call.
+fn is_quick(call: &Call, access: Access, here: MachineId) -> bool {
+    match (access, call) {
+        // Peers may only ask about this machine, and `share` refuses everything else.
+        (Access::Peer(_), _) => true,
+        (
+            Access::Owner,
+            Call::Changes(ChangeQuery { machine, .. })
+            | Call::Diff { machine, .. }
+            | Call::File { machine, .. },
+        ) => machine.is_none_or(|machine| machine == here),
+        (
+            Access::Owner,
+            Call::Status
+            | Call::Threads
+            | Call::Worktrees
+            | Call::Machines
+            | Call::Settings
+            | Call::SaveSettings(_)
+            | Call::Stop
+            | Call::Hello { .. }
+            | Call::Pair { .. }
+            | Call::Subscribe { .. },
+        ) => true,
+        (Access::Owner, _) => false,
+    }
+}
+
+/// Answers this machine's own user from its event log.
 fn answer(store: &Store, shared: &Shared, call: Call) -> Result<Value, String> {
-    let storage = |error: rusqlite::Error| format!("event log: {error}");
-    let settings = || {
-        shared
-            .settings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    };
     Ok(match call {
-        Call::Status => {
-            let settings = settings().clone();
-            json(&Status {
-                machine: Machine {
-                    id: store.machine_id().map_err(storage)?,
-                    name: settings.machine_name.unwrap_or_else(host_name),
-                    online: true,
-                },
-                version: env!("CARGO_PKG_VERSION").into(),
-                pid: std::process::id(),
-                paused: settings.paused,
-                built_in_deny: BUILT_IN.iter().map(|&entry| entry.into()).collect(),
-                cursor: cursor(store)?,
-            })
-        }
+        Call::Status => json(&Status {
+            machine: shared.machine(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            pid: std::process::id(),
+            paused: shared.settings().paused,
+            built_in_deny: BUILT_IN.iter().map(|&entry| entry.into()).collect(),
+            cursor: cursor(store)?,
+        }),
         Call::Threads => {
             let mut threads = store.threads().map_err(storage)?;
+            threads.extend(peers::threads(shared));
             threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
             json(&threads)
         }
-        Call::Worktrees => json(&store.worktrees().map_err(storage)?),
-        Call::Changes(query) => json(&query::changes(store, query)?),
-        Call::Diff { worktree, base } => json(&query::diff(store, worktree, base)?),
-        Call::File { change } => json(&query::revision(store, change)?),
-        Call::Settings => json(&*settings()),
-        Call::SaveSettings(new) => {
-            new.validate()?;
-            let mut settings = settings();
-            new.save(&shared.home.config)?;
-            *settings = new.clone();
-            let _ = shared.core.send(CoreMessage::Settings(Box::new(new)));
-            Value::Null
+        Call::Worktrees => {
+            let mut worktrees = store.worktrees().map_err(storage)?;
+            worktrees.extend(peers::worktrees(shared));
+            json(&worktrees)
         }
+        Call::Machines => {
+            let mut machines = vec![shared.machine()];
+            machines.extend(peers::machines(shared));
+            json(&machines)
+        }
+        Call::Changes(query) => json(&query::changes(store, query)?),
+        Call::Diff { worktree, base, .. } => json(&query::diff(store, worktree, base)?),
+        Call::File { change, .. } => json(&query::revision(store, change)?),
+        Call::Settings => json(&shared.settings()),
+        Call::SaveSettings(settings) => json(&shared.save_settings(settings)?),
         Call::Stop => Value::Null,
-        Call::Hello { .. } | Call::Subscribe { .. } => return Err("unexpected request".into()),
+        _ => return Err("unexpected request".into()),
     })
+}
+
+/// Answers calls that may take a while.
+async fn answer_slowly(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
+    match call {
+        Call::Changes(_)
+        | Call::Diff { .. }
+        | Call::File { .. }
+        | Call::Invite
+        | Call::Join { .. }
+        | Call::Unpair { .. } => peers::answer(shared, call).await,
+        Call::Fork { thread } => fork::fork(shared, thread).await.map(|forked| json(&forked)),
+        Call::Loops
+        | Call::Act { .. }
+        | Call::Inbox
+        | Call::Decide { .. }
+        | Call::Trust { .. }
+        | Call::SetSearchKey { .. }
+        | Call::Agent { .. } => loops::answer(shared, call).await,
+        Call::Hub | Call::JoinHub { .. } | Call::LeaveHub => hub::answer(shared, call).await,
+        _ => Err("unexpected request".into()),
+    }
 }
 
 fn host_name() -> String {
@@ -483,7 +663,7 @@ fn create_private_folder(path: &Path) -> std::io::Result<()> {
 
 /// `tempfile` creates files that only the current user can read. On Windows the data folder
 /// is inside the user's profile, which other users cannot open.
-fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let folder = path.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(folder)?;

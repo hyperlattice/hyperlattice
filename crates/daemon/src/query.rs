@@ -67,9 +67,9 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
         .find(|tree| tree.id == worktree)
         .ok_or("this worktree is not known")?;
     let tracked = store.tracked(worktree).map_err(storage)?;
-    let at_head = |paths: &[String]| match &tree.head {
-        Some(head) => git::files_at(&tree.path, head, paths),
-        None => Ok(HashMap::new()),
+    let at_head = |paths: &[String]| match (&tree.path, &tree.head) {
+        (Some(path), Some(head)) => git::files_at(path, head, paths),
+        _ => Ok(HashMap::new()),
     };
     let mut files: BTreeMap<String, (Option<Content>, Option<Content>)> = BTreeMap::new();
     let start = match base {

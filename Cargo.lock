@@ -1554,6 +1554,9 @@ dependencies = [
  "globset",
  "hl-core",
  "hl-engine",
+ "hl-hub",
+ "hl-loop",
+ "hl-mux",
  "ignore",
  "notify",
  "rusqlite",
@@ -1600,6 +1603,41 @@ dependencies = [
  "uuid",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "hl-hub"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "hl-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "hl-loop"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "globset",
+ "hl-core",
+ "serde",
+]
+
+[[package]]
+name = "hl-mcp"
+version = "0.1.0"
+dependencies = [
+ "hl-core",
+ "hl-daemon",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1752,6 +1790,8 @@ dependencies = [
  "hl-core",
  "hl-daemon",
  "hl-engine",
+ "hl-hub",
+ "hl-mcp",
  "hl-mux",
  "lz4_flex",
  "portable-pty",

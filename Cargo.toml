@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/engine", "crates/mux", "crates/daemon", "crates/cli", "apps/desktop/src-tauri"]
+members = ["crates/core", "crates/engine", "crates/mux", "crates/loop", "crates/hub", "crates/daemon", "crates/mcp", "crates/cli", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,9 @@ hashbrown = "0.17"
 hl-core = { path = "crates/core" }
 hl-daemon = { path = "crates/daemon" }
 hl-engine = { path = "crates/engine" }
+hl-hub = { path = "crates/hub" }
+hl-loop = { path = "crates/loop" }
+hl-mcp = { path = "crates/mcp" }
 hl-mux = { path = "crates/mux" }
 hyperlattice = { path = "crates/cli" }
 

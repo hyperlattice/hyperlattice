@@ -1,19 +1,22 @@
 //! What a person can configure, kept in `daemon.toml` in the config folder.
 
 use crate::policy::DenyList;
-use hl_core::WorktreeId;
+use hl_core::{SessionId, WorktreeId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 
-/// Who may see a worktree's changes.
+/// Who may see a worktree's changes. Only paired machines and members of the same hub
+/// organization ever see anything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sharing {
     #[default]
     Off,
+    /// Machines in a loop on the worktree's repository.
     Loop,
+    /// Every paired machine and every member of the organization.
     Org,
 }
 
@@ -22,6 +25,19 @@ pub enum Sharing {
 pub struct Settings {
     /// Shown to peers. Defaults to the host name.
     pub machine_name: Option<String>,
+    /// Your name, shown to peers.
+    pub person: Option<String>,
+    /// Listens for paired machines on every private network address. Off by default.
+    pub accept_peers: bool,
+    pub peer_port: u16,
+    /// Searches each loop may make per month through `loop_search`.
+    pub search_budget: u32,
+    /// Watches the changelogs of a loop's dependencies through `loop_search`.
+    pub changelogs: bool,
+    /// Pages shown in the desktop app's Environment tab, by thread.
+    pub environments: BTreeMap<SessionId, String>,
+    /// The page for T3 Code threads without one of their own.
+    pub t3_code_url: String,
     /// Stops observing. Changes made while paused are never recorded.
     pub paused: bool,
     /// Added to the built-in deny list.
@@ -40,6 +56,13 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             machine_name: None,
+            person: None,
+            accept_peers: false,
+            peer_port: 47_410,
+            search_budget: 200,
+            changelogs: false,
+            environments: BTreeMap::new(),
+            t3_code_url: "http://127.0.0.1:3773".into(),
             paused: false,
             deny: Vec::new(),
             watch_hours: 24,

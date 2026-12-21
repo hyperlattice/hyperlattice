@@ -8,7 +8,7 @@ use crate::diff::{Content, Data};
 use crate::policy::DenyList;
 use chrono::{DateTime, Utc};
 use hl_core::{
-    Author, Event, EventBody, FileChange, MachineId, Opaque, SessionId, Thread, Worktree,
+    Author, Event, EventBody, FileChange, LoopOp, MachineId, Opaque, SessionId, Thread, Worktree,
     WorktreeId,
 };
 use rusqlite::{
@@ -92,6 +92,9 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS threads (
                  id TEXT PRIMARY KEY, start INTEGER NOT NULL, body TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS loop_ops (
+                 request TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS logs (path TEXT PRIMARY KEY, position INTEGER NOT NULL);",
         )?;
@@ -272,6 +275,41 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(event)
+    }
+
+    /// Logs events that did not come from watching files. An operation whose request was
+    /// already recorded is skipped, so a retry changes nothing.
+    pub fn record(&mut self, bodies: Vec<EventBody>) -> Result<Vec<Event>> {
+        let transaction = self.connection.transaction()?;
+        let mut events = Vec::new();
+        for body in bodies {
+            if let EventBody::Loop { op } = &body
+                && !insert_op(&transaction, op)?
+            {
+                continue;
+            }
+            events.push(insert(&transaction, Utc::now(), body)?);
+        }
+        transaction.commit()?;
+        Ok(events)
+    }
+
+    /// Stores operations made on other machines. Returns the ones that were new.
+    pub fn import_ops(&mut self, ops: Vec<LoopOp>) -> Result<Vec<LoopOp>> {
+        let transaction = self.connection.transaction()?;
+        let mut new = Vec::new();
+        for op in ops {
+            if insert_op(&transaction, &op)? {
+                new.push(op);
+            }
+        }
+        transaction.commit()?;
+        Ok(new)
+    }
+
+    /// Every loop operation, in the order all machines agree on.
+    pub fn loop_ops(&self) -> Result<Vec<LoopOp>> {
+        self.documents("SELECT body FROM loop_ops ORDER BY at, request")
     }
 
     /// Drops the last observed file states, so that the next look at each worktree starts
@@ -549,6 +587,7 @@ fn insert(transaction: &Transaction<'_>, at: DateTime<Utc>, body: EventBody) -> 
         EventBody::Worktree(_) => ("worktree", None),
         EventBody::Change(change) => ("change", Some(change)),
         EventBody::Attribution { .. } => ("attribution", None),
+        EventBody::Loop { .. } => ("loop", None),
     };
     let data = zstd::encode_all(json(&body)?.as_bytes(), COMPRESSION)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -575,6 +614,18 @@ fn insert(transaction: &Transaction<'_>, at: DateTime<Utc>, body: EventBody) -> 
         at: DateTime::from_timestamp_millis(at.timestamp_millis()).unwrap_or(at),
         body,
     })
+}
+
+/// Kept apart from events, which are pruned. Returns whether the operation is new.
+fn insert_op(transaction: &Transaction<'_>, op: &LoopOp) -> Result<bool> {
+    let added = transaction
+        .prepare_cached("INSERT OR IGNORE INTO loop_ops (request, at, body) VALUES (?1, ?2, ?3)")?
+        .execute(params![
+            op.request.to_string(),
+            op.at.timestamp_millis(),
+            json(op)?
+        ])?;
+    Ok(added > 0)
 }
 
 fn insert_blob(transaction: &Transaction<'_>, content: &Content) -> Result<()> {
@@ -796,12 +847,13 @@ mod tests {
     fn a_thread_is_logged_only_when_readers_would_see_a_difference() {
         let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
         let mut thread = Thread {
+            machine: MachineId::from_u128(1),
             id: SessionId::from_u128(1),
             tool: hl_core::Tool::Codex,
             native_id: "n".into(),
             title: "Fix".into(),
             state: hl_core::ThreadState::Idle,
-            cwd: "/x".into(),
+            cwd: Some("/x".into()),
             worktrees: vec![],
             updated_at: Utc::now(),
         };

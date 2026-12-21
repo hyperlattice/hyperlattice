@@ -27,7 +27,7 @@ const GIT_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_BUSY: Duration = Duration::from_secs(10);
 
 pub enum Outcome {
-    Report(Report),
+    Report(Box<Report>),
     Failed(String),
     /// The worktree no longer exists. The thread has ended.
     Gone,
@@ -77,7 +77,7 @@ fn run(
     report: &dyn Fn(WorktreeId, Outcome),
 ) {
     let id = observer.tree().id;
-    let root = observer.tree().path.clone();
+    let root = observer.root().to_owned();
     let mut files = match FileWatch::new(&root, pokes, !cfg!(target_os = "linux")) {
         Ok(files) => Some(files),
         Err(error) => {
@@ -92,7 +92,7 @@ fn run(
             return false;
         }
         match observer.look(scope) {
-            Ok(found) => report(id, Outcome::Report(found)),
+            Ok(found) => report(id, Outcome::Report(Box::new(found))),
             Err(error) => report(id, Outcome::Failed(error)),
         }
         true
@@ -339,11 +339,12 @@ mod tests {
         let tree = Worktree {
             id: WorktreeId::from_u128(1),
             repo: git::repo(root),
-            path: root.to_owned(),
+            machine: hl_core::MachineId::from_u128(1),
+            path: Some(root.to_owned()),
             branch: None,
             head: None,
         };
-        Observer::new(tree, DenyList::new::<&str>(&[]).unwrap())
+        Observer::new(root.to_owned(), tree, DenyList::new::<&str>(&[]).unwrap())
     }
 
     fn start(root: &Path) -> (Watcher, Receiver<Outcome>) {
