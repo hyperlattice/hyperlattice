@@ -16,19 +16,19 @@ const HOMES_FILE: &str = "accounts.toml";
 
 pub type Link = Box<dyn Fn(String) + Send + Sync>;
 
-pub(crate) struct Reading {
+pub struct Reading {
     pub identity: Option<Identity>,
     pub windows: Vec<UsageWindow>,
 }
 
 #[derive(Debug)]
-pub(crate) enum Failure {
+pub enum Failure {
     SignedOut,
     Unavailable(&'static str),
 }
 
 impl Failure {
-    pub(crate) fn message(&self) -> &'static str {
+    pub fn message(&self) -> &'static str {
         match self {
             Self::SignedOut => "Signed out",
             Self::Unavailable(reason) => reason,

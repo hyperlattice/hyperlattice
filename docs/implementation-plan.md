@@ -1,0 +1,327 @@
+# Hyperlattice implementation plan
+
+Written December 21, 2026, after the pivot away from the TUI.
+
+## 1. What we are building
+
+> Pi Roam, T3 Code and Cursor are where agents work. Hyperlattice is how they avoid stepping on each other, across tools and machines.
+
+Each person keeps their own agent environment. Hyperlattice runs a small daemon on every machine that finds agent threads, watches the folders they work in, and shares a live picture with the people and agents in a loop. A desktop app shows that picture.
+
+The rule everything else follows: **watch the files, not the apps.** A diff comes from the filesystem and Git, so it works for any tool, including tools that don't exist yet. Reading a tool's session logs adds detail (who, why, what next) but is never required to see a change.
+
+### Not building
+
+- Another agent loop or model router. Each person uses their own subscription or key.
+- Another chat UI for Claude or Codex.
+- A code editor. The diff view is read-only.
+- A sandbox or cloud execution service.
+- A TUI.
+
+## 2. The demo that defines success
+
+Sam runs a Cursor agent on their laptop. Ana runs Codex on hers. You run a T3 Code thread on yours. All three are in one loop on one repository.
+
+1. You open Hyperlattice and see three threads under three machines.
+2. You click Sam's thread and watch their files change as the agent edits them.
+3. Ana's agent starts editing `auth/session.rs`, which Sam's thread claimed. Ana's agent gets a warning before the write, and you see the same warning.
+4. You scrub back ten minutes and see which thread wrote which lines.
+
+Every phase below moves toward this. If a task doesn't, it waits.
+
+## 3. Where we start
+
+The purge kept four crates.
+
+| Crate | What it has today | Role from here |
+| --- | --- | --- |
+| `hl-core` | IDs, agent event types, session types, ownership and handoff records, usage and account types | Shared vocabulary for daemon, app and hub |
+| `hl-engine` | History readers (Claude, Codex, Devin, Cursor ACP), search index, SQLite context store, handoff packages, worktree creation, account usage | Thread discovery, loop storage, handoff |
+| `hl-mux` | Persistent terminal server, TCP and SSH transports, event journal, agent state detection from screen output, automations | Terminal pane, remote transport, "is this agent busy or blocked" |
+| `hyperlattice` (CLI) | `mux`, `machine`, `hosts`, `nodes`, `handoff`, `context` commands | Admin and debugging surface for the daemon |
+
+### Gaps in what survived
+
+- **Cursor means `cursor-agent`.** The reader covers `~/.cursor/acp-sessions`. Chats from the Cursor IDE are not read. Cursor IDE users still get live diffs, but no thread title, plan or read set.
+- **File paths are buried in display strings.** Readers produce tool calls with a kind (edit, read) and a title such as `Read  src/login.rs`. We need structured paths.
+- **Project identity is a local folder path.** Two clones on two machines look unrelated.
+- **No file watcher, no live diff, no loop, no MCP server, no hooks.** The old MCP server was tied to the removed orchestrator. It is in the `pre-purge` tag if parts are useful.
+- **No GUI.**
+- **Tests fail on Windows.** See section 9.
+
+## 4. Architecture
+
+```mermaid
+flowchart LR
+  subgraph You["Your machine"]
+    T3["T3 Code"]
+    CC["Claude Code"]
+    FS[("worktrees and session logs")]
+    D["hl-daemon"]
+    App["Desktop app (Tauri)"]
+    T3 --> FS
+    CC --> FS
+    FS --> D
+    D <--> App
+    CC <-. "hooks and MCP" .-> D
+  end
+  subgraph Sam["Sam's machine"]
+    SD["hl-daemon"]
+    SFS[("worktrees and session logs")]
+    SFS --> SD
+  end
+  D <-- "Tailscale or SSH, later a hub" --> SD
+```
+
+### New code
+
+| Path | Contents |
+| --- | --- |
+| `crates/daemon` | Discovery, watching, diffing, local API, peer sync, policy enforcement |
+| `crates/loop` | Claims, overlap detection, digests, channel. Pure logic over the context store, no I/O of its own |
+| `crates/mcp` | MCP server exposing the loop tools. A thin client of the daemon |
+| `apps/desktop` | Tauri shell and web frontend |
+| `crates/hub` | Phase 7 only |
+
+The daemon is separate from the mux server. A crash in diffing must not kill anyone's terminals.
+
+### Decisions
+
+| Question | Choice | Reason |
+| --- | --- | --- |
+| Desktop framework | Tauri | Keeps the Rust engine in-process or one socket away, and gives us web diff and terminal components |
+| Diff component | Monaco diff or CodeMirror merge, picked by the Phase 0 spike | Large-file behavior matters more than features |
+| App to daemon | Local WebSocket with JSON messages, bound to loopback with a token file | Easy to debug, and embedded web views can use it |
+| Daemon to daemon | Same protocol over Tailscale or an SSH tunnel | No server to run or secure until teams need one |
+| Source of truth | The machine that owns the files | Peers cache. Nothing is uploaded to a third party |
+| File watching | `notify` crate with debounce, plus a periodic `git status` sweep | Watchers drop events, especially on large trees |
+
+## 5. Data model
+
+| Type | Key fields | Notes |
+| --- | --- | --- |
+| `Machine` | id, name, owner, online | Extends the saved machines in `machine.rs` |
+| `Repo` | id, remote URL (normalized), root commit | Lets two clones be recognized as one project |
+| `Worktree` | id, repo, path, branch, merge base | The path never leaves the machine. Peers see repo-relative paths |
+| `Thread` | id, tool, native id, worktree, title, state | Built from `history::Found` |
+| `FileChange` | worktree, path, hunks, time, author | `author` is a thread, a human, or unknown |
+| `Activity` | thread, path, kind (reading, writing, next) | Presence |
+| `Claim` | thread, globs, expiry | Extends `OwnershipRecord` |
+| `Digest` | thread, title, goal, files touched, plan, updated | Small by design |
+| `Loop` | id, repo, brief, members, channel | Maps to a context scope |
+| `Member` | person or agent, role | Viewer, Participant, Editor, Admin |
+
+Every event carries a per-machine sequence number so a peer can reconnect and ask for "everything after N". Every action that changes state (claim, post, approve) carries a `requestId` so a retry counts once.
+
+### Attribution
+
+Who wrote a line is inferred, and the UI must say how sure it is.
+
+1. A session log records an edit to that path near the time of the change: **certain**.
+2. Only one thread is active in that worktree: **likely**.
+3. Otherwise: **unknown**, shown as unknown.
+
+Edits made through shell commands (`sed`, formatters, code generators) usually fall into case 2 or 3.
+
+## 6. Loops
+
+A loop is a set of threads working on one repository.
+
+- **Brief:** what the loop is for. Written by a person.
+- **Claims:** file globs a thread intends to change. They warn; they don't lock.
+- **Digests:** built without model calls from the title, latest user message, plan items and touched files. An agent may post a better summary itself.
+- **Channel:** short messages between members.
+- **Presence:** writing (from the watcher), reading (from session logs), next (from the plan).
+
+### Warnings
+
+| Condition | Severity |
+| --- | --- |
+| Two threads change overlapping lines of a file, compared against the merge base | High |
+| Two threads change the same file | Medium |
+| A thread writes inside another thread's claim | Medium |
+| A thread changes a file another thread read recently | Low |
+
+Low warnings appear in the UI only. They are not sent to agents, or agents will drown in them.
+
+### Agent tools
+
+| Tool | Returns |
+| --- | --- |
+| `loop_context(path?)` | Brief, claims and digests that matter for this file |
+| `loop_claim(globs, note)` | Claim result and any conflicts |
+| `loop_post(text, to?)` | Message id |
+| `loop_search(query)` | Exa results, cached per loop and labeled with the thread that asked |
+
+Responses are capped in size. The point is to replace re-reading each other's work, not to add to it.
+
+### Delivery
+
+Agents don't reliably call tools on their own, so warnings go through hooks where a tool has them (a pre-write check) and through MCP plus an `AGENTS.md` instruction where it doesn't. Which tools support a blocking pre-write hook is a Phase 0 question.
+
+Messages from other people's agents wait for your approval by default. A per-loop trust switch turns that off.
+
+## 7. Security and privacy
+
+This product shows one person's files to another. Get this wrong and nothing else matters.
+
+- Sharing is **off** until turned on, per worktree. Levels: Off, Loop, Org. A visible Pause button stops everything.
+- A built-in deny list (`.env*`, `*.pem`, `*.key`, `secrets/`, SSH and cloud credential files) applies before anything leaves the machine. Users can add entries, not remove built-ins. Git-ignored files are never shared.
+- Scan outgoing hunks for token-shaped strings and redact them. This reduces leaks but will not catch all of them; say so in the UI.
+- Session transcripts are not shared by default. Digests are, and the owner can read exactly what is sent.
+- Policy is enforced by the daemon that owns the files, never by a peer or hub.
+- Viewing is the only remote capability through Phase 6. No remote command execution and no remote file writes.
+- Digests and messages from peers are untrusted input to an agent. Deliver them as labeled data, never as instructions.
+
+## 8. Phases
+
+Sizes are relative: S, M, L. Each phase ends with a test you can watch.
+
+### Phase 0: spikes and cleanup (S)
+
+Cheap answers to questions that could change the plan.
+
+- [ ] Get the test suite green on Windows, or mark platform-specific tests with `cfg(unix)` and a reason.
+- [ ] Run CI on Windows, macOS and Linux.
+- [ ] Spike: T3 Code inside a Tauri web view. Check auth, frame restrictions and keyboard shortcuts.
+- [ ] Spike: watch a large repository on Windows during an agent run. Measure dropped events and CPU.
+- [ ] Spike: diff component with a 10,000-line file updating once a second.
+- [ ] List hook support per tool: Claude Code, Codex, Cursor, Devin, Pi.
+- [ ] Pi: confirm the license of `earendil-works/pi`, its RPC or SDK mode, its session format, and whether Pi Roam accepts plugins.
+- [ ] Talk to five people who run more than one agent. Ask what broke last week. This can cancel later phases.
+
+**Exit:** a one-page note with each answer, and the plan updated to match.
+
+### Phase 1: daemon (L)
+
+Find threads, map them to folders, watch, stream diffs.
+
+- [ ] `crates/daemon` with a single-instance lock, config, logs.
+- [ ] Discovery: run `history::scan_cached` on an interval and on session log changes.
+- [ ] Add structured `paths` to tool calls in each history reader.
+- [ ] Repo identity from the normalized remote URL and root commit.
+- [ ] Worktree watcher with debounce, ignore rules, deny list and `git status` sweep.
+- [ ] Diff engine: hunks against `HEAD` and against the thread's starting snapshot.
+- [ ] Append-only event log with sequence numbers and size limits.
+- [ ] Local API: list machines, threads and changes; subscribe from a sequence number.
+- [ ] CLI: `hyperlattice daemon start|status|stop`, `hyperlattice threads`, `hyperlattice watch <thread>`.
+
+**Exit:** run Claude Code and Codex in two folders. `hyperlattice watch` prints each diff within one second, correctly attributed. Restart the daemon and nothing is lost or duplicated.
+
+### Phase 2: desktop app, own machine (M)
+
+- [ ] Tauri shell that starts or attaches to the daemon.
+- [ ] Left sidebar: machines, then tools, then threads, with state.
+- [ ] Thread tabs: Diff, Live. Environment and Terminal come in Phase 4.
+- [ ] Live tab: follow mode (jump to the latest edit), replay scrubber, attribution gutter.
+- [ ] Settings at bottom left: per-worktree sharing, deny list, pause.
+- [ ] Installer for Windows and macOS.
+
+**Exit:** use it daily for a week in place of opening an editor to check what an agent did. Write down every time you opened the editor anyway, and why.
+
+### Phase 3: second machine (M)
+
+This is the first version that does something an editor can't.
+
+- [ ] Peer connection over Tailscale, reusing `machine` and `nodes` discovery; SSH tunnel as fallback.
+- [ ] Pairing: one-time code, per-peer token, revocable.
+- [ ] Enforce sharing levels and deny list on the sending side.
+- [ ] Reconnect and catch up by sequence number.
+- [ ] Show offline machines with the time of their last update.
+- [ ] Adversarial tests: a peer requests denied paths, `../` paths, symlinks out of the worktree, and unshared worktrees.
+
+**Exit:** the demo in section 2, steps 1 and 2, on two real machines on different networks.
+
+### Phase 4: embeds and terminals (M)
+
+| Kind | Tools | Treatment |
+| --- | --- | --- |
+| Web app | T3 Code, code-server | Web view in the Environment tab |
+| Terminal agent | Claude Code, Codex CLI, Grok Build, Pi | Terminal tab backed by `hl-mux` |
+| Native app | Cursor, VS Code, Ghostty | "Open in" button. Diff and Live still work |
+
+- [ ] Environment tab for web apps, with a configurable URL per thread.
+- [ ] Terminal tab with xterm.js speaking to the mux server.
+- [ ] Use `detect.rs` to show working, blocked and idle in the sidebar.
+- [ ] Embedding another person's environment is out of scope. You see their diffs, not their app.
+
+**Exit:** start, watch and answer a Claude Code thread without leaving Hyperlattice.
+
+### Phase 5: loops (L)
+
+- [ ] `crates/loop`: claims, overlap detection, digests, channel, on the existing context store.
+- [ ] Loop sync between daemons. Claims conflict rule: both stand and both are warned.
+- [ ] `crates/mcp` with the four tools in section 6.
+- [ ] Hooks for tools that support them, installed only with consent and removable with one command.
+- [ ] Approval queue for inbound messages; first answer wins.
+- [ ] `loop_search` with Exa, per-loop cache and budget. Each team brings its own key or uses credits you allocate.
+- [ ] Dependency changelog monitors through Exa, off by default.
+- [ ] Fork a teammate's thread into your own tool using the handoff package.
+- [ ] `@` mentions in the channel.
+
+**Exit:** demo step 3. An agent gets a warning before writing into a claimed file and changes course without a person stepping in.
+
+### Phase 6: benchmark (M)
+
+Prove that loops help before building more of them. Details in section 10.
+
+**Exit:** a published result, including the case where loops don't help.
+
+### Phase 7: teams (L, only if earlier phases earn it)
+
+- [ ] `crates/hub`: relay and presence, end-to-end encrypted so the hub can't read diffs.
+- [ ] Accounts, orgs and roles that carry down from org to loop to thread.
+- [ ] Agents get roles too: Editor on their own claims, Participant elsewhere.
+- [ ] A link for every thread, change and warning.
+- [ ] Optional Pi extension as a first-class agent, depending on Phase 0.
+
+## 9. Testing
+
+| Layer | How |
+| --- | --- |
+| Overlap detection, claims, redaction | Pure unit tests and property tests |
+| History readers | Recorded fixtures per tool and version |
+| Watcher and diff | Real Git repositories in temp folders, including renames, binary files, rebases and branch switches |
+| Sync | Two daemons in one test with injected disconnects, duplicates and reordering |
+| Security | The adversarial cases in Phase 3, run on every change |
+| End to end | Scripted fake agents that edit files on a schedule |
+
+State after the purge, on Windows: formatting and Clippy pass with warnings denied. Tests: 610 passed, 109 failed, across `hl-engine`, `hl-mux` and `hyperlattice`. Causes seen so far are CRLF line endings in handoff tests, tests that spawn Unix programs, and one test that reads this machine's real Tailscale network. The mux, handoff, history and context sources are unchanged by the purge, but the same tests have not been run on the old tree, so "failed before the purge too" is not proven.
+
+## 10. The benchmark
+
+Research on cooperating agents (CooperBench) reported that agents did about 30% worse working together than one agent doing both tasks. So the claim "loops help" has to be measured.
+
+- **Tasks:** pairs of features in the same repository that touch shared code.
+- **Arms:** (a) two agents, no loop; (b) two agents with loop; (c) one agent doing both.
+- **Measures:** tasks passing their tests after merge, merge conflicts, wall time, total tokens including loop and search tokens, warnings raised and how many mattered.
+- **Controls:** same model, same prompts, several runs per pair.
+
+Loops need to beat (a) clearly. If they don't, ship Hyperlattice as a viewer and drop the agent-facing tools.
+
+## 11. Risks
+
+| Risk | What we do | Stop or change course if |
+| --- | --- | --- |
+| Editors and agent apps add this | Stay cross-tool and cross-machine | Pi Roam or Cursor shows other tools' work side by side |
+| Nobody wants to watch agents live | Interview in Phase 0, use it daily in Phase 2 | After a week you still open the editor instead |
+| Tools change their session formats | Diffs don't depend on them; fixtures catch breakage | Keeping readers working takes most of the week |
+| Warnings are noisy | Severity levels, low ones never reach agents | Users mute warnings |
+| A secret leaks to a peer | Off by default, deny list, sender-side enforcement | Any leak pauses feature work |
+| Embeds break | They are optional; Diff and Live never depend on them | Upkeep outweighs use |
+| Scope | One demo, phases in order | A later phase starts before the earlier exit test passes |
+
+## 12. Open questions
+
+1. Who is the first user: a hackathon team or a small company? Hackathons make Phase 3 urgent and Phase 7 irrelevant.
+2. Is the daemon open source and the hub paid?
+3. Does the name stay?
+4. Which tools are in the first demo? The plan assumes T3 Code, Codex and Cursor. Cursor IDE chat reading is extra work (see section 3).
+
+## 13. First tasks
+
+1. Commit the purge on `pivot/loops`.
+2. Fix or gate the Windows test failures.
+3. Run the T3 Code embed spike and the watcher spike.
+4. Add `paths` to tool calls in the Claude reader.
+5. Stand up `crates/daemon` with discovery and `hyperlattice threads`.

@@ -321,4 +321,4 @@ case "$path_action" in
     added) echo "Added Hyperlattice to PATH in $path_profile. Open a new terminal or source that file." ;;
     updated) echo "Updated the Hyperlattice PATH entry in $path_profile. Open a new terminal or source that file." ;;
 esac
-echo "Run: hyperlattice"
+echo "Run: hyperlattice --help"
