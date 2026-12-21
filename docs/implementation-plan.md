@@ -43,11 +43,8 @@ The purge kept four crates.
 ### Gaps in what survived
 
 - **Cursor means `cursor-agent`.** The reader covers `~/.cursor/acp-sessions`. Chats from the Cursor IDE are not read. Cursor IDE users still get live diffs, but no thread title, plan or read set.
-- **File paths are buried in display strings.** Readers produce tool calls with a kind (edit, read) and a title such as `Read  src/login.rs`. We need structured paths.
 - **Project identity is a local folder path.** Two clones on two machines look unrelated.
-- **No file watcher, no live diff, no loop, no MCP server, no hooks.** The old MCP server was tied to the removed orchestrator. It is in the `pre-purge` tag if parts are useful.
-- **No GUI.**
-- **Tests fail on Windows.** See section 9.
+- **No loop, no MCP server, no hooks.** The old MCP server was tied to the removed orchestrator. It is in the `pre-purge` tag if parts are useful.
 
 ## 4. Architecture
 
@@ -90,7 +87,7 @@ The daemon is separate from the mux server. A crash in diffing must not kill any
 | Question | Choice | Reason |
 | --- | --- | --- |
 | Desktop framework | Tauri | Keeps the Rust engine in-process or one socket away, and gives us web diff and terminal components |
-| Diff component | Monaco diff or CodeMirror merge, picked by the Phase 0 spike | Large-file behavior matters more than features |
+| Diff component | CodeMirror merge for the Live tab, plain hunks from the daemon for the Diff tab | It only renders visible lines and takes a custom gutter for attribution. Chosen without the Phase 0 spike, so large files are unproven |
 | App to daemon | Local WebSocket with JSON messages, bound to loopback with a token file | Easy to debug, and embedded web views can use it |
 | Daemon to daemon | Same protocol over Tailscale or an SSH tunnel | No server to run or secure until teams need one |
 | Source of truth | The machine that owns the files | Peers cache. Nothing is uploaded to a third party |
@@ -121,7 +118,7 @@ Who wrote a line is inferred, and the UI must say how sure it is.
 2. Only one thread is active in that worktree: **likely**.
 3. Otherwise: **unknown**, shown as unknown.
 
-Edits made through shell commands (`sed`, formatters, code generators) usually fall into case 2 or 3.
+Claude Code also logs which files a shell command changed. That counts as certain only if no other thread was active in the worktree. Other tools' shell edits fall into case 2 or 3.
 
 ## 6. Loops
 
@@ -157,7 +154,7 @@ Responses are capped in size. The point is to replace re-reading each other's wo
 
 ### Delivery
 
-Agents don't reliably call tools on their own, so warnings go through hooks where a tool has them (a pre-write check) and through MCP plus an `AGENTS.md` instruction where it doesn't. Which tools support a blocking pre-write hook is a Phase 0 question.
+Agents don't reliably call tools on their own, so warnings go through hooks where a tool has them (a pre-write check) and through MCP plus an `AGENTS.md` instruction where it doesn't. All five tools document a blocking pre-write hook; see [phase-0-notes.md](phase-0-notes.md).
 
 Messages from other people's agents wait for your approval by default. A per-loop trust switch turns that off.
 
@@ -181,41 +178,43 @@ Sizes are relative: S, M, L. Each phase ends with a test you can watch.
 
 Cheap answers to questions that could change the plan.
 
-- [ ] Get the test suite green on Windows, or mark platform-specific tests with `cfg(unix)` and a reason.
-- [ ] Run CI on Windows, macOS and Linux.
-- [ ] Spike: T3 Code inside a Tauri web view. Check auth, frame restrictions and keyboard shortcuts.
+- [x] Get the test suite green on Windows, or mark platform-specific tests with `cfg(unix)` and a reason.
+- [x] Run CI on Windows, macOS and Linux. The workflow is written; it runs once the branch is pushed.
+- [ ] Spike: T3 Code inside a Tauri web view. Partly answered: it refuses to be framed, so it needs a native child web view. Auth and keyboard shortcuts are open.
 - [ ] Spike: watch a large repository on Windows during an agent run. Measure dropped events and CPU.
 - [ ] Spike: diff component with a 10,000-line file updating once a second.
-- [ ] List hook support per tool: Claude Code, Codex, Cursor, Devin, Pi.
-- [ ] Pi: confirm the license of `earendil-works/pi`, its RPC or SDK mode, its session format, and whether Pi Roam accepts plugins.
+- [x] List hook support per tool: Claude Code, Codex, Cursor, Devin, Pi.
+- [x] Pi: confirm the license of `earendil-works/pi`, its RPC or SDK mode, its session format, and whether Pi Roam accepts plugins.
 - [ ] Talk to five people who run more than one agent. Ask what broke last week. This can cancel later phases.
 
-**Exit:** a one-page note with each answer, and the plan updated to match.
+**Exit:** a one-page note with each answer, and the plan updated to match. The answers so far are in [phase-0-notes.md](phase-0-notes.md).
 
 ### Phase 1: daemon (L)
 
 Find threads, map them to folders, watch, stream diffs.
 
-- [ ] `crates/daemon` with a single-instance lock, config, logs.
-- [ ] Discovery: run `history::scan_cached` on an interval and on session log changes.
-- [ ] Add structured `paths` to tool calls in each history reader.
-- [ ] Repo identity from the normalized remote URL and root commit.
-- [ ] Worktree watcher with debounce, ignore rules, deny list and `git status` sweep.
-- [ ] Diff engine: hunks against `HEAD` and against the thread's starting snapshot.
-- [ ] Append-only event log with sequence numbers and size limits.
-- [ ] Local API: list machines, threads and changes; subscribe from a sequence number.
-- [ ] CLI: `hyperlattice daemon start|status|stop`, `hyperlattice threads`, `hyperlattice watch <thread>`.
+- [x] `crates/daemon` with a single-instance lock, config, logs.
+- [x] Discovery: run `history::scan_cached` on an interval and on session log changes.
+- [x] Structured paths and times for each tool call. Built as a separate incremental reader, `history::activity`, because attribution needs start and end times, and changing `ToolCall` would have invalidated every cached history.
+- [x] Repo identity from the normalized remote URL and root commit.
+- [x] Worktree watcher with debounce, ignore rules, deny list and `git status` sweep.
+- [x] Diff engine: hunks against `HEAD` and against the thread's starting snapshot.
+- [x] Append-only event log with sequence numbers and size limits.
+- [x] Local API: list machines, threads and changes; subscribe from a sequence number.
+- [x] CLI: `hyperlattice daemon start|status|stop`, `hyperlattice threads`, `hyperlattice watch <thread>`.
 
 **Exit:** run Claude Code and Codex in two folders. `hyperlattice watch` prints each diff within one second, correctly attributed. Restart the daemon and nothing is lost or duplicated.
 
+**Exit status:** not run with real agents. Scripted Claude Code and Codex sessions cover the same steps in `crates/daemon/tests`. On 2026-12-21 Roy chose to go on to Phase 2 without it.
+
 ### Phase 2: desktop app, own machine (M)
 
-- [ ] Tauri shell that starts or attaches to the daemon.
-- [ ] Left sidebar: machines, then tools, then threads, with state.
-- [ ] Thread tabs: Diff, Live. Environment and Terminal come in Phase 4.
-- [ ] Live tab: follow mode (jump to the latest edit), replay scrubber, attribution gutter.
-- [ ] Settings at bottom left: per-worktree sharing, deny list, pause.
-- [ ] Installer for Windows and macOS.
+- [x] Tauri shell that starts or attaches to the daemon.
+- [x] Left sidebar: machines, then tools, then threads, with state.
+- [x] Thread tabs: Diff, Live. Environment and Terminal come in Phase 4.
+- [x] Live tab: follow mode (jump to the latest edit), replay scrubber, attribution gutter.
+- [x] Settings at bottom left: per-worktree sharing, deny list, pause. Sharing levels are saved but do nothing until Phase 3.
+- [x] Installer for Windows and macOS, unsigned.
 
 **Exit:** use it daily for a week in place of opening an editor to check what an agent did. Write down every time you opened the editor anyway, and why.
 
@@ -286,7 +285,9 @@ Prove that loops help before building more of them. Details in section 10.
 | Security | The adversarial cases in Phase 3, run on every change |
 | End to end | Scripted fake agents that edit files on a schedule |
 
-State after the purge, on Windows: formatting and Clippy pass with warnings denied. Tests: 610 passed, 109 failed, across `hl-engine`, `hl-mux` and `hyperlattice`. Causes seen so far are CRLF line endings in handoff tests, tests that spawn Unix programs, and one test that reads this machine's real Tailscale network. The mux, handoff, history and context sources are unchanged by the purge, but the same tests have not been run on the old tree, so "failed before the purge too" is not proven.
+After the purge, 109 tests failed on Windows. The causes were CRLF line endings in handoff tests, tests that spawn Unix programs, and one test that read the machine's real Tailscale network. They now pass, except for 22 that need a Unix shell or signals and are ignored on Windows with a reason.
+
+The daemon's tests last ran before its final launch and version changes. The desktop app has no tests.
 
 ## 10. The benchmark
 

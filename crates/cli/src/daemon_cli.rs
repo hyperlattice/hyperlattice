@@ -54,7 +54,7 @@ pub struct WatchArgs {
     json: bool,
 }
 
-fn home(paths: &Paths) -> Home {
+pub fn home(paths: &Paths) -> Home {
     Home {
         config: paths.config.clone(),
         data: paths.data.clone(),
@@ -120,14 +120,19 @@ pub async fn run(paths: &Paths, command: DaemonCommand) -> Result<()> {
             println!("Log: {}", home.log().display());
         }
         DaemonCommand::Run => {
-            let data = paths.data.clone();
-            let stores = move || Stores::discover(&Profiles::load(data.clone(), true));
-            server::run(home, Box::new(stores))
-                .await
-                .map_err(|error| eyre!(error))?;
+            serve(paths).await?;
         }
     }
     Ok(())
+}
+
+/// Runs the daemon in this process until it is stopped.
+pub async fn serve(paths: &Paths) -> Result<()> {
+    let data = paths.data.clone();
+    let stores = move || Stores::discover(&Profiles::load(data.clone(), true));
+    server::run(home(paths), Box::new(stores))
+        .await
+        .map_err(|error| eyre!(error))
 }
 
 pub async fn threads(paths: &Paths, args: ThreadsArgs) -> Result<()> {

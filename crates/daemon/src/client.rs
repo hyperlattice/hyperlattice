@@ -63,10 +63,7 @@ impl Client {
 
     /// Also returns the daemon's protocol version. `Status` and `Stop` work with all of them.
     pub async fn connect_any_version(home: &Home) -> Result<(Self, u32), Error> {
-        let endpoint: Endpoint = std::fs::read(home.endpoint())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or(Error::NotRunning)?;
+        let endpoint = home.read_endpoint().ok_or(Error::NotRunning)?;
         tokio::time::timeout(CONNECT_TIMEOUT, Self::open(endpoint))
             .await
             .map_err(|_| Error::NotRunning)?

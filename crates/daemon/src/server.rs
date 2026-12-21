@@ -45,6 +45,11 @@ impl Home {
         self.folder().join("endpoint.json")
     }
 
+    /// The running daemon's address. A crash can leave an old one behind.
+    pub fn read_endpoint(&self) -> Option<Endpoint> {
+        serde_json::from_slice(&std::fs::read(self.endpoint()).ok()?).ok()
+    }
+
     pub fn log(&self) -> PathBuf {
         self.folder().join("daemon.log")
     }
