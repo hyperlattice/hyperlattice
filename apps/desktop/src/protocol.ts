@@ -4,8 +4,11 @@
  */
 import * as v from "valibot";
 
+/** Many IDs are hashes in the form of a UUID, without its version digits. */
+const ID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/;
+
 const uuid = <const Name extends string>(name: Name) =>
-  v.pipe(v.string(), v.uuid(), v.brand(name));
+  v.pipe(v.string(), v.regex(ID), v.brand(name));
 
 export const MachineId = uuid("MachineId");
 export const ThreadId = uuid("ThreadId");
