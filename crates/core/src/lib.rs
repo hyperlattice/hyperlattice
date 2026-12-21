@@ -41,6 +41,6 @@ pub use orchestration::{
 };
 pub use session::{
     HistoryCursor, HistorySearchHit, Project, SessionConfig, SessionMeta, SessionStatus,
-    clean_session_title, display_session_title, is_opaque_session_id,
+    clean_session_title, display_session_title, is_opaque_session_id, visible_message,
 };
 pub use usage::{TokenSpend, UsageState, UsageWindow, compare_quota_headroom};

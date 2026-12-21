@@ -11,3 +11,14 @@ Start the daemon on each machine with `hyperlattice daemon start`. Both machines
 Inviting and joining enable incoming peer connections. Each direction has its own token. A machine can request shared diffs and revisions but cannot use the connection to run commands or write files. Filtering and redaction reduce the chance of sharing secrets but can miss them. Review files and titles before sharing.
 
 To revoke a direct pairing use `hyperlattice peer unpair <machine-id>` with the ID from the list. Do this on both machines before pairing again. Cached data on another machine cannot be erased remotely. Membership in a shared hub is independent of direct pairing.
+
+## Join a chat live
+
+A paired machine sees the threads of the worktrees you share, but not their chats. To let others into one:
+
+1. Share the thread's worktree in Settings.
+2. Open the thread and choose **Share live**, then **Let others join**.
+
+Others can now select the thread under your machine and read the chat as it happens. You see their initials at the top of the thread. They get messages, the agent's thoughts, commands and the names of shared files. Your daemon leaves out what commands print, what files contain and the names of files you don't share. It also removes strings that look like keys, which doesn't catch everything.
+
+What they write appears in your thread with **Send to agent** and **Decline**. The agent gets it only after you choose **Send to agent**. **Stop sharing**, pausing, or turning off sharing for the worktree ends their access at once.

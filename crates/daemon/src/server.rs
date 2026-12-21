@@ -1,5 +1,6 @@
 //! Runs the daemon: one process per data folder, answering clients on the loopback interface.
 
+use crate::chat::{self, Chats};
 use crate::core::{self, Message as CoreMessage, Options};
 use crate::hub::{self, Hub};
 use crate::log::{self, note};
@@ -96,6 +97,7 @@ pub(crate) struct Shared {
     pub peers: Peers,
     pub loops: Loops,
     pub hub: Hub,
+    pub chats: Chats,
 }
 
 impl Shared {
@@ -214,6 +216,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         peers: Peers::load(&home)?,
         loops: Loops::load(&home)?,
         hub,
+        chats: Chats::default(),
         home: home.clone(),
     });
     let options = Options {
@@ -393,7 +396,7 @@ async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
                         let shared = shared.clone();
                         let outgoing = wire.outgoing.clone();
                         tokio::spawn(async move {
-                            let result = answer_slowly(&shared, call).await;
+                            let result = answer_slowly(&shared, access, call).await;
                             let _ = outgoing.send(text_of(&reply(id, result))).await;
                         });
                         continue;
@@ -608,6 +611,8 @@ fn next_batch(store: &Store, seq: u64) -> Result<Option<(Vec<Message>, u64)>, St
 /// Whether the event log on this machine is enough to answer the call.
 fn is_quick(call: &Call, access: Access, here: MachineId) -> bool {
     match (access, call) {
+        // These check for themselves what a peer may do.
+        (Access::Peer(_), Call::Chat { .. } | Call::Say { .. }) => false,
         // Peers may only ask about this machine, and `share` refuses everything else.
         (Access::Peer(_), _) => true,
         (
@@ -673,8 +678,13 @@ fn answer(store: &Store, shared: &Shared, call: Call) -> Result<Value, String> {
 }
 
 /// Answers calls that may take a while.
-async fn answer_slowly(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
+async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Result<Value, String> {
     match call {
+        Call::Chat { .. } | Call::Say { .. } | Call::Waiting | Call::Admit { .. } => {
+            chat::answer(shared, access, call).await
+        }
+        // `is_quick` sends everything else that peers ask to `share`.
+        _ if matches!(access, Access::Peer(_)) => Err("unexpected request".into()),
         Call::Changes(_)
         | Call::Diff { .. }
         | Call::File { .. }

@@ -154,6 +154,34 @@ fn find_closing_tag(text: &str, tag_lower: &str) -> Option<usize> {
     None
 }
 
+/// What a person wrote in a message, without the blocks that tools add around it. Everything
+/// else stays as it is, including other tags.
+pub fn visible_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('<') {
+        let (before, tagged) = rest.split_at(at);
+        out.push_str(before);
+        match parse_opening_tag(tagged) {
+            Some((tag, open)) if WRAPPER_TAGS.contains(&tag.as_str()) => {
+                match find_closing_tag(&tagged[open..], &tag) {
+                    Some(end) => rest = &tagged[open + end..],
+                    None => {
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push('<');
+                rest = &tagged[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    strip_ansi(out.trim())
+}
+
 fn strip_wrapper_blocks(text: &str) -> String {
     let mut rest = text.trim();
     loop {

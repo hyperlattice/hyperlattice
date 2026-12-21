@@ -6,14 +6,15 @@
 use crate::settings::Settings;
 use chrono::{DateTime, Utc};
 use hl_core::{
-    Author, Body, ChangeKind, Claim, Digest, Event, Loop, LoopAction, LoopId, Machine, MachineId,
-    Post, PostId, Presence, RequestId, Role, SessionId, Warning, WorktreeId,
+    Author, Body, ChangeKind, Claim, Digest, Event, Hunk, Loop, LoopAction, LoopId, Machine,
+    MachineId, PlanItem, Post, PostId, Presence, RequestId, Role, SessionId, ToolKind, ToolStatus,
+    Warning, WorktreeId,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -75,6 +76,23 @@ pub enum Call {
         machine: Option<MachineId>,
         change: u64,
     },
+    /// A thread's conversation. Another machine only gets it while the thread's owner keeps
+    /// the chat open. Replies with `Chat`.
+    Chat {
+        machine: Option<MachineId>,
+        thread: SessionId,
+        /// The `version` the caller already has.
+        known: Option<String>,
+        /// How many of the newest log entries to read.
+        limit: u32,
+    },
+    /// Sends a message to a thread's agent. From another machine it first waits for the
+    /// thread's owner to approve it.
+    Say {
+        machine: Option<MachineId>,
+        thread: SessionId,
+        text: String,
+    },
     /// The caller's loops as this machine changed them, including changes from before the
     /// caller joined. Replies with `Vec<LoopOp>`, oldest first.
     LoopOps,
@@ -89,6 +107,14 @@ pub enum Call {
     SaveSettings(Settings),
     Stop,
 
+    /// Messages from other people that wait to be sent to an agent here. Replies with
+    /// `Vec<GuestMessage>`.
+    Waiting,
+    /// Sends a waiting message to the agent, or drops it.
+    Admit {
+        message: String,
+        approve: bool,
+    },
     /// This machine, then every paired one. Replies with `Vec<Machine>`.
     Machines,
     /// Creates a one-time code for pairing. Replies with `Invitation`.
@@ -292,6 +318,8 @@ pub enum Message {
     Forgotten(MachineId),
     /// The state, warnings, or inbox of a loop changed. Ask for `Loops` again.
     LoopChanged(LoopId),
+    /// All messages from other people that now wait for approval.
+    Waiting(Vec<GuestMessage>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -359,6 +387,107 @@ pub struct FileDiff {
     pub body: Body,
     /// Everyone who wrote a part of it. Empty if it changed before it was watched.
     pub authors: Vec<Author>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Chat {
+    pub version: String,
+    /// `None` when the caller already has this version.
+    pub items: Option<Vec<ChatItem>>,
+    /// The log has older entries than `limit` allowed.
+    pub earlier: bool,
+    /// Whether others may read and write in it.
+    pub open: bool,
+    /// The other people who have it on screen.
+    pub viewers: Vec<String>,
+    /// Messages that wait for the owner. A guest only sees their own.
+    pub waiting: Vec<GuestMessage>,
+    pub reach: Reach,
+    /// The agent is answering a message that was sent from here.
+    pub sending: bool,
+    /// Why the last message sent from here failed.
+    pub problem: Option<String>,
+}
+
+/// What happens to a message the caller writes in a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// T3 Code passes it on, after the agent's current turn.
+    T3Code,
+    /// The tool continues its session for one turn.
+    Resume,
+    /// It waits for the owner of the thread.
+    Approval,
+    /// This tool takes no messages from outside.
+    None,
+}
+
+/// `seq` is the item's place in the session log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatItem {
+    User {
+        seq: u64,
+        text: String,
+    },
+    /// Markdown.
+    Text {
+        seq: u64,
+        text: String,
+    },
+    Thought {
+        seq: u64,
+        text: String,
+    },
+    Tool {
+        seq: u64,
+        #[serde(rename = "tool")]
+        kind: ToolKind,
+        status: ToolStatus,
+        /// The tool's own name for it.
+        name: String,
+        /// Its main argument, such as a command or a path.
+        about: String,
+        /// Never sent to other machines.
+        output: String,
+        files: Vec<ToolFile>,
+    },
+    Plan {
+        seq: u64,
+        steps: Vec<PlanItem>,
+    },
+    /// The agent asked a person something.
+    Question {
+        seq: u64,
+        text: String,
+        detail: String,
+    },
+    Note {
+        seq: u64,
+        text: String,
+        failed: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    /// Never sent to other machines, which ask for the diff instead.
+    pub hunks: Vec<Hunk>,
+}
+
+/// A message to an agent from someone who doesn't own its thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuestMessage {
+    pub id: String,
+    pub thread: SessionId,
+    pub machine: MachineId,
+    pub name: String,
+    pub text: String,
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

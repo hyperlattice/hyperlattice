@@ -39,6 +39,8 @@ pub struct Notes {
 }
 pub enum Message {
     Notes(oneshot::Sender<HashMap<SessionId, Notes>>),
+    /// Where a thread's session log is.
+    Source(SessionId, oneshot::Sender<Option<Source>>),
     Observed(WorktreeId, Outcome),
     Found {
         found: Vec<Found>,
@@ -126,6 +128,8 @@ pub struct Core {
     machine: MachineId,
     settings: Settings,
     threads: HashMap<SessionId, Track>,
+    /// The session logs of all threads, including those too old to watch.
+    sources: HashMap<SessionId, Source>,
     watched: HashMap<WorktreeId, Watched>,
     evidence: Vec<Evidence>,
     unsettled: Vec<Unsettled>,
@@ -169,6 +173,7 @@ pub fn run(
         store,
         settings: options.settings,
         threads: HashMap::new(),
+        sources: HashMap::new(),
         watched: HashMap::new(),
         evidence: Vec::new(),
         unsettled,
@@ -214,6 +219,9 @@ impl Core {
                         let _ = reply.send(self.store.import_ops(ops).map_err(storage)?);
                     }
                     Message::Blocked(threads) => self.set_blocked(&threads)?,
+                    Message::Source(id, reply) => {
+                        let _ = reply.send(self.sources.get(&id).cloned());
+                    }
                     Message::Notes(reply) => {
                         let _ = reply.send(
                             self.threads
@@ -332,6 +340,10 @@ impl Core {
         }
         let window = self.window();
         let mut seen = HashSet::new();
+        self.sources = found
+            .iter()
+            .map(|found| (found.session_id(), found.source.clone()))
+            .collect();
         for found in found {
             if found.updated_at < window {
                 continue;

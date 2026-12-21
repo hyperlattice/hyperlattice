@@ -5,6 +5,7 @@ import { Connection } from "./connection";
 import {
   type Call,
   type Event,
+  GuestMessage,
   HubStatus,
   Invitation,
   type LoopAction,
@@ -55,6 +56,8 @@ export type Snapshot = {
   collisions: ReadonlyMap<ThreadId, readonly Collision[]>;
   /** Posts that wait for approval. */
   inbox: readonly Pending[];
+  /** Messages from other people to agents here, which wait for approval. */
+  waiting: readonly GuestMessage[];
   /** Why the loops and the inbox could not be read. */
   loopsProblem: string | null;
   hub: HubStatus | null;
@@ -80,6 +83,7 @@ class Daemon {
     loops: new Map(),
     collisions: new Map(),
     inbox: [],
+    waiting: [],
     loopsProblem: null,
     hub: null,
   };
@@ -171,12 +175,13 @@ class Daemon {
     const missed: Push[] = [];
     this.#reads.add(missed);
     try {
-      const [status, settings, machines, threads, worktrees] = await Promise.all([
+      const [status, settings, machines, threads, worktrees, waiting] = await Promise.all([
         connection.call({ method: "status" }, Status),
         connection.call({ method: "settings" }, Settings),
         connection.call({ method: "machines" }, v.array(Machine)),
         connection.call({ method: "threads" }, v.array(Thread)),
         connection.call({ method: "worktrees" }, v.array(Worktree)),
+        connection.call({ method: "waiting" }, v.array(GuestMessage)),
         this.#readLoops(connection),
         this.#readHub(connection),
       ]);
@@ -188,6 +193,7 @@ class Daemon {
         arrivals: this.#arrivalsWith(machines),
         threads: byId(threads),
         worktrees: byId(worktrees),
+        waiting,
       });
     } finally {
       this.#reads.delete(missed);
@@ -251,6 +257,8 @@ class Daemon {
       if (arrived) this.#refresh.request();
     } else if ("forgotten" in push) {
       this.#forget(push.forgotten);
+    } else if ("waiting" in push) {
+      this.#update({ waiting: push.waiting });
     } else if ("loop_changed" in push) {
       this.#refreshLoops.request();
     } else if ("reset" in push) {
@@ -345,6 +353,11 @@ class Daemon {
   async decide(post: PostId, approve: boolean) {
     await this.#live().call({ method: "decide", params: { post, approve } }, v.boolean());
     this.#update({ inbox: this.#snapshot.inbox.filter((pending) => pending.post.id !== post) });
+  }
+
+  /** Sends a guest's message to the agent, or drops it. */
+  async admit(message: string, approve: boolean) {
+    await this.#live().call({ method: "admit", params: { message, approve } }, v.null());
   }
 
   async invite() {

@@ -12,12 +12,13 @@ The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) descr
 
 Each person keeps their own agent environment. Hyperlattice runs a small daemon on every machine that finds agent threads, watches the folders they work in, and shares a live picture with the people and agents in a loop. A desktop app shows that picture.
 
+The app is laid out like T3 Code. Machines are on the left, and each one opens to its threads. **The main area is the selected thread's chat.** You can read it as it happens, write to the agent, and join a teammate's chat live if they opened it. The diff, the edits as they happen, a preview and a terminal are optional panels on the right.
+
 The rule everything else follows: **watch the files, not the apps.** A diff comes from the filesystem and Git, so it works for any tool, including tools that don't exist yet. Reading a tool's session logs adds detail (who, why, what next) but is never required to see a change.
 
 ### Not building
 
-- Another agent loop or model router. Each person uses their own subscription or key.
-- Another chat UI for Claude or Codex.
+- Another agent loop or model router. Each person uses their own subscription or key. The chat reads a tool's own session log and hands messages to that tool.
 - A code editor. The diff view is read-only.
 - A sandbox or cloud execution service.
 - A TUI.
@@ -27,7 +28,7 @@ The rule everything else follows: **watch the files, not the apps.** A diff come
 Sam runs a Cursor agent on their laptop. Ana runs Codex on hers. You run a T3 Code thread on yours. All three are in one loop on one repository.
 
 1. You open Hyperlattice and see three threads under three machines.
-2. You click Sam's thread and watch their files change as the agent edits them.
+2. You click Sam's thread, which they opened to you. You read the chat as it happens and open the diff beside it. You write a message, and their agent gets it once Sam approves it.
 3. Ana's agent starts editing `auth/session.rs`, which Sam's thread claimed. Ana's agent gets a warning before the write, and you see the same warning.
 4. You scrub back ten minutes and see which thread wrote which lines.
 
@@ -91,7 +92,7 @@ The daemon is separate from the mux server. A crash in diffing must not kill any
 | Question | Choice | Reason |
 | --- | --- | --- |
 | Desktop framework | Tauri | Keeps the Rust engine in-process or one socket away, and gives us web diff and terminal components |
-| Diff component | CodeMirror merge for the Live tab, plain hunks from the daemon for the Diff tab | It only renders visible lines and takes a custom gutter for attribution. Chosen without the Phase 0 spike, so large files are unproven |
+| Diff component | CodeMirror merge for the Edits panel, plain hunks from the daemon for the Diff panel and the chat | It only renders visible lines and takes a custom gutter for attribution. Chosen without the Phase 0 spike, so large files are unproven |
 | App to daemon | Local WebSocket with JSON messages, bound to loopback with a token file | Easy to debug, and embedded web views can use it |
 | Daemon to daemon | Same protocol over Tailscale or an SSH tunnel | No server to run or secure until teams need one |
 | Source of truth | The machine that owns the files | Peers cache. Nothing is uploaded to a third party |
@@ -170,8 +171,10 @@ This product shows one person's files to another. Get this wrong and nothing els
 - A built-in deny list (`.env*`, `*.pem`, `*.key`, `secrets/`, SSH and cloud credential files) applies before anything leaves the machine. Users can add entries, not remove built-ins. Git-ignored files are never shared.
 - Scan outgoing hunks for token-shaped strings and redact them. This reduces leaks but will not catch all of them; say so in the UI.
 - Session transcripts are not shared by default. Digests are, and the owner can read exactly what is sent.
+- An owner can open one thread's chat to the people who can already see its worktree. They get messages, thoughts, commands and the names of shared files. Tool output, file contents and hidden file names are left out, and token-shaped strings are redacted.
+- What a guest writes in an open chat waits on the owner's machine. It reaches the agent only after the owner approves it, with the guest's name on it.
 - Policy is enforced by the daemon that owns the files, never by a peer or hub.
-- Viewing is the only remote capability through Phase 6. No remote command execution and no remote file writes.
+- No remote command execution and no remote file writes. The only thing another person can send is a message that the owner approves first.
 - Digests and messages from peers are untrusted input to an agent. Deliver them as labeled data, never as instructions.
 
 ## 8. Phases
@@ -214,9 +217,11 @@ Find threads, map them to folders, watch, stream diffs.
 ### Phase 2: desktop app, own machine (M)
 
 - [x] Tauri shell that starts or attaches to the daemon.
-- [x] Left sidebar: machines, then tools, then threads, with state.
-- [x] Thread tabs: Diff, Live. Environment and Terminal come in Phase 4.
-- [x] Live tab: follow mode (jump to the latest edit), replay scrubber, attribution gutter.
+- [x] Left sidebar: machines, each opening to its threads, with state.
+- [x] The thread's chat as the main area: messages, thoughts, grouped tool calls, plans.
+- [x] Composer. T3 Code threads get messages through `t3 thread send`, which queues them. Claude Code and Codex continue their session once, without a window. Cursor, Devin and Pi threads are read-only.
+- [x] Optional panels beside the chat: Diff and Edits. Preview and Terminal come in Phase 4.
+- [x] Edits panel: follow mode (jump to the latest edit), replay scrubber, attribution gutter.
 - [x] Settings at bottom left: per-worktree sharing, deny list, pause. Sharing levels are saved but do nothing until Phase 3.
 - [x] Installer for Windows and macOS, unsigned.
 
@@ -231,6 +236,7 @@ This is the first version that does something an editor can't.
 - [x] Enforce sharing levels and deny list on the sending side.
 - [x] Reconnect and catch up by sequence number.
 - [x] Show offline machines with the time of their last update.
+- [x] Live join: an owner opens a chat, others read it as it happens, everyone sees who is there, and guests' messages wait for approval. Not tried between two machines.
 - [ ] Adversarial tests: a peer requests denied paths, `../` paths, symlinks out of the worktree, and unshared worktrees. Unit tests of the sharing filter are written but have not been run. A test with two connected daemons is still missing.
 
 **Exit:** the demo in section 2, steps 1 and 2, on two real machines on different networks.
@@ -239,12 +245,12 @@ This is the first version that does something an editor can't.
 
 | Kind | Tools | Treatment |
 | --- | --- | --- |
-| Web app | T3 Code, code-server | Web view in the Environment tab |
-| Terminal agent | Claude Code, Codex CLI, Grok Build, Pi | Terminal tab backed by `hl-mux` |
+| Web app | T3 Code, code-server | Web view in the Preview panel |
+| Terminal agent | Claude Code, Codex CLI, Grok Build, Pi | Terminal panel backed by `hl-mux` |
 | Native app | Cursor, VS Code, Ghostty | "Open in" button. Diff and Live still work |
 
-- [x] Environment tab for web apps, with a configurable URL per thread.
-- [x] Terminal tab with xterm.js speaking to the mux server.
+- [x] Preview panel for web apps, with a configurable URL per thread.
+- [x] Terminal panel with xterm.js speaking to the mux server.
 - [x] Use `detect.rs` to show working, blocked and idle in the sidebar.
 - [x] Embedding another person's environment is out of scope. You see their diffs, not their app.
 

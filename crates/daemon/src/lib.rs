@@ -2,6 +2,7 @@
 //! streams attributed diffs.
 
 pub mod attribution;
+pub(crate) mod chat;
 pub mod client;
 mod core;
 pub mod diff;

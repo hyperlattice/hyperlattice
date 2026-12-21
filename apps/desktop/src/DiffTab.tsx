@@ -262,7 +262,7 @@ function rows(hunks: Hunk[]) {
   return rows;
 }
 
-const Hunks = memo(function Hunks({ hunks }: { hunks: Hunk[] }) {
+export const Hunks = memo(function Hunks({ hunks }: { hunks: Hunk[] }) {
   const [all, setAll] = useState(false);
   const lines = rows(hunks);
   const shown = all ? lines : lines.slice(0, SHOWN_LINES);

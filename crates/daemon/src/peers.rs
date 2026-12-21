@@ -332,7 +332,10 @@ pub async fn answer(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
         _ => {
             let machine = match &call {
                 Call::Changes(query) => query.machine,
-                Call::Diff { machine, .. } | Call::File { machine, .. } => *machine,
+                Call::Diff { machine, .. }
+                | Call::File { machine, .. }
+                | Call::Chat { machine, .. }
+                | Call::Say { machine, .. } => *machine,
                 _ => None,
             }
             .ok_or("choose a machine")?;

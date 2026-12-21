@@ -3,7 +3,7 @@
 use crate::policy::DenyList;
 use hl_core::{SessionId, WorktreeId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
 
@@ -34,6 +34,9 @@ pub struct Settings {
     pub search_budget: u32,
     /// Watches the changelogs of a loop's dependencies through `loop_search`.
     pub changelogs: bool,
+    /// Threads whose chats others may read and write in, if they can also see the thread's
+    /// worktree. Conversations are never shared otherwise.
+    pub open_chats: BTreeSet<SessionId>,
     /// Pages shown in the desktop app's Environment tab, by thread.
     pub environments: BTreeMap<SessionId, String>,
     /// The page for T3 Code threads without one of their own.
@@ -61,6 +64,7 @@ impl Default for Settings {
             peer_port: 47_410,
             search_budget: 200,
             changelogs: false,
+            open_chats: BTreeSet::new(),
             environments: BTreeMap::new(),
             t3_code_url: "http://127.0.0.1:3773".into(),
             paused: false,

@@ -8,18 +8,19 @@ use crate::git;
 use crate::loops;
 use crate::observer::behind_link;
 use crate::policy::{BUILT_IN, DenyList, is_plain_path};
-use crate::protocol::{Base, Call, ChangeQuery, Diff, Message, Revision, Status};
+use crate::protocol::{Base, Call, ChangeQuery, ChatItem, Diff, Message, Revision, Status};
 use crate::query;
 use crate::server::{Shared, cursor, json};
 use crate::settings::{Settings, Sharing};
 use crate::store::{ChangeFilter, Store};
 use hl_core::{
     Author, Body, Event, EventBody, FileChange, Hunk, LoopAction, LoopOp, MachineId, RepoId,
-    SessionId, Thread, Worktree, WorktreeId,
+    SessionId, Thread, ToolKind, Worktree, WorktreeId,
 };
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Keeps one reply well under what a peer accepts.
@@ -111,6 +112,104 @@ pub fn answer(
         }
         _ => return Err("only the owner of this machine can do that".into()),
     })
+}
+
+/// A chat as one guest may read it.
+pub(crate) struct OpenChat<'a> {
+    sight: Sight<'a>,
+    trees: Vec<WorktreeId>,
+}
+
+/// `None` unless the owner opened the chat and this peer can also see the thread itself.
+pub(crate) fn open_chat<'a>(
+    store: &'a Store,
+    shared: &Shared,
+    peer: MachineId,
+    thread: SessionId,
+) -> Result<Option<OpenChat<'a>>, String> {
+    if !shared.settings().open_chats.contains(&thread) {
+        return Ok(None);
+    }
+    let sight = Sight::open(store, shared, peer)?;
+    let trees = sight.threads.get(&thread).map(|t| t.worktrees.clone());
+    Ok(trees.map(|trees| OpenChat { sight, trees }))
+}
+
+const HIDDEN_FILE: &str = "a file that isn't shared";
+
+impl OpenChat<'_> {
+    /// What tools printed and read is left out, because it can hold any file's contents. So
+    /// are the names of files that the sharing rules hide.
+    pub fn items(&self, mut items: Vec<ChatItem>, cwd: Option<&Path>) -> Vec<ChatItem> {
+        let locate = |path: &str| {
+            let path = cwd.unwrap_or(Path::new("")).join(path);
+            self.trees.iter().find_map(|tree| {
+                let root = self.sight.trees.get(tree)?.path.as_deref()?;
+                let inside = path.strip_prefix(root).ok()?.to_str()?;
+                Some((*tree, inside.replace('\\', "/")))
+            })
+        };
+        let named: Vec<(WorktreeId, String)> = items
+            .iter()
+            .flat_map(|item| match item {
+                ChatItem::Tool { about, files, .. } => files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .chain([about.as_str()])
+                    .filter_map(locate)
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let allowed = self
+            .sight
+            .allowed(named.iter().map(|(tree, path)| (*tree, &**path)));
+        let shown = |path: &str| {
+            locate(path)
+                .filter(|file| allowed.contains(file))
+                .map(|(_, path)| path)
+        };
+        for item in &mut items {
+            match item {
+                ChatItem::User { text, .. }
+                | ChatItem::Text { text, .. }
+                | ChatItem::Thought { text, .. }
+                | ChatItem::Note { text, .. } => *text = prose(text),
+                ChatItem::Plan { steps, .. } => {
+                    for step in steps {
+                        step.content = prose(&step.content);
+                    }
+                }
+                ChatItem::Question { text, detail, .. } => {
+                    *text = prose(text);
+                    *detail = prose(detail);
+                }
+                ChatItem::Tool {
+                    kind,
+                    name,
+                    about,
+                    output,
+                    files,
+                    ..
+                } => {
+                    output.clear();
+                    files.retain_mut(|file| {
+                        file.hunks.clear();
+                        let path = shown(&file.path);
+                        path.map(|path| file.path = path).is_some()
+                    });
+                    *name = prose(name);
+                    *about = match kind {
+                        ToolKind::Read | ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
+                            shown(about).unwrap_or_else(|| HIDDEN_FILE.into())
+                        }
+                        _ => prose(about),
+                    };
+                }
+            }
+        }
+        items
+    }
 }
 
 /// The messages as this peer may see them, without the ones it may not see at all.

@@ -251,6 +251,93 @@ export const Forked = v.object({
 });
 export type Forked = v.InferOutput<typeof Forked>;
 
+const Outcome = v.picklist(["Pending", "InProgress", "Completed", "Failed"]);
+export type ToolStatus = v.InferOutput<typeof Outcome>;
+
+const ToolKind = v.picklist([
+  "Read",
+  "Edit",
+  "Delete",
+  "Move",
+  "Search",
+  "Execute",
+  "Think",
+  "Fetch",
+  "SwitchMode",
+  "Other",
+]);
+export type ToolKind = v.InferOutput<typeof ToolKind>;
+
+const ToolFile = v.object({
+  path: v.string(),
+  added: v.number(),
+  removed: v.number(),
+  /** Empty in another person's chat. */
+  hunks: v.array(Hunk),
+});
+export type ToolFile = v.InferOutput<typeof ToolFile>;
+
+const PlanStep = v.object({
+  content: v.string(),
+  status: v.picklist(["Pending", "InProgress", "Completed"]),
+});
+export type PlanStep = v.InferOutput<typeof PlanStep>;
+
+const seq = v.number();
+/** `seq` is the item's place in the session log. */
+export const ChatItem = v.variant("kind", [
+  v.object({ kind: v.literal("user"), seq, text: v.string() }),
+  v.object({ kind: v.literal("text"), seq, text: v.string() }),
+  v.object({ kind: v.literal("thought"), seq, text: v.string() }),
+  v.object({
+    kind: v.literal("tool"),
+    seq,
+    tool: ToolKind,
+    status: Outcome,
+    name: v.string(),
+    about: v.string(),
+    output: v.string(),
+    files: v.array(ToolFile),
+  }),
+  v.object({ kind: v.literal("plan"), seq, steps: v.array(PlanStep) }),
+  v.object({ kind: v.literal("question"), seq, text: v.string(), detail: v.string() }),
+  v.object({ kind: v.literal("note"), seq, text: v.string(), failed: v.boolean() }),
+]);
+export type ChatItem = v.InferOutput<typeof ChatItem>;
+
+/** A message to an agent from someone who doesn't own its thread. */
+export const GuestMessage = v.object({
+  id: v.string(),
+  thread: ThreadId,
+  machine: MachineId,
+  name: v.string(),
+  text: v.string(),
+  at: v.string(),
+});
+export type GuestMessage = v.InferOutput<typeof GuestMessage>;
+
+/** What happens to a message written in a chat. */
+const Reach = v.picklist(["t3_code", "resume", "approval", "none"]);
+export type Reach = v.InferOutput<typeof Reach>;
+
+export const Chat = v.object({
+  version: v.string(),
+  /** `null` when the app already has this version. */
+  items: v.nullable(v.array(ChatItem)),
+  /** The log has older entries than were asked for. */
+  earlier: v.boolean(),
+  /** Whether others may read and write in it. */
+  open: v.boolean(),
+  /** The other people who have it on screen. */
+  viewers: v.array(v.string()),
+  /** Messages that wait for the owner. A guest only sees their own. */
+  waiting: v.array(GuestMessage),
+  reach: Reach,
+  sending: v.boolean(),
+  problem: v.nullable(v.string()),
+});
+export type Chat = v.InferOutput<typeof Chat>;
+
 const Cursor = v.object({ log: v.string(), seq: v.number() });
 export type Cursor = v.InferOutput<typeof Cursor>;
 
@@ -267,6 +354,7 @@ export const Push = v.union([
   v.object({ machine: Machine }),
   v.object({ forgotten: MachineId }),
   v.object({ loop_changed: LoopId }),
+  v.object({ waiting: v.array(GuestMessage) }),
 ]);
 export type Push = v.InferOutput<typeof Push>;
 
@@ -312,6 +400,8 @@ export const Settings = v.looseObject({
   paused: v.boolean(),
   deny: v.array(v.string()),
   sharing: v.record(v.string(), Sharing),
+  /** Threads whose chats others may join. */
+  open_chats: v.array(v.string()),
   environments: v.record(v.string(), v.string()),
   t3_code_url: v.string(),
 });
@@ -343,6 +433,13 @@ export type Call =
     }
   | { method: "diff"; params: { machine: MachineId; worktree: WorktreeId; base: Base } }
   | { method: "file"; params: { machine: MachineId; change: number } }
+  | {
+      method: "chat";
+      params: { machine: MachineId; thread: ThreadId; known: string | null; limit: number };
+    }
+  | { method: "say"; params: { machine: MachineId; thread: ThreadId; text: string } }
+  | { method: "waiting" }
+  | { method: "admit"; params: { message: string; approve: boolean } }
   | { method: "subscribe"; params: { after: Cursor | null } }
   | { method: "save_settings"; params: Settings }
   | { method: "invite" }

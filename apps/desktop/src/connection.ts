@@ -57,7 +57,7 @@ export class Connection {
         { method: "hello", params: { token } },
         v.object({ protocol: v.number() }),
       );
-      if (greeting.protocol !== 2) {
+      if (greeting.protocol !== 3) {
         throw new Error("Restart the daemon with the same Hyperlattice version as the desktop app.");
       }
     } catch (error) {

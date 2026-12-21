@@ -98,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attach,
             pending_link,
             open_in,
+            open_link,
             environment,
             close_environment,
             terminal::terminal_open,
@@ -185,6 +186,33 @@ fn allowed(url: &tauri::Url) -> bool {
             "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
             _ => false,
         }
+}
+
+/// Opens a link from a chat in the default browser. It must never load inside the app.
+#[tauri::command]
+async fn open_link(webview: Webview, url: String) -> Result<(), String> {
+    local(&webview)?;
+    let url = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !allowed(&url) {
+        return Err("Only HTTPS links and local pages can be opened.".into());
+    }
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let mut child = command
+        .arg(url.as_str())
+        .spawn()
+        .map_err(|e| format!("Cannot open the browser. {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[tauri::command]
