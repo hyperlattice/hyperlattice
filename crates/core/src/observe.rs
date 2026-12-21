@@ -52,6 +52,7 @@ pub enum Tool {
     Codex,
     Cursor,
     Devin,
+    Pi,
 }
 
 impl fmt::Display for Tool {
@@ -62,6 +63,7 @@ impl fmt::Display for Tool {
             Self::Codex => "Codex",
             Self::Cursor => "Cursor",
             Self::Devin => "Devin",
+            Self::Pi => "Pi",
         })
     }
 }

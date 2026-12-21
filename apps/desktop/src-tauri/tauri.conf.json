@@ -23,6 +23,7 @@
       "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
+  "plugins": { "deep-link": { "desktop": { "schemes": ["hyperlattice"] } } },
   "bundle": {
     "active": true,
     "targets": ["nsis", "app", "dmg"],

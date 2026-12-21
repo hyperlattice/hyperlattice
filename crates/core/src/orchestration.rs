@@ -45,6 +45,7 @@ pub enum WorkerProvider {
     Claude,
     Devin,
     Cursor,
+    Pi,
     Hyperlattice,
 }
 
@@ -55,6 +56,7 @@ impl WorkerProvider {
             Self::Claude => "claude",
             Self::Devin => "devin",
             Self::Cursor => "cursor",
+            Self::Pi => "pi",
             Self::Hyperlattice => "hyperlattice",
         }
     }
@@ -91,6 +93,7 @@ impl std::str::FromStr for WorkerProvider {
             "claude" => Ok(Self::Claude),
             "devin" => Ok(Self::Devin),
             "cursor" => Ok(Self::Cursor),
+            "pi" => Ok(Self::Pi),
             "hyperlattice" => Ok(Self::Hyperlattice),
             _ => Err(()),
         }
@@ -104,6 +107,7 @@ impl From<ProviderId> for WorkerProvider {
             ProviderId::Claude => Self::Claude,
             ProviderId::Devin => Self::Devin,
             ProviderId::Cursor => Self::Cursor,
+            ProviderId::Pi => Self::Pi,
         }
     }
 }
@@ -115,6 +119,7 @@ impl WorkerProvider {
             Self::Claude => Some(ProviderId::Claude),
             Self::Devin => Some(ProviderId::Devin),
             Self::Cursor => Some(ProviderId::Cursor),
+            Self::Pi => Some(ProviderId::Pi),
             Self::Hyperlattice => None,
         }
     }

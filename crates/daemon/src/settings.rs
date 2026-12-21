@@ -27,7 +27,7 @@ pub struct Settings {
     pub machine_name: Option<String>,
     /// Your name, shown to peers.
     pub person: Option<String>,
-    /// Listens for paired machines on every private network address. Off by default.
+    /// Listens for paired machines through Tailscale and SSH. Off by default.
     pub accept_peers: bool,
     pub peer_port: u16,
     /// Searches each loop may make per month through `loop_search`.

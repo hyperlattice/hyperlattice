@@ -1,22 +1,50 @@
-/** The daemon's wire format. Mirrors `hl_core::observe` and `hl_daemon::protocol`. */
+/**
+ * The daemon's wire format. Mirrors `hl_core::{observe, loops}` and `hl_daemon::protocol`,
+ * apart from the calls that only peers and agents make.
+ */
 import * as v from "valibot";
 
-const MachineId = v.pipe(v.string(), v.brand("MachineId"));
-const ThreadId = v.pipe(v.string(), v.brand("ThreadId"));
-const WorktreeId = v.pipe(v.string(), v.brand("WorktreeId"));
+const uuid = <const Name extends string>(name: Name) =>
+  v.pipe(v.string(), v.uuid(), v.brand(name));
+
+export const MachineId = uuid("MachineId");
+export const ThreadId = uuid("ThreadId");
+const WorktreeId = uuid("WorktreeId");
+const RepoId = uuid("RepoId");
+export const LoopId = uuid("LoopId");
+const ClaimId = uuid("ClaimId");
+export const PostId = uuid("PostId");
 export type MachineId = v.InferOutput<typeof MachineId>;
 export type ThreadId = v.InferOutput<typeof ThreadId>;
 export type WorktreeId = v.InferOutput<typeof WorktreeId>;
+export type RepoId = v.InferOutput<typeof RepoId>;
+export type LoopId = v.InferOutput<typeof LoopId>;
+export type ClaimId = v.InferOutput<typeof ClaimId>;
+export type PostId = v.InferOutput<typeof PostId>;
 
-const Tool = v.picklist(["t3_code", "claude_code", "codex", "cursor", "devin"]);
+export const Machine = v.object({
+  id: MachineId,
+  name: v.string(),
+  /** The person who uses it, if they gave a name. */
+  owner: v.nullable(v.string()),
+  online: v.boolean(),
+  /** `null` for this machine. */
+  last_seen: v.nullable(v.string()),
+});
+export type Machine = v.InferOutput<typeof Machine>;
+
+const Tool = v.picklist(["t3_code", "claude_code", "codex", "cursor", "devin", "pi"]);
 export type Tool = v.InferOutput<typeof Tool>;
+
+const ThreadState = v.picklist(["working", "blocked", "idle"]);
+export type ThreadState = v.InferOutput<typeof ThreadState>;
 
 export const Thread = v.object({
   id: ThreadId,
   machine: MachineId,
   tool: Tool,
   title: v.string(),
-  state: v.picklist(["working", "blocked", "idle"]),
+  state: ThreadState,
   /** `null` on another person's machine. */
   cwd: v.nullable(v.string()),
   worktrees: v.array(WorktreeId),
@@ -24,10 +52,14 @@ export const Thread = v.object({
 });
 export type Thread = v.InferOutput<typeof Thread>;
 
+const Repo = v.object({ id: RepoId, name: v.string() });
+export type Repo = v.InferOutput<typeof Repo>;
+
 export const Worktree = v.object({
   id: WorktreeId,
   machine: MachineId,
-  repo: v.object({ name: v.string() }),
+  repo: Repo,
+  /** `null` on another person's machine. */
   path: v.nullable(v.string()),
   branch: v.nullable(v.string()),
 });
@@ -84,22 +116,159 @@ const Event = v.variant("type", [
     change: v.number(),
     author: Author,
   }),
-  v.object({ ...stamp, type: v.literal("loop"), op: v.unknown() }),
+  /** `loop_changed` says when to read a loop again, so its operations are not read here. */
+  v.object({ ...stamp, type: v.literal("loop") }),
 ]);
+/** Sequence numbers are only unique on the machine that logged the event. */
 export type Event = v.InferOutput<typeof Event>;
+
+const Role = v.picklist(["viewer", "participant", "editor", "admin"]);
+export type Role = v.InferOutput<typeof Role>;
+
+const Member = v.object({ machine: MachineId, name: v.string(), role: Role });
+export type Member = v.InferOutput<typeof Member>;
+
+const Claim = v.object({
+  id: ClaimId,
+  thread: ThreadId,
+  machine: MachineId,
+  globs: v.array(v.string()),
+  note: v.string(),
+  expires_at: v.string(),
+});
+export type Claim = v.InferOutput<typeof Claim>;
+
+/** Loose, because a person can read exactly what their machine sent. */
+export const Digest = v.looseObject({
+  thread: ThreadId,
+  title: v.string(),
+  goal: v.string(),
+  plan: v.array(v.string()),
+  files: v.array(v.string()),
+  /** Written by the agent itself, if it posted one. */
+  summary: v.nullable(v.string()),
+  updated_at: v.string(),
+});
+export type Digest = v.InferOutput<typeof Digest>;
+
+const Mention = v.union([v.object({ person: MachineId }), v.object({ thread: ThreadId })]);
+export type Mention = v.InferOutput<typeof Mention>;
+
+const Post = v.object({
+  id: PostId,
+  machine: MachineId,
+  /** The agent thread that wrote it. `null` means a person did. */
+  thread: v.nullable(ThreadId),
+  text: v.string(),
+  /** Empty means everyone. */
+  to: v.array(Mention),
+  at: v.string(),
+});
+export type Post = v.InferOutput<typeof Post>;
+
+const ActivityKind = v.picklist(["reading", "writing", "next"]);
+export type ActivityKind = v.InferOutput<typeof ActivityKind>;
+
+const Presence = v.object({
+  thread: ThreadId,
+  path: v.string(),
+  kind: ActivityKind,
+  at: v.string(),
+});
+export type Presence = v.InferOutput<typeof Presence>;
+
+const Severity = v.picklist(["low", "medium", "high"]);
+export type Severity = v.InferOutput<typeof Severity>;
+
+const Warning = v.object({
+  id: v.string(),
+  kind: v.picklist(["lines", "file", "claim", "read"]),
+  severity: Severity,
+  path: v.string(),
+  /** The thread that is changing the file. */
+  thread: ThreadId,
+  /** The thread it collides with. */
+  other: ThreadId,
+  at: v.string(),
+});
+export type Warning = v.InferOutput<typeof Warning>;
+
+export const LoopView = v.object({
+  id: LoopId,
+  repo: RepoId,
+  name: v.string(),
+  brief: v.string(),
+  members: v.array(Member),
+  /** This machine's role. `null` once it has been removed. */
+  role: v.nullable(Role),
+  /** Whether this machine takes part. Until then the loop does nothing here. */
+  joined: v.boolean(),
+  trusted: v.boolean(),
+  claims: v.array(Claim),
+  digests: v.array(Digest),
+  posts: v.array(Post),
+  presence: v.array(Presence),
+  warnings: v.array(Warning),
+});
+export type LoopView = v.InferOutput<typeof LoopView>;
+
+/** The changes to a loop that a person can make. Agents make the others. */
+export type LoopAction =
+  | { do: "create"; repo: RepoId; name: string; brief: string }
+  | { do: "edit"; name: string | null; brief: string | null }
+  | ({ do: "set_member" } & Member)
+  | { do: "remove_member"; machine: MachineId }
+  | { do: "release"; claim: ClaimId }
+  | ({ do: "post" } & Post);
+
+export const Pending = v.object({ loop_id: LoopId, post: Post });
+export type Pending = v.InferOutput<typeof Pending>;
+
+export const HubStatus = v.object({
+  address: v.string(),
+  organization: v.string(),
+  connected: v.boolean(),
+});
+export type HubStatus = v.InferOutput<typeof HubStatus>;
+
+export const Invitation = v.object({
+  code: v.string(),
+  /** Where the other machine can reach this one, best first. */
+  addresses: v.array(v.string()),
+  expires_at: v.string(),
+});
+export type Invitation = v.InferOutput<typeof Invitation>;
+
+export const Forked = v.object({
+  package: v.string(),
+  /** What the package leaves out, such as binary files and hidden lines. */
+  missing: v.array(v.string()),
+  /** Restores the thread into a new worktree and says how to start a tool there. */
+  command: v.string(),
+});
+export type Forked = v.InferOutput<typeof Forked>;
 
 const Cursor = v.object({ log: v.string(), seq: v.number() });
 export type Cursor = v.InferOutput<typeof Cursor>;
 
-export const Message = v.union([
+export const Answer = v.union([
   v.object({ reply: v.object({ id: v.number(), result: v.unknown() }) }),
   v.object({ error: v.object({ id: v.number(), message: v.string() }) }),
-  v.object({ event: Event }),
-  v.object({ reset: Cursor }),
 ]);
 
+/** What the daemon sends without being asked. */
+export const Push = v.union([
+  v.object({ event: Event }),
+  v.object({ reset: Cursor }),
+  v.object({ peer_event: v.object({ machine: MachineId, event: Event }) }),
+  v.object({ machine: Machine }),
+  v.object({ forgotten: MachineId }),
+  v.object({ loop_changed: LoopId }),
+]);
+export type Push = v.InferOutput<typeof Push>;
+
 export const Status = v.object({
-  machine: v.object({ name: v.string() }),
+  machine: Machine,
   version: v.string(),
   paused: v.boolean(),
   built_in_deny: v.array(v.string()),
@@ -132,6 +301,11 @@ export type Sharing = v.InferOutput<typeof Sharing>;
 /** Loose, so that settings this app does not show survive being saved. */
 export const Settings = v.looseObject({
   machine_name: v.nullable(v.string()),
+  person: v.nullable(v.string()),
+  accept_peers: v.boolean(),
+  /** Searches each loop may make per month. */
+  search_budget: v.number(),
+  changelogs: v.boolean(),
   paused: v.boolean(),
   deny: v.array(v.string()),
   sharing: v.record(v.string(), Sharing),
@@ -142,14 +316,42 @@ export type Settings = v.InferOutput<typeof Settings>;
 
 export type Base = "head" | { thread: ThreadId };
 
+type HubManagement =
+  | { create: { address: string; name: string; token: string | null } }
+  | { invite: { grant: "machine" | { person: Role } } }
+  | "members"
+  | { role: { person: string; role: Role } }
+  | { remove: { person: string } }
+  | { remove_machine: { machine: MachineId } };
+
+/** Unit variants have no `params`. */
 export type Call =
   | { method: "hello"; params: { token: string } }
-  | { method: "status" | "threads" | "worktrees" | "settings" }
+  | { method: "status" | "threads" | "worktrees" | "settings" | "machines" }
   | {
       method: "changes";
-      params: { around: ThreadId; newest: boolean; limit: number; brief: boolean };
+      params: {
+        machine: MachineId;
+        around: ThreadId;
+        newest: boolean;
+        limit: number;
+        brief: boolean;
+      };
     }
-  | { method: "diff"; params: { worktree: WorktreeId; base: Base } }
-  | { method: "file"; params: { change: number } }
+  | { method: "diff"; params: { machine: MachineId; worktree: WorktreeId; base: Base } }
+  | { method: "file"; params: { machine: MachineId; change: number } }
   | { method: "subscribe"; params: { after: Cursor | null } }
-  | { method: "save_settings"; params: Settings };
+  | { method: "save_settings"; params: Settings }
+  | { method: "invite" }
+  | { method: "join"; params: { address: string; code: string } }
+  | { method: "unpair"; params: { machine: MachineId } }
+  | { method: "fork"; params: { thread: ThreadId } }
+  | { method: "loops" | "inbox" }
+  | { method: "act"; params: { request: string; loop_id: LoopId; action: LoopAction } }
+  | { method: "join_loop" | "sent_digests"; params: { loop_id: LoopId } }
+  | { method: "decide"; params: { post: PostId; approve: boolean } }
+  | { method: "trust"; params: { loop_id: LoopId; trusted: boolean } }
+  | { method: "set_search_key"; params: { key: string } }
+  | { method: "hub" | "leave_hub" }
+  | { method: "manage_hub"; params: { request: HubManagement } }
+  | { method: "join_hub"; params: { link: string } };

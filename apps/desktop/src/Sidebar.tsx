@@ -1,96 +1,278 @@
-import { useState } from "react";
+import { type KeyboardEvent, useState } from "react";
 import type { Snapshot } from "./daemon";
-import { ago, TOOL_NAMES } from "./format";
-import type { Thread, ThreadId, Tool } from "./protocol";
+import { ago, distance, stateName, TOOL_NAMES } from "./format";
+import type { Go, Page } from "./links";
+import { isHere, personOf } from "./people";
+import type { LoopView, Machine, MachineId, Thread, ThreadId, Tool } from "./protocol";
 
 const RECENT_MS = 24 * 60 * 60 * 1000;
+/** Idle threads shown per machine before "Show more". */
+const IDLE_SHOWN = 15;
+/** Always in this order, so that groups don't swap places while agents work. */
+const TOOLS: readonly Tool[] = ["t3_code", "claude_code", "codex", "cursor", "devin", "pi"];
 
-/** Newest first, grouped by the tool people run the thread in. */
-function byTool(threads: Thread[]) {
-  const groups = new Map<Tool, Thread[]>();
-  for (const thread of threads) {
-    const group = groups.get(thread.tool);
-    if (group) group.push(thread);
-    else groups.set(thread.tool, [thread]);
+function threadOf(page: Page | null): ThreadId | null {
+  return page && "thread" in page ? page.thread : null;
+}
+
+function loopOf(page: Page | null) {
+  return page && "loop" in page ? page.loop : null;
+}
+
+/** This machine first, then the others by name. */
+function inOrder(machines: Iterable<Machine>, here: MachineId | undefined) {
+  return [...machines].sort(
+    (a, b) => Number(b.id === here) - Number(a.id === here) || a.name.localeCompare(b.name),
+  );
+}
+
+function groupBy<Item, Key>(items: Item[], keyOf: (item: Item) => Key) {
+  const groups = new Map<Key, Item[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
   }
-  return [...groups];
+  return groups;
+}
+
+/** Up and Down move through the list, because Tab alone is slow with many threads. */
+function moveFocus(event: KeyboardEvent<HTMLElement>) {
+  const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+  if (step === 0) return;
+  const items = [...event.currentTarget.querySelectorAll<HTMLElement>("button, summary")].filter(
+    (item) => item.checkVisibility(),
+  );
+  const next = items[items.findIndex((item) => item === document.activeElement) + step];
+  if (next) {
+    event.preventDefault();
+    next.focus();
+  }
 }
 
 export function Sidebar({
   snapshot,
   threads,
-  selected,
+  page,
   now,
-  settingsOpen,
-  onSelect,
-  onSettings,
+  go,
 }: {
   snapshot: Snapshot;
   threads: Thread[];
+  page: Page | null;
+  now: number;
+  go: Go;
+}) {
+  const { status, machines, inbox } = snapshot;
+  const byMachine = groupBy(threads, (thread) => thread.machine);
+  return (
+    <nav className="sidebar" aria-label="Threads, loops and settings" onKeyDown={moveFocus}>
+      <div className="machines">
+        {inOrder(machines.values(), status?.machine.id).map((machine) => (
+          <MachineThreads
+            key={machine.id}
+            machine={machine}
+            threads={byMachine.get(machine.id) ?? []}
+            snapshot={snapshot}
+            selected={threadOf(page)}
+            now={now}
+            go={go}
+          />
+        ))}
+        <LoopList snapshot={snapshot} page={page} go={go} />
+      </div>
+      <div className="bottom">
+        <button
+          type="button"
+          aria-current={page?.kind === "inbox"}
+          onClick={() => go({ kind: "inbox" })}
+        >
+          Inbox
+          {inbox.length > 0 && (
+            <span className="badge">
+              {inbox.length}
+              <span className="hidden"> waiting for your approval</span>
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          aria-current={page?.kind === "settings"}
+          onClick={() => go({ kind: "settings", section: null })}
+        >
+          Settings
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+function MachineThreads({
+  machine,
+  threads,
+  snapshot,
+  selected,
+  now,
+  go,
+}: {
+  machine: Machine;
+  threads: Thread[];
+  snapshot: Snapshot;
   selected: ThreadId | null;
   now: number;
-  settingsOpen: boolean;
-  onSelect: (id: ThreadId) => void;
-  onSettings: () => void;
+  go: Go;
 }) {
-  const [showOlder, setShowOlder] = useState(false);
-  const { link, status, worktrees } = snapshot;
-  const recent = threads.filter(
-    (thread) => thread.state === "working" || now - Date.parse(thread.updated_at) < RECENT_MS,
+  const [showAll, setShowAll] = useState(false);
+  const own = isHere(snapshot, machine.id);
+  const online = own ? snapshot.link.kind === "live" : machine.online;
+  const short = threads.filter(
+    (thread, index) =>
+      thread.id === selected ||
+      thread.state !== "idle" ||
+      (index < IDLE_SHOWN && now - Date.parse(thread.updated_at) < RECENT_MS),
   );
-  const older = threads.length - recent.length;
+  const hidden = threads.length - short.length;
+  const byTool = groupBy(showAll ? threads : short, (thread) => thread.tool);
+  const about = [
+    machine.owner,
+    !own && !machine.online && machine.last_seen
+      ? `Last seen ${distance(machine.last_seen, now)}`
+      : !online && "Offline",
+  ].filter(Boolean);
 
   return (
-    <nav className="sidebar" aria-label="Threads">
-      <div className="machines">
-        <h2 className="machine">
-          <span className={link.kind === "live" ? "dot online" : "dot"} />
-          {status?.machine.name ?? "This machine"}
-          {status?.paused && <span className="badge">Paused</span>}
-        </h2>
-        {byTool(showOlder ? threads : recent).map(([tool, threads]) => (
-          <section key={tool}>
-            <h3>{TOOL_NAMES[tool]}</h3>
-            <ul>
-              {threads.map((thread) => {
-                const [first] = thread.worktrees;
-                const repo = first && worktrees.get(first)?.repo.name;
-                return (
-                  <li key={thread.id}>
-                    <button
-                      type="button"
-                      className="thread"
-                      aria-current={!settingsOpen && thread.id === selected}
-                      title={thread.title}
-                      onClick={() => onSelect(thread.id)}
-                    >
-                      <span className={`dot ${thread.state}`} />
-                      <span className="title">{thread.title}</span>
-                      <span className="detail">
-                        {thread.state === "working" ? "Working" : ago(thread.updated_at, now)}
-                        {repo && ` · ${repo}`}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        ))}
-        {older > 0 && (
-          <button type="button" className="more" onClick={() => setShowOlder(!showOlder)}>
-            {showOlder ? "Hide older threads" : `Show ${older} older`}
-          </button>
-        )}
-      </div>
+    <details className={online ? "machine" : "machine offline"} open>
+      <summary>
+        <span className={online ? "dot online" : "dot"} />
+        <h2>{machine.name}</h2>
+        {own && snapshot.status?.paused && <span className="badge">Paused</span>}
+        {about.length > 0 && <span className="detail">{about.join(" · ")}</span>}
+      </summary>
+      {TOOLS.map((tool) => {
+        const group = byTool.get(tool);
+        return (
+          group && (
+            <section key={tool}>
+              <h3>{TOOL_NAMES[tool]}</h3>
+              <ul>
+                {group.map((thread) => (
+                  <ThreadRow
+                    key={thread.id}
+                    thread={thread}
+                    // The last known state of a machine that is gone says nothing about now.
+                    current={online}
+                    person={own ? null : personOf(machine)}
+                    selected={thread.id === selected}
+                    snapshot={snapshot}
+                    now={now}
+                    go={go}
+                  />
+                ))}
+              </ul>
+            </section>
+          )
+        );
+      })}
+      {threads.length === 0 && (
+        <p className="detail">{own ? "No agent threads yet" : "Shares no threads with you"}</p>
+      )}
+      {(hidden > 0 || showAll) && (
+        <button type="button" className="more" onClick={() => setShowAll(!showAll)}>
+          {showAll ? "Show fewer" : `Show ${hidden} more`}
+        </button>
+      )}
+    </details>
+  );
+}
+
+function ThreadRow({
+  thread,
+  current,
+  person,
+  selected,
+  snapshot,
+  now,
+  go,
+}: {
+  thread: Thread;
+  current: boolean;
+  person: string | null;
+  selected: boolean;
+  snapshot: Snapshot;
+  now: number;
+  go: Go;
+}) {
+  const [first] = thread.worktrees;
+  const repo = first && snapshot.worktrees.get(first)?.repo.name;
+  const state = current ? thread.state : "idle";
+  const [worst] = snapshot.collisions.get(thread.id) ?? [];
+  return (
+    <li>
       <button
         type="button"
-        className="settings-button"
-        aria-current={settingsOpen}
-        onClick={onSettings}
+        className="thread"
+        aria-current={selected}
+        title={thread.title}
+        onClick={() => go({ kind: "thread", machine: thread.machine, thread: thread.id })}
       >
-        Settings
+        <span className={`dot ${state}`} />
+        <span className="title">{thread.title}</span>
+        {worst && (
+          <span className={`mark ${worst.warning.severity}`} title="Collides with another thread">
+            !<span className="hidden"> Collides with another thread</span>
+          </span>
+        )}
+        <span className="detail">
+          <span className={state}>
+            {state === "idle" ? ago(thread.updated_at, now) : stateName(state, person)}
+          </span>
+          {repo && ` · ${repo}`}
+        </span>
       </button>
-    </nav>
+    </li>
+  );
+}
+
+function LoopList({ snapshot, page, go }: { snapshot: Snapshot; page: Page | null; go: Go }) {
+  const { loops, loopsProblem } = snapshot;
+  const about = (loop: LoopView) => {
+    if (!loop.joined) return "Waits for you to join";
+    const count = loop.warnings.filter(({ severity }) => severity !== "low").length;
+    if (count > 0) return count === 1 ? "1 warning" : `${count} warnings`;
+    return loop.members.length === 1 ? "1 member" : `${loop.members.length} members`;
+  };
+  return (
+    <section className="loops" aria-labelledby="loops-title">
+      <div className="heading">
+        <h2 id="loops-title">Loops</h2>
+        <button
+          type="button"
+          aria-current={page?.kind === "new_loop"}
+          onClick={() => go({ kind: "new_loop" })}
+        >
+          New loop
+        </button>
+      </div>
+      {loopsProblem && <p className="detail">{loopsProblem}</p>}
+      <ul>
+        {[...loops.values()]
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((loop) => (
+            <li key={loop.id}>
+              <button
+                type="button"
+                className="thread"
+                aria-current={loopOf(page) === loop.id}
+                title={loop.name}
+                onClick={() => go({ kind: "loop", loop: loop.id })}
+              >
+                <span className="title">{loop.name}</span>
+                <span className="detail">{about(loop)}</span>
+              </button>
+            </li>
+          ))}
+      </ul>
+    </section>
   );
 }

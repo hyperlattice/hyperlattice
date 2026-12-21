@@ -259,7 +259,7 @@ async fn reconnect(home: &Home, cursor: &mut Cursor) -> Result<Client> {
     }
 }
 
-fn find<'a>(threads: &'a [Thread], query: &str) -> Result<&'a Thread> {
+pub(crate) fn find<'a>(threads: &'a [Thread], query: &str) -> Result<&'a Thread> {
     let wanted = query.to_lowercase();
     let by_id: Vec<&Thread> = threads
         .iter()
@@ -499,7 +499,7 @@ fn fit(text: &str, width: usize) -> String {
 
 /// Titles and file contents can hold escape sequences that would act on the terminal. Shows
 /// control characters as symbols instead.
-fn visible(text: &str) -> String {
+pub(crate) fn visible(text: &str) -> String {
     text.chars()
         .map(|char| match char {
             '\t' => char,

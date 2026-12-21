@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -38,6 +38,11 @@ pub enum Call {
     Hello {
         token: String,
     },
+    /// Offers a second connection through an SSH tunnel. The recipient becomes
+    /// the client on that connection and must still authenticate.
+    Reverse {
+        token: String,
+    },
     /// Sent instead of `Hello` by a machine that was given an invitation. Replies with
     /// `Paired`, after which the connection ends.
     Pair {
@@ -45,6 +50,8 @@ pub enum Call {
         machine: Machine,
         /// What the inviting machine presents when it connects back.
         token: String,
+        /// Where it can do that on a private network, best first.
+        addresses: Vec<SocketAddr>,
     },
 
     // Everything below up to `Subscribe` may also be asked by a paired machine, which gets
@@ -102,11 +109,20 @@ pub enum Call {
 
     /// Replies with `Vec<LoopView>`.
     Loops,
+    /// Current filtered digests by recipient. Only available to the local owner.
+    SentDigests {
+        loop_id: LoopId,
+    },
     /// Changes a loop. `Create` uses `loop_id` as the new loop's ID.
     Act {
         request: RequestId,
         loop_id: LoopId,
         action: LoopAction,
+    },
+    /// Takes part in a loop that another machine created. Until then the loop shares nothing
+    /// from this machine, whatever its worktrees are set to, and agents here do not hear of it.
+    JoinLoop {
+        loop_id: LoopId,
     },
     /// Posts from other people's agents that wait for approval. Replies with `Vec<Pending>`.
     Inbox,
@@ -138,6 +154,9 @@ pub enum Call {
         link: String,
     },
     LeaveHub,
+    ManageHub {
+        request: hl_hub::client::Management,
+    },
 }
 
 /// Identifies the thread an agent call is made for.
@@ -171,6 +190,10 @@ pub enum AgentCall {
     /// Asked by a hook just before a write.
     CheckWrite {
         paths: Vec<PathBuf>,
+        /// Whether the agent sees the reply even when the write goes ahead. If not, approved
+        /// messages wait for its next `Context` call.
+        #[serde(default)]
+        can_pass_text: bool,
     },
     /// Stores the agent's own summary of its work.
     Summarize {
@@ -192,6 +215,8 @@ pub struct Paired {
     pub machine: Machine,
     /// What the joining machine presents from now on.
     pub token: String,
+    /// Where it can reach this one on a private network, best first.
+    pub addresses: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,8 +229,12 @@ pub struct Invitation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Forked {
-    /// A handoff package for `hyperlattice handoff restore`.
+    /// A handoff package. The folder it is in also holds the briefing for the next agent.
     pub package: PathBuf,
+    /// What the package leaves out, such as binary files and hidden lines.
+    pub missing: Vec<String>,
+    /// Restores the thread into a new worktree and says how to start a tool there.
+    pub command: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,6 +243,8 @@ pub struct LoopView {
     pub info: Loop,
     /// This machine's role. `None` once it has been removed.
     pub role: Option<Role>,
+    /// Whether this machine created the loop or answered `JoinLoop`.
+    pub joined: bool,
     pub trusted: bool,
     pub claims: Vec<Claim>,
     pub digests: Vec<Digest>,

@@ -125,6 +125,8 @@ impl Client {
                 }
                 // Replies to a call whose future was dropped.
                 Message::Reply { .. } | Message::Error { .. } => {}
+                // A peer must not be able to send an endless stream instead of replying.
+                _ if self.waiting.len() >= 2048 => return Err(Error::Closed),
                 message => self.waiting.push_back(message),
             }
         }

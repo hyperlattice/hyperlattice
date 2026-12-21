@@ -1,15 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import * as v from "valibot";
-import { type Call, type Cursor, type Event, Message } from "./protocol";
+import { Answer, type Call, Push } from "./protocol";
 
 const Endpoint = v.object({ address: v.string(), token: v.string() });
 
 type Waiting = { resolve: (result: unknown) => void; reject: (error: Error) => void };
 
 export type Handlers = {
-  event: (event: Event) => void;
-  /** Events were dropped, so state built from them is out of date. */
-  reset: (cursor: Cursor) => void;
+  push: (push: Push) => void;
   closed: () => void;
 };
 
@@ -22,15 +20,18 @@ export class Connection {
   private constructor(socket: WebSocket, handlers: Handlers) {
     this.#socket = socket;
     socket.onmessage = ({ data }) => {
-      const message = v.parse(Message, JSON.parse(data));
-      if ("event" in message) {
-        handlers.event(message.event);
-      } else if ("reset" in message) {
-        handlers.reset(message.reset);
-      } else if ("reply" in message) {
-        this.#take(message.reply.id)?.resolve(message.reply.result);
+      const message: unknown = JSON.parse(data);
+      const answer = v.safeParse(Answer, message);
+      if (!answer.success) {
+        const push = v.safeParse(Push, message);
+        // A newer daemon may send messages or events that this app doesn't know.
+        if (push.success) handlers.push(push.output);
+      } else if ("reply" in answer.output) {
+        const { id, result } = answer.output.reply;
+        this.#take(id)?.resolve(result);
       } else {
-        this.#take(message.error.id)?.reject(new Error(message.error.message));
+        const { id, message } = answer.output.error;
+        this.#take(id)?.reject(new Error(message));
       }
     };
     socket.onclose = () => {
@@ -51,7 +52,18 @@ export class Connection {
       socket.onerror = () => reject(new Error("Could not connect to the daemon."));
     });
     const connection = new Connection(socket, handlers);
-    await connection.call({ method: "hello", params: { token } }, v.unknown());
+    try {
+      const greeting = await connection.call(
+        { method: "hello", params: { token } },
+        v.object({ protocol: v.number() }),
+      );
+      if (greeting.protocol !== 2) {
+        throw new Error("Restart the daemon with the same Hyperlattice version as the desktop app.");
+      }
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
     return connection;
   }
 
@@ -69,6 +81,10 @@ export class Connection {
       this.#socket.send(JSON.stringify({ id, ...call }));
     });
     return v.parse(schema, result);
+  }
+
+  close() {
+    this.#socket.close();
   }
 
   #take(id: number) {

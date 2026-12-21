@@ -13,3 +13,4 @@ chrono.workspace = true
 globset.workspace = true
 hl-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true

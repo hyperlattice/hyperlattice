@@ -9,8 +9,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 /// Matched against repo-relative paths, ignoring case. People can add entries but not
 /// remove these.
 pub const BUILT_IN: &[&str] = &[
-    "**/.env",
-    "**/.env.*",
+    "**/.env*",
     "**/*.env",
     "**/*.pem",
     "**/*.key",
@@ -90,6 +89,19 @@ impl DenyList {
     }
 }
 
+/// Whether this is the spelling of a repo-relative path that a daemon records: forward
+/// slashes, and no way out of the worktree on any platform.
+pub fn is_plain_path(path: &str) -> bool {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    !drive
+        && path.len() <= 4096
+        && !path.contains(|char: char| char == '\\' || char.is_control())
+        // Windows ignores trailing dots and spaces, so `.. ` also means the parent folder.
+        && path
+            .split('/')
+            .all(|part| !part.trim_matches(['.', ' ']).is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +152,31 @@ mod tests {
         assert!(!deny.denies("internal"));
         assert!(!deny.denies("other/docs/private.md"));
         assert!(deny.denies(".env"), "built-in entries always stay");
+    }
+
+    #[test]
+    fn only_paths_inside_a_worktree_are_plain() {
+        for path in ["a", "src/a b.rs", ".github/x", "a..b/c", "src/a:b"] {
+            assert!(is_plain_path(path), "{path:?}");
+        }
+        for path in [
+            "",
+            "/etc/passwd",
+            "../a",
+            "a/../b",
+            "a/..",
+            "./a",
+            "a//b",
+            "a/",
+            "C:/a",
+            "c:a",
+            "a/.. /b",
+            r"a\b",
+            r"\\host\share",
+            "a\0b",
+            "a\nb",
+        ] {
+            assert!(!is_plain_path(path), "{path:?}");
+        }
     }
 }

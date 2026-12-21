@@ -45,6 +45,7 @@ impl Lab {
             codex: vec![(account(AccountSlot::CodexMain), codex)],
             devin: None,
             cursor: None,
+            pi: None,
         };
         Self { dir, home, stores }
     }

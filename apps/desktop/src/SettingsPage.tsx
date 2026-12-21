@@ -1,4 +1,5 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
+import { Connections } from "./Connections";
 import { daemon, describe, type Snapshot } from "./daemon";
 import { worktreeName } from "./format";
 import type { Settings, Sharing } from "./protocol";
@@ -6,19 +7,29 @@ import type { Settings, Sharing } from "./protocol";
 const SHARING_NAMES = {
   off: "Not shared",
   loop: "People in a loop",
-  org: "Everyone in the organization",
+  org: "All paired machines and organization members",
 } satisfies Record<Sharing, string>;
 
 const SHARING_LEVELS = ["off", "loop", "org"] as const;
 
 function isSharing(value: string): value is Sharing {
-  return value in SHARING_NAMES;
+  return Object.hasOwn(SHARING_NAMES, value);
 }
 
-type Draft = { name: string; deny: string; sharing: Record<string, Sharing> };
+type Draft = {
+  person: string;
+  budget: number;
+  changelogs: boolean;
+  name: string;
+  deny: string;
+  sharing: Record<string, Sharing>;
+};
 
 function draftOf(settings: Settings): Draft {
   return {
+    person: settings.person ?? "",
+    budget: settings.search_budget,
+    changelogs: settings.changelogs,
     name: settings.machine_name ?? "",
     deny: settings.deny.join("\n"),
     sharing: settings.sharing,
@@ -28,16 +39,34 @@ function draftOf(settings: Settings): Draft {
 function apply(settings: Settings, draft: Draft): Settings {
   return {
     ...settings,
+    person: draft.person.trim() || null,
+    search_budget: draft.budget,
+    changelogs: draft.changelogs,
     machine_name: draft.name.trim() || null,
     deny: draft.deny
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line !== ""),
-    sharing: Object.fromEntries(Object.entries(draft.sharing).filter(([, level]) => level !== "off")),
+    sharing: Object.fromEntries(
+      Object.entries(draft.sharing).filter(([, level]) => level !== "off"),
+    ),
   };
 }
 
-export function SettingsPage({ snapshot, settings }: { snapshot: Snapshot; settings: Settings }) {
+export function SettingsPage({
+  snapshot,
+  settings,
+  section,
+  now,
+}: {
+  snapshot: Snapshot;
+  settings: Settings;
+  section: "machines" | "sharing" | null;
+  now: number;
+}) {
+  useEffect(() => {
+    if (section) document.getElementById(section)?.scrollIntoView();
+  }, [section]);
   const { status, worktrees } = snapshot;
   const [draft, setDraft] = useState(() => draftOf(settings));
   const [result, setResult] = useState<string | null>(null);
@@ -58,6 +87,34 @@ export function SettingsPage({ snapshot, settings }: { snapshot: Snapshot; setti
   return (
     <form className="settings" onSubmit={submit}>
       <h1>Settings</h1>
+      <Connections snapshot={snapshot} now={now} />
+      <section className="stack">
+        <label>
+          Display name
+          <input
+            value={draft.person}
+            onChange={(e) => setDraft({ ...draft, person: e.target.value })}
+          />
+        </label>
+        <label>
+          Monthly Exa searches per loop
+          <input
+            type="number"
+            required
+            min={0}
+            value={draft.budget}
+            onChange={(e) => setDraft({ ...draft, budget: Number(e.target.value) })}
+          />
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={draft.changelogs}
+            onChange={(e) => setDraft({ ...draft, changelogs: e.target.checked })}
+          />{" "}
+          Check dependency changelogs with Exa
+        </label>
+      </section>
 
       <section>
         <h2>Recording</h2>
@@ -119,35 +176,37 @@ export function SettingsPage({ snapshot, settings }: { snapshot: Snapshot; setti
       </section>
 
       <section>
-        <h2>Sharing</h2>
+        <h2 id="sharing">Sharing</h2>
         <p>
-          Nothing leaves this machine yet. These choices take effect once you can connect to other
-          people's machines.
+          Sharing lets others see file changes and agent activity. Turning it off stops future
+          updates.
         </p>
         {worktrees.size === 0 && <p>Repositories appear here once an agent works in one.</p>}
         <ul className="sharing">
-          {[...worktrees.values()].map((tree) => (
-            <li key={tree.id}>
-              <label htmlFor={tree.id}>
-                {worktreeName(tree)}
-                <span className="detail">{tree.path}</span>
-              </label>
-              <select
-                id={tree.id}
-                value={draft.sharing[tree.id] ?? "off"}
-                onChange={({ target: { value } }) => {
-                  if (!isSharing(value)) return;
-                  setDraft({ ...draft, sharing: { ...draft.sharing, [tree.id]: value } });
-                }}
-              >
-                {SHARING_LEVELS.map((level) => (
-                  <option key={level} value={level}>
-                    {SHARING_NAMES[level]}
-                  </option>
-                ))}
-              </select>
-            </li>
-          ))}
+          {[...worktrees.values()]
+            .filter((tree) => tree.machine === status?.machine.id)
+            .map((tree) => (
+              <li key={tree.id}>
+                <label htmlFor={tree.id}>
+                  {worktreeName(tree)}
+                  <span className="detail">{tree.path}</span>
+                </label>
+                <select
+                  id={tree.id}
+                  value={draft.sharing[tree.id] ?? "off"}
+                  onChange={({ target: { value } }) => {
+                    if (!isSharing(value)) return;
+                    setDraft({ ...draft, sharing: { ...draft.sharing, [tree.id]: value } });
+                  }}
+                >
+                  {SHARING_LEVELS.map((level) => (
+                    <option key={level} value={level}>
+                      {SHARING_NAMES[level]}
+                    </option>
+                  ))}
+                </select>
+              </li>
+            ))}
         </ul>
       </section>
 

@@ -4,7 +4,8 @@ use crate::paths::Paths;
 use clap::Subcommand;
 use eyre::{Context as _, Result, bail};
 use hl_engine::handoff::{
-    self, BundleMode, CreateOptions, CreateSummary, RestoreOptions, RestoreSummary, TranscriptInput,
+    self, BundleMode, Commits, CreateOptions, CreateSummary, RestoreOptions, RestoreSummary,
+    TranscriptInput,
 };
 use serde_json::json;
 use std::fs::File;
@@ -251,7 +252,11 @@ pub fn run(paths: &Paths, command: HandoffCommand) -> Result<()> {
                 &workspace,
                 &output,
                 CreateOptions {
-                    full_history,
+                    commits: if full_history {
+                        Commits::All
+                    } else {
+                        Commits::Unpushed
+                    },
                     include_ignored,
                     transcript,
                 },

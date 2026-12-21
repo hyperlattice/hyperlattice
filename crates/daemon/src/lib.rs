@@ -1,8 +1,6 @@
 //! The per-machine daemon: finds agent threads, watches the worktrees they write to, and
 //! streams attributed diffs.
 
-#![allow(dead_code, reason = "features land one by one on top of shared types")]
-
 pub mod attribution;
 pub mod client;
 mod core;
@@ -19,6 +17,7 @@ mod peers;
 pub mod policy;
 pub mod protocol;
 mod query;
+mod route;
 pub mod server;
 pub mod settings;
 mod share;

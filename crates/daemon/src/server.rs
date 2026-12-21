@@ -29,6 +29,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const EVENT_BATCH: usize = 200;
+/// Slows down whoever guesses tokens or codes.
+const REFUSAL_DELAY: Duration = Duration::from_secs(1);
+/// Peers ask for `Status` more often than this. One that does not has lost its network.
+const PEER_SILENCE: Duration = Duration::from_secs(120);
 /// Pushed messages a slow client may fall behind.
 const PUSHES: usize = 1024;
 
@@ -110,6 +114,8 @@ impl Shared {
             .unwrap_or_else(|error| error.into_inner());
         settings.save(&self.home.config)?;
         *current = settings.clone();
+        drop(current);
+        self.peers.settings_changed(settings.accept_peers);
         let _ = self.core.send(CoreMessage::Settings(Box::new(settings)));
         Ok(())
     }
@@ -179,8 +185,9 @@ pub async fn run(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(
 async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(), String> {
     let settings = Settings::load(&home.config)?;
     let limit = u64::from(settings.max_log_mb) * 1024 * 1024;
-    let store =
-        Store::open(&home.database(), limit).map_err(|error| format!("event log: {error}"))?;
+    let hub = Hub::load(&home)?;
+    let store = Store::open_with_machine(&home.database(), limit, hub.machine())
+        .map_err(|error| format!("event log: {error}"))?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|error| format!("cannot listen on the loopback interface: {error}"))?;
@@ -206,7 +213,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         pushes: broadcast::Sender::new(PUSHES),
         peers: Peers::load(&home)?,
         loops: Loops::load(&home)?,
-        hub: Hub::load(&home)?,
+        hub,
         home: home.clone(),
     });
     let options = Options {
@@ -308,18 +315,45 @@ pub(crate) enum Origin {
     /// The loopback listener, which only accepts this machine's own token.
     Local,
     /// Another machine, which only a pairing lets in.
-    Remote,
+    Remote(std::net::IpAddr),
     /// A member of this machine's organization. The encrypted channel through the hub has
     /// already proven which one, so its token is not checked.
     Member(MachineId),
 }
 
 /// Serves one connection until it ends. Returning drops the wire, which closes it.
-pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin) {
+pub(crate) fn session(
+    wire: Wire,
+    shared: Arc<Shared>,
+    origin: Origin,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    // A pairing request can start a listener that serves another session.
+    Box::pin(run_session(wire, shared, origin))
+}
+
+async fn run_session(mut wire: Wire, shared: Arc<Shared>, origin: Origin) {
     let greeting = greet(&mut wire, &shared, origin);
-    let Ok(Some(access)) = tokio::time::timeout(HELLO_TIMEOUT, greeting).await else {
+    let Ok(Some((access, reverse))) = tokio::time::timeout(HELLO_TIMEOUT, greeting).await else {
         return;
     };
+    match access {
+        Access::Owner => exchange(wire, shared, access).await,
+        Access::Peer(peer) => tokio::select! {
+            biased;
+            () = peers::ended(&shared, peer, origin) => {}
+            () = async {
+                if reverse {
+                    peers::reverse(&shared,peer,wire).await;
+                } else {
+                    exchange(wire,shared.clone(),access).await;
+                }
+            } => {}
+        },
+    }
+}
+
+/// Answers requests and sends events to someone who proved who they are.
+async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
     let store = match shared.reader() {
         Ok(store) => Arc::new(Mutex::new(store)),
         Err(error) => return note(error),
@@ -327,10 +361,14 @@ pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin)
     let mut latest = shared.latest.clone();
     let mut pushes = shared.pushes.subscribe();
     let mut subscription: Option<u64> = None;
+    let mut heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(heard + PEER_SILENCE),
+                if matches!(access, Access::Peer(_)) => return,
             text = wire.incoming.recv() => {
                 let Some(text) = text else { return };
+                heard = tokio::time::Instant::now();
                 let Some(Request { id, call }) = parse(&wire, &text).await else { continue };
                 let stop = matches!((&call, access), (Call::Stop, Access::Owner));
                 let result = match call {
@@ -345,7 +383,9 @@ pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin)
                         let shared = shared.clone();
                         read(&store, move |store| match access {
                             Access::Owner => answer(store, &shared, call),
-                            Access::Peer(peer) => share::answer(store, &shared, peer, call),
+                            // Git and filesystem diagnostics can contain the local worktree path.
+                            Access::Peer(peer) => share::answer(store, &shared, peer, call)
+                                .map_err(|_| "this information is unavailable".to_owned()),
                         }).await
                     }
                     call => {
@@ -370,29 +410,23 @@ pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin)
                 if changed.is_err() {
                     return;
                 }
-                while let Some(seq) = subscription {
+                if let Some(seq) = subscription {
                     let filter = shared.clone();
                     let batch = read(&store, move |store| {
                         let Some((mut messages, seq)) = next_batch(store, seq)? else {
                             return Ok(None);
                         };
                         if let Access::Peer(peer) = access {
-                            messages = messages
-                                .into_iter()
-                                .filter_map(|message| match message {
-                                    Message::Event(event) => {
-                                        share::outgoing(store, &filter, peer, event)
-                                            .map(Message::Event)
-                                    }
-                                    message => Some(message),
-                                })
-                                .collect();
+                            messages = share::outgoing(store, &filter, peer, messages)?;
                         }
                         Ok(Some((messages, seq)))
                     })
                     .await;
                     let Ok(batch) = batch else { return };
-                    let Some((messages, seq)) = batch else { break };
+                    let Some((messages, seq)) = batch else { continue };
+                    // Give requests a turn between catch-up pages. Otherwise a large log
+                    // can block the peer's heartbeat until the connection times out.
+                    latest.mark_changed();
                     subscription = Some(seq);
                     for message in messages {
                         if wire.outgoing.send(text_of(&message)).await.is_err() {
@@ -420,20 +454,32 @@ pub(crate) async fn session(mut wire: Wire, shared: Arc<Shared>, origin: Origin)
 }
 
 /// Who the client proved to be, or `None` if the connection should end.
-async fn greet(wire: &mut Wire, shared: &Arc<Shared>, origin: Origin) -> Option<Access> {
+async fn greet(wire: &mut Wire, shared: &Arc<Shared>, origin: Origin) -> Option<(Access, bool)> {
     loop {
         let text = wire.incoming.recv().await?;
         let Some(Request { id, call }) = parse(wire, &text).await else {
             continue;
         };
+        let reverse = matches!(call, Call::Reverse { .. });
         let (result, access) = match call {
+            Call::Reverse { token } if matches!(origin, Origin::Remote(_)) => {
+                let access = peers::authenticate(shared, &token).map(Access::Peer);
+                (
+                    access
+                        .map(|_| Value::Null)
+                        .ok_or_else(|| "wrong token".to_string()),
+                    access,
+                )
+            }
             Call::Hello { token } => {
                 let access = match origin {
                     // Hashing makes the comparison take the same time wherever they differ.
                     Origin::Local => (Sha256::digest(&token) == Sha256::digest(&shared.token))
                         .then_some(Access::Owner),
-                    Origin::Remote => peers::authenticate(shared, &token).map(Access::Peer),
-                    Origin::Member(machine) => Some(Access::Peer(machine)),
+                    Origin::Remote(_) => peers::authenticate(shared, &token).map(Access::Peer),
+                    Origin::Member(machine) => {
+                        peers::welcomes(shared, machine).then_some(Access::Peer(machine))
+                    }
                 };
                 let result = match access {
                     Some(_) => Ok(json(&Greeting { protocol: VERSION })),
@@ -445,14 +491,24 @@ async fn greet(wire: &mut Wire, shared: &Arc<Shared>, origin: Origin) -> Option<
                 code,
                 machine,
                 token,
-            } if origin == Origin::Remote => {
-                let paired = peers::pair(shared, &code, machine, token);
+                addresses,
+            } if matches!(origin, Origin::Remote(_)) => {
+                let addresses = addresses
+                    .into_iter()
+                    .filter(|a| Origin::Remote(a.ip()) == origin && !a.ip().is_loopback())
+                    .collect::<Vec<_>>();
+                let paired = peers::pair(shared, &code, machine, token, &addresses);
                 (paired.map(|paired| json(&paired)), None)
             }
             _ => (Err("the first message must be `hello`".into()), None),
         };
+        if result.is_err() && matches!(origin, Origin::Remote(_)) {
+            tokio::time::sleep(REFUSAL_DELAY).await;
+        }
         let sent = wire.outgoing.send(text_of(&reply(id, result))).await;
-        return access.filter(|_| sent.is_ok());
+        return access
+            .filter(|_| sent.is_ok())
+            .map(|access| (access, reverse));
     }
 }
 
@@ -503,7 +559,7 @@ async fn read<T: Send + 'static>(
     .unwrap_or_else(|error| Err(format!("internal error: {error}")))
 }
 
-fn cursor(store: &Store) -> Result<Cursor, String> {
+pub(crate) fn cursor(store: &Store) -> Result<Cursor, String> {
     let read = || -> rusqlite::Result<Cursor> {
         Ok(Cursor {
             log: store.log_id()?,
@@ -566,6 +622,7 @@ fn is_quick(call: &Call, access: Access, here: MachineId) -> bool {
             | Call::Threads
             | Call::Worktrees
             | Call::Machines
+            | Call::SentDigests { .. }
             | Call::Settings
             | Call::SaveSettings(_)
             | Call::Stop
@@ -608,6 +665,7 @@ fn answer(store: &Store, shared: &Shared, call: Call) -> Result<Value, String> {
         Call::Diff { worktree, base, .. } => json(&query::diff(store, worktree, base)?),
         Call::File { change, .. } => json(&query::revision(store, change)?),
         Call::Settings => json(&shared.settings()),
+        Call::SentDigests { loop_id } => share::digest_preview(store, shared, loop_id)?,
         Call::SaveSettings(settings) => json(&shared.save_settings(settings)?),
         Call::Stop => Value::Null,
         _ => return Err("unexpected request".into()),
@@ -626,12 +684,15 @@ async fn answer_slowly(shared: &Arc<Shared>, call: Call) -> Result<Value, String
         Call::Fork { thread } => fork::fork(shared, thread).await.map(|forked| json(&forked)),
         Call::Loops
         | Call::Act { .. }
+        | Call::JoinLoop { .. }
         | Call::Inbox
         | Call::Decide { .. }
         | Call::Trust { .. }
         | Call::SetSearchKey { .. }
         | Call::Agent { .. } => loops::answer(shared, call).await,
-        Call::Hub | Call::JoinHub { .. } | Call::LeaveHub => hub::answer(shared, call).await,
+        Call::Hub | Call::ManageHub { .. } | Call::JoinHub { .. } | Call::LeaveHub => {
+            hub::answer(shared, call).await
+        }
         _ => Err("unexpected request".into()),
     }
 }
@@ -651,7 +712,7 @@ fn host_name() -> String {
         .unwrap_or_else(|| "this machine".into())
 }
 
-fn create_private_folder(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_folder(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {

@@ -31,7 +31,14 @@ const MAX_WORKTREES: usize = 32;
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
+#[derive(Default)]
+pub struct Notes {
+    pub goal: Option<String>,
+    pub plan: Vec<String>,
+    pub reads: Vec<(PathBuf, DateTime<Utc>)>,
+}
 pub enum Message {
+    Notes(oneshot::Sender<HashMap<SessionId, Notes>>),
     Observed(WorktreeId, Outcome),
     Found {
         found: Vec<Found>,
@@ -207,6 +214,29 @@ impl Core {
                         let _ = reply.send(self.store.import_ops(ops).map_err(storage)?);
                     }
                     Message::Blocked(threads) => self.set_blocked(&threads)?,
+                    Message::Notes(reply) => {
+                        let _ = reply.send(
+                            self.threads
+                                .iter()
+                                .filter_map(|(id, t)| {
+                                    let main = t.followers.first()?;
+                                    Some((
+                                        *id,
+                                        Notes {
+                                            goal: main.goal.clone(),
+                                            plan: main.plan.clone(),
+                                            reads: t
+                                                .followers
+                                                .iter()
+                                                .flat_map(|f| f.reads.iter())
+                                                .map(|(p, at)| (p.clone(), *at))
+                                                .collect(),
+                                        },
+                                    ))
+                                })
+                                .collect(),
+                        );
+                    }
                     Message::Stop => return Ok(()),
                 }
                 next = incoming.try_recv().ok();
@@ -377,6 +407,7 @@ impl Core {
                     track.followers.iter().any(|follower| {
                         let (Source::Claude(log)
                         | Source::Codex(log)
+                        | Source::Pi(log)
                         | Source::Devin { db: log, .. }
                         | Source::Cursor { db: log, .. }) = follower.source();
                         let log = identity_text(log);
@@ -766,7 +797,7 @@ fn finish_calls(evidence: &mut [Evidence], thread: SessionId, at: DateTime<Utc>)
 
 fn log_key(source: &Source) -> String {
     match source {
-        Source::Claude(path) | Source::Codex(path) => identity_text(path),
+        Source::Claude(path) | Source::Codex(path) | Source::Pi(path) => identity_text(path),
         Source::Devin { db, id } | Source::Cursor { db, id } => {
             format!("{}#{id}", identity_text(db))
         }
@@ -787,6 +818,7 @@ fn tool(found: &Found) -> Tool {
         ProviderId::Codex => Tool::Codex,
         ProviderId::Cursor => Tool::Cursor,
         ProviderId::Devin => Tool::Devin,
+        ProviderId::Pi => Tool::Pi,
     }
 }
 
@@ -913,6 +945,7 @@ fn log_folders(stores: &Stores) -> BTreeSet<PathBuf> {
         .chain(codex)
         .chain(devin)
         .chain(cursor)
+        .chain(stores.pi.iter().map(|(_, folder)| folder.clone()))
         .filter(|folder| folder.is_dir())
         .collect()
 }

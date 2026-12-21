@@ -173,6 +173,52 @@ pub fn files_at(
     Ok(files)
 }
 
+/// Which of these repo-relative paths Git ignores. Files that Git tracks are never ignored.
+/// A path that Git refuses to judge counts as ignored.
+pub fn ignored<'a>(root: &Path, paths: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let asked: Vec<&'a str> = paths.iter().copied().collect();
+    match check_ignore(root, &asked) {
+        Ok(ignored) => ignored,
+        // One path inside a submodule fails the whole question.
+        Err(_) if asked.len() > 1 => asked
+            .into_iter()
+            .filter(|path| check_ignore(root, &[path]).map_or(true, |found| !found.is_empty()))
+            .collect(),
+        Err(_) => paths.clone(),
+    }
+}
+
+fn check_ignore<'a>(root: &Path, paths: &[&'a str]) -> Result<BTreeSet<&'a str>, String> {
+    let error = |error: std::io::Error| format!("git check-ignore: {error}");
+    // `./` keeps a name that starts with `:` from being read as a pattern. This command does
+    // not accept literal pathspecs.
+    let input: String = paths.iter().map(|path| format!("./{path}\0")).collect();
+    let mut child = git(root)
+        .args(["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(error)?;
+    let mut stdin = child.stdin.take().ok_or("git check-ignore has no input")?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().map_err(error)?;
+    let _ = writer.join();
+    // 1 means that nothing is ignored.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("git check-ignore: {}", output.status));
+    }
+    let listed: BTreeSet<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    Ok(paths
+        .iter()
+        .copied()
+        .filter(|path| listed.contains(format!("./{path}").as_bytes()))
+        .collect())
+}
+
 fn cat_file(root: &Path, mode: &str, input: String) -> Result<Vec<u8>, String> {
     let error = |error: std::io::Error| format!("git cat-file: {error}");
     let mut child = git(root)
@@ -199,6 +245,17 @@ fn cat_file(root: &Path, mode: &str, input: String) -> Result<Vec<u8>, String> {
     } else {
         Err(format!("git cat-file: {status}"))
     }
+}
+
+/// The common reference for comparing edits on separate branches without fetching.
+pub(crate) fn merge_base(root: &Path, head: &str) -> Option<String> {
+    ["refs/remotes/origin/HEAD", "@{upstream}"]
+        .into_iter()
+        .find_map(|upstream| {
+            let data = output(git(root).args(["merge-base", head, upstream])).ok()?;
+            let commit = std::str::from_utf8(&data).ok()?.trim();
+            matches!(commit.len(), 40 | 64).then(|| commit.to_owned())
+        })
 }
 
 /// Identifies the project a worktree belongs to.
@@ -374,6 +431,17 @@ mod tests {
         let some = status(&root, Some(&["src".into()])).unwrap();
         assert_eq!(some.dirty.len(), 1);
         assert_eq!(some.head, all.head);
+    }
+
+    #[test]
+    fn ignored_files_are_told_apart_from_tracked_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(temp.path(), &[("kept.log", "x\n")]);
+        write(&root, &[(".gitignore", "*.log\nout/\n")]);
+        let all = ["a b.log", "kept.log", "out/x", ":a.log", "src/a"].into();
+        let expected = ["a b.log", "out/x", ":a.log"].into();
+        assert_eq!(ignored(&root, &all), expected);
+        assert_eq!(ignored(&root, &["src/a"].into()), [].into());
     }
 
     #[test]

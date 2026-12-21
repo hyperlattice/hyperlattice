@@ -1,7 +1,9 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { type AuthorColors, AuthorLabel } from "./authors";
+import { coalesce } from "./coalesce";
 import { daemon, describe, type Snapshot } from "./daemon";
 import { countLines, opaqueReason, worktreeName } from "./format";
+import { isHere } from "./people";
 import { Diff, type FileDiff, type Hunk, type Thread, type WorktreeId } from "./protocol";
 
 const REFRESH_MS = 400;
@@ -11,80 +13,87 @@ const SHOWN_LINES = 2000;
 
 type Start = "thread" | "head";
 
+/** Keeps the last diff on screen when it can't be refreshed, such as when a machine goes away. */
 function useDiff({
-  link,
-  thread,
+  thread: { id: thread, machine },
   worktree,
   start,
+  snapshot: { link, arrivals },
 }: {
-  link: Snapshot["link"];
-  thread: Thread["id"];
+  thread: Thread;
   worktree: WorktreeId | undefined;
   start: Start;
+  snapshot: Snapshot;
 }) {
-  const [files, setFiles] = useState<FileDiff[] | null>(null);
+  const of = `${worktree} ${start}`;
+  const [loaded, setLoaded] = useState<{ of: string; files: FileDiff[] } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const arrival = arrivals.get(machine);
 
   useEffect(() => {
     if (link.kind !== "live" || !worktree) return;
     let current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const base = start === "head" ? "head" : { thread };
     const load = async () => {
-      timer = undefined;
-      const base = start === "head" ? "head" : { thread };
       try {
-        const diff = await link.connection.call(
-          { method: "diff", params: { worktree, base } },
+        const { files } = await link.connection.call(
+          { method: "diff", params: { machine, worktree, base } },
           Diff,
         );
         if (!current) return;
-        setFiles(diff.files);
+        setLoaded({ of, files });
         setProblem(null);
       } catch (error) {
         if (current) setProblem(describe(error));
       }
     };
-    const stop = daemon.onEvent((event) => {
+    const { now, request, cancel } = coalesce(load, REFRESH_MS);
+    const stop = daemon.onEvent(machine, (event) => {
       const relevant =
         event.type === "attribution" ||
         (event.type === "change" && event.worktree === worktree) ||
         (event.type === "worktree" && event.id === worktree);
-      if (relevant) timer ??= setTimeout(load, REFRESH_MS);
+      if (relevant) request();
     });
-    setFiles(null);
-    void load();
+    setProblem(null);
+    void now();
     return () => {
       current = false;
-      clearTimeout(timer);
+      cancel();
       stop();
     };
-  }, [link, thread, worktree, start]);
+  }, [link, arrival, thread, machine, worktree, start, of]);
 
-  return { files, problem };
+  return { files: loaded?.of === of ? loaded.files : null, problem };
 }
 
 export function DiffTab({
   thread,
   snapshot,
   colors,
+  file: wanted,
 }: {
   thread: Thread;
   snapshot: Snapshot;
   colors: AuthorColors;
+  /** The file to scroll to first. */
+  file: string | null;
 }) {
-  const { link, threads, worktrees } = snapshot;
+  const { threads, worktrees } = snapshot;
   const [start, setStart] = useState<Start>("thread");
   const [chosen, setChosen] = useState<WorktreeId | null>(null);
   const [onlyThis, setOnlyThis] = useState(false);
   const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
   const trees = thread.worktrees.flatMap((id) => worktrees.get(id) ?? []);
   const worktree = trees.find((tree) => tree.id === chosen) ?? trees[0];
-  const { files, problem } = useDiff({ link, thread: thread.id, worktree: worktree?.id, start });
+  const { files, problem } = useDiff({ thread, worktree: worktree?.id, start, snapshot });
 
   if (!worktree) {
     return (
       <p className="notice">
-        This thread isn't working in a Git repository, so there is nothing to compare with.
+        {isHere(snapshot, thread.machine)
+          ? "This thread isn't working in a Git repository, so there is nothing to compare with."
+          : "This thread's repository isn't shared with you."}
       </p>
     );
   }
@@ -141,10 +150,20 @@ export function DiffTab({
           Only files this thread changed
         </label>
       </div>
-      {problem ? (
-        <p className="notice">{problem}</p>
-      ) : !visible ? (
-        <p className="notice">Loading changes…</p>
+      {problem && files && (
+        <p className="banner problem" role="alert">
+          {problem}
+        </p>
+      )}
+      {wanted !== null && files && !files.some(({ path }) => path === wanted) && (
+        <p className="banner" role="status">
+          <span>
+            This comparison has no changes in <code>{wanted}</code>.
+          </span>
+        </p>
+      )}
+      {!visible ? (
+        <p className="notice">{problem ?? "Loading changes…"}</p>
       ) : visible.length === 0 ? (
         <p className="notice">
           {start === "head"
@@ -157,6 +176,7 @@ export function DiffTab({
             <FileSection
               key={file.path}
               file={file}
+              wanted={file.path === wanted}
               toggled={toggled.has(file.path)}
               onToggle={toggle}
               authors={file.authors.map((author) => (
@@ -177,19 +197,26 @@ export function DiffTab({
 
 function FileSection({
   file,
+  wanted,
   toggled,
   onToggle,
   authors,
 }: {
   file: FileDiff;
+  /** The reader came for this file, so it starts open and in view. */
+  wanted: boolean;
   toggled: boolean;
   onToggle: (path: string) => void;
   authors: React.ReactNode;
 }) {
   const { added, removed } = countLines(file.body);
-  const open = added + removed <= OPEN_LINES !== toggled;
+  const open = (wanted || added + removed <= OPEN_LINES) !== toggled;
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (wanted) section.current?.scrollIntoView({ block: "start" });
+  }, [wanted]);
   return (
-    <section className="file">
+    <section ref={section} className="file">
       <h3>
         <button type="button" aria-expanded={open} onClick={() => onToggle(file.path)}>
           <span className="path">{file.path}</span>

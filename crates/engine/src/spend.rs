@@ -569,6 +569,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let mut ledger = Ledger::default();
         ledger.tally(&stores, now);
@@ -594,6 +595,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
 
         let mut incremental = Ledger::default();
@@ -665,6 +667,7 @@ mod tests {
             claude: vec![(account(AccountSlot::ClaudeMain), claude_home)],
             devin: None,
             cursor: None,
+            pi: None,
         };
         assert_eq!(AccountSlot::ClaudeMain.provider(), ProviderId::Claude);
         let mut ledger = Ledger::default();
@@ -859,6 +862,7 @@ mod tests {
             claude: vec![(account(AccountSlot::ClaudeMain), claude_home)],
             devin: None,
             cursor: None,
+            pi: None,
         };
         let mut ledger = Ledger::default();
         let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
@@ -887,6 +891,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let cache = home.path().join("token-spend.json");
         let mut ledger = Ledger::default();
@@ -925,6 +930,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let mut ledger = Ledger::default();
         let stale = codex_home.join("sessions/2025/01/01/rollout-old.jsonl");
@@ -946,6 +952,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let mut ledger = Ledger::default();
         let outside = home
@@ -1003,6 +1010,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let mut ledger = Ledger::default();
         let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();

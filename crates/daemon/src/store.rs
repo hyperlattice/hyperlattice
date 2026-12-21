@@ -57,6 +57,58 @@ type Result<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(path: &Path, limit_bytes: u64) -> Result<Self> {
+        Self::initialize(path, limit_bytes, MachineId::random())
+    }
+
+    pub fn open_with_machine(path: &Path, limit_bytes: u64, machine: MachineId) -> Result<Self> {
+        let mut store = Self::initialize(path, limit_bytes, machine)?;
+        let old = store.machine_id()?;
+        // Pre-pairing releases generated a v4 ID. Never reassign a keyed identity
+        // or change the authorship of an operation already sent to peers.
+        if old != machine {
+            let replicated: bool =
+                store
+                    .connection
+                    .query_row("SELECT EXISTS(SELECT 1 FROM loop_ops)", [], |r| r.get(0))?;
+            if replicated || old.0.get_version_num() != 4 {
+                return Err(invalid(std::io::Error::other(
+                    "Restore the original machine key for this event log",
+                )));
+            }
+            let tx = store.connection.transaction()?;
+            let id = machine.to_string();
+            tx.execute(
+                "UPDATE threads SET body=json_set(body, '$.machine', ?1)",
+                [&id],
+            )?;
+            tx.execute(
+                "UPDATE worktrees SET body=json_set(body, '$.machine', ?1)",
+                [&id],
+            )?;
+            {
+                let mut select = tx.prepare(
+                    "SELECT seq,body FROM events WHERE type IN ('thread','worktree') ORDER BY seq",
+                )?;
+                let mut update = tx.prepare("UPDATE events SET body=?1 WHERE seq=?2")?;
+                let mut rows = select.query([])?;
+                while let Some(row) = rows.next()? {
+                    let bytes: Vec<u8> = row.get(1)?;
+                    let decoded = zstd::decode_all(bytes.as_slice()).map_err(invalid)?;
+                    let mut body: serde_json::Value =
+                        serde_json::from_slice(&decoded).map_err(invalid)?;
+                    body["machine"] = serde_json::Value::String(id.clone());
+                    let encoded =
+                        zstd::encode_all(json(&body)?.as_bytes(), COMPRESSION).map_err(invalid)?;
+                    update.execute(params![encoded, row.get::<_, i64>(0)?])?;
+                }
+            }
+            tx.execute("UPDATE meta SET value=?1 WHERE key='machine'", [&id])?;
+            tx.commit()?;
+        }
+        Ok(store)
+    }
+
+    fn initialize(path: &Path, limit_bytes: u64, machine: MachineId) -> Result<Self> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -104,7 +156,7 @@ impl Store {
         };
         for (key, value) in [
             ("schema", SCHEMA.to_string()),
-            ("machine", MachineId::random().to_string()),
+            ("machine", machine.to_string()),
             ("log", uuid::Uuid::new_v4().to_string()),
             ("pruned", "0".into()),
         ] {
@@ -618,10 +670,30 @@ fn insert(transaction: &Transaction<'_>, at: DateTime<Utc>, body: EventBody) -> 
 
 /// Kept apart from events, which are pruned. Returns whether the operation is new.
 fn insert_op(transaction: &Transaction<'_>, op: &LoopOp) -> Result<bool> {
+    // Slot updates supersede older snapshots. Keep history in the bounded event log only.
+    if let Some(slot) = hl_loop::slot(op) {
+        let key = format!("slot:{slot}");
+        let previous = transaction
+            .prepare_cached("SELECT body FROM loop_ops WHERE request=?1")?
+            .query_row([&key], |row| row.get::<_, String>(0))
+            .optional()?;
+        if let Some(body) = previous {
+            let known: LoopOp = serde_json::from_str(&body).map_err(invalid)?;
+            if known.request == op.request || hl_loop::order(&known) >= hl_loop::order(op) {
+                return Ok(false);
+            }
+        }
+        transaction
+            .prepare_cached(
+                "INSERT OR REPLACE INTO loop_ops (request, at, body) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![key, op.at.timestamp_millis(), json(op)?])?;
+        return Ok(true);
+    }
     let added = transaction
         .prepare_cached("INSERT OR IGNORE INTO loop_ops (request, at, body) VALUES (?1, ?2, ?3)")?
         .execute(params![
-            op.request.to_string(),
+            format!("{}:{}", op.machine, op.request),
             op.at.timestamp_millis(),
             json(op)?
         ])?;

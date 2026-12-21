@@ -27,7 +27,21 @@ fn change(event: Event) -> Option<FileChange> {
 }
 
 pub fn changes(store: &Store, query: ChangeQuery) -> Result<Vec<Event>> {
+    select(store, query, None)
+}
+
+/// Only the changes in these worktrees.
+pub fn changes_within(
+    store: &Store,
+    query: ChangeQuery,
+    trees: &[WorktreeId],
+) -> Result<Vec<Event>> {
+    select(store, query, Some(trees))
+}
+
+fn select(store: &Store, query: ChangeQuery, only: Option<&[WorktreeId]>) -> Result<Vec<Event>> {
     let mut filter = ChangeFilter {
+        worktrees: only.map(<[_]>::to_vec).unwrap_or_default(),
         after: query.after,
         newest: query.newest,
         limit: match query.limit {
@@ -40,11 +54,15 @@ pub fn changes(store: &Store, query: ChangeQuery) -> Result<Vec<Event>> {
         let unknown = "this thread is not known";
         let thread = store.thread(id).map_err(storage)?.ok_or(unknown)?;
         let start = store.thread_start(id).map_err(storage)?.ok_or(unknown)?;
-        if thread.worktrees.is_empty() {
-            return Ok(Vec::new());
-        }
         filter.worktrees = thread.worktrees;
+        if let Some(only) = only {
+            filter.worktrees.retain(|tree| only.contains(tree));
+        }
         filter.after = query.after.max(start);
+    }
+    // For the store, no worktrees means all of them.
+    if filter.worktrees.is_empty() && (only.is_some() || query.around.is_some()) {
+        return Ok(Vec::new());
     }
     let mut events = store.changes(&filter).map_err(storage)?;
     if query.brief {

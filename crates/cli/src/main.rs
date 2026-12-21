@@ -8,7 +8,7 @@ use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use eyre::{Result, bail};
 use hyperlattice::context_cli::ContextCommand;
 use hyperlattice::daemon_cli::{self, DaemonCommand, ThreadsArgs, WatchArgs};
-use hyperlattice::fork_cli::{self, ForkCommand};
+use hyperlattice::fork_cli::{self, ForkArgs};
 use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::hooks_cli::{self, HooksCommand};
 use hyperlattice::hosts;
@@ -192,10 +192,7 @@ enum CliCommand {
         command: LoopCommand,
     },
     #[command(about = "Continue someone else's thread in your own tool")]
-    Fork {
-        #[command(subcommand)]
-        command: ForkCommand,
-    },
+    Fork(ForkArgs),
     #[command(about = "Install or remove the hooks that warn agents before they collide")]
     Hooks {
         #[command(subcommand)]
@@ -288,10 +285,10 @@ async fn run_cli(args: Args) -> Result<()> {
         CliCommand::Watch(args) => daemon_cli::watch(&paths, args).await,
         CliCommand::Peer { command } => peer_cli::run(&paths, command).await,
         CliCommand::Loop { command } => loop_cli::run(&paths, command).await,
-        CliCommand::Fork { command } => fork_cli::run(&paths, command).await,
+        CliCommand::Fork(args) => fork_cli::run(&paths, args).await,
         CliCommand::Hooks { command } => hooks_cli::run(&paths, command).await,
         CliCommand::Hub { command } => hub_cli::run(&paths, command).await,
-        CliCommand::Mcp => bail!("the MCP server is not built yet"),
+        CliCommand::Mcp => Ok(hl_mcp::serve(&daemon_cli::home(&paths)).await?),
         CliCommand::Hosts { command } => hosts::run(&paths, command).await,
         CliCommand::Machine { command } => hyperlattice::machine::run(&paths, command).await,
         CliCommand::Nodes { command, probe } => run_nodes(paths, command, probe).await,

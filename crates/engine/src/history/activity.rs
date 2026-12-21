@@ -63,7 +63,7 @@ pub fn origin(source: &Source) -> Option<String> {
         Source::Codex(path) => (path, "\"originator\"", |entry| {
             entry["payload"]["originator"].as_str()
         }),
-        Source::Devin { .. } | Source::Cursor { .. } => return None,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return None,
     };
     let mut origin = None;
     scan_header(path, |line| {
@@ -92,6 +92,9 @@ pub fn subagent_logs(source: &Source) -> Vec<PathBuf> {
 }
 
 pub struct Follower {
+    pub goal: Option<String>,
+    pub plan: Vec<String>,
+    pub reads: HashMap<PathBuf, DateTime<Utc>>,
     source: Source,
     cwd: PathBuf,
     position: u64,
@@ -104,7 +107,7 @@ impl Follower {
     /// Follows a session from shortly before its current end.
     pub fn recent(source: Source, cwd: PathBuf) -> Self {
         let position = match &source {
-            Source::Claude(path) | Source::Codex(path) => {
+            Source::Claude(path) | Source::Codex(path) | Source::Pi(path) => {
                 std::fs::metadata(path).map_or(0, |meta| meta.len().saturating_sub(LOOKBACK_BYTES))
             }
             Source::Devin { db, id } => last_row(db, "message_nodes", "row_id", Some(id))
@@ -122,6 +125,9 @@ impl Follower {
             cwd,
             position,
             running: HashMap::new(),
+            goal: None,
+            plan: Vec::new(),
+            reads: HashMap::new(),
             polled: Utc::now(),
         }
     }
@@ -140,10 +146,21 @@ impl Follower {
         match self.source.clone() {
             Source::Claude(path) => self.poll_lines(&path, &mut out, Self::claude)?,
             Source::Codex(path) => self.poll_lines(&path, &mut out, Self::codex)?,
+            Source::Pi(path) => self.poll_lines(&path, &mut out, Self::pi)?,
             Source::Devin { db, id } => self.poll_devin(&db, &id, &mut out)?,
             Source::Cursor { db, .. } => self.poll_cursor(&db, &mut out)?,
         }
         self.polled = Utc::now();
+        self.reads
+            .retain(|_, at| *at > self.polled - Duration::minutes(15));
+        for entry in &out {
+            if let Activity::Touched(t) = entry
+                && t.access == Access::Read
+                && self.reads.len() < 256
+            {
+                self.reads.insert(t.path.clone(), t.started);
+            }
+        }
         Ok(out)
     }
 
@@ -176,6 +193,50 @@ impl Follower {
             if let Ok(entry) = serde_json::from_slice::<Value>(&line) {
                 read(self, &entry, out);
             }
+        }
+    }
+
+    fn pi(&mut self, entry: &Value, out: &mut Vec<Activity>) {
+        if entry["type"] != "message" {
+            return;
+        }
+        let message = &entry["message"];
+        // The outer timestamp records when Pi persisted the completed message.
+        let Some(at) = timestamp(entry).or_else(|| {
+            message["timestamp"]
+                .as_i64()
+                .and_then(DateTime::from_timestamp_millis)
+        }) else {
+            return;
+        };
+        match message["role"].as_str() {
+            Some("user") => {
+                self.set_goal(&super::pi::text(&message["content"]));
+                out.push(Activity::TurnStarted(at));
+            }
+            Some("assistant") => {
+                let mut called = false;
+                for block in message["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "toolCall"
+                        && let (Some(id), Some(name)) =
+                            (block["id"].as_str(), block["name"].as_str())
+                    {
+                        called = true;
+                        self.call(id, name, &block["arguments"], at, out);
+                    }
+                }
+                if matches!(message["stopReason"].as_str(), Some("aborted" | "error"))
+                    || (!called && message["stopReason"] != "toolUse")
+                {
+                    out.push(Activity::TurnEnded(at));
+                }
+            }
+            Some("toolResult") => {
+                if let Some(id) = message["toolCallId"].as_str() {
+                    self.finish(id, at, out);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -238,7 +299,10 @@ impl Follower {
                     Some(text) if text.starts_with("[Request interrupted") => {
                         out.push(Activity::TurnEnded(at));
                     }
-                    Some(_) if !results => out.push(Activity::TurnStarted(at)),
+                    Some(text) if !results => {
+                        self.set_goal(text);
+                        out.push(Activity::TurnStarted(at))
+                    }
                     _ => {}
                 }
             }
@@ -253,6 +317,11 @@ impl Follower {
         let payload = &entry["payload"];
         let kind = payload["type"].as_str().unwrap_or_default();
         match (entry["type"].as_str(), kind) {
+            (Some("event_msg"), "user_message") => {
+                if let Some(text) = payload["message"].as_str() {
+                    self.set_goal(text)
+                }
+            }
             (Some("event_msg"), "task_started") => out.push(Activity::TurnStarted(at)),
             (Some("event_msg"), "task_complete" | "turn_aborted") => {
                 out.push(Activity::TurnEnded(at));
@@ -326,7 +395,12 @@ impl Follower {
                 continue;
             };
             match message["role"].as_str() {
-                Some("user") => out.push(Activity::TurnStarted(at)),
+                Some("user") => {
+                    if let Some(text) = message["content"].as_str() {
+                        self.set_goal(text)
+                    }
+                    out.push(Activity::TurnStarted(at))
+                }
                 Some("assistant") => {
                     let calls = message["tool_calls"].as_array();
                     for call in calls.into_iter().flatten() {
@@ -373,7 +447,13 @@ impl Follower {
             };
             let parts = message["content"].as_array();
             match message["role"].as_str() {
-                Some("user") => out.push(Activity::TurnStarted(self.polled)),
+                Some("user") => {
+                    if let Some(text) = parts.into_iter().flatten().find_map(|p| p["text"].as_str())
+                    {
+                        self.set_goal(text)
+                    }
+                    out.push(Activity::TurnStarted(self.polled))
+                }
                 Some("assistant") => {
                     let mut calls = false;
                     for part in parts.into_iter().flatten() {
@@ -407,6 +487,14 @@ impl Follower {
         Ok(())
     }
 
+    fn set_goal(&mut self, text: &str) {
+        self.goal = text
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect());
+        self.plan.clear();
+    }
     fn call(
         &mut self,
         id: &str,
@@ -415,6 +503,18 @@ impl Follower {
         at: DateTime<Utc>,
         out: &mut Vec<Activity>,
     ) {
+        if matches!(name, "update_plan" | "TodoWrite") {
+            self.plan = input["plan"]
+                .as_array()
+                .or_else(|| input["todos"].as_array())
+                .into_iter()
+                .flatten()
+                .filter(|item| item["status"] != "completed")
+                .filter_map(|item| item["step"].as_str().or_else(|| item["content"].as_str()))
+                .take(8)
+                .map(|s| s.chars().take(180).collect())
+                .collect();
+        }
         self.running.insert(id.to_owned(), at);
         for (path, access) in touched_paths(name, input) {
             out.push(Activity::Touched(Touch {

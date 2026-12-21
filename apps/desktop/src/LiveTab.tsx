@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
+import { CopyLink } from "./actions";
 import { type AuthorColors, AuthorLabel } from "./authors";
 import { daemon, describe, type Snapshot } from "./daemon";
-import { opaqueReason, timeOf } from "./format";
+import { distance, opaqueReason, timeOf } from "./format";
 import { ChangeEvent, Revision, type Thread } from "./protocol";
 import { RevisionView } from "./RevisionView";
 
 const HISTORY = 1000;
 const PLAY_MS = 700;
+/** Dragging the scrubber passes many changes. Only one that it rests on is loaded. */
+const REST_MS = 50;
 
 /** Follows the newest change, or stays at one of them. */
 type Position = { kind: "live" } | { kind: "at"; seq: number };
@@ -15,17 +18,18 @@ type Position = { kind: "live" } | { kind: "at"; seq: number };
 type Shown = { step: ChangeEvent; revision: Revision };
 
 /** Every change in the thread's worktrees since it started, oldest first. */
-function useTimeline(thread: Thread, link: Snapshot["link"]) {
+function useTimeline(thread: Thread, { link, arrivals }: Snapshot) {
   const [steps, setSteps] = useState<ReadonlyMap<number, ChangeEvent> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const { id } = thread;
+  const { id, machine } = thread;
   const worktrees = thread.worktrees.join();
+  const arrival = arrivals.get(machine);
 
   useEffect(() => {
     if (link.kind !== "live") return;
     const watched = new Set<string>(worktrees.split(","));
     let current = true;
-    const stop = daemon.onEvent((event) => {
+    const stop = daemon.onEvent(machine, (event) => {
       if (event.type === "change" && watched.has(event.worktree)) {
         setSteps((steps) => new Map(steps).set(event.seq, event));
       } else if (event.type === "attribution") {
@@ -39,7 +43,7 @@ function useTimeline(thread: Thread, link: Snapshot["link"]) {
       .call(
         {
           method: "changes",
-          params: { around: id, newest: true, limit: HISTORY, brief: true },
+          params: { machine, around: id, newest: true, limit: HISTORY, brief: true },
         },
         v.array(ChangeEvent),
       )
@@ -62,7 +66,7 @@ function useTimeline(thread: Thread, link: Snapshot["link"]) {
       current = false;
       stop();
     };
-  }, [link, id, worktrees]);
+  }, [link, arrival, machine, id, worktrees]);
 
   return { steps, problem };
 }
@@ -71,18 +75,27 @@ export function LiveTab({
   thread,
   snapshot,
   colors,
+  start,
+  now,
 }: {
   thread: Thread;
   snapshot: Snapshot;
   colors: AuthorColors;
+  /** The change to show first, instead of the newest one. */
+  start: number | null;
+  now: number;
 }) {
   const { link, threads } = snapshot;
-  const { steps: all, problem } = useTimeline(thread, link);
-  const [position, setPosition] = useState<Position>({ kind: "live" });
+  const { machine } = thread;
+  const { steps: all, problem } = useTimeline(thread, snapshot);
+  const [position, setPosition] = useState<Position>(
+    start === null ? { kind: "live" } : { kind: "at", seq: start },
+  );
   const [playing, setPlaying] = useState(false);
   const [onlyThis, setOnlyThis] = useState(false);
   const [shown, setShown] = useState<Shown | null>(null);
   const [fileProblem, setFileProblem] = useState<string | null>(null);
+  const requests = useRef({ sent: 0, shown: 0 });
 
   const steps = useMemo(() => {
     const steps = [...(all?.values() ?? [])];
@@ -100,24 +113,33 @@ export function LiveTab({
 
   useEffect(() => {
     if (link.kind !== "live" || !step) return;
-    let current = true;
-    link.connection.call({ method: "file", params: { change: step.seq } }, Revision).then(
-      (revision) => {
-        if (!current) return;
+    const load = async () => {
+      const request = ++requests.current.sent;
+      // While an agent writes quickly, each answer is already out of date when it arrives. It
+      // is still shown, unless a later one was faster.
+      const isNews = () => request > requests.current.shown;
+      try {
+        const revision = await link.connection.call(
+          { method: "file", params: { machine, change: step.seq } },
+          Revision,
+        );
+        if (!isNews()) return;
         setShown({ step, revision });
         setFileProblem(null);
-      },
-      (error: unknown) => {
-        if (current) setFileProblem(describe(error));
-      },
-    );
-    return () => {
-      current = false;
+      } catch (error) {
+        if (!isNews()) return;
+        setFileProblem(describe(error));
+      }
+      requests.current.shown = request;
     };
-  }, [link, step]);
+    const timer = setTimeout(() => void load(), REST_MS);
+    return () => clearTimeout(timer);
+  }, [link, machine, step]);
 
+  // Another machine can take longer to answer than the replay takes to move on.
+  const settled = fileProblem !== null || shown?.step.seq === step?.seq;
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || !settled) return;
     const timer = setTimeout(() => {
       if (next) {
         setPosition({ kind: "at", seq: next.seq });
@@ -127,7 +149,7 @@ export function LiveTab({
       }
     }, PLAY_MS);
     return () => clearTimeout(timer);
-  }, [playing, next]);
+  }, [playing, settled, next]);
 
   const go = (to: number) => {
     const target = steps[to];
@@ -137,13 +159,12 @@ export function LiveTab({
 
   const play = () => {
     // From the end there is nothing left to play, so start over.
-    const start = index === last ? steps[0] : step;
-    if (start) setPosition({ kind: "at", seq: start.seq });
+    const from = index === last ? steps[0] : step;
+    if (from) setPosition({ kind: "at", seq: from.seq });
     setPlaying(true);
   };
 
-  if (problem) return <p className="notice">{problem}</p>;
-  if (!all) return <p className="notice">Loading changes…</p>;
+  if (!all) return <p className="notice">{problem ?? "Loading changes…"}</p>;
 
   const filter = (
     <label className="check">
@@ -171,8 +192,20 @@ export function LiveTab({
   }
 
   const reason = opaqueReason(step.body);
+  const gone = position.kind === "at" && position.seq === start && !all.has(start);
   return (
     <div className="tab">
+      {problem && (
+        <p className="banner problem" role="alert">
+          {problem}
+        </p>
+      )}
+      {gone && (
+        <p className="banner" role="status">
+          The change this link points to isn't in this thread's recent history. This is the closest
+          one.
+        </p>
+      )}
       <div className="toolbar">
         <span className="path" title={step.path}>
           {step.path}
@@ -181,18 +214,24 @@ export function LiveTab({
         <AuthorLabel author={step.author} colors={colors} threads={threads} />
         <span className="spacer" />
         {filter}
+        <CopyLink to={{ kind: "change", machine, thread: thread.id, seq: step.seq }} />
       </div>
       {fileProblem ? (
         <p className="notice">{fileProblem}</p>
       ) : reason ? (
         <p className="notice">{reason}</p>
       ) : shown ? (
-        <RevisionView
-          revision={shown.revision}
-          path={shown.step.path}
-          colors={colors}
-          threads={threads}
-        />
+        <>
+          <Authors revision={shown.revision} colors={colors} threads={threads} />
+          <div className={settled ? "shown" : "shown stale"} aria-busy={!settled}>
+            <RevisionView
+              revision={shown.revision}
+              path={shown.step.path}
+              colors={colors}
+              threads={threads}
+            />
+          </div>
+        </>
       ) : (
         <p className="notice">Loading the file…</p>
       )}
@@ -230,6 +269,8 @@ export function LiveTab({
         </div>
         <span className="count">
           {index + 1} of {steps.length}, {timeOf(step.at)}
+          <br />
+          {distance(step.at, now)}
         </span>
         <button
           type="button"
@@ -245,5 +286,27 @@ export function LiveTab({
         </button>
       </div>
     </div>
+  );
+}
+
+/** Explains the colors next to the lines. */
+function Authors({
+  revision,
+  colors,
+  threads,
+}: {
+  revision: Revision;
+  colors: AuthorColors;
+  threads: Snapshot["threads"];
+}) {
+  if (revision.authors.length === 0) return null;
+  return (
+    <ul className="authors" aria-label="Who wrote the marked lines">
+      {revision.authors.map((author) => (
+        <li key={author.kind === "thread" ? `${author.thread} ${author.certainty}` : "unknown"}>
+          <AuthorLabel author={author} colors={colors} threads={threads} />
+        </li>
+      ))}
+    </ul>
   );
 }

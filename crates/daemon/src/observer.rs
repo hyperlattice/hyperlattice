@@ -166,7 +166,9 @@ impl Observer {
                 continue;
             }
             // Its writer may have locked it. The next event or sweep reads it.
-            let Ok(current) = read(&file) else { continue };
+            let Ok(current) = read(&root, &path) else {
+                continue;
+            };
             let modified = stamp.map(|(modified, _)| DateTime::<Utc>::from(modified));
             if !dirty && modified.is_some_and(|modified| modified >= started) {
                 // Written since Git called it clean. That write causes another look.
@@ -312,7 +314,19 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-fn read(path: &Path) -> std::io::Result<Option<Content>> {
+/// Whether a folder on the way to `path` is a link. When a folder is replaced by one, Git
+/// calls the files in it deleted, but opening them would read wherever the link leads.
+pub(crate) fn behind_link(root: &Path, path: &str) -> bool {
+    path.match_indices('/').any(|(end, _)| {
+        std::fs::symlink_metadata(root.join(&path[..end])).is_ok_and(|meta| meta.is_symlink())
+    })
+}
+
+fn read(root: &Path, path: &str) -> std::io::Result<Option<Content>> {
+    if behind_link(root, path) {
+        return Ok(None);
+    }
+    let path = &root.join(path);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error)
@@ -555,5 +569,24 @@ mod tests {
         let report = observer.look(&paths(&["link"])).unwrap();
         let content = report.files[0].state.clone().flatten().unwrap();
         assert_eq!(content.text(), outside.to_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_by_a_link_is_not_read_through_it() {
+        let (temp, root, mut observer) = observed(&[("dir/a.txt", "1\n")]);
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "private\n").unwrap();
+        std::fs::remove_dir_all(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dir")).unwrap();
+        let report = observer.look(&Scope::Everything).unwrap();
+        let (_, change) = report
+            .files
+            .iter()
+            .find(|file| file.path == "dir/a.txt")
+            .and_then(|file| file.change.as_ref())
+            .unwrap();
+        assert_eq!(change.kind, ChangeKind::Deleted);
     }
 }

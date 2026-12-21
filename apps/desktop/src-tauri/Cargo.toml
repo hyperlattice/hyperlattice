@@ -12,8 +12,12 @@ workspace = true
 tauri-build.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 hl-daemon.workspace = true
 hyperlattice.workspace = true
 serde.workspace = true
-tauri.workspace = true
+tauri = { workspace = true, features = ["unstable"] }
+hl-mux.workspace = true
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = "2"
 tokio.workspace = true
