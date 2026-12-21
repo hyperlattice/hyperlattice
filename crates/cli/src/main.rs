@@ -7,6 +7,7 @@
 use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use eyre::{Result, bail};
 use hyperlattice::context_cli::ContextCommand;
+use hyperlattice::daemon_cli::{self, DaemonCommand, ThreadsArgs, WatchArgs};
 use hyperlattice::handoff_cli::HandoffCommand;
 use hyperlattice::hosts;
 use hyperlattice::paths::Paths;
@@ -166,6 +167,15 @@ struct NodeProbeArgs {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Run the background process that follows agent threads")]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    #[command(about = "List agent threads on this machine")]
+    Threads(ThreadsArgs),
+    #[command(about = "Print a thread's file changes as they happen")]
+    Watch(WatchArgs),
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
         #[command(flatten)]
@@ -241,6 +251,9 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await
         }
+        CliCommand::Daemon { command } => daemon_cli::run(&paths, command).await,
+        CliCommand::Threads(args) => daemon_cli::threads(&paths, args).await,
+        CliCommand::Watch(args) => daemon_cli::watch(&paths, args).await,
         CliCommand::Hosts { command } => hosts::run(&paths, command).await,
         CliCommand::Machine { command } => hyperlattice::machine::run(&paths, command).await,
         CliCommand::Nodes { command, probe } => run_nodes(paths, command, probe).await,

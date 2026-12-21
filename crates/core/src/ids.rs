@@ -71,6 +71,9 @@ macro_rules! string_id {
 }
 
 uuid_id!(AccountId);
+uuid_id!(MachineId);
+uuid_id!(RepoId);
+uuid_id!(WorktreeId);
 uuid_id!(NodeId);
 uuid_id!(OrchestrationRunId);
 uuid_id!(ProjectId);

@@ -1,3 +1,4 @@
+pub mod activity;
 mod claude;
 mod codex;
 mod cursor;
@@ -92,6 +93,37 @@ pub struct Stores {
 }
 
 impl Stores {
+    /// The session stores of every signed-in account on this machine.
+    pub fn discover(profiles: &crate::accounts::Profiles) -> Self {
+        let mut stores = Self::default();
+        for record in profiles.accounts() {
+            let (list, home) = match record.provider {
+                ProviderId::Codex => (&mut stores.codex, profiles.codex_store(record.id)),
+                ProviderId::Claude => (&mut stores.claude, profiles.claude_store(record.id)),
+                ProviderId::Devin | ProviderId::Cursor => continue,
+            };
+            if let Some(home) = home
+                && !list
+                    .iter()
+                    .any(|(_, known)| normalize(known) == normalize(&home))
+            {
+                let account = AccountRef {
+                    id: record.id,
+                    provider: record.provider,
+                    slug: record.slug.clone(),
+                };
+                list.push((account, home));
+            }
+        }
+        if profiles.adopt {
+            stores.devin = Self::default_devin_db()
+                .map(|db| (AccountRef::from_slot(AccountSlot::DevinMain), db));
+            stores.cursor = Self::default_cursor_acp_dir()
+                .map(|dir| (AccountRef::from_slot(AccountSlot::CursorMain), dir));
+        }
+        stores
+    }
+
     pub fn default_devin_db() -> Option<PathBuf> {
         dirs::data_dir()
             .map(|data| data.join("devin").join("cli").join("sessions.db"))

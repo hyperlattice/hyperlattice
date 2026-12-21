@@ -8,3 +8,7 @@ pub mod history;
 pub mod process;
 pub mod spend;
 pub mod worktree;
+
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    dirs::home_dir()
+}

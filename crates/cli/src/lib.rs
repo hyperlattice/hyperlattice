@@ -2,6 +2,7 @@
 //! and the shared context store.
 
 pub mod context_cli;
+pub mod daemon_cli;
 pub mod handoff_cli;
 pub mod hosts;
 pub mod machine;

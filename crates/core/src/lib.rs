@@ -1,6 +1,7 @@
 pub mod account;
 pub mod agent;
 pub mod ids;
+pub mod observe;
 pub mod orchestration;
 pub mod paths;
 pub mod session;
@@ -17,8 +18,12 @@ pub use agent::{
     folded_search_range, original_span_for_folded_match,
 };
 pub use ids::{
-    AccountId, NodeId, NodeName, OrchestrationRunId, ProjectId, RequestId, SessionId, ToolCallId,
-    TurnQueueId, WorkerId,
+    AccountId, MachineId, NodeId, NodeName, OrchestrationRunId, ProjectId, RepoId, RequestId,
+    SessionId, ToolCallId, TurnQueueId, WorkerId, WorktreeId,
+};
+pub use observe::{
+    Author, Body, Certainty, ChangeKind, Event, EventBody, FileChange, Hunk, Machine, Opaque, Repo,
+    Thread, ThreadState, Tool, Worktree,
 };
 pub use orchestration::{
     CloudProvider, ContextEntry, ContextEntrySummary, ContextScope, ContextUpdate,
