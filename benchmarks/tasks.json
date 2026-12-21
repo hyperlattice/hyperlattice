@@ -1,0 +1,10 @@
+{
+  "cart": [
+    "Extend total(prices) with an optional keyword discount=0 in whole cents. Subtract it from the subtotal, flooring at zero. Reject negative discounts with ValueError. Apply before any shipping charge.",
+    "Extend total(prices) with an optional keyword shipping=0 in whole cents. Add it after any discounts, even for an empty cart. Reject negative shipping with ValueError."
+  ],
+  "records": [
+    "Extend select(rows) with an optional keyword active=None. If given a boolean, keep only dictionaries whose active field matches it, treating absent fields as False. Filter before any limit. Preserve order and leave inputs unchanged.",
+    "Extend select(rows) with an optional keyword limit=None. Return at most the first limit records after any filtering. Zero returns an empty list. Reject negative limits with ValueError. Preserve order and leave inputs unchanged."
+  ]
+}

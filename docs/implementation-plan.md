@@ -2,6 +2,10 @@
 
 Written December 21, 2026, after the pivot away from the TUI.
 
+**Implementation status, December 21.** Checkboxes indicate code or documentation present. The exit criteria are separate. Phases 3 through 5 and 7 have implementations but have not had field trials. The Windows release CLI and the desktop app are separate builds. No installer has been produced for this revision. The hub needs a security review before use with sensitive repositories.
+
+The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) describe setup. A desktop terminal starts a local shell in the thread's folder and can reconnect to that shell. It cannot take over a running external terminal. Only labeled mux panes report blocked state. Search budgets are local to each daemon and loop. Release monitoring covers an allowlist of public npm and Cargo packages.
+
 ## 1. What we are building
 
 > Pi Roam, T3 Code and Cursor are where agents work. Hyperlattice is how they avoid stepping on each other, across tools and machines.
@@ -179,7 +183,7 @@ Sizes are relative: S, M, L. Each phase ends with a test you can watch.
 Cheap answers to questions that could change the plan.
 
 - [x] Get the test suite green on Windows, or mark platform-specific tests with `cfg(unix)` and a reason.
-- [x] Run CI on Windows, macOS and Linux. The workflow is written; it runs once the branch is pushed.
+- [ ] Run CI on Windows, macOS and Linux. The workflow is written and awaits a push.
 - [ ] Spike: T3 Code inside a Tauri web view. Partly answered: it refuses to be framed, so it needs a native child web view. Auth and keyboard shortcuts are open.
 - [ ] Spike: watch a large repository on Windows during an agent run. Measure dropped events and CPU.
 - [ ] Spike: diff component with a 10,000-line file updating once a second.
@@ -222,12 +226,12 @@ Find threads, map them to folders, watch, stream diffs.
 
 This is the first version that does something an editor can't.
 
-- [ ] Peer connection over Tailscale, reusing `machine` and `nodes` discovery; SSH tunnel as fallback.
-- [ ] Pairing: one-time code, per-peer token, revocable.
-- [ ] Enforce sharing levels and deny list on the sending side.
-- [ ] Reconnect and catch up by sequence number.
-- [ ] Show offline machines with the time of their last update.
-- [ ] Adversarial tests: a peer requests denied paths, `../` paths, symlinks out of the worktree, and unshared worktrees.
+- [x] Peer connection over Tailscale with saved machine lookup and an SSH tunnel fallback.
+- [x] Pairing: one-time code, per-peer token, revocable.
+- [x] Enforce sharing levels and deny list on the sending side.
+- [x] Reconnect and catch up by sequence number.
+- [x] Show offline machines with the time of their last update.
+- [ ] Adversarial tests: a peer requests denied paths, `../` paths, symlinks out of the worktree, and unshared worktrees. Unit tests of the sharing filter are written but have not been run. A test with two connected daemons is still missing.
 
 **Exit:** the demo in section 2, steps 1 and 2, on two real machines on different networks.
 
@@ -239,24 +243,24 @@ This is the first version that does something an editor can't.
 | Terminal agent | Claude Code, Codex CLI, Grok Build, Pi | Terminal tab backed by `hl-mux` |
 | Native app | Cursor, VS Code, Ghostty | "Open in" button. Diff and Live still work |
 
-- [ ] Environment tab for web apps, with a configurable URL per thread.
-- [ ] Terminal tab with xterm.js speaking to the mux server.
-- [ ] Use `detect.rs` to show working, blocked and idle in the sidebar.
-- [ ] Embedding another person's environment is out of scope. You see their diffs, not their app.
+- [x] Environment tab for web apps, with a configurable URL per thread.
+- [x] Terminal tab with xterm.js speaking to the mux server.
+- [x] Use `detect.rs` to show working, blocked and idle in the sidebar.
+- [x] Embedding another person's environment is out of scope. You see their diffs, not their app.
 
 **Exit:** start, watch and answer a Claude Code thread without leaving Hyperlattice.
 
 ### Phase 5: loops (L)
 
-- [ ] `crates/loop`: claims, overlap detection, digests, channel, on the existing context store.
-- [ ] Loop sync between daemons. Claims conflict rule: both stand and both are warned.
-- [ ] `crates/mcp` with the four tools in section 6.
-- [ ] Hooks for tools that support them, installed only with consent and removable with one command.
-- [ ] Approval queue for inbound messages; first answer wins.
-- [ ] `loop_search` with Exa, per-loop cache and budget. Each team brings its own key or uses credits you allocate.
-- [ ] Dependency changelog monitors through Exa, off by default.
-- [ ] Fork a teammate's thread into your own tool using the handoff package.
-- [ ] `@` mentions in the channel.
+- [x] `crates/loop` implements claims, overlap detection, digests and the channel. Replicated operations live in the daemon's SQLite event log so observation and replay use the same sequence numbers.
+- [x] Loop sync between daemons. Claims conflict rule: both stand and both are warned.
+- [x] `crates/mcp` with the four tools in section 6.
+- [x] Hooks for tools that support them, installed only with consent and removable with one command.
+- [x] Approval queue for inbound messages; first answer wins.
+- [x] `loop_search` with Exa, a local key and a per-loop cache and budget on each daemon.
+- [x] Dependency changelog monitors through Exa, off by default.
+- [x] Fork a teammate's thread into your own tool using the handoff package.
+- [x] `@` mentions in the channel.
 
 **Exit:** demo step 3. An agent gets a warning before writing into a claimed file and changes course without a person stepping in.
 
@@ -264,15 +268,18 @@ This is the first version that does something an editor can't.
 
 Prove that loops help before building more of them. Details in section 10.
 
+- [x] [Three-arm harness](../benchmarks/README.md), two paired feature tasks, merge scoring, measurements and a report generator.
+- [ ] Connect the chosen agent environment through a usage-reporting adapter, collect runs and publish reviewed results.
+
 **Exit:** a published result, including the case where loops don't help.
 
 ### Phase 7: teams (L, only if earlier phases earn it)
 
-- [ ] `crates/hub`: relay and presence, end-to-end encrypted so the hub can't read diffs.
-- [ ] Accounts, orgs and roles that carry down from org to loop to thread.
-- [ ] Agents get roles too: Editor on their own claims, Participant elsewhere.
-- [ ] A link for every thread, change and warning.
-- [ ] Optional Pi extension as a first-class agent, depending on Phase 0.
+- [x] `crates/hub`: relay and presence, end-to-end encrypted so the hub can't read diffs.
+- [x] Accounts, orgs and roles that carry down from org to loop to thread.
+- [x] Agents get roles too: Editor on their own claims, Participant elsewhere.
+- [x] A link for every thread, change and warning.
+- [x] Optional Pi extension as a first-class agent, depending on Phase 0.
 
 ## 9. Testing
 
@@ -287,7 +294,7 @@ Prove that loops help before building more of them. Details in section 10.
 
 After the purge, 109 tests failed on Windows. The causes were CRLF line endings in handoff tests, tests that spawn Unix programs, and one test that read the machine's real Tailscale network. They now pass, except for 22 that need a Unix shell or signals and are ignored on Windows with a reason.
 
-The daemon's tests last ran before its final launch and version changes. The desktop app has no tests.
+The daemon's tests last ran before its final launch and version changes. No tests were run for the peer, loop, hook, Pi or hub changes. Desktop interaction, large-repository performance, real network behavior and benchmark results remain unverified.
 
 ## 10. The benchmark
 
