@@ -42,7 +42,9 @@ fn create_receive_and_inspect_round_trip_a_workspace_handoff() {
     std::fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "-q", "-b", "main"]);
     std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
-    git(&root, &["add", "tracked.txt"]);
+    // Keeps a global `core.autocrlf` from rewriting the restored line endings.
+    std::fs::write(root.join(".gitattributes"), "* -text\n").unwrap();
+    git(&root, &["add", "tracked.txt", ".gitattributes"]);
     git(
         &root,
         &[

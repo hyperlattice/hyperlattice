@@ -2836,7 +2836,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         run(&root, &["init", "-q"]);
         std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
-        run(&root, &["add", "tracked.txt"]);
+        // Restores check out with the machine's Git config, so a global `core.autocrlf`
+        // would otherwise rewrite the line endings these tests compare.
+        std::fs::write(root.join(".gitattributes"), "* -text\n").unwrap();
+        run(&root, &["add", "tracked.txt", ".gitattributes"]);
         commit(&root, "initial");
         run(temp, &["clone", "--bare", "-q", "repo", "origin.git"]);
         run(&root, &["remote", "add", "origin", "../origin.git"]);

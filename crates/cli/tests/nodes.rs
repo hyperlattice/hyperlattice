@@ -153,6 +153,10 @@ max_concurrency = 2
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fakes `tailscale` with a shell script, and Windows only resolves tailscale.exe"
+)]
 fn tailscale_discovery_uses_cache_and_hides_unreachable_speculative_candidates() {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join("bin");

@@ -4498,7 +4498,11 @@ cache_seconds = 30
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let spawn = |label: &str| SpawnRequest {
-            argv: vec!["sleep".into(), "30".into()],
+            argv: if cfg!(windows) {
+                ["ping", "-n", "30", "127.0.0.1"].map(Into::into).to_vec()
+            } else {
+                vec!["sleep".into(), "30".into()]
+            },
             cwd: None,
             keep_open: true,
             resume: false,
