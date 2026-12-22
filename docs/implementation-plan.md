@@ -212,7 +212,7 @@ Sizes are relative: S, M, L. Each phase ends with a test you can watch.
 Cheap answers to questions that could change the plan.
 
 - [x] Get the test suite green on Windows, or mark platform-specific tests with `cfg(unix)` and a reason.
-- [ ] Run CI on Windows, macOS and Linux. The workflow is written and awaits a push.
+- [ ] Run CI on macOS and Linux again before supporting them. Since December 22 it runs on Windows only.
 - [ ] Spike: T3 Code inside a Tauri web view. Partly answered: it refuses to be framed, so it needs a native child web view. Auth and keyboard shortcuts are open.
 - [ ] Spike: watch a large repository on Windows during an agent run. Measure dropped events and CPU.
 - [ ] Spike: diff component with a 10,000-line file updating once a second.
