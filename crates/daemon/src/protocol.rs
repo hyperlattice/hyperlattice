@@ -15,7 +15,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 5;
+/// Raised to 6 for `ShareAi`: a daemon that doesn't know it would drop the choice without a word.
+pub const VERSION: u32 = 6;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -211,6 +212,9 @@ pub enum Call {
     /// Makes a link that connects another device to this one. Replies with `DeviceInvite`.
     InviteDevice {
         access: Access,
+        /// See `LinkedDevice::ai`.
+        #[serde(default)]
+        ai: Vec<String>,
     },
     WithdrawInvite {
         id: Uuid,
@@ -224,6 +228,9 @@ pub enum Call {
         link: String,
         /// What the other device may do here.
         gives: Access,
+        /// See `LinkedDevice::ai`.
+        #[serde(default)]
+        ai: Vec<String>,
     },
     /// Replies with an address that signs this user in to a linked device's server once.
     SignIn {
@@ -235,6 +242,11 @@ pub enum Call {
     /// Chooses the projects that guests see, by their IDs in this machine's server.
     ShareProjects {
         projects: Vec<String>,
+    },
+    /// Replaces which agents here these devices may run. Changes all of them, or none.
+    ShareAi {
+        devices: Vec<String>,
+        ai: Vec<String>,
     },
     /// What other people call this user.
     Introduce {
@@ -283,6 +295,11 @@ pub struct LinkedDevice {
     pub gives: Access,
     /// What this device may do there.
     pub gets: Access,
+    /// The agents here that a guest may run, by their IDs in this machine's server. They use
+    /// this user's subscriptions, so a guest has none until this user chooses them. The user's
+    /// own devices may run them all, and list none.
+    #[serde(default)]
+    pub ai: Vec<String>,
     pub online: bool,
     /// Where its server answers on this machine.
     pub origin: String,

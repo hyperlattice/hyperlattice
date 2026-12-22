@@ -3,8 +3,9 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ScopedThreadRef, ServerProvider } from "@t3tools/contracts";
+import { useEffect, useEffectEvent, useRef, useSyncExternalStore } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectPairing } from "../connection/onboarding";
@@ -12,11 +13,13 @@ import { useQuietThreadShells } from "../state/entities";
 import {
   type EnvironmentPresentation,
   useEnvironment,
+  useEnvironmentProvidersIgnoringCheckedAt,
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import { useAtomCommand } from "../state/use-atom-command";
-import { describe, device, type DeviceId, type LinkedDevice, useLinks } from "./links";
+import { bringDraftsHome } from "./ai/bringDraftsHome";
+import { describe, device, type DeviceId, type LinkedDevice, type Links, useLinks } from "./links";
 
 /** The daemon gives linked devices addresses here. See `FIRST_PORT` in crates/daemon/src/links.rs. */
 const FIRST_PORT = 47430;
@@ -33,9 +36,11 @@ export type Device = {
   environment: EnvironmentId | null;
   /** `null` for this device, and for those that were added under Settings → Connections. */
   link: LinkedDevice | null;
+  /** The agents you may run there. Empty means that you only watch, `null` that it is not known. */
+  agents: readonly ServerProvider[] | null;
   problem: string | null;
   /** Threads that are working right now. */
-  working: number;
+  working: (ScopedThreadRef & { title: string })[];
 };
 
 export type Person = {
@@ -46,30 +51,37 @@ export type Person = {
   devices: Device[];
 };
 
+/** What is turned on there. Whether it is signed in changes, so that is not asked here. */
+const isOffered = ({ enabled, installed }: ServerProvider) => enabled && installed;
+
 function originOf(environment: EnvironmentPresentation) {
   return environment.displayUrl !== null && URL.canParse(environment.displayUrl)
     ? new URL(environment.displayUrl)
     : null;
 }
 
-const isLinked = (environment: EnvironmentPresentation) => {
+export const isLinked = (environment: EnvironmentPresentation) => {
   const origin = originOf(environment);
   const port = Number(origin?.port);
   return origin?.hostname === "localhost" && port >= FIRST_PORT && port < FIRST_PORT + PORTS;
 };
 
-const servedBy = (link: LinkedDevice) => (environment: EnvironmentPresentation) =>
+export const servedBy = (link: LinkedDevice) => (environment: EnvironmentPresentation) =>
   originOf(environment)?.origin === link.origin;
 
-/** Everyone, with you first and then whoever is online. */
-export function usePeople(): Person[] {
-  const { links } = useLinks();
-  const { environments } = useEnvironments();
-  const primary = usePrimaryEnvironmentId();
-  const threads = useQuietThreadShells();
-  const problems = useSignIns();
-  if (!links) return [];
+type World = {
+  links: Links;
+  environments: readonly EnvironmentPresentation[];
+  providers: ReadonlyMap<EnvironmentId, readonly ServerProvider[]>;
+  /** The environment of this computer. */
+  primary: EnvironmentId | null;
+  threads: readonly EnvironmentThreadShell[];
+  problems: ReadonlyMap<DeviceId, string>;
+};
 
+/** Everyone, with you first and then whoever is online. */
+export function peopleIn(world: World): Person[] {
+  const { links, environments, providers, primary, threads, problems } = world;
   const deviceFor = (
     environment: EnvironmentPresentation | undefined,
     rest: Pick<Device, "key" | "name" | "link">,
@@ -77,13 +89,17 @@ export function usePeople(): Person[] {
     ...rest,
     here: environment !== undefined && environment.environmentId === primary,
     online: rest.link
-      ? rest.link.online && (rest.link.gets === "none" || environment?.connection.phase === "connected")
+      ? rest.link.online &&
+        (rest.link.gets === "none" || environment?.connection.phase === "connected")
       : environment?.connection.phase === "connected",
     environment: environment?.environmentId ?? null,
+    agents: (environment && providers.get(environment.environmentId)?.filter(isOffered)) ?? null,
     problem: (rest.link && problems.get(rest.link.id)) ?? environment?.connection.error ?? null,
-    working: threads.filter(
-      (thread) => thread.environmentId === environment?.environmentId && isThreadWorking(thread),
-    ).length,
+    working: threads
+      .filter(
+        (thread) => thread.environmentId === environment?.environmentId && isThreadWorking(thread),
+      )
+      .map(({ environmentId, id, title }) => ({ environmentId, threadId: id, title })),
   });
 
   const you: Person = { key: "you", name: links.person.name, you: true, devices: [] };
@@ -112,8 +128,31 @@ export function usePeople(): Person[] {
   }
   const rank = (person: Person) =>
     person.you ? 0 : person.devices.some(({ online }) => online) ? 1 : 2;
-  return [...people.values()].sort(
-    (a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name),
+  return [...people.values()].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+}
+
+const NO_THREADS: World["threads"] = [];
+
+function useWorld(threads: World["threads"]): Person[] {
+  const { links } = useLinks();
+  const { environments } = useEnvironments();
+  const providers = useEnvironmentProvidersIgnoringCheckedAt();
+  const primary = usePrimaryEnvironmentId();
+  const problems = useSyncExternalStore(subscribeToProblems, () => signInProblems);
+  return links ? peopleIn({ links, environments, providers, primary, threads, problems }) : [];
+}
+
+export const usePeople = (): Person[] => useWorld(useQuietThreadShells());
+
+/**
+ * Who has the device that serves this environment, you included. `null` outside the app and
+ * before the links are known. Its devices don't count working threads.
+ */
+export function usePersonOf(environmentId: EnvironmentId): Person | null {
+  return (
+    useWorld(NO_THREADS).find(({ devices }) =>
+      devices.some(({ environment }) => environment === environmentId),
+    ) ?? null
   );
 }
 
@@ -125,17 +164,32 @@ export function useHost(environmentId: EnvironmentId): string | null {
   return link?.gets === "guest" ? link.person.name : null;
 }
 
+/** Why devices could not be added to the saved environments. */
+let signInProblems: ReadonlyMap<DeviceId, string> = new Map();
+const problemListeners = new Set<() => void>();
+const subscribeToProblems = (listener: () => void) => {
+  problemListeners.add(listener);
+  return () => void problemListeners.delete(listener);
+};
+function report(id: DeviceId, problem: string | null) {
+  if ((signInProblems.get(id) ?? null) === problem) return;
+  const next = new Map(signInProblems);
+  if (problem === null) next.delete(id);
+  else next.set(id, problem);
+  signInProblems = next;
+  for (const listener of problemListeners) listener();
+}
+
 /**
  * Keeps linked devices among the saved environments, where the rest of the interface finds them.
- * Returns why a device could not be added.
+ * Mount it once.
  */
-function useSignIns(): ReadonlyMap<DeviceId, string> {
+export function useSignIns(): void {
   const { links } = useLinks();
   const { environments, isReady } = useEnvironments();
   const connect = useAtomCommand(connectPairing, { reportFailure: false });
   const remove = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
   const attempts = useRef(new Map<DeviceId, number>());
-  const [problems, setProblems] = useState<ReadonlyMap<DeviceId, string>>(new Map());
 
   const signIn = async (link: LinkedDevice) => {
     let problem: string | null = null;
@@ -147,12 +201,7 @@ function useSignIns(): ReadonlyMap<DeviceId, string> {
     } catch (error) {
       problem = describe(error);
     }
-    setProblems((before) => {
-      const next = new Map(before);
-      if (problem === null) next.delete(link.id);
-      else next.set(link.id, problem);
-      return next;
-    });
+    report(link.id, problem);
   };
 
   const sync = useEffectEvent(() => {
@@ -169,6 +218,7 @@ function useSignIns(): ReadonlyMap<DeviceId, string> {
     for (const environment of environments) {
       const link = links.devices.find((entry) => servedBy(entry)(environment));
       if (isLinked(environment) && (!link || link.gets === "none")) {
+        bringDraftsHome(environment.environmentId);
         void remove(environment.environmentId);
       }
     }
@@ -178,5 +228,4 @@ function useSignIns(): ReadonlyMap<DeviceId, string> {
     const repeat = setInterval(sync, 5000);
     return () => clearInterval(repeat);
   }, [links, isReady]);
-  return problems;
 }

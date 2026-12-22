@@ -6,7 +6,7 @@ import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { isElectron } from "../env";
+import { ownsTitleBar } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { Button } from "../components/ui/button";
 import { HostedEmptyState } from "../components/HostedEmptyState";
@@ -125,7 +125,7 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
       role="main"
       className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
     >
-      {isElectron ? <WorkspacePageHeader electron /> : null}
+      {ownsTitleBar ? <WorkspacePageHeader electron /> : null}
       <Empty className="flex-1">
         <EmptyHeader className="max-w-md">
           <EmptyTitle>

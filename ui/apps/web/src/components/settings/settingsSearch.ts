@@ -379,6 +379,14 @@ const SETTINGS_SEARCH_ITEMS = [
     targetId: "appearance",
   },
   {
+    id: "background",
+    title: "Background",
+    to: "/settings/appearance",
+    searchTerms: [
+      "wallpaper picture image photo gif video ascii art moving animated scene lattice stars night sky waves contours rain theme",
+    ],
+  },
+  {
     id: "theme",
     title: msg("Themes"),
     to: "/settings/appearance",

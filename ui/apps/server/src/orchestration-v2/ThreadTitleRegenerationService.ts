@@ -22,6 +22,8 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../config.ts";
+import { namingAi } from "../hyperlattice/guestMessages.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
@@ -82,6 +84,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const fileSystem = yield* FileSystem.FileSystem;
+  const { baseDir } = yield* ServerConfig.ServerConfig;
 
   const complete = (input: {
     readonly threadId: ThreadId;
@@ -215,6 +218,11 @@ const make = Effect.gen(function* () {
         yield* serverSettings.getSettings,
         projection.thread.projectId,
       ).settings;
+      const modelSelection =
+        input.kind.type === "initial"
+          ? namingAi(baseDir, projection.thread, settings.textGenerationModelSelection)
+          : settings.textGenerationModelSelection;
+      if (modelSelection === null) return { status: "unchanged" as const };
       // Storage cleanup removes worktrees but keeps the path; CLIs cannot spawn in a missing cwd.
       const worktreePath = projection.thread.worktreePath;
       const worktreeExists =
@@ -228,7 +236,7 @@ const make = Effect.gen(function* () {
         ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
         ...(inherited === undefined ? {} : { forkSource: inherited }),
         instructions: settings.threadTitleInstructions,
-        modelSelection: settings.textGenerationModelSelection,
+        modelSelection,
         projectId: projection.thread.projectId,
       });
       const generatedTitle = result.title.trim();

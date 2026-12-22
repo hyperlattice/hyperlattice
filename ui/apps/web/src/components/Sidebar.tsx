@@ -103,7 +103,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { isElectron } from "../env";
+import { ownsTitleBar } from "../env";
 import { groupIconColor } from "../projectIconColors";
 import {
   resolveShortcutCommand,
@@ -3741,7 +3741,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
     <SidebarFolderDrop>
-      <SidebarChromeHeader isElectron={isElectron} />
+      <SidebarChromeHeader isElectron={ownsTitleBar} />
       <SidebarContent
         ref={sidebarContentRef}
         className={cn(
@@ -3761,8 +3761,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               onFilter={changeEnvironmentFilter}
               onNewThread={(project) => {
                 if (isMobile) setOpenMobile(false);
-                void handleNewThread(project);
+                void handleNewThread(project, { exactProject: true });
               }}
+              onOpenThread={(thread) => void navigateToThread(thread)}
               active={viewed?.environmentId ?? null}
             />
             <SidebarGroup
@@ -4530,7 +4531,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
         </SidebarGroup>
       </SidebarContent>
-      <SidebarChromeFooter isElectron={isElectron} />
+      <SidebarChromeFooter isElectron={ownsTitleBar} />
     </SidebarFolderDrop>
   );
 }

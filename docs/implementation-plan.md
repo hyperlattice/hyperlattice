@@ -180,9 +180,12 @@ The app and the command line share in different ways, with different limits.
 - Nothing listens for other devices until an invitation is made or accepted. An invitation works once, for 24 hours.
 - A link for "My own device" gives full control in both directions. The app warns about this before it accepts one.
 - Someone else sees only the projects that the owner chose, with all of their threads. Chats are **not** redacted.
-- They can start threads there and write in them without asking. Those agents are held to "auto-accept edits" and must be Claude Code or Codex. Only the owner can answer approvals or raise the access. A guest cannot write in a thread that has more access.
+- A credential never leaves the device that signed in. The owner chooses, for each person, which of the owner's agents that person may run on the owner's subscriptions. The choice is made in the invitation and can change at any time. Nobody gets an agent by default, and someone without one can still watch, read diffs, share a live cursor and stop a run.
+- With an agent, they can start threads there and write in them without asking. Those agents are held to "auto-accept edits" and must be Claude Code or Codex. Only the owner can answer approvals or raise the access. A guest cannot write in a thread that has more access. A guest also cannot start messages that wait for an agent they may not run.
 - Claude Code asks the owner before most commands. Codex runs commands in its own sandbox, which can write only in the project. **Either agent may read other files on the machine**, so a guest must be someone the owner trusts. The invitation says so.
 - Agents in threads that a guest has used cannot use the app's own tools, because those reach every project.
+- When the owner takes an agent back, the guest's connection starts again without it and their waiting messages are cancelled within about a second. A run that has already started goes on until someone stops it, and the server may still continue it by itself after a restart or a usage limit.
+- The daemon writes these choices to `shared-ai.json`, by link. If the server cannot read that file, guests may run nothing. A thread that a guest wrote in is also named by an agent that the guest may run, not by the owner's usual one.
 - The owner's server enforces all of this, in `ui/apps/server/src/hyperlattice/guest.ts`. It refuses every request it does not name. Pause cuts off everyone but the owner's own devices, and unlinking ends the link on both sides.
 - "Share with guest" shares one thread through a public address while its link is open. Only the guest page can be reached there. Each message waits for the owner.
 

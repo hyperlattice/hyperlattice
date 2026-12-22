@@ -1574,6 +1574,29 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "people-activity": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Checked what others are doing ${{ count }} time`,
+                other: part`Checked what others are doing ${{ count }} times`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to check what others are doing ${{ count }} time`,
+                other: part`Tried to check what others are doing ${{ count }} times`,
+              },
+            )}`,
+          );
+      break;
+    }
     case "theme-read": {
       const count = selected.length;
       label = done

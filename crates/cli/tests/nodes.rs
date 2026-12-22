@@ -1,4 +1,6 @@
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 fn hyperlattice(home: &std::path::Path, args: &[&str]) -> Output {
     hyperlattice_env(home, args, &[])

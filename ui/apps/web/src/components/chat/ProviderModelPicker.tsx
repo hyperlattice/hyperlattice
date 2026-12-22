@@ -11,6 +11,7 @@ import {
   createContext,
   memo,
   type ReactNode,
+  use,
   useContext,
   useEffect,
   useEffectEvent,
@@ -38,6 +39,13 @@ import { shortcutLabelForCommand } from "../../keybindings";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { AiSourcesContext } from "../../hyperlattice/ai/useAiSources";
+import {
+  LenderTile,
+  lenderLabel,
+  SourceModels,
+  SourceTabs,
+} from "../../hyperlattice/ai/SourcePicker";
 
 /** Holds the page still behind the open picker; its lifetime is the popup element's. */
 function lockBackgroundScroll(popup: HTMLElement | null) {
@@ -161,6 +169,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     if (isMenuOpen) refreshModelCatalog();
   }, [isMenuOpen]);
   const gt = useGT();
+  const composerSources = use(AiSourcesContext);
+  const sources = props.isComposerOwned ? composerSources : null;
+  const lentBy = lenderLabel(sources);
+  const isGuest = sources?.lender?.guest === true;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
@@ -318,6 +330,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 
   const picker = (
     <ModelPickerContent
+      key={props.environmentId}
       searchInputRef={searchInputRef}
       environmentId={props.environmentId}
       workspaceCwd={props.workspaceCwd ?? null}
@@ -338,7 +351,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       modelOptionsByInstance={props.modelOptionsByInstance}
       terminalOpen={props.terminalOpen ?? false}
       onRequestClose={() => setIsMenuOpen(false)}
-      {...(props.onOpenProviderSetup ? { onOpenProviderSetup: props.onOpenProviderSetup } : {})}
+      {...(props.onOpenProviderSetup && !isGuest ? { onOpenProviderSetup: props.onOpenProviderSetup } : {})}
       {...(props.onAddProvider
         ? {
             onAddProvider: () => {
@@ -358,7 +371,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             docked,
             onFocusEffort: () => void focusEffort("any"),
             // Inside the fixed height, so switching to or from a ChatGPT plan never resizes it.
-            ...(props.selectedModels === undefined
+            ...(props.selectedModels === undefined && !isGuest
               ? { listFooter: <ChatGptSharingControl provider={activeEntry?.snapshot ?? null} /> }
               : {}),
           }
@@ -388,9 +401,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             aria-label={[
               props.triggerAriaLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
               props.triggerDetail,
+              lentBy,
             ]
               .filter(Boolean)
               .join(", ")}
+            title={lentBy ?? undefined}
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcuts}
@@ -418,6 +433,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         <span
           className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
         >
+          {sources ? <LenderTile /> : null}
           {selectedEntries && props.triggerLabel === undefined ? (
             <span
               data-chat-provider-model-picker-icon
@@ -505,6 +521,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         padding="none"
         touchBackdrop
       >
+        {sources ? <SourceTabs onLeave={() => setIsMenuOpen(false)} /> : null}
+        <SourceModels sources={sources}>
         {props.effortColumn ? (
           <DockedPickerContext value={{ modelLabel: triggerTitle }}>
             <div className="flex max-h-(--available-height) flex-col">
@@ -535,6 +553,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         {props.selectedModels === undefined && !docked ? (
           <ChatGptSharingControl provider={activeEntry?.snapshot ?? null} />
         ) : null}
+        </SourceModels>
       </PopoverPopup>
     </Popover>
   );

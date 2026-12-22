@@ -742,7 +742,7 @@ function OpenCommandPaletteDialog(props: {
       addProjectDraftId === null
         ? undefined
         : useComposerDraftStore.getState().getDraftSession(addProjectDraftId)?.group;
-    return group ? handleNewThread(projectRef, { group }) : handleNewThread(projectRef);
+    return handleNewThread(projectRef, group ? { group } : { exactProject: true });
   };
   const openSyncedProject = async (
     projectRef: ScopedProjectRef,

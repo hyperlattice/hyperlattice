@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 
-import { CurrentGuest, forGuests } from "./guest.ts";
+import { CurrentGuest, forGuests, type Guest } from "./guest.ts";
 
 /** Guests get at most these. See `limited` in guest.ts. */
 const MODES: ReadonlyArray<RuntimeMode> = ["approval-required", "auto-accept-edits"];
@@ -64,10 +64,15 @@ const provider = (from: ServerProvider): ServerProvider => ({
   skills: [],
 });
 
-const providers = (from: ReadonlyArray<ServerProvider>) =>
-  from.filter(({ enabled, driver }) => enabled && forGuests(driver)).map(provider);
+/** What the guest may run. An empty list means that it can only watch. */
+const providers = (from: ReadonlyArray<ServerProvider>, ai: ReadonlySet<string>) =>
+  from
+    .filter(
+      ({ enabled, driver, instanceId }) => enabled && forGuests(driver) && ai.has(instanceId),
+    )
+    .map(provider);
 
-const limitedConfig = (from: ServerConfig): ServerConfig => ({
+const limitedConfig = (from: ServerConfig, ai: ReadonlySet<string>): ServerConfig => ({
   ...Struct.pick(from, [
     "auth",
     "shellResumeCompletionMarker",
@@ -87,7 +92,7 @@ const limitedConfig = (from: ServerConfig): ServerConfig => ({
   keybindingsConfigPath: NO_PATH,
   keybindings: [],
   issues: [],
-  providers: providers(from.providers),
+  providers: providers(from.providers, ai),
   availableEditors: [],
   observability: {
     logsDirectoryPath: NO_PATH,
@@ -100,17 +105,25 @@ const limitedConfig = (from: ServerConfig): ServerConfig => ({
 });
 
 export const configFor = (config: ServerConfig) =>
-  Effect.map(CurrentGuest, (guest) => (guest === null ? config : limitedConfig(config)));
+  Effect.map(CurrentGuest, (guest) => (guest === null ? config : limitedConfig(config, guest.ai())));
 
-/** Expects the events of a client that asked for no compact encoding. */
-export const guestConfigEvents = <E, R>(events: Stream.Stream<ServerConfigStreamEvent, E, R>) =>
+/**
+ * Expects the events of a client that asked for no compact encoding. When the owner changes what the guest may run, the
+ * daemon hangs up, and the guest's next connection starts with a new snapshot.
+ */
+export const guestConfigEvents = <E, R>(
+  events: Stream.Stream<ServerConfigStreamEvent, E, R>,
+  guest: Pick<Guest, "ai">,
+) =>
   events.pipe(
     Stream.map((event): ReadonlyArray<ServerConfigStreamEvent> => {
       switch (event.type) {
         case "snapshot":
-          return [{ ...event, config: limitedConfig(event.config) }];
+          return [{ ...event, config: limitedConfig(event.config, guest.ai()) }];
         case "providerStatuses":
-          return [{ ...event, payload: { providers: providers(event.payload.providers) } }];
+          return [
+            { ...event, payload: { providers: providers(event.payload.providers, guest.ai()) } },
+          ];
         default:
           return [];
       }

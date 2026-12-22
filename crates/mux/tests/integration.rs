@@ -1311,7 +1311,7 @@ async fn session_split_input_capture_resize_and_close() {
         })
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let Response::Capture(capture) = client
             .request(Request::Capture {

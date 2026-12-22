@@ -21,6 +21,8 @@ const linkedDevice = v.object({
   gives: access,
   /** What this device may do there. */
   gets: access,
+  /** This device's agents (provider instance IDs) that it may run here, on your usage. */
+  ai: v.optional(v.array(v.string()), []),
   online: v.boolean(),
   /** Where its server answers on this computer. */
   origin: v.string(),
@@ -53,13 +55,14 @@ export type Offer = v.InferOutput<typeof offer>;
 /** The daemon's calls that the app passes on. See `Call` in crates/daemon/src/protocol.rs. */
 type Call =
   | { method: "links" }
-  | { method: "invite_device"; params: { access: Access } }
+  | { method: "invite_device"; params: { access: Access; ai: string[] } }
   | { method: "withdraw_invite"; params: { id: InviteId } }
   | { method: "read_invite"; params: { link: string } }
-  | { method: "accept_invite"; params: { link: string; gives: Access } }
+  | { method: "accept_invite"; params: { link: string; gives: Access; ai: string[] } }
   | { method: "sign_in"; params: { device: DeviceId } }
   | { method: "unlink"; params: { device: DeviceId } }
   | { method: "share_projects"; params: { projects: string[] } }
+  | { method: "share_ai"; params: { devices: DeviceId[]; ai: string[] } }
   | { method: "introduce"; params: { name: string } }
   | { method: "pause"; params: { paused: boolean } };
 
@@ -121,6 +124,7 @@ function subscribe(listener: () => void) {
   };
 }
 
+export const readLinks = () => snapshot.links;
 export const useLinks = () => useSyncExternalStore(subscribe, () => snapshot);
 
 const change = async (call: Call) => {
@@ -132,17 +136,21 @@ const change = async (call: Call) => {
 export const device = {
   dismissInvitation: () => publish({ invitation: null }),
   arrive: () => publish({ destination: null }),
-  invite: async (gives: Access) =>
-    v.parse(invite, await change({ method: "invite_device", params: { access: gives } })),
+  /** `ai` lists the agents here that a guest may run on your usage. Empty means they only watch. */
+  invite: async (gives: Access, ai: string[] = []) =>
+    v.parse(invite, await change({ method: "invite_device", params: { access: gives, ai } })),
   withdraw: (id: InviteId) => change({ method: "withdraw_invite", params: { id } }),
   read: async (link: string) =>
     v.parse(offer, await ask({ method: "read_invite", params: { link } })),
-  accept: (link: string, gives: Access) =>
-    change({ method: "accept_invite", params: { link, gives } }),
+  accept: (link: string, gives: Access, ai: string[] = []) =>
+    change({ method: "accept_invite", params: { link, gives, ai } }),
   signIn: async (id: DeviceId) =>
     v.parse(v.string(), await ask({ method: "sign_in", params: { device: id } })),
   unlink: (id: DeviceId) => change({ method: "unlink", params: { device: id } }),
   share: (projects: string[]) => change({ method: "share_projects", params: { projects } }),
+  /** Replaces which agents here these devices may run. Takes effect at once. */
+  shareAi: (devices: DeviceId[], ai: string[]) =>
+    change({ method: "share_ai", params: { devices, ai } }),
   introduce: (name: string) => change({ method: "introduce", params: { name } }),
   pause: (paused: boolean) => change({ method: "pause", params: { paused } }),
 };

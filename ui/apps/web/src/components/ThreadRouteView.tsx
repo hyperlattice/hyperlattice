@@ -20,7 +20,7 @@ import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { useComposerDraftStore } from "../composerDraftStore";
-import { isElectron } from "../env";
+import { ownsTitleBar } from "../env";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
@@ -261,7 +261,7 @@ export function ThreadRouteView({
   } else if (poppedOut) {
     view = (
       <>
-        {isElectron ? <WorkspacePageHeader electron /> : null}
+        {ownsTitleBar ? <WorkspacePageHeader electron /> : null}
         <PoppedOutThreadState threadRef={target.threadRef} />
       </>
     );

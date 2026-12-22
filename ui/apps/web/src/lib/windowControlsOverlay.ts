@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { isElectron } from "~/env";
+import { isElectron, windowFrame } from "~/env";
 
 import { isMacPlatform, isWindowsPlatform } from "./utils";
 
@@ -9,6 +9,8 @@ const ELECTRON_CLASS_NAME = "electron";
 const ELECTRON_WINDOWS_CLASS_NAME = "electron-windows";
 // macOS has no overlay API; traffic lights stay inside this topbar at every zoom level.
 const MACOS_TITLEBAR_HEIGHT = 52;
+// The height of --workspace-topbar-height under [data-window-frame="controls"].
+const DRAWN_TITLEBAR_HEIGHT = 40;
 
 interface WindowControlsOverlayLike {
   readonly visible: boolean;
@@ -28,6 +30,7 @@ function getWindowControlsOverlay(view?: Window): WindowControlsOverlayLike | nu
 
 /** Height of the native caption strip drawn over the page, or 0 when the window has none. */
 export function windowControlsOverlayHeight(view?: Window): number {
+  if (windowFrame === "controls") return DRAWN_TITLEBAR_HEIGHT;
   const overlay = getWindowControlsOverlay(view);
   return overlay?.visible ? overlay.getTitlebarAreaRect().height : 0;
 }
@@ -68,7 +71,10 @@ function subscribeTitlebarArea(listener: () => void): () => void {
 }
 
 function getNativeTitlebarHeight(): number {
-  if (isElectron && isMacPlatform(navigator.platform)) return MACOS_TITLEBAR_HEIGHT;
+  if (windowFrame === "controls") return DRAWN_TITLEBAR_HEIGHT;
+  if (windowFrame === "macos" || (isElectron && isMacPlatform(navigator.platform))) {
+    return MACOS_TITLEBAR_HEIGHT;
+  }
   const overlay = getWindowControlsOverlay();
   return overlay?.visible ? overlay.getTitlebarAreaRect().bottom : 0;
 }

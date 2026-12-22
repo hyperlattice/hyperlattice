@@ -34,7 +34,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
   unavailable?: boolean;
   jumpLabel?: string | null;
   disabledReason?: string | null;
-  onToggleFavorite: (instanceId: ProviderInstanceId, slug: string) => void;
+  onToggleFavorite: ((instanceId: ProviderInstanceId, slug: string) => void) | undefined;
 }) {
   const gt = useGT();
   const model = {
@@ -105,14 +105,14 @@ export const ModelListRow = memo(function ModelListRow(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        <SharedTooltipTrigger
+        {props.onToggleFavorite ? <SharedTooltipTrigger
           render={
             <Button
               size="icon-xs"
               variant="ghost-muted"
               onClick={(event) => {
                 event.stopPropagation();
-                props.onToggleFavorite(props.instanceId, props.slug);
+                props.onToggleFavorite?.(props.instanceId, props.slug);
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Escape") event.stopPropagation();
@@ -132,7 +132,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
           }
           label={props.isFavorite ? gt`Remove from favorites` : gt`Add to favorites`}
           align="center"
-        />
+        /> : null}
         {props.jumpLabel ? <Kbd>{props.jumpLabel}</Kbd> : null}
       </div>
     </ComboboxItem>

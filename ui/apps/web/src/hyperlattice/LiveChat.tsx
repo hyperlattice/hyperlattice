@@ -29,6 +29,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import { liveSocketUrl } from "./access";
+import { OthersActivity } from "./activity/OthersActivity";
 import { Initial } from "./Initial";
 import { useLinks } from "./links";
 import { LivePointers } from "./LivePointers";
@@ -46,6 +47,22 @@ type Props = {
 const HIDE = "hyperlattice.hide-presence";
 
 export function LiveChat(props: Props) {
+  const { environment, thread, project, status } = props;
+  const [lane, setLane] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    setLane(status.current);
+  }, [status]);
+  return (
+    <>
+      <OthersActivity environment={environment} thread={thread} project={project} lane={lane} />
+      <Presence {...props} lane={lane} />
+    </>
+  );
+}
+
+type Placed = Omit<Props, "status"> & { lane: HTMLElement | null };
+
+function Presence({ status: _status, ...props }: Props & { lane: HTMLElement | null }) {
   const { links } = useLinks();
   const local = usePrimaryEnvironmentId() === props.environment;
   const online = useEnvironmentConnected(props.environment);
@@ -76,11 +93,11 @@ function Room({
   environment,
   thread,
   root,
-  status,
+  lane,
   draft,
   name,
   ownOnly,
-}: Props & {
+}: Placed & {
   name: string;
   ownOnly: boolean;
 }) {
@@ -96,10 +113,6 @@ function Room({
   const leader = peers.find((peer) => peer.id === following);
   const stopFollowing = useCallback(() => setFollowing(null), []);
   const view = useOwnerWindow();
-  const [lane, setLane] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    setLane(status.current);
-  }, [status]);
   useLayoutEffect(() => session.setPresence(name, visible), [session, name, visible]);
   useLayoutEffect(
     () => session.connect((signal) => liveSocketUrl(environment, signal)),

@@ -199,7 +199,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
-import { isElectron } from "../env";
+import { isElectron, ownsTitleBar } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { formatAssistantCitationForComposer } from "../composer-logic";
 import {
@@ -305,6 +305,7 @@ import {
 } from "../sidebarPendingFileDropStore";
 import {
   composerDraftHasNonPromptContent,
+  composerDraftHasUserContent,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   type DraftThreadEnvMode,
@@ -389,6 +390,14 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { LiveChat } from "../hyperlattice/LiveChat";
+import { WatchingBar } from "../hyperlattice/ai/SourcePicker";
+import { blockedBy } from "../hyperlattice/ai/sources";
+import {
+  AiSourcesContext,
+  useAiSources,
+  useOfferedEnvironments,
+  useOnlyWatches,
+} from "../hyperlattice/ai/useAiSources";
 import type { DraftChange } from "../hyperlattice/liveSession";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
@@ -1570,12 +1579,13 @@ export default function ChatView(props: ChatViewProps) {
       activeProject,
       environmentById.get(activeProject.environmentId)?.serverConfig?.scratchWorkspaceRoot ?? null,
     );
-  const logicalProjectEnvironments = useLogicalProjectEnvironments(
-    activeProject,
-    activeProjectIsScratch && draftId !== null,
+  const logicalProjectEnvironments = useOfferedEnvironments(
+    useLogicalProjectEnvironments(activeProject, activeProjectIsScratch && draftId !== null),
+    environmentId,
   );
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
-  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
+  const canAutoBalanceEnvironments =
+    logicalProjectEnvironments.filter(({ lent }) => !lent).length > 1 && !activeProjectIsScratch;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
@@ -2220,7 +2230,14 @@ export default function ChatView(props: ChatViewProps) {
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
   // Provider-native subagents cannot take messages; approvals and questions go to the top-level parent.
   const showProviderSubagentBar = isProviderSubagent;
-  const composerMounted = !showProviderSubagentBar;
+  const onlyWatches = useOnlyWatches(environmentId);
+  // A draft with text keeps its composer, so the text can go to your own AI.
+  const draftIsEmpty = useComposerDraftStore(
+    (store) => !composerDraftHasUserContent(store.getComposerDraft(composerDraftTarget)),
+  );
+  const showWatchingBar =
+    onlyWatches && (isServerThread || draftIsEmpty) && !showProviderSubagentBar;
+  const composerMounted = !showProviderSubagentBar && !showWatchingBar;
   const providerSubagentModels = selectedProviderEntry?.models ?? EMPTY_PROVIDER_MODELS;
   // Providers can report dated model ids or aliases.
   const providerSubagentModelSlug = selectedProviderEntry
@@ -2249,7 +2266,7 @@ export default function ChatView(props: ChatViewProps) {
     shouldShowComposerContextStrip({
       isDraftHeroState,
       persistInActiveThreads: settings.persistComposerContextStrip,
-      hasActiveProject: activeProject !== null && !showProviderSubagentBar,
+      hasActiveProject: activeProject !== null && composerMounted,
       isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
     });
@@ -2311,6 +2328,19 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectIsScratch,
     projectGroupingSettings,
     sendInFlightRef,
+  });
+  const aiSources = useAiSources({
+    environmentId,
+    composer: composerDraftTarget,
+    draftId,
+    draft: draftThread,
+    started: workspaceLocked,
+    locked: hasSecuredKeys ? "This draft holds a key that only works where you pasted it." : null,
+    project: activeProject,
+    options: logicalProjectEnvironments,
+    chosenAgent: activeProviderInstanceId,
+    moving: isEnvironmentChanging,
+    choose: onEnvironmentChangeStable,
   });
 
   const { focusComposer: focusComposerStable, scheduleComposerFocus: scheduleComposerFocusStable } =
@@ -4196,7 +4226,7 @@ export default function ChatView(props: ChatViewProps) {
             data-chat-header
             className={cn(
               "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
-              isElectron
+              ownsTitleBar
                 ? cn(
                     "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
                     reserveTitleBarControlInset &&
@@ -4207,7 +4237,7 @@ export default function ChatView(props: ChatViewProps) {
               COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
             )}
           >
-            {isElectron && rightPanelControlsAtRoot ? (
+            {ownsTitleBar && rightPanelControlsAtRoot ? (
               <span
                 aria-hidden
                 className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] h-[var(--workspace-topbar-height)] w-28 [-webkit-app-region:no-drag]"
@@ -4516,6 +4546,9 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {showWatchingBar && aiSources ? (
+                              <WatchingBar sources={aiSources} />
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
                                 liveDraft={liveDraft}
@@ -4563,7 +4596,8 @@ export default function ChatView(props: ChatViewProps) {
                                 sendDisabledReason={
                                   !canOperateThread
                                     ? gt`This connection cannot change threads.`
-                                    : ((missingWorkspace && !queuedRunEdit.isEditing
+                                    : (blockedBy(aiSources) ??
+                                      (missingWorkspace && !queuedRunEdit.isEditing
                                         ? gt`Workspace folder missing`
                                         : null) ??
                                       threadHandoffSendBlockReason(activeThreadShell, messages) ??
@@ -5018,7 +5052,7 @@ export default function ChatView(props: ChatViewProps) {
       checkpoints={serverProjection?.checkpoints}
       checkpointScopes={serverProjection?.checkpointScopes}
     >
-      {content}
+      <AiSourcesContext value={aiSources}>{content}</AiSourcesContext>
     </FileMetadataThreadProvider>
   );
 }

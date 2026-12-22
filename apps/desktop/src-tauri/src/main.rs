@@ -8,17 +8,25 @@ use hl_daemon::launch;
 use hl_daemon::protocol::Call;
 use hyperlattice::daemon_cli;
 use hyperlattice::paths::Paths;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::window::Color;
+use tauri::{Manager, State, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 /// The app starts itself with this flag to run the daemon, so an installer has one program.
 const DAEMON_FLAG: &str = "--daemon";
 const SCHEME: &str = "hyperlattice://";
+/// WebView2 also runs a page's start scripts in its frames, which have no window of their own.
+const TITLEBAR: &str = concat!(
+    "if (window.top === window) (() => {\n",
+    include_str!("titlebar.js"),
+    "})();"
+);
 
 #[derive(Default)]
 struct Opened {
@@ -68,6 +76,7 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         | Call::SignIn { .. }
         | Call::Unlink { .. }
         | Call::ShareProjects { .. }
+        | Call::ShareAi { .. }
         | Call::Introduce { .. }
         | Call::Pause { .. } => {}
         _ => return Err("The interface may not ask for this.".into()),
@@ -87,6 +96,43 @@ fn take_link(opened: State<'_, Opened>) -> Option<String> {
 #[tauri::command]
 async fn open_link(url: Url) -> Result<(), String> {
     open_outside(&url)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    /// Follows the pointer until its button is released.
+    Drag,
+    /// Changes nothing.
+    State,
+}
+
+#[derive(Serialize)]
+struct WindowState {
+    maximized: bool,
+    fullscreen: bool,
+}
+
+/// What the page's own title bar may do to the window.
+#[tauri::command]
+fn window_control(window: WebviewWindow, action: WindowAction) -> tauri::Result<WindowState> {
+    let fullscreen = window.is_fullscreen()?;
+    match action {
+        WindowAction::Minimize => window.minimize()?,
+        WindowAction::ToggleMaximize if fullscreen => {}
+        WindowAction::ToggleMaximize if window.is_maximized()? => window.unmaximize()?,
+        WindowAction::ToggleMaximize => window.maximize()?,
+        WindowAction::Close => window.close()?,
+        WindowAction::Drag if !fullscreen => window.start_dragging()?,
+        WindowAction::Drag | WindowAction::State => {}
+    }
+    Ok(WindowState {
+        maximized: window.is_maximized()?,
+        fullscreen,
+    })
 }
 
 /// Opens a page in the default browser.
@@ -189,10 +235,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
             let (here, popups) = (app.handle().clone(), app.handle().clone());
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Hyperlattice")
+                .initialization_script(TITLEBAR)
+                .visible(false)
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(760.0, 480.0)
+                .min_inner_size(768.0, 480.0)
                 .on_navigation(move |url| {
                     let stays = belongs(url, &here.state::<Opened>());
                     if !stays {
@@ -206,15 +254,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let _ = open_outside(&url);
                     NewWindowResponse::Deny
-                })
-                .build()?;
+                });
+            // The page draws the title bar: see titlebar.js.
+            #[cfg(target_os = "macos")]
+            let window = window
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(16.0, 26.0));
+            #[cfg(not(target_os = "macos"))]
+            let window = window.decorations(false).shadow(true);
+            let window = window.build()?;
+            // Shown until a page paints, so that no white window appears first.
+            let dark = matches!(window.theme(), Ok(Theme::Dark));
+            let background = if dark { [0, 0, 0] } else { [255, 255, 255] };
+            if let Err(error) = window.set_background_color(Some(Color::from(background))) {
+                eprintln!("cannot set the window's background: {error}");
+            }
+            window.show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             open_workspace,
             links,
             take_link,
-            open_link
+            open_link,
+            window_control
         ])
         .run(tauri::generate_context!())?;
     Ok(())

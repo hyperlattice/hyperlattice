@@ -37,7 +37,7 @@
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
 /* Window Controls Overlay: active when Electron exposes native titlebar control geometry. */
-@custom-variant wco (&:is(.wco, .wco *));
+@custom-variant wco (&:is(.wco, .wco *, [data-window-frame="controls"], [data-window-frame="controls"] *));
 
 /* Secondary hovering pointers reveal sidebar actions on touch-primary devices. */
 @custom-variant any-hover {
@@ -202,6 +202,20 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --workspace-native-controls-inset: calc(
     100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px) + 0.75rem
   );
+}
+
+/* The desktop app's window has no title bar, and its `titlebar.js` draws three 46px buttons in
+   the corner. `env(titlebar-area-*)` is empty there. */
+:root[data-window-frame="controls"] {
+  --native-titlebar-height: 40px;
+  --workspace-topbar-height: 40px;
+  --workspace-controls-right: calc(138px + 0.75rem);
+  --workspace-native-controls-inset: calc(138px + 0.75rem);
+}
+
+/* Clear of the traffic lights, which a fullscreen window hides. */
+:root[data-window-frame="macos"]:not([data-window-fullscreen]) {
+  --workspace-controls-left: 90px;
 }
 
 /* The font tokens are declared outside the inline theme so utilities reference

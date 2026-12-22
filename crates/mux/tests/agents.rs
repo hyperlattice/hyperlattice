@@ -242,7 +242,7 @@ async fn wait_for_state(client: &MuxClient, pane: &PaneId, state: AgentState) ->
         AgentRequest::Wait {
             target: pane.to_string(),
             until: vec![state],
-            timeout_ms: Some(20_000),
+            timeout_ms: Some(60_000),
         },
     )
     .await

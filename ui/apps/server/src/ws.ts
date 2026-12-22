@@ -255,7 +255,8 @@ import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecr
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as Guest from "./hyperlattice/guest.ts";
 import * as GuestConfig from "./hyperlattice/guestConfig.ts";
-import { isGuest } from "./hyperlattice/subjects.ts";
+import * as GuestQueue from "./hyperlattice/guestQueue.ts";
+import { guestLink } from "./hyperlattice/subjects.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
@@ -2827,7 +2828,7 @@ export const layerServerConfigWsRpc = (options: {
                     )
                   : updates,
               );
-              if (guest !== null) return GuestConfig.guestConfigEvents(events);
+              if (guest !== null) return GuestConfig.guestConfigEvents(events, guest);
               return keybindingsOverridesOnly || modelCapabilityProfiles || sparseSettings
                 ? events.pipe(
                     withCompactServerConfigStream({
@@ -3224,7 +3225,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
               : {}),
           }).pipe(
             Effect.andThen(Guest.CurrentGuest),
-            Effect.flatMap((guest) => (guest === null ? Effect.void : guest.command(command))),
+            Effect.flatMap((guest) =>
+              guest === null ? Effect.succeed(command) : guest.command(command),
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2DispatchCommandError({
@@ -3235,7 +3238,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   cause,
                 }),
             ),
-            Effect.andThen(
+            Effect.flatMap((command) =>
               startup
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
@@ -5157,7 +5160,8 @@ export const makeWsRoute = <E, R>(
       const ackWindow = parseSocketAckWindow(
         url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
       );
-      const guest = isGuest(session.subject) ? yield* Guest.make : null;
+      const link = guestLink(session.subject);
+      const guest = link === null ? null : yield* Guest.make(link);
       const recordUsage = (method: string, payload: unknown) => {
           // Anonymous product signal: the feature and its enum variant,
           // credited to the connecting client's surface only.
@@ -5256,6 +5260,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
+    yield* GuestQueue.watch;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(

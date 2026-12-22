@@ -1,8 +1,6 @@
-import { CheckIcon, CopyIcon, MonitorSmartphoneIcon, UsersIcon } from "lucide-react";
-import { type ReactNode, useEffect, useId, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "../components/ui/button";
-import { Checkbox } from "../components/ui/checkbox";
 import {
   Dialog,
   DialogAction,
@@ -15,31 +13,33 @@ import {
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { Switch } from "../components/ui/switch";
-import { ToggleGroup, ToggleGroupItem } from "../components/ui/toggle-group";
-import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useProjects } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
-import { Initial } from "./Initial";
-import {
-  type Access,
-  device,
-  type Invite,
-  type LinkedDevice,
-  type Offer,
-  useAction,
-  useLinks,
-} from "./links";
+import { type Access, device, type LinkedDevice, useAction, useLinks } from "./links";
+import type { Person } from "./people-state";
+import { Add, YourName } from "./people/AddDialog";
+import { AgentChoices, AgentTerms, Hint, Problem, TextButton } from "./people/parts";
+import { guestLinks, sharedWith, shortName } from "./people/sharing";
 
 /** What the sidebar has open on top of it. */
 export type Opened =
-  | { kind: "add" }
+  | { kind: "add"; gives?: Exclude<Access, "none"> }
   | { kind: "join"; link: string }
+  | { kind: "name" }
   | { kind: "share" }
-  | { kind: "unlink"; link: LinkedDevice };
+  /** The key of the person who may use the AI chosen here. */
+  | { kind: "ai"; person: string }
+  | { kind: "unlink"; name: string; links: LinkedDevice[] };
 
-type Navigation = { open: (opened: Opened) => void; close: () => void };
+type Navigation = { people: Person[]; open: (opened: Opened) => void; close: () => void };
 
-export function PeopleDialog({ opened, ...navigation }: { opened: Opened | null } & Navigation) {
+export function PeopleDialog({
+  opened: wanted,
+  ...navigation
+}: { opened: Opened | null } & Navigation) {
+  // They may disconnect while their dialog is open.
+  const gone = wanted?.kind === "ai" && !navigation.people.some(({ key }) => key === wanted.person);
+  const opened = gone ? null : wanted;
   return (
     <Dialog open={opened !== null} onOpenChange={(open) => !open && navigation.close()}>
       {opened ? <Content opened={opened} {...navigation} /> : null}
@@ -47,16 +47,30 @@ export function PeopleDialog({ opened, ...navigation }: { opened: Opened | null 
   );
 }
 
-function Content({ opened, open, close }: { opened: Opened } & Navigation) {
+function Content({ opened, people, open, close }: { opened: Opened } & Navigation) {
+  const share = () => open({ kind: "share" });
   switch (opened.kind) {
     case "add":
-      return <Add link={null} open={open} close={close} />;
+      return (
+        <Add
+          link={null}
+          {...(opened.gives ? { gives: opened.gives } : {})}
+          share={share}
+          close={close}
+        />
+      );
     case "join":
-      return <Add key={opened.link} link={opened.link} open={open} close={close} />;
+      return <Add key={opened.link} link={opened.link} share={share} close={close} />;
+    case "name":
+      return <Name close={close} />;
     case "share":
       return <Share close={close} />;
+    case "ai": {
+      const person = people.find(({ key }) => key === opened.person);
+      return person && <Ai person={person} share={share} close={close} />;
+    }
     case "unlink":
-      return <Unlink link={opened.link} close={close} />;
+      return <Unlink name={opened.name} links={opened.links} close={close} />;
     default: {
       const _exhaustive: never = opened;
       return _exhaustive;
@@ -64,283 +78,69 @@ function Content({ opened, open, close }: { opened: Opened } & Navigation) {
   }
 }
 
-const Problem = ({ children }: { children: string | null }) =>
-  children ? (
-    <p role="alert" className="text-destructive-foreground text-sm">
-      {children}
-    </p>
-  ) : null;
-
-const Hint = ({ children }: { children: ReactNode }) => (
-  <p className="text-muted-foreground text-sm">{children}</p>
-);
-
-function YourName() {
-  const { links } = useLinks();
-  const [name, setName] = useState(links?.person.name ?? "");
-  const { problem, run } = useAction();
-  const field = useId();
-  const save = () => {
-    if (name.trim() !== links?.person.name) void run(() => device.introduce(name.trim()));
-  };
-  return (
-    <div className="flex items-center gap-3">
-      <Initial name={name.trim() || "?"} className="size-14 shrink-0 rounded-2xl" />
-      <div className="min-w-0 flex-1 space-y-1.5">
-        <label htmlFor={field} className="font-medium text-sm">
-          Your name
-        </label>
-        <Input
-          id={field}
-          value={name}
-          maxLength={40}
-          placeholder="What others call you"
-          onChange={(event) => setName(event.currentTarget.value)}
-          onBlur={save}
-          onKeyDown={(event) => event.key === "Enter" && save()}
-        />
-        <Problem>{problem}</Problem>
-      </div>
-    </div>
-  );
-}
-
-function Add({ link, open, close }: { link: string | null } & Navigation) {
-  const [side, setSide] = useState<"invite" | "join">(link === null ? "invite" : "join");
+function Name({ close }: { close: () => void }) {
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
-        <DialogTitle>Add people and devices</DialogTitle>
-        <DialogDescription>
-          Connect with one link. It works between any two networks and lasts until either of you
-          disconnects.
-        </DialogDescription>
+        <DialogTitle>Edit your name</DialogTitle>
+        <DialogDescription>Everyone you are connected with sees it.</DialogDescription>
       </DialogHeader>
       <DialogPanel>
         <YourName />
-        <ToggleGroup
-          variant="segmented"
-          aria-label="Which side are you on?"
-          value={[side]}
-          onValueChange={([next]) => {
-            if (next === "invite" || next === "join") setSide(next);
-          }}
-          className="w-full"
-        >
-          <ToggleGroupItem value="invite" className="flex-1">
-            Create a link
-          </ToggleGroupItem>
-          <ToggleGroupItem value="join" className="flex-1">
-            I have a link
-          </ToggleGroupItem>
-        </ToggleGroup>
-        {side === "invite" ? (
-          <InviteSide share={() => open({ kind: "share" })} />
-        ) : (
-          <JoinSide given={link ?? ""} close={close} />
-        )}
       </DialogPanel>
+      <DialogFooter>
+        <DialogAction onClick={close}>Done</DialogAction>
+      </DialogFooter>
     </DialogPopup>
   );
 }
 
-const WHO = [
-  {
-    gives: "guest",
-    Icon: UsersIcon,
-    title: "Someone else",
-    detail:
-      "They see the projects you share, and can start and continue threads there with your Claude Code and Codex, on your usage. Those agents may edit the project without asking. Most other actions wait for you, but an agent can read other files on this computer, so only invite people you trust.",
-  },
-  {
-    gives: "owner",
-    Icon: MonitorSmartphoneIcon,
-    title: "My own device",
-    detail:
-      "Each device can do everything on the other, including commands and files. Only for computers that are yours.",
-  },
-] satisfies { gives: Access; Icon: typeof UsersIcon; title: string; detail: string }[];
-
-function InviteSide({ share }: { share: () => void }) {
+/** Which of your agents someone may run on this computer. */
+function Ai({ person, share, close }: { person: Person; share: () => void; close: () => void }) {
   const { links } = useLinks();
-  const [invite, setInvite] = useState<Invite | null>(null);
   const { busy, problem, run } = useAction();
-  const shared = links?.shared_projects.length ?? 0;
-
-  if (invite?.link) {
-    return (
-      <div className="space-y-3">
-        <Hint>
-          {invite.access === "owner"
-            ? "Open this link on your other device, with Hyperlattice installed. Send it to nobody else: it gives full control of this computer."
-            : "Send this link to them. They open it with Hyperlattice installed, or paste it under “I have a link”."}
-        </Hint>
-        <CopyLink link={invite.link} />
-        <Hint>
-          It works once, until{" "}
-          {new Date(invite.expires_at).toLocaleString([], {
-            weekday: "short",
-            hour: "numeric",
-            minute: "2-digit",
-          })}
-          . Keep this computer on until then.
-        </Hint>
-        {invite.access === "guest" ? (
-          <p className="text-sm">
-            {shared === 0
-              ? "You share no projects yet, so they will see nothing. "
-              : `They will see ${shared === 1 ? "the project" : `the ${shared} projects`} you share. `}
-            <button
-              type="button"
-              className="cursor-pointer font-medium underline underline-offset-2"
-              onClick={share}
-            >
-              Choose shared projects
-            </button>
-          </p>
-        ) : null}
-      </div>
-    );
-  }
+  const devices = guestLinks(person);
+  const ai = sharedWith(person);
   return (
-    <div className="space-y-3">
-      <ul className="space-y-2">
-        {WHO.map(({ gives, Icon, title, detail }) => (
-          <li key={gives}>
-            <button
-              type="button"
+    <DialogPopup className="max-w-md">
+      <DialogHeader>
+        <DialogTitle>What {shortName(person.name)} can use</DialogTitle>
+        <DialogDescription>
+          {devices.length === 0
+            ? `${person.name} can't open this computer. Create a link for them first.`
+            : "Your agents on this computer, for threads in the projects you share."}
+        </DialogDescription>
+      </DialogHeader>
+      <DialogPanel>
+        {devices.length > 0 ? (
+          <>
+            <AgentChoices
+              value={ai}
               disabled={busy}
-              onClick={() => void run(async () => setInvite(await device.invite(gives)))}
-              className="flex w-full cursor-pointer gap-3 rounded-lg border border-border/65 p-3 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
-            >
-              <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <span className="space-y-0.5">
-                <span className="block font-medium text-sm">{title}</span>
-                <span className="block text-muted-foreground text-xs">{detail}</span>
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
-      <p className="text-muted-foreground text-xs">
-        A link takes this computer online. Devices find each other through the public iroh relays,
-        which can't read what they send. For someone without the app, open a thread and choose “Share
-        with guest” in its menu.
-      </p>
-      <Problem>{problem}</Problem>
-      {links && links.invites.length > 0 ? (
-        <ul className="divide-y divide-border/65 border-border/65 border-t">
-          {links.invites.map((open) => (
-            <li key={open.id} className="flex items-center gap-2 py-2 text-sm">
-              <span className="min-w-0 flex-1 truncate">
-                Open link for {open.access === "owner" ? "your own device" : "someone else"}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => void run(() => device.withdraw(open.id))}
-              >
-                Withdraw
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
-  );
-}
-
-function CopyLink({ link }: { link: string }) {
-  const { copyToClipboard, isCopied } = useCopyToClipboard();
-  return (
-    <button
-      type="button"
-      aria-label="Copy the link"
-      onClick={() => copyToClipboard(link)}
-      className="group flex w-full cursor-pointer items-center gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <span className="min-w-0 flex-1 truncate font-mono text-sm">{link}</span>
-      {isCopied ? (
-        <CheckIcon className="size-4 shrink-0 text-success-foreground" />
-      ) : (
-        <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
-      )}
-    </button>
-  );
-}
-
-function JoinSide({ given, close }: { given: string; close: () => void }) {
-  const [link, setLink] = useState(given);
-  const [offer, setOffer] = useState<Offer | null>(null);
-  const [unreadable, setUnreadable] = useState(false);
-  const [mutual, setMutual] = useState(false);
-  const { busy, problem, run } = useAction();
-
-  useEffect(() => {
-    let current = true;
-    setOffer(null);
-    setUnreadable(false);
-    if (link.trim() === "") return;
-    device.read(link.trim()).then(
-      (read) => current && setOffer(read),
-      () => current && setUnreadable(true),
-    );
-    return () => {
-      current = false;
-    };
-  }, [link]);
-
-  return (
-    <form
-      className="space-y-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void run(() => device.accept(link.trim(), mutual ? "guest" : "none")).then(
-          (done) => done && close(),
-        );
-      }}
-    >
-      <Input
-        aria-label="Link"
-        placeholder="hyperlattice://join/…"
-        autoComplete="off"
-        value={link}
-        onChange={(event) => setLink(event.currentTarget.value)}
-      />
-      {unreadable ? <Problem>This is not an invitation link.</Problem> : null}
-      {offer ? (
-        <>
-          <div className="flex items-center gap-3">
-            <Initial name={offer.person} className="size-10 shrink-0 rounded-xl" />
-            <p className="min-w-0 text-sm">
-              <b className="font-medium">{offer.person}</b> invites you to{" "}
-              <b className="font-medium">{offer.device}</b>.
-            </p>
-          </div>
-          {offer.access === "owner" ? (
-            <p className="rounded-lg bg-warning/10 p-3 text-sm">
-              This link is for your own second device. Whoever made it gets full control of this
-              computer: its files, commands and agents. Only connect if you made the link yourself.
-            </p>
-          ) : (
-            <label className="flex cursor-pointer items-start gap-2 text-sm">
-              <Checkbox className="mt-0.5" checked={mutual} onCheckedChange={setMutual} />
-              <span>
-                Also let them use this device
-                <span className="block text-muted-foreground text-xs">
-                  Only the projects you share, with your agents and your usage.
-                </span>
-              </span>
-            </label>
-          )}
-        </>
-      ) : null}
-      <Problem>{problem}</Problem>
-      <Button type="submit" className="w-full" disabled={busy || !offer}>
-        {busy ? "Connecting…" : offer?.access === "owner" ? "This is my link, connect" : "Connect"}
-      </Button>
-    </form>
+              onChange={(next) =>
+                void run(() =>
+                  device.shareAi(
+                    devices.map(({ id }) => id),
+                    next,
+                  ),
+                )
+              }
+            />
+            {links?.shared_projects.length === 0 ? (
+              <Hint>
+                You share no projects yet, so there is nothing to use it on.{" "}
+                <TextButton onClick={share}>Choose shared projects</TextButton>
+              </Hint>
+            ) : null}
+            <AgentTerms any={ai.length > 0} />
+          </>
+        ) : null}
+        <Problem>{problem}</Problem>
+      </DialogPanel>
+      <DialogFooter>
+        <DialogAction onClick={close}>Done</DialogAction>
+      </DialogFooter>
+    </DialogPopup>
   );
 }
 
@@ -360,8 +160,9 @@ function Share({ close }: { close: () => void }) {
       <DialogHeader>
         <DialogTitle>Choose shared projects</DialogTitle>
         <DialogDescription>
-          Everyone you connected with as someone else sees these projects with all their threads,
-          and can start and continue threads in them. Your own devices see everything anyway.
+          Everyone you connected with as someone else sees these projects with all their threads.
+          They can run agents in them only with the AI you let them use. Your own devices see
+          everything anyway.
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>
@@ -390,9 +191,7 @@ function Share({ close }: { close: () => void }) {
                   onCheckedChange={(on) =>
                     void run(() =>
                       device.share(
-                        on
-                          ? [...shared, project.id]
-                          : shared.filter((id) => id !== project.id),
+                        on ? [...shared, project.id] : shared.filter((id) => id !== project.id),
                       ),
                     )
                   }
@@ -417,15 +216,29 @@ function Share({ close }: { close: () => void }) {
   );
 }
 
-function Unlink({ link, close }: { link: LinkedDevice; close: () => void }) {
+function Unlink({
+  name,
+  links,
+  close,
+}: {
+  name: string;
+  links: LinkedDevice[];
+  close: () => void;
+}) {
   const { busy, problem, run } = useAction();
+  const disconnect = async () => {
+    for (const { id } of links) await device.unlink(id);
+  };
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
-        <DialogTitle>Disconnect {link.name}?</DialogTitle>
+        <DialogTitle>Disconnect {name}?</DialogTitle>
         <DialogDescription>
-          Neither device can use the other any more. Threads stay where they are. You need a new
-          link to connect again.
+          {links.length > 1
+            ? `This disconnects ${links.map((link) => link.name).join(" and ")}. `
+            : ""}
+          Neither side can use the other's devices any more. Threads stay where they are. You need a
+          new link to connect again.
         </DialogDescription>
         <Problem>{problem}</Problem>
       </DialogHeader>
@@ -436,7 +249,7 @@ function Unlink({ link, close }: { link: LinkedDevice; close: () => void }) {
         <Button
           variant="destructive"
           disabled={busy}
-          onClick={() => void run(() => device.unlink(link.id)).then((done) => done && close())}
+          onClick={() => void run(disconnect).then((done) => done && close())}
         >
           Disconnect
         </Button>

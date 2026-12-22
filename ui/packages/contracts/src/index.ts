@@ -83,5 +83,6 @@ export * from "./settingsSecretValue.ts";
 export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
+export * from "./hyperlattice/activity.ts";
 export * from "./hyperlattice/live.ts";
 export * from "./hyperlattice/pool.ts";

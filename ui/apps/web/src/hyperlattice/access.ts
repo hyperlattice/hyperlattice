@@ -2,7 +2,13 @@ import { RemoteEnvironmentAuthorization } from "@t3tools/client-runtime/authoriz
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { executeAuthenticatedEnvironmentHttpRequest } from "@t3tools/client-runtime/state/environmentHttpAuth";
-import { type EnvironmentId, LIVE_PATH, POOL_PATH } from "@t3tools/contracts";
+import {
+  ACTIVITY_PATH,
+  type ActivityReport,
+  type EnvironmentId,
+  LIVE_PATH,
+  POOL_PATH,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -74,15 +80,26 @@ export async function liveSocketUrl(id: EnvironmentId, signal: AbortSignal) {
   );
 }
 
-/** Use the same refreshed credentials and request proofs as the environment's built-in routes. */
-export async function poolRequest(
+export const poolRequest = (
   id: EnvironmentId,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+) => request(id, POOL_PATH, path, body, signal);
+
+export const activityRequest = (id: EnvironmentId, report: ActivityReport) =>
+  request(id, ACTIVITY_PATH, "", report);
+
+/** Use the same refreshed credentials and request proofs as the environment's built-in routes. */
+async function request(
+  id: EnvironmentId,
+  base: string,
   path: string,
   body?: unknown,
   signal?: AbortSignal,
 ) {
   const prepared = connected(id);
-  const url = environmentEndpointUrl(prepared.httpBaseUrl, POOL_PATH) + path;
+  const url = environmentEndpointUrl(prepared.httpBaseUrl, base) + path;
   const method = body === undefined ? "GET" : "POST";
   return run(
     Effect.gen(function* () {

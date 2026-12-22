@@ -54,6 +54,7 @@ import {
   type ThemeMode,
 } from "./ThemePreviewCircles";
 import { ThemeWireframe } from "./ThemeWireframe";
+import { BackgroundLink } from "../../hyperlattice/background/BackgroundSettings";
 import { T, useGT, plural, part } from "gt-react";
 
 const MAINTAINER_THEMES: ReadonlyArray<ThemeDefinition> = [
@@ -906,6 +907,7 @@ export function ThemeLibrary({
           </Button>
         </div>
       </div>
+      <BackgroundLink />
       {renderPairGrid()}
       <ThemeImportDialog
         onImportedMany={(importedThemes, { updated }) => {

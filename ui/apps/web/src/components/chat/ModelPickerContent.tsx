@@ -19,6 +19,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   memo,
+  use,
   useState,
   useEffect,
   useEffectEvent,
@@ -77,6 +78,7 @@ import {
 } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import { hasRuntimeModelCatalog } from "../../providerModels";
+import { AiSourcesContext } from "../../hyperlattice/ai/useAiSources";
 
 type ModelPickerItem = {
   slug: string;
@@ -152,9 +154,10 @@ function adjacentModelPickerProvider(input: {
   direction: 1 | -1;
   disabledInstanceIds: ReadonlySet<ProviderInstanceId> | undefined;
   selectableUnavailableInstanceIds: ReadonlySet<ProviderInstanceId> | undefined;
+  showFavorites: boolean;
 }) {
   const providers: Array<ProviderInstanceId | "favorites"> = [
-    "favorites",
+    ...(input.showFavorites ? (["favorites"] as const) : []),
     ...input.entries
       .filter(
         (entry) =>
@@ -397,7 +400,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes this picker's mount to global keydown handlers
   useLayoutEffect(() => registerModelPickerContent(view.document), [view]);
   const highlightedModelKeyRef = useRef<string | null>(null);
-  const { favorites } = useEnvironmentModelPreferences(props.environmentId);
+  // Favorites are kept on the device itself, where a guest can't save any.
+  const isGuest = use(AiSourcesContext)?.lender?.guest === true;
+  const savedFavorites = useEnvironmentModelPreferences(props.environmentId).favorites;
+  const favorites = isGuest ? [] : savedFavorites;
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
   );
@@ -936,6 +942,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         entries: sidebarInstanceEntries,
         selectedInstanceId,
         direction: command === "modelPicker.nextProvider" ? 1 : -1,
+        showFavorites: !isGuest,
         disabledInstanceIds: lockedDisabledInstanceIds,
         selectableUnavailableInstanceIds,
       });
@@ -999,7 +1006,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             onFocusSearch={focusSearchInput}
             instanceEntries={sidebarInstanceEntries}
             badgeTextByInstanceId={badgeTextByInstanceId}
-            showFavorites
+            showFavorites={!isGuest}
             {...(props.onAddProvider ? { onAddProvider: props.onAddProvider } : {})}
             {...(selectableUnavailableInstanceIds ? { selectableUnavailableInstanceIds } : {})}
             {...(lockedDisabledInstanceIds
@@ -1255,7 +1262,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     unavailable={model.isUnavailable === true}
                     jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                     disabledReason={disabledReason}
-                    onToggleFavorite={toggleFavorite}
+                    onToggleFavorite={isGuest ? undefined : toggleFavorite}
                   />
                 );
               }}

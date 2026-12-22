@@ -747,10 +747,10 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
             tokio::spawn(async move { revived.workspace.revive().await });
             Ok(json(&links::view(shared)))
         }
-        Call::InviteDevice { access } => links::invite(shared, access).await,
+        Call::InviteDevice { access, ai } => links::invite(shared, access, ai).await,
         Call::WithdrawInvite { id } => links::withdraw(shared, id).map(|()| Value::Null),
         Call::ReadInvite { link } => links::offer(&link).map(|offer| json(&offer)),
-        Call::AcceptInvite { link, gives } => links::accept(shared, &link, gives).await,
+        Call::AcceptInvite { link, gives, ai } => links::accept(shared, &link, gives, ai).await,
         Call::SignIn { device } => links::sign_in(shared, &device).await.map(|url| json(&url)),
         Call::Unlink { device } => links::unlink(shared, &device).await.map(|()| Value::Null),
         Call::ShareProjects { projects } => {
@@ -759,6 +759,7 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
             shared.links.refresh_guests();
             Ok(Value::Null)
         }
+        Call::ShareAi { devices, ai } => shared.links.share_ai(&devices, ai).map(|()| Value::Null),
         Call::Introduce { name } => {
             let name = name.trim().to_owned();
             shared.change_settings(|settings| {

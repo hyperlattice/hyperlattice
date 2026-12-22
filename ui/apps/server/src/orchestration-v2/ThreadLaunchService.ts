@@ -57,7 +57,9 @@ import {
 } from "@t3tools/shared/git";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { namingAi } from "../hyperlattice/guestMessages.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -367,6 +369,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const { baseDir } = yield* ServerConfig.ServerConfig;
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
@@ -763,7 +766,7 @@ const make = Effect.gen(function* () {
               };
             }
           }
-          const modelSelection =
+          const preferred =
             settings.sourceControlWriterModelSelection === null
               ? settings.textGenerationModelSelection
               : ServerSettings.resolveSourceControlWriterModelSelection(
@@ -771,6 +774,11 @@ const make = Effect.gen(function* () {
                   yield* providerRegistry.getProviders,
                   input.projectId,
                 );
+          const { thread } = yield* threads.getThreadRecords(threadId, []);
+          const modelSelection = namingAi(baseDir, thread, preferred);
+          if (modelSelection === null) {
+            return yield* mapError(input, "update-thread", threadId)("No AI may name this branch.");
+          }
           return yield* textGeneration.generateBranchName({
             naming: {
               mode: settings.branchNamingMode,

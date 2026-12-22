@@ -21,9 +21,11 @@ Choose an agent under **Settings → Providers**, open a project, and start a th
 
 - **People** links your computers or invites a teammate. To share just one thread in a browser, choose **Share with guest** from the thread menu.
 - **Live** shows cursors, clicks, and typing on linked desktops. Follow a teammate or Alt-click a message to point it out. Drafts stay private unless you enable sharing for that thread.
+- **AI sharing** is chosen per person. The model picker shows whose usage each choice draws on. With nothing shared, you still see each other's threads, and agents can look up what the others are changing.
+- **Backgrounds** puts moving ASCII art or your own picture, GIF or video behind the app, under **Settings → Appearance**.
 - **Shared skills and themes** lets you exchange color palettes and review skills before installing them. Check each file because agents can run scripts.
 
-Only link people you trust. Teammates can see every thread in shared projects and run agents using your account. Those agents can edit files and may read files outside the project.
+Only link people you trust. Teammates can see every thread in shared projects. They can run your agents only if you turn that on for them, one AI at a time. Those agents run on your computer with your account, can edit files and may read files outside the project. Check that your AI provider allows others to use your subscription.
 
 [Pair computers](docs/peers.md) · [Set up a loop](docs/loops.md) · [Host a relay](docs/hub.md) · [License](LICENSE)
 

@@ -11,7 +11,7 @@
 use crate::log::note;
 use crate::protocol::{Access, DeviceInvite, LinkedDevice, Links as View, Offer, Person};
 use crate::server::{Home, Shared, create_private_folder, json, write_private};
-use crate::workspace::{Visitor, Workspace, free};
+use crate::workspace::{self, Visitor, Workspace, free};
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -38,6 +38,12 @@ const RETRY: Duration = Duration::from_secs(8);
 const FIRST_PORT: u16 = 47430;
 const CLOSED: u32 = 1;
 
+/// Which of this machine's agents each guest may run. The server reads it for every request.
+const SHARED_AI: &str = "shared-ai.json";
+/// The server's limits for the IDs of agents.
+const MAX_AI_ID: usize = 64;
+const MAX_AI: usize = 64;
+
 /// What guests' sessions may ask for at all. The server checks each request on top of this.
 const GUEST_SCOPES: &[&str] = &["orchestration:read", "orchestration:operate"];
 
@@ -50,6 +56,9 @@ struct Link {
     gives: Access,
     /// What this device may do there.
     gets: Access,
+    /// The agents here that it may run. Only guests have a list.
+    #[serde(default)]
+    ai: Vec<String>,
     /// Where its server answers on this machine.
     port: u16,
 }
@@ -60,6 +69,9 @@ struct Invite {
     /// Only a digest of the secret is kept.
     secret: String,
     access: Access,
+    /// What the link starts with.
+    #[serde(default)]
+    ai: Vec<String>,
     expires_at: DateTime<Utc>,
 }
 
@@ -135,6 +147,7 @@ enum Answer {
 
 pub(crate) struct Links {
     file: PathBuf,
+    shared_ai: PathBuf,
     saved: Mutex<Saved>,
     endpoint: tokio::sync::Mutex<Option<Endpoint>>,
     connections: Mutex<HashMap<EndpointId, Vec<Connection>>>,
@@ -166,6 +179,79 @@ fn tidy(mut card: Card) -> Card {
     card
 }
 
+/// A list of agents as a client sent it, checked and without repeats.
+fn chosen(ai: Vec<String>) -> Result<Vec<String>, String> {
+    let mut chosen: Vec<String> = Vec::new();
+    for id in ai {
+        let valid = id.len() <= MAX_AI_ID
+            && id.starts_with(|c: char| c.is_ascii_alphabetic())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if !valid {
+            return Err("This is not the ID of an agent.".into());
+        }
+        if !chosen.contains(&id) {
+            chosen.push(id);
+        }
+        if chosen.len() > MAX_AI {
+            return Err("These are too many agents.".into());
+        }
+    }
+    Ok(chosen)
+}
+
+/// The user's own devices may run every agent, and a device without access none.
+fn kept(gives: Access, ai: Vec<String>) -> Vec<String> {
+    match gives {
+        Access::Guest => ai,
+        Access::Owner | Access::None => Vec::new(),
+    }
+}
+
+/// The content of `SHARED_AI`. The server knows a guest by the end of its `subject`.
+fn shared_ai(links: &[Link]) -> Vec<u8> {
+    let guests: BTreeMap<_, _> = links
+        .iter()
+        .filter(|link| link.gives == Access::Guest)
+        .map(|link| (link.id.to_string(), &link.ai))
+        .collect();
+    serde_json::to_vec(&guests).unwrap_or_default()
+}
+
+/// Turns an invitation into a link.
+fn redeem(
+    saved: &mut Saved,
+    secret: &str,
+    peer: EndpointId,
+    from: Card,
+    gives: Access,
+    port: u16,
+) -> Option<Link> {
+    let found = saved
+        .invites
+        .iter()
+        .position(|invite| invite.secret == secret)?;
+    let invite = saved.invites.remove(found);
+    let mut person = from.person;
+    if invite.access == Access::Owner {
+        // The joining device becomes this person's, but it sent its card before that.
+        person.id = saved.person;
+    }
+    let link = Link {
+        id: peer,
+        person,
+        name: from.name,
+        gives: invite.access,
+        gets: gives,
+        ai: kept(invite.access, invite.ai),
+        port,
+    };
+    saved.links.retain(|link| link.id != peer);
+    saved.links.push(link.clone());
+    Some(link)
+}
+
 fn subject(link: &Link) -> String {
     let kind = match link.gives {
         Access::Owner => "device",
@@ -188,13 +274,25 @@ impl Links {
             },
             Err(error) => return Err(format!("{}: {error}", file.display())),
         };
-        Ok(Self {
+        let links = Self {
             file,
+            shared_ai: workspace::folder(home).join(SHARED_AI),
             saved: Mutex::new(saved),
             endpoint: tokio::sync::Mutex::default(),
             connections: Mutex::default(),
             served: Mutex::default(),
-        })
+        };
+        // The file may be older than the links, so nobody may come in before it is right.
+        links.write_shared_ai(&shared_ai(&links.links()))?;
+        Ok(links)
+    }
+
+    fn write_shared_ai(&self, text: &[u8]) -> Result<(), String> {
+        self.shared_ai
+            .parent()
+            .map_or(Ok(()), create_private_folder)
+            .and_then(|()| write_private(&self.shared_ai, text))
+            .map_err(|error| format!("{}: {error}", self.shared_ai.display()))
     }
 
     /// Changes what is remembered. Nothing changes if it can't be written down.
@@ -205,6 +303,11 @@ impl Links {
         saved.invites.retain(|invite| invite.expires_at > now);
         let result = change(&mut saved);
         let text = serde_json::to_vec_pretty(&*saved).unwrap_or_default();
+        // This comes first, so a link is never in use without its restriction.
+        if let Err(error) = self.write_shared_ai(&shared_ai(&saved.links)) {
+            (saved.person, saved.links, saved.invites) = before;
+            return Err(error);
+        }
         let written = self
             .file
             .parent()
@@ -212,6 +315,10 @@ impl Links {
             .and_then(|()| write_private(&self.file, &text));
         if let Err(error) = written {
             (saved.person, saved.links, saved.invites) = before;
+            if self.write_shared_ai(&shared_ai(&saved.links)).is_err() {
+                // Without the file, guests may run nothing.
+                let _ = std::fs::remove_file(&self.shared_ai);
+            }
             return Err(format!("{}: {error}", self.file.display()));
         }
         Ok(result)
@@ -262,6 +369,37 @@ impl Links {
                 self.hang_up(link.id);
             }
         }
+    }
+
+    /// Replaces the agents here that these devices may run, for all of them or none.
+    pub fn share_ai(&self, devices: &[String], ai: Vec<String>) -> Result<(), String> {
+        let ai = chosen(ai)?;
+        let gone = || "This device isn't linked any more.".to_owned();
+        let ids = devices
+            .iter()
+            .map(|device| device.parse().map_err(|_| gone()))
+            .collect::<Result<HashSet<EndpointId>, _>>()?;
+        let mut changed = Vec::new();
+        // A device may be unlinked at the same time, so this looks while nothing else can change.
+        self.change(|saved| {
+            let linked = |id: &EndpointId| saved.links.iter().any(|link| link.id == *id);
+            if !ids.iter().all(linked) {
+                return Err(gone());
+            }
+            for link in &mut saved.links {
+                let ai = kept(link.gives, ai.clone());
+                if ids.contains(&link.id) && link.ai != ai {
+                    link.ai = ai;
+                    changed.push(link.id);
+                }
+            }
+            Ok(())
+        })??;
+        // Their next connection starts with what they may run now.
+        for id in changed {
+            self.hang_up(id);
+        }
+        Ok(())
     }
 
     pub fn refresh_all(&self) {
@@ -425,29 +563,9 @@ fn join(
     let secret = digest(secret);
     let before = shared.links.link(peer);
     let port = port_for(shared, before.as_ref())?;
-    let link = shared.links.change(|saved| {
-        let found = saved
-            .invites
-            .iter()
-            .position(|invite| invite.secret == secret)?;
-        let invite = saved.invites.remove(found);
-        let mut person = from.person;
-        if invite.access == Access::Owner {
-            // The joining device becomes this person's, but it sent its card before that.
-            person.id = saved.person;
-        }
-        let link = Link {
-            id: peer,
-            person,
-            name: from.name,
-            gives: invite.access,
-            gets: gives,
-            port,
-        };
-        saved.links.retain(|link| link.id != peer);
-        saved.links.push(link.clone());
-        Some(link)
-    })?;
+    let link = shared
+        .links
+        .change(|saved| redeem(saved, &secret, peer, from, gives, port))?;
     let link = link.ok_or("This invitation was used or has expired. Ask for a new one.")?;
     note(format!("linked with {} ({peer})", link.name));
     if before.is_none() {
@@ -605,10 +723,19 @@ async fn greet(shared: &Arc<Shared>, id: EndpointId) {
 /// After a device was linked again: sessions with its earlier rights end.
 fn retire(shared: &Arc<Shared>, before: Option<Link>, now: &Link) {
     let Some(before) = before else { return };
+    let shared = shared.clone();
+    if before.gives == now.gives && before.ai != now.ai {
+        let id = now.id;
+        tokio::spawn(async move {
+            // The answer to its invitation may still be on its way.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shared.links.hang_up(id);
+        });
+        return;
+    }
     if before.gives == Access::None || before.gives == now.gives {
         return;
     }
-    let shared = shared.clone();
     tokio::spawn(async move {
         if let Err(error) = shared.workspace.dismiss(&subject(&before)).await {
             note(error);
@@ -750,6 +877,7 @@ pub(crate) fn view(shared: &Shared) -> View {
                 name: link.name,
                 gives: link.gives,
                 gets: link.gets,
+                ai: link.ai,
                 origin: origin(link.port),
             })
             .collect(),
@@ -766,10 +894,15 @@ pub(crate) fn view(shared: &Shared) -> View {
     }
 }
 
-pub(crate) async fn invite(shared: &Arc<Shared>, access: Access) -> Result<Value, String> {
+pub(crate) async fn invite(
+    shared: &Arc<Shared>,
+    access: Access,
+    ai: Vec<String>,
+) -> Result<Value, String> {
     if access == Access::None {
         return Err("Choose what the other device may do here.".into());
     }
+    let ai = kept(access, chosen(ai)?);
     let mut secret = [0; 24];
     getrandom::fill(&mut secret).map_err(|error| error.to_string())?;
     let secret = BASE64_URL_SAFE_NO_PAD.encode(secret);
@@ -777,6 +910,7 @@ pub(crate) async fn invite(shared: &Arc<Shared>, access: Access) -> Result<Value
         id: Uuid::new_v4(),
         secret: digest(&secret),
         access,
+        ai,
         expires_at: Utc::now() + chrono::Duration::hours(INVITE_HOURS),
     };
     shared
@@ -821,7 +955,9 @@ pub(crate) async fn accept(
     shared: &Arc<Shared>,
     link: &str,
     gives: Access,
+    ai: Vec<String>,
 ) -> Result<Value, String> {
+    let ai = chosen(ai)?;
     let ticket = read_ticket(link)?;
     let id = ticket.to;
     if id == lock(&shared.links.saved).key.public() {
@@ -858,6 +994,7 @@ pub(crate) async fn accept(
         name: from.name,
         gives,
         gets,
+        ai: kept(gives, ai),
         port,
         person: from.person.clone(),
     };
@@ -912,4 +1049,233 @@ pub(crate) async fn open(workspace: &Workspace) -> Result<String, String> {
         })
         .await?;
     Ok(format!("http://127.0.0.1:{port}/pair#token={code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Device {
+        dir: tempfile::TempDir,
+        links: Links,
+    }
+
+    fn home(dir: &tempfile::TempDir) -> Home {
+        Home {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        }
+    }
+
+    fn device() -> Device {
+        let dir = tempfile::tempdir().unwrap();
+        let links = Links::load(&home(&dir)).unwrap();
+        Device { dir, links }
+    }
+
+    impl Device {
+        fn link(&self, gives: Access, ai: &[&str]) -> EndpointId {
+            let id = SecretKey::generate().public();
+            let link = Link {
+                id,
+                person: person(),
+                name: "Laptop".into(),
+                gives,
+                gets: Access::Guest,
+                ai: ids(ai),
+                port: 1,
+            };
+            self.links.change(|saved| saved.links.push(link)).unwrap();
+            id
+        }
+
+        fn invite(&self, access: Access, ai: &[&str]) {
+            let invite = Invite {
+                id: Uuid::new_v4(),
+                secret: digest("secret"),
+                access,
+                ai: kept(access, chosen(ids(ai)).unwrap()),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            };
+            self.links
+                .change(|saved| saved.invites.push(invite))
+                .unwrap();
+        }
+
+        fn redeem(&self, peer: EndpointId) -> Link {
+            let card = Card {
+                person: person(),
+                name: "Laptop".into(),
+            };
+            let secret = digest("secret");
+            self.links
+                .change(|saved| redeem(saved, &secret, peer, card, Access::Guest, 1))
+                .unwrap()
+                .unwrap()
+        }
+
+        /// What the server reads.
+        fn written(&self) -> Value {
+            let file = home(&self.dir).data.join("workspace").join(SHARED_AI);
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+        }
+
+        fn restart(self) -> Self {
+            let links = Links::load(&home(&self.dir)).unwrap();
+            Self {
+                dir: self.dir,
+                links,
+            }
+        }
+    }
+
+    fn person() -> Person {
+        Person {
+            id: Uuid::new_v4(),
+            name: "Sam".into(),
+        }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_link_starts_with_what_its_invitation_chose() {
+        let device = device();
+        device.invite(Access::Guest, &["claudeAgent", "codex", "claudeAgent"]);
+        let device = device.restart();
+        let peer = SecretKey::generate().public();
+        assert_eq!(device.redeem(peer).ai, ["claudeAgent", "codex"]);
+        assert_eq!(
+            device.written(),
+            json!({peer.to_string(): ["claudeAgent", "codex"]})
+        );
+
+        // Linking again replaces the choice, also with nothing.
+        device.invite(Access::Guest, &[]);
+        device.redeem(peer);
+        assert_eq!(device.written(), json!({peer.to_string(): []}));
+    }
+
+    #[test]
+    fn only_guests_have_a_list() {
+        let device = device();
+        device.invite(Access::Owner, &["codex"]);
+        let own = SecretKey::generate().public();
+        assert!(device.redeem(own).ai.is_empty());
+        let shut_out = device.link(Access::None, &[]);
+        let guest = device.link(Access::Guest, &[]);
+        let all = [own, shut_out, guest].map(|id| id.to_string());
+        device.links.share_ai(&all, ids(&["codex"])).unwrap();
+        assert_eq!(device.written(), json!({guest.to_string(): ["codex"]}));
+        assert!(device.links.link(own).unwrap().ai.is_empty());
+    }
+
+    #[test]
+    fn sharing_changes_every_named_device_or_none() {
+        let device = device();
+        let [one, two, other] = [(); 3].map(|()| device.link(Access::Guest, &["codex"]));
+        let before = device.written();
+        let stranger = SecretKey::generate().public().to_string();
+        for devices in [
+            vec![one.to_string(), stranger],
+            vec!["nonsense".to_owned(), one.to_string()],
+        ] {
+            assert!(device.links.share_ai(&devices, Vec::new()).is_err());
+            assert_eq!(device.written(), before);
+            assert_eq!(device.links.link(one).unwrap().ai, ["codex"]);
+        }
+
+        let both = [one.to_string(), two.to_string()];
+        device
+            .links
+            .share_ai(&both, ids(&["claudeAgent", "claudeAgent"]))
+            .unwrap();
+        let after = json!({
+            one.to_string(): ["claudeAgent"],
+            two.to_string(): ["claudeAgent"],
+            other.to_string(): ["codex"],
+        });
+        assert_eq!(device.written(), after);
+        assert_eq!(device.restart().written(), after);
+    }
+
+    #[test]
+    fn ids_that_the_server_would_not_accept_are_refused() {
+        let long = "a".repeat(MAX_AI_ID + 1);
+        for id in [
+            "", " codex", "1codex", "../codex", "codex\n", "cödex", &long,
+        ] {
+            assert!(chosen(ids(&[id])).is_err(), "{id:?}");
+        }
+        let many: Vec<_> = (0..=MAX_AI).map(|n| format!("codex_{n}")).collect();
+        assert!(chosen(many).is_err());
+        assert_eq!(
+            chosen(ids(&["codex-2", "a_B"])).unwrap(),
+            ["codex-2", "a_B"]
+        );
+    }
+
+    #[test]
+    fn an_unlinked_device_disappears() {
+        let device = device();
+        let [stays, goes] = [(); 2].map(|()| device.link(Access::Guest, &["codex"]));
+        device
+            .links
+            .change(|saved| saved.links.retain(|link| link.id != goes))
+            .unwrap();
+        assert_eq!(device.written(), json!({stays.to_string(): ["codex"]}));
+    }
+
+    #[test]
+    fn links_from_before_the_choice_have_none() {
+        let device = device();
+        let guest = device.link(Access::Guest, &["codex"]);
+        device.invite(Access::Guest, &["codex"]);
+        let file = home(&device.dir).folder().join("links.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for list in ["links", "invites"] {
+            saved[list][0].as_object_mut().unwrap().remove("ai");
+        }
+        std::fs::write(&file, saved.to_string()).unwrap();
+        // The start also replaces a file that grants more than the links do.
+        let device = device.restart();
+        assert_eq!(device.written(), json!({guest.to_string(): []}));
+        assert!(device.redeem(guest).ai.is_empty());
+    }
+
+    #[test]
+    fn nothing_changes_when_the_restriction_cannot_be_written() {
+        let device = device();
+        let guest = device.link(Access::Guest, &["codex"]);
+        let file = home(&device.dir).data.join("workspace").join(SHARED_AI);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("in the way")).unwrap();
+        let guests = [guest.to_string()];
+        assert!(
+            device
+                .links
+                .share_ai(&guests, ids(&["claudeAgent"]))
+                .is_err()
+        );
+        assert_eq!(device.links.link(guest).unwrap().ai, ["codex"]);
+        assert!(Links::load(&home(&device.dir)).is_err());
+    }
+
+    #[test]
+    fn older_apps_can_leave_the_choice_out() {
+        use crate::protocol::Call;
+        let call = json!({"method": "invite_device", "params": {"access": "guest"}});
+        let Call::InviteDevice { ai, .. } = serde_json::from_value(call).unwrap() else {
+            panic!("another call");
+        };
+        assert!(ai.is_empty());
+        let call = json!({"method": "accept_invite", "params": {"link": "x", "gives": "guest"}});
+        let Call::AcceptInvite { ai, .. } = serde_json::from_value(call).unwrap() else {
+            panic!("another call");
+        };
+        assert!(ai.is_empty());
+    }
 }

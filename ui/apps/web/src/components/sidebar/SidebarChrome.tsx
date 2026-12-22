@@ -1,4 +1,5 @@
 import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import type { ScopedProjectRef } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -7,13 +8,17 @@ import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-route
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
-import { isHomeDraftOpen } from "../../homeDraft";
+import { openCommandPalette } from "../../commandPaletteBus";
+import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
+import { projectOnScreen } from "../../hyperlattice/shell/newThread";
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
   navigateHistory,
   useCanNavigateHistory,
   type HistoryDirection,
 } from "../../navigationHistory";
+import { requestWorkspaceContentFocus } from "../../lib/workspaceFocus";
+import { readLocalApi } from "../../localApi";
 import { hasMcpFailuresAtom } from "../../state/presentation";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
@@ -120,8 +125,10 @@ export function SidebarBrandWidthProbe({
       className="pointer-events-none invisible fixed top-0 left-0 flex w-max border-r border-transparent pr-3"
       ref={observeWidth}
     >
-      <div className="ml-[var(--workspace-titlebar-content-left)] flex gap-1">
-        <SidebarBrandMark onBackdrop={false} />
+      <div className="ml-[calc(var(--workspace-titlebar-content-left)-0.375rem)] flex gap-1">
+        <div className="px-1.5">
+          <SidebarBrandMark onBackdrop={false} />
+        </div>
         {isElectron ? <div className="w-[calc(2*var(--workspace-titlebar-control-size))]" /> : null}
       </div>
     </div>
@@ -172,26 +179,52 @@ function HistoryNavigationButton({
   );
 }
 
+/** Opens a new thread in the project on screen, or in the latest one, which home picks. */
 function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
   const router = useRouter();
+  const openNewThread = useNewThreadHandler();
+  const label = gt`New thread`;
+  const start = (project: ScopedProjectRef) =>
+    openNewThread(project).then(
+      () => requestWorkspaceContentFocus(),
+      () => router.navigate({ to: "/" }),
+    );
   return (
-    <Link
-      aria-label={gt`T3 Code home`}
-      className={cn(
-        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
-        onBackdrop ? "text-white" : "text-foreground",
-      )}
-      onClick={(event) => {
-        // Modified clicks open another tab or window.
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        // Home would replace itself with this same draft, leaving a duplicate Back stop.
-        if (isHomeDraftOpen(router)) event.preventDefault();
-      }}
-      to="/"
+    <SharedTooltipTrigger
+      render={
+        <Link
+          aria-label={`Hyperlattice, ${label}`}
+          className={cn(
+            "relative z-10 ml-[calc(var(--workspace-titlebar-content-left)-0.375rem)] hidden h-7 w-fit min-w-0 shrink-0 cursor-pointer items-center overflow-hidden rounded-md px-1.5 outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset motion-reduce:transition-none md:flex",
+            onBackdrop ? "text-white hover:bg-white/15" : "text-foreground hover:bg-accent",
+          )}
+          draggable={false}
+          onClick={(event) => {
+            // Modified clicks open another tab or window.
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const project = projectOnScreen(router);
+            if (project === null) return;
+            event.preventDefault();
+            void start(project);
+          }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            const position = { x: event.clientX, y: event.clientY };
+            void readLocalApi()
+              ?.contextMenu.show([{ id: "new-thread-in", label: gt`New thread in...` }], position)
+              .then((choice) => {
+                if (choice) openCommandPalette({ open: "new-thread-in" });
+              });
+          }}
+          to="/"
+        />
+      }
+      label={label}
+      side="bottom"
     >
       <SidebarBrandMark onBackdrop={onBackdrop} />
-    </Link>
+    </SharedTooltipTrigger>
   );
 }
 

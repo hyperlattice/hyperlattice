@@ -151,6 +151,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         .filter((candidate) => {
           const environment = environmentById.get(candidate.environmentId);
           return (
+            candidate.lent !== true &&
             environment?.connection.phase === "connected" &&
             (loadBalancingSettings.loadBalancingWeights[candidate.environmentId] ?? 50) > 0 &&
             providersByEnvironment

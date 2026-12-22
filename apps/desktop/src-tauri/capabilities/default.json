@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "The page shown while the app's server starts",
   "windows": ["main"],
-  "permissions": ["allow-open-workspace"]
+  "permissions": ["allow-open-workspace", "allow-window-control"]
 }

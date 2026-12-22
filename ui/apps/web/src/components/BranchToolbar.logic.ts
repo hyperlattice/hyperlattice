@@ -29,6 +29,8 @@ export interface EnvironmentOption {
   isPrimary: boolean;
   pinned?: boolean;
   machine: EnvironmentMachineKind;
+  /** Someone else's device, whose AI you use there. Only an explicit choice may lead to it. */
+  lent?: boolean;
 }
 
 /** "Add to another machine" stays muted until hovered: easy to find, quieter than the machines. */

@@ -1,0 +1,134 @@
+/* The picture behind the app. Without its attribute on the root nothing outside of the settings
+   changes: every rule for the app itself needs it. Unlayered, so these win over utilities. */
+
+/* Where a background is drawn: behind the page, or in one of the settings' previews. */
+[data-backdrop] {
+  overflow: hidden;
+  contain: strict;
+  pointer-events: none;
+  user-select: none;
+  background: var(--background);
+  /* What the characters are drawn with: see createBackdrop. */
+  color: var(--foreground);
+  caret-color: var(--primary);
+}
+
+[data-backdrop="page"] {
+  position: fixed;
+  inset: 0;
+  /* Above the page's own background and below everything in it. */
+  z-index: -1;
+}
+
+[data-backdrop-picture] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  object-fit: cover;
+  opacity: var(--backdrop-strength, 70%);
+
+  @media (prefers-reduced-motion: no-preference) {
+    transition: opacity 400ms ease-out;
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+}
+
+/* A blur is see-through at its edges, so the picture reaches past them. */
+[data-backdrop-picture="plain"] {
+  inset: calc(var(--backdrop-blur, 0px) * -2);
+  width: calc(100% + var(--backdrop-blur, 0px) * 4);
+  height: calc(100% + var(--backdrop-blur, 0px) * 4);
+  filter: blur(var(--backdrop-blur, 0px));
+}
+
+:root[data-hyperlattice-background] {
+  --backdrop-veil: color-mix(in srgb, var(--background) 76%, transparent);
+  --backdrop-side: 82%;
+  --backdrop-top: color-mix(in srgb, var(--background) 95%, transparent);
+  --under-header: linear-gradient(var(--backdrop-top), transparent 5rem);
+
+  /* The theme's script writes these from the surfaces, which are see-through now. */
+  &,
+  & body {
+    background-color: var(--app-chrome-background) !important;
+  }
+
+  & body {
+    isolation: isolate;
+  }
+
+  /* Pictures have large dark and bright parts, where letters need more help than in the scenes. */
+  &:has(> body > [data-backdrop-own]) {
+    --backdrop-side: 91%;
+    --backdrop-veil: color-mix(in srgb, var(--background) 84%, transparent);
+  }
+
+  /* The page of a thread, down to its messages. */
+  & [data-slot="sidebar-inset"],
+  & [data-slot="sidebar-inset"] > .bg-background,
+  & [data-slot="sidebar-inset"] [data-workspace-area="conversation"],
+  & :has(> [data-chat-column]) {
+    background: transparent;
+  }
+
+  /* The header's veil fades out below it. */
+  & [data-slot="sidebar-inset"] [data-workspace-area="conversation"] {
+    background: var(--under-header);
+  }
+
+  /* Messages lie on a veil as wide as they are, so the picture is clear beside them. */
+  & [data-workspace-area="conversation"]:has([data-timeline-row-id]) {
+    --veil-center: calc(
+      50% + (var(--chat-lane-inset-start, 0px) - var(--chat-lane-inset-end, 0px)) / 2
+    );
+    --veil-reach: calc(var(--chat-content-max-width) / 2 + 1rem);
+
+    background:
+      var(--under-header),
+      linear-gradient(
+        to right,
+        transparent calc(var(--veil-center) - var(--veil-reach) - 5rem),
+        var(--backdrop-veil) calc(var(--veil-center) - var(--veil-reach)),
+        var(--backdrop-veil) calc(var(--veil-center) + var(--veil-reach)),
+        transparent calc(var(--veil-center) + var(--veil-reach) + 5rem)
+      );
+  }
+
+  & [data-chat-header] {
+    background: var(--backdrop-top);
+  }
+
+  & .chat-markdown-codeblock {
+    background: linear-gradient(var(--secondary), var(--secondary)), var(--background);
+  }
+
+  /* The question over a new thread's composer. */
+  & [data-chat-composer-stack] h1 {
+    text-shadow:
+      0 0 3px var(--background),
+      0 0 6px var(--background),
+      0 0 10px var(--background),
+      0 0 16px var(--background);
+  }
+
+  /* Some themes make the composer almost see-through, which needs a plain page behind it. */
+  & [data-slot="composer-shell"]::before,
+  & [data-slot="composer-host"]::before {
+    background-image: linear-gradient(var(--backdrop-veil), var(--backdrop-veil));
+  }
+}
+
+:root[data-hyperlattice-background="window"] [data-app-sidebar] [data-slot="sidebar-inner"] {
+  background: color-mix(in srgb, var(--sidebar) var(--backdrop-side), transparent);
+}
+
+@media (forced-colors: active), print {
+  [data-backdrop="page"] {
+    display: none;
+  }
+}

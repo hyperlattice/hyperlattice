@@ -60,10 +60,15 @@ pub(crate) struct Visitor<'a> {
     pub scopes: &'a [&'a str],
 }
 
+/// Where the server keeps its data, and reads what guests may use.
+pub(crate) fn folder(home: &Home) -> PathBuf {
+    home.data.join("workspace")
+}
+
 impl Workspace {
     pub fn new(home: &Home) -> Self {
         Self {
-            folder: home.data.join("workspace"),
+            folder: folder(home),
             log: home.folder().join("workspace.log"),
             port: home.folder().join("workspace-port"),
             running: Mutex::default(),
