@@ -1,5 +1,6 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import { useRouter } from "@tanstack/react-router";
 import {
   EllipsisIcon,
   FolderKeyIcon,
@@ -12,7 +13,7 @@ import {
   UnplugIcon,
   UserPlusIcon,
 } from "lucide-react";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { openCommandPalette } from "../commandPaletteBus";
 import { SidebarHeaderIconButton } from "../components/sidebar/SidebarThreadHeader";
@@ -41,7 +42,13 @@ export function People({
   /** The device of the thread on screen. */
   active: EnvironmentId | null;
 }) {
-  const { links, problem: unreachable, invitation } = useLinks();
+  const { links, problem: unreachable, invitation, destination } = useLinks();
+  const { history } = useRouter();
+  useEffect(() => {
+    if (destination === null) return;
+    device.arrive();
+    history.push(destination);
+  }, [destination, history]);
   const [picked, setPicked] = useState<string | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
   const { problem, run } = useAction();

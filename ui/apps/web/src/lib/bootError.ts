@@ -1,8 +1,7 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 
-const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
-const DOWNLOAD_URL = "https://t3.codes/download";
-const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
+const DOWNLOAD_URL = "https://github.com/hyperlattice/hyperlattice/releases";
+const ISSUE_URL = "https://github.com/hyperlattice/hyperlattice/issues/new";
 const LAST_FAILURE_KEY = "t3code:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
@@ -10,35 +9,6 @@ const MAX_ERROR_CHARS = 6_000;
 const COPY_BLOCKED = "Copy was blocked. The text is selected so you can copy it manually.";
 const UPDATE_DOWNLOAD_FAILED = "The update download failed. Try Download update again.";
 const UPDATE_INSTALL_FAILED = "The update install failed. Try Restart to update again.";
-
-/** The Windows launcher is a `.cmd` run from PowerShell, which needs `&` to run a quoted path. */
-function launcherCommand(launcherPath: string) {
-  if (launcherPath.endsWith(".cmd")) {
-    return /^[\w:\\.-]+$/.test(launcherPath)
-      ? launcherPath
-      : `& '${launcherPath.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
-  }
-  return /^[\w@%+=:,./-]+$/.test(launcherPath)
-    ? launcherPath
-    : `'${launcherPath.replaceAll("'", `'"'"'`)}'`;
-}
-
-/** Desktop can run its bundled launcher without Node; everything else falls back to npx. */
-export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
-  try {
-    const state = await bridge?.cliCommand.getState();
-    // Windows reports onPath from its PATH entry alone; only an existing launcher proves it runs.
-    if (state?.launcherPath) {
-      // In WSL-only mode onPath describes the distro, not the host shell this command is pasted into.
-      return state.onPath && state.wslDistro === undefined
-        ? "t3 triage"
-        : `${launcherCommand(state.launcherPath)} triage`;
-    }
-  } catch (error) {
-    console.warn("Could not read the desktop CLI state.", error);
-  }
-  return FALLBACK_TRIAGE_COMMAND;
-}
 
 /** The update button only appears when the desktop updater has a newer build to offer. */
 function updateActionFor(state: DesktopUpdateState | null | undefined) {
@@ -299,37 +269,6 @@ export function showBootError(error: unknown) {
   const updateNote = element("p", { id: "boot-error-update-note", hidden: true });
   if (bridge) mountUpdateButton(bridge, update, updateNote, announce);
 
-  const command = element("code", { textContent: FALLBACK_TRIAGE_COMMAND });
-  const copyCommand = element("button", {
-    className: "boot-error-icon",
-    type: "button",
-    // oxlint-disable-next-line t3code/no-untranslated-copy -- boot failure page renders before the i18n runtime loads
-    title: "Copy command",
-    innerHTML: COPY_ICON,
-  });
-  // oxlint-disable-next-line t3code/no-untranslated-copy -- boot failure page renders before the i18n runtime loads
-  copyCommand.setAttribute("aria-label", "Copy command");
-  copyCommand.addEventListener("click", () =>
-    copyText(
-      command,
-      () => {
-        copyCommand.innerHTML = CHECK_ICON;
-        copyCommand.title = "Copied";
-        // oxlint-disable-next-line t3code/no-untranslated-copy -- boot failure page renders before the i18n runtime loads
-        copyCommand.setAttribute("aria-label", "Copied");
-        // oxlint-disable-next-line t3code/no-untranslated-copy -- boot failure page renders before the i18n runtime loads
-        announce("Copied to clipboard.");
-      },
-      (hint) => {
-        copyCommand.textContent = hint;
-        copyCommand.title = hint;
-        copyCommand.setAttribute("aria-label", hint);
-        announce(COPY_BLOCKED);
-      },
-    ),
-  );
-  void resolveTriageCommand(bridge).then((value) => (command.textContent = value));
-
   let report = "(no error message)";
   try {
     report = buildErrorReport(error, environment);
@@ -354,9 +293,7 @@ export function showBootError(error: unknown) {
   );
 
   const issue = new URL(ISSUE_URL);
-  issue.searchParams.set("template", "bug_report.yml");
   issue.searchParams.set("title", "T3 Code failed to start");
-  issue.searchParams.set("area", "apps/web");
   issue.searchParams.set("version", `${environment.version} (${environment.channel})`);
   issue.searchParams.set("environment", `${environment.surface}, ${environment.platform}`);
   const link = (href: string, textContent: string) =>
@@ -375,13 +312,6 @@ export function showBootError(error: unknown) {
           ),
         ]
       : []),
-    element("div", {}, [
-      element("p", {
-        textContent:
-          "Run this on the computer that runs T3 Code. Your agent can check the local logs and help you file a bug report.",
-      }),
-      element("div", { id: "boot-error-command" }, [command, copyCommand]),
-    ]),
     element("div", {}, [
       details,
       element("p", {

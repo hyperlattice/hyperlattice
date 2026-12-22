@@ -16,6 +16,7 @@ use hyperlattice::hub_cli::{self, HubCommand};
 use hyperlattice::loop_cli::{self, LoopCommand};
 use hyperlattice::paths::Paths;
 use hyperlattice::peer_cli::{self, PeerCommand};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 use tokio::time::Duration;
@@ -205,6 +206,14 @@ enum CliCommand {
     },
     #[command(about = "Serve the loop tools to an agent over standard input and output")]
     Mcp,
+    #[command(
+        about = "Use the app from a terminal: threads, projects, workflows and more",
+        disable_help_flag = true
+    )]
+    App {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<OsString>,
+    },
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
         #[command(flatten)]
@@ -289,6 +298,7 @@ async fn run_cli(args: Args) -> Result<()> {
         CliCommand::Hooks { command } => hooks_cli::run(&paths, command).await,
         CliCommand::Hub { command } => hub_cli::run(&paths, command).await,
         CliCommand::Mcp => Ok(hl_mcp::serve(&daemon_cli::home(&paths)).await?),
+        CliCommand::App { arguments } => daemon_cli::app(&paths, &arguments).await,
         CliCommand::Hosts { command } => hosts::run(&paths, command).await,
         CliCommand::Machine { command } => hyperlattice::machine::run(&paths, command).await,
         CliCommand::Nodes { command, probe } => run_nodes(paths, command, probe).await,

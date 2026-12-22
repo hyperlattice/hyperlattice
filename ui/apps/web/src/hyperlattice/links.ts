@@ -1,3 +1,4 @@
+import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useState, useSyncExternalStore } from "react";
 import * as v from "valibot";
@@ -73,10 +74,12 @@ type Snapshot = {
   problem: string | null;
   /** An invitation link that was opened outside the app. */
   invitation: string | null;
+  /** The path of a thread, or a new one, that a link outside the app led to. */
+  destination: string | null;
 };
 
 const INTERVAL = 3000;
-let snapshot: Snapshot = { links: null, problem: null, invitation: null };
+let snapshot: Snapshot = { links: null, problem: null, invitation: null, destination: null };
 let timer: ReturnType<typeof setTimeout> | undefined;
 const listeners = new Set<() => void>();
 
@@ -89,11 +92,13 @@ function publish(next: Partial<Snapshot>) {
 
 async function load() {
   try {
-    const invitation = v.parse(v.nullable(v.string()), await invoke<unknown>("take_link"));
+    const link = v.parse(v.nullable(v.string()), await invoke<unknown>("take_link"));
+    const destination = link === null ? null : promptLinkAppPath(link);
     publish({
       links: v.parse(links, await ask({ method: "links" })),
       problem: null,
-      ...(invitation?.startsWith("hyperlattice://join/") ? { invitation } : {}),
+      ...(link?.startsWith("hyperlattice://join/") ? { invitation: link } : {}),
+      ...(destination === null ? {} : { destination }),
     });
   } catch (error) {
     publish({ problem: describe(error) });
@@ -126,6 +131,7 @@ const change = async (call: Call) => {
 
 export const device = {
   dismissInvitation: () => publish({ invitation: null }),
+  arrive: () => publish({ destination: null }),
   invite: async (gives: Access) =>
     v.parse(invite, await change({ method: "invite_device", params: { access: gives } })),
   withdraw: (id: InviteId) => change({ method: "withdraw_invite", params: { id } }),

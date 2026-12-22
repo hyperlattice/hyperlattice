@@ -15,6 +15,7 @@ use hl_daemon::server::{self, Home};
 use hl_engine::accounts::Profiles;
 use hl_engine::history::Stores;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _, stdout};
 use std::path::Path;
 use std::time::Duration;
@@ -59,6 +60,14 @@ pub fn home(paths: &Paths) -> Home {
         config: paths.config.clone(),
         data: paths.data.clone(),
     }
+}
+
+/// Hands a command to the app's server, which has its own.
+pub async fn app(paths: &Paths, arguments: &[OsString]) -> Result<()> {
+    let status = server::app(&home(paths), arguments)
+        .await
+        .map_err(|error| eyre!(error))?;
+    std::process::exit(status.code().unwrap_or(1))
 }
 
 pub async fn run(paths: &Paths, command: DaemonCommand) -> Result<()> {

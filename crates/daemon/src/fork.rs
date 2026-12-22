@@ -515,7 +515,7 @@ mod tests {
         let files = [("a.txt", old), ("old/gone.txt", "x\n"), ("key.txt", old)];
         let clone = repository(temp.path(), &files);
         let head = run(&clone, &["rev-parse", "HEAD"]);
-        let secret = old.replace("2\n", &format!("token = {HIDDEN}\n"));
+        let secret = old.replacen("2\n", &format!("token = {HIDDEN}\n"), 1);
         let diff = Diff {
             files: vec![
                 change(

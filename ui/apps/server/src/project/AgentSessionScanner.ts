@@ -977,7 +977,7 @@ function isT3ManagedWorktree(
   const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
   return (
     normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
-    normalized.includes("/.t3/worktrees/")
+    /\/\.(?:hyperlattice|t3)\/worktrees\//.test(normalized)
   );
 }
 

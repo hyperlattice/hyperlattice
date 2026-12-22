@@ -18,14 +18,8 @@ main {
   justify-items: center;
 }
 svg {
-  width: 44px;
+  width: 64px;
   fill: currentColor;
-}
-path {
-  fill: none;
-  opacity: 0.55;
-  stroke: currentColor;
-  stroke-width: 1.5;
 }
 p {
   margin: 0;

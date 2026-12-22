@@ -21,7 +21,9 @@ Install the packages once with `npx --yes pnpm@12.26.0 install`.
 
 Build the app with `cargo build --release -p hyperlattice -p hyperlattice-desktop --bin hyperlattice --bin hyperlattice-desktop`. There is no working installer: `npm run tauri build` does not include the server or Node yet.
 
-Keep our code in `ui/apps/web/src/hyperlattice/` and `ui/apps/server/src/hyperlattice/`. Change copied files as little as possible, so a newer T3 Code can be merged in. Never bring back T3's names, logos or icons (`ui/TRADEMARK.md`). `ui/apps/web/vite/rebrand.ts` replaces the name in texts when it builds.
+Keep our code in `ui/apps/web/src/hyperlattice/` and `ui/apps/server/src/hyperlattice/`. Change copied files as little as possible, so a newer T3 Code can be merged in. Never bring back T3's names, logos or icons (`ui/TRADEMARK.md`). `ui/apps/web/vite/rebrand.ts` replaces them when it builds: names in texts, agents' tools (`t3_…` becomes `hl_…`), environment variables (`T3CODE_…` becomes `HYPERLATTICE_APP_…`), files and links. Write T3 Code's names in copied files and Hyperlattice's names everywhere else. The build fails if `ui/scripts/names.mjs` finds a name that is left.
+
+Never lead people to a service of T3 Code's makers: its website, downloads, phone apps, feedback reports or T3 Connect.
 
 `ui/apps/server/src/hyperlattice/guest.ts` decides what someone else's linked device may do. It refuses every request it does not name. When you merge a newer T3 Code, read the new fields of the requests it does name.
 

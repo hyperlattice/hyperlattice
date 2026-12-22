@@ -4,8 +4,9 @@
 use crate::log::note;
 use crate::server::{Home, write_private};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -21,6 +22,7 @@ const PORT: u16 = 47420;
 /// Would tie this server to the T3 Code, or the agent session, that the app was opened from.
 const FOREIGN: &[&str] = &[
     "T3CODE_",
+    "HYPERLATTICE_APP_",
     "VITE_DEV_SERVER_URL",
     "AI_AGENT",
     "CLAUDECODE",
@@ -177,13 +179,26 @@ impl Workspace {
             }
         }
         command
-            .env("T3CODE_HOME", &self.folder)
-            .env("T3CODE_TELEMETRY_ENABLED", "false")
+            .env("HYPERLATTICE_APP_HOME", &self.folder)
+            .env("HYPERLATTICE_APP_TELEMETRY_ENABLED", "false")
             .env("NODE_NO_WARNINGS", "1");
         if let Some(folder) = hl_engine::home_dir() {
             command.current_dir(folder);
         }
         Ok(command)
+    }
+
+    /// Runs one of the server's own commands in this terminal.
+    pub async fn command(&self, arguments: &[OsString]) -> Result<ExitStatus, String> {
+        let mut command = self.program()?;
+        if let Ok(folder) = std::env::current_dir() {
+            command.current_dir(folder);
+        }
+        command
+            .args(arguments)
+            .status()
+            .await
+            .map_err(|error| format!("Node.js did not start: {error}"))
     }
 
     async fn ask(&self, arguments: &[&str]) -> Result<String, String> {

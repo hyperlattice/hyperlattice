@@ -9,6 +9,8 @@ const run = (folder, command) =>
       cwd: new URL(`../apps/${folder}/`, import.meta.url),
       shell: true,
       stdio: "inherit",
+      // Source maps would double the size of the app.
+      env: { ...process.env, T3CODE_WEB_SOURCEMAP: "false" },
     });
     child.on("error", reject);
     child.on("exit", (code) =>
@@ -20,3 +22,5 @@ await Promise.all([run("server", "pack"), run("web", "build")]);
 const client = new URL("../apps/server/dist/client/", import.meta.url);
 await rm(client, { recursive: true, force: true });
 await cp(new URL("../apps/web/dist/", import.meta.url), client, { recursive: true });
+
+await import("./names.mjs");

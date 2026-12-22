@@ -66,6 +66,7 @@ const WRAPPER_TAGS: &[&str] = &[
     "command-args",
     "turn_aborted",
     "t3_code_instructions",
+    "hyperlattice_instructions",
     "available_skills",
     "rules",
     "runtime_info",

@@ -336,7 +336,17 @@ Prove that loops help before building more of them. Details in section 10.
 
 After the purge, 109 tests failed on Windows. The causes were CRLF line endings in handoff tests, tests that spawn Unix programs, and one test that read the machine's real Tailscale network. They now pass, except for 22 that need a Unix shell or signals and are ignored on Windows with a reason.
 
-The daemon's tests last ran before its final launch and version changes. No tests were run for the peer, loop, hook, Pi or hub changes. Desktop interaction, large-repository performance, real network behavior and benchmark results remain unverified.
+On December 21, 2026 every Rust test passed on Windows for the first time since the rebuild. The app was tried by hand and by script on one Windows computer, with a stand-in for Claude Code: sharing, guest limits, approvals, browser guests, thread groups, links and terminals.
+
+Not tried yet: turns with the real Claude Code and Codex, two separate computers or networks, a real Cloudflare address, macOS, Linux, CI for the new interface, large repositories and the benchmark.
+
+### Before a release
+
+1. An installer that includes Node and `ui/apps/server/dist` with its packages. Today's installer has only the shell, and the release workflow does not build the interface.
+2. Use by its owner for some days, on two computers, with real agents.
+3. A decision about the look. T3 Tools allows forks with their own name and logo that say they are unofficial, which this app does. `ui/TRADEMARK.md` also claims the "visual trade dress", and the app still looks like T3 Code. Ask them, or change the look.
+4. Signed installers, and a way to update.
+5. A repository description and home page that describe this app instead of the old terminal hub.
 
 ## 10. The benchmark
 

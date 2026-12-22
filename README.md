@@ -2,6 +2,8 @@
 
 Hyperlattice is being rebuilt as a coordination layer for coding agents across tools and machines. Keep using T3 Code, Claude Code, Codex, Cursor or whatever you like. Hyperlattice's job is to show what every agent is changing and warn before two of them collide.
 
+Its app is an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code. It is not made, endorsed or supported by T3 Tools, Inc.
+
 This is an experimental build. Start with the [desktop app](#desktop-app). The command line can also [pair machines](docs/peers.md), [set up a loop](docs/loops.md) and [host a relay](docs/hub.md). The [implementation plan](docs/implementation-plan.md) tracks the field trials and [benchmark](benchmarks/README.md) still needed before release. The last terminal UI is tagged `pre-purge`.
 
 ## What works today
@@ -21,6 +23,7 @@ Who made a change is inferred. A change is certain when a session log names that
 | Command | What it does |
 | --- | --- |
 | `hyperlattice daemon start`, `status`, `stop` | Control the background process that follows agents |
+| `hyperlattice app thread`, `project`, `workflow`, … | Use the app from a terminal. `hyperlattice app --help` lists every command |
 | `hyperlattice threads` | List agent threads on this machine |
 | `hyperlattice watch <thread>` | Print each file change around a thread as it happens |
 | `hyperlattice mux` | Persistent terminal sessions that agents can run in |
@@ -50,6 +53,10 @@ The last two make a link that works once, within 24 hours. The devices then stay
 Someone else sees every thread in the projects you share with them. They can start threads there without asking you, with your Claude Code or Codex and on your usage. Their agents may edit the project. Most other actions wait for you, but an agent can still read other files on your computer. Only invite people you trust. The menu next to People has Pause.
 
 "Share with guest" opens a temporary public address through Cloudflare while the link is open. The guest sees the thread, and each message they send waits for you.
+
+To keep related threads together, choose Organize → "Add to group…" in a thread's menu. "Copy link" there gives a `hyperlattice://` link that opens the thread in the app of anyone who is linked to that device.
+
+A project can keep its settings in `hyperlattice.json`, which has the format of T3 Code's `t3.json`. Rename the file if a project already has one.
 
 You need Node 24.10 or newer. There is no installer yet, so build it:
 

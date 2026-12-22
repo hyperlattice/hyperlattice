@@ -473,12 +473,14 @@ fn split_message(raw: &str) -> (Option<&'static str>, String) {
     }
     let automatic = [
         "[T3 Code: the agent in",
+        "[Hyperlattice: the agent in",
         "Delegated task finished.",
         "Note: the T3 server restarted",
+        "Note: the Hyperlattice server restarted",
     ];
     if automatic.iter().any(|start| text.starts_with(start)) {
         return (
-            Some("T3 Code told the agent about background work"),
+            Some("The agent was told about background work"),
             String::new(),
         );
     }

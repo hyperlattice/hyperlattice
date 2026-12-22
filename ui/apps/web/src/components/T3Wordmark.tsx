@@ -3,21 +3,12 @@ import type { SVGProps } from "react";
 /** Hyperlattice's mark. The file keeps its upstream name so that updates still merge. */
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
   return (
-    <svg {...props} viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+    <svg {...props} viewBox="212 212 600 600" xmlns="http://www.w3.org/2000/svg">
       <path
-        d="M12 3 3 12l9 9 9-9-9-9Zm0 0v18M3 12h18"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        opacity="0.55"
+        fill="currentColor"
+        d="m575 224 40 130 87 61-87 61-40 131-40-131-86-61 86-61zM449 415l40 132 86 60-86 61-40 131-41-131-86-61 86-60z"
+        fillRule="evenodd"
       />
-      <g fill="currentColor">
-        <circle cx="12" cy="3" r="2.4" />
-        <circle cx="21" cy="12" r="2.4" />
-        <circle cx="12" cy="21" r="2.4" />
-        <circle cx="3" cy="12" r="2.4" />
-        <circle cx="12" cy="12" r="3.2" />
-      </g>
     </svg>
   );
 }

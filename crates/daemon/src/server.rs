@@ -21,8 +21,10 @@ use hl_core::{Event, EventBody, LoopOp, Machine, MachineId};
 use hl_engine::history::Stores;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -182,6 +184,11 @@ pub(crate) enum Access {
     /// This machine's own user.
     Owner,
     Peer(MachineId),
+}
+
+/// Runs one of the app's own commands in this terminal.
+pub async fn app(home: &Home, arguments: &[OsString]) -> Result<ExitStatus, String> {
+    Workspace::new(home).command(arguments).await
 }
 
 /// Runs until a client asks it to stop or the process is interrupted.
