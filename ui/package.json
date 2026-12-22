@@ -1,0 +1,19 @@
+{
+  "name": "@hyperlattice/ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @t3tools/web dev",
+    "build": "node scripts/build.mjs",
+    "typecheck": "pnpm --parallel --filter @t3tools/web --filter t3 exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:",
+    "typescript": "^7.1.2"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

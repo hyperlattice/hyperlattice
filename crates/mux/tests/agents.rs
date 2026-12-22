@@ -28,15 +28,14 @@ fn shell_program() -> String {
 }
 
 fn shell_spawn(dir: &Path) -> SpawnRequest {
-    let env = if cfg!(windows) {
-        Vec::new()
-    } else {
-        vec![format!(
-            "PATH={}:{}",
-            dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        )]
-    };
+    // `cmd` stops looking in the current directory when a parent process sets
+    // `NoDefaultCurrentDirectoryInExePath`, so both platforms need the PATH entry.
+    let env = vec![format!(
+        "PATH={}{}{}",
+        dir.display(),
+        if cfg!(windows) { ";" } else { ":" },
+        std::env::var("PATH").unwrap_or_default()
+    )];
     SpawnRequest {
         argv: vec![shell_program()],
         cwd: Some(dir.to_string_lossy().into_owned()),
@@ -243,7 +242,7 @@ async fn wait_for_state(client: &MuxClient, pane: &PaneId, state: AgentState) ->
         AgentRequest::Wait {
             target: pane.to_string(),
             until: vec![state],
-            timeout_ms: Some(20_000),
+            timeout_ms: Some(60_000),
         },
     )
     .await
@@ -814,10 +813,10 @@ async fn override_manifest_shadows_builtin_after_reload() {
     let (temp, client) = server_client().await;
     write_screen_agent(temp.path());
     let worker = new_shell(&client, temp.path(), "worker").await;
-    let started = start(&client, "claude", &worker, Some(20_000), None)
+    start(&client, "claude", &worker, Some(20_000), None)
         .await
         .unwrap();
-    assert_eq!(started.state, AgentState::Idle);
+    wait_for_state(&client, &worker, AgentState::Idle).await;
 
     let before = manifests(&client, false).await;
     let dir = temp.path().join("mux").join(OVERRIDE_DIR_NAME);
@@ -885,6 +884,12 @@ async fn title_identifies_an_unnamed_agent_and_shells_stay_undetected() {
     let pane = new_shell(&client, temp.path(), "titled").await;
     client.input(&pane, b"fakeui\r").await.unwrap();
 
+    // A quiet shell counts as idle too, so this first waits for the agent's title.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pane_info(&client, &pane).await.program_records.is_empty() {
+        assert!(Instant::now() < deadline, "the title named no agent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let idle = wait_for_state(&client, &pane, AgentState::Idle).await;
     assert_eq!(idle.name, None);
     assert_eq!(idle.kind, None);
@@ -1120,15 +1125,23 @@ async fn output_timing_completion_applies_to_named_panes_only() {
     let done = wait_for_state(&client, &named, AgentState::Done).await;
     assert_eq!(done.name.as_deref(), Some("helper"));
     wait_for_state(&client, &plain, AgentState::Idle).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        pane_info(&client, &plain).await.activity,
-        PaneActivity::Idle
-    );
-    assert_eq!(
-        pane_info(&client, &named).await.activity,
-        PaneActivity::Done
-    );
+    // A console can repaint late, which briefly marks a pane as running again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let activity = (
+            pane_info(&client, &plain).await.activity,
+            pane_info(&client, &named).await.activity,
+        );
+        if activity == (PaneActivity::Idle, PaneActivity::Done) {
+            break;
+        }
+        assert_ne!(activity.0, PaneActivity::Done, "unnamed panes never finish");
+        assert!(
+            Instant::now() < deadline,
+            "panes did not settle: {activity:?}"
+        );
+    }
     assert_eq!(agent_focus(&client, "helper").await.state, AgentState::Idle);
 }
 

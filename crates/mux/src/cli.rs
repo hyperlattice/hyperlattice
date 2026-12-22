@@ -3209,7 +3209,7 @@ mod tests {
                 label: Some("latest-cursor".into()),
                 window_label: None,
                 spawn: SpawnRequest {
-                    argv: vec!["/bin/sh".into()],
+                    argv: vec![if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()],
                     cwd: None,
                     keep_open: false,
                     resume: false,
@@ -3284,6 +3284,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "drives bash with stty")]
     async fn large_labelled_input_round_trips() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();

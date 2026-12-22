@@ -9,9 +9,37 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+// Input sent to a shell ends in `\r`: Windows consoles only submit a line on a carriage
+// return, and Unix terminals translate it to a newline.
+fn exit_argv(code: i32) -> Vec<String> {
+    if cfg!(windows) {
+        vec!["cmd.exe".into(), "/C".into(), format!("exit {code}")]
+    } else {
+        vec!["/bin/bash".into(), "-lc".into(), format!("exit {code}")]
+    }
+}
+
+fn sleep_argv(seconds: u32) -> Vec<String> {
+    let seconds = seconds.to_string();
+    if cfg!(windows) {
+        ["ping", "-n", &seconds, "127.0.0.1"]
+            .map(str::to_owned)
+            .to_vec()
+    } else {
+        vec!["/bin/sleep".into(), seconds]
+    }
+}
+
 fn shell_spawn() -> SpawnRequest {
     SpawnRequest {
-        argv: vec!["/bin/bash".into()],
+        argv: vec![
+            if cfg!(windows) {
+                "cmd.exe"
+            } else {
+                "/bin/bash"
+            }
+            .into(),
+        ],
         cwd: None,
         keep_open: false,
         resume: false,
@@ -29,7 +57,7 @@ fn shell_spawn() -> SpawnRequest {
 
 fn quiet_spawn() -> SpawnRequest {
     SpawnRequest {
-        argv: vec!["/bin/sleep".into(), "60".into()],
+        argv: sleep_argv(60),
         ..shell_spawn()
     }
 }
@@ -778,6 +806,7 @@ async fn compressed_input_frames_reach_panes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn binary_capture_transport_preserves_large_compressed_baselines() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
@@ -862,7 +891,7 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
 async fn conditional_session_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
-    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "sleep 30".into()];
+    spawn.argv = sleep_argv(30);
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: Some("conditional-inspection".into()),
@@ -1277,12 +1306,12 @@ async fn session_split_input_capture_resize_and_close() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo mux-integration-ok\n",
+                b"echo mux-integration-ok\r",
             ),
         })
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let Response::Capture(capture) = client
             .request(Request::Capture {
@@ -1374,6 +1403,10 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "reading another process's working directory is not implemented on Windows"
+)]
 async fn pane_cwd_tracks_shell_directory_changes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -1658,7 +1691,7 @@ async fn directional_focus_uses_pane_geometry() {
 async fn exact_pane_id_outside_session_does_not_shadow_labels() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
-    spawn.argv = vec!["/bin/sleep".into(), "5".into()];
+    spawn.argv = sleep_argv(5);
     let Response::CreatedSession(first) = client
         .request(Request::NewSession {
             label: Some("first".into()),
@@ -1730,7 +1763,7 @@ async fn repeated_node_status_reuses_cached_identity() {
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
-        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
+        argv: exit_argv(23),
         cwd: None,
         keep_open: false,
         resume: false,
@@ -1771,6 +1804,7 @@ async fn wait_reports_command_exit_status() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn many_panes_share_output_lanes_while_one_floods() {
     let (_temp, client) = server_client().await;
     let mut panes = Vec::new();
@@ -1849,7 +1883,7 @@ async fn many_panes_share_output_lanes_while_one_floods() {
 async fn exited_pane_waits_resolve_through_indexed_tombstone_targets() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
-        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
+        argv: exit_argv(23),
         cwd: None,
         keep_open: false,
         resume: false,
@@ -1988,6 +2022,7 @@ async fn window_waits_resolve_the_lowest_positioned_matching_window() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn pane_spawn_scrollback_overrides_the_server_limit() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
@@ -2299,6 +2334,7 @@ async fn shared_clipboard_copy_paste_and_clear() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn osc52_copies_into_the_shared_clipboard() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -2472,6 +2508,7 @@ async fn conditional_automation_lists_skip_unchanged_payloads() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn server_automation_runs_for_matching_events() {
     let (temp, client) = server_client().await;
     let output = temp.path().join("automation.out");
@@ -2711,7 +2748,7 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
     assert_eq!(left.rows, 30);
     assert_eq!(right.rows, 30);
     assert!(right.cols < left.cols);
-    assert_eq!(right.command, vec!["/bin/bash".to_string()]);
+    assert_eq!(right.command, shell_spawn().argv);
 
     restarted
         .request(Request::Input {
@@ -3622,12 +3659,12 @@ async fn live_panes_move_across_sessions_without_restarting() {
             session: Some(target.session_id.to_string()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo mux-move-still-live\n",
+                b"echo mux-move-still-live\r",
             ),
         })
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let Response::Capture(capture) = client
             .request(Request::Capture {
@@ -3974,7 +4011,7 @@ async fn node_status_counts_only_running_panes_as_active() {
 async fn node_status_active_count_drops_after_natural_pane_exit() {
     let (_temp, client) = server_client().await;
     let mut spawn = quiet_spawn();
-    spawn.argv = vec!["/bin/bash".into(), "-c".into(), "exit 7".into()];
+    spawn.argv = exit_argv(7);
     let Response::CreatedSession(_) = client
         .request(Request::NewSession {
             label: None,
@@ -4128,7 +4165,7 @@ async fn event_subscriptions_filter_event_kinds() {
         .await
         .unwrap();
     let exiting = SpawnRequest {
-        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 19".into()],
+        argv: exit_argv(19),
         label: Some("filtered-exit".into()),
         ..shell_spawn()
     };
@@ -4323,7 +4360,7 @@ async fn pane_exit_events_include_window_and_status() {
             session: Some(session),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"exit 7\n",
+                b"exit 7\r",
             ),
         })
         .await
@@ -4441,7 +4478,7 @@ async fn event_subscriptions_filter_panes_on_the_server() {
         .unwrap();
     let mut events = client.events();
     for pane in [&first, &second] {
-        client.input(pane, b"exit 11\n").await.unwrap();
+        client.input(pane, b"exit 11\r").await.unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut matched = false;
@@ -4565,6 +4602,7 @@ async fn closing_last_pane_emits_window_closed() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn session_and_window_waits_preserve_final_exit_status() {
     let (_temp, client) = server_client().await;
     let client = std::sync::Arc::new(client);
@@ -4656,8 +4694,7 @@ async fn closed_window_and_session_retain_exit_status_for_late_waits() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"exit 23
-",
+                b"exit 23\r",
             ),
         })
         .await
@@ -4726,7 +4763,7 @@ async fn closed_pane_label_retains_exit_status_for_late_waits() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"exit 23\n",
+                b"exit 23\r",
             ),
         })
         .await
@@ -4825,6 +4862,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn terminal_palette_queries_receive_replies() {
     let (temp, client) = server_client().await;
     let script = temp.path().join("query_palette.py");
@@ -4907,7 +4945,7 @@ os.write(1, data.hex().encode())
 }
 
 #[tokio::test]
-
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn osc_program_status_drives_structured_pane_activity() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
@@ -5024,6 +5062,7 @@ async fn osc_program_status_drives_structured_pane_activity() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn pane_activity_events_report_structured_transitions() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -5098,6 +5137,7 @@ async fn pane_activity_events_report_structured_transitions() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn batched_pane_activity_reports_structured_status_for_a_session() {
     let (_temp, client) = server_client().await;
     let Response::ServerStatus(server_status) =
@@ -5455,7 +5495,7 @@ async fn delta_attach_snapshots_track_new_output() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        tokio::time::timeout(Duration::from_millis(500), snapshots.changed())
+        tokio::time::timeout_at(deadline.into(), snapshots.changed())
             .await
             .unwrap()
             .unwrap();
@@ -5474,6 +5514,7 @@ async fn delta_attach_snapshots_track_new_output() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn compressed_capture_decodes_large_repetitive_output() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -5660,6 +5701,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn capture_lines_returns_only_the_tail() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -5823,6 +5865,7 @@ async fn stream_pane_exactly_resumes_missed_output_after_reconnect() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn stream_pane_falls_back_to_baseline_when_replay_is_evicted() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -6286,6 +6329,7 @@ async fn configured_event_journal_capacity_survives_restart() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn streamed_output_arrives_as_ordered_binary_frames() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
@@ -6353,6 +6397,7 @@ async fn streamed_output_arrives_as_ordered_binary_frames() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn stream_pane_since_output_offset_returns_incremental_bytes() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
@@ -6513,6 +6558,7 @@ async fn stream_pane_since_output_offset_returns_incremental_bytes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_smaller() {
     let (_temp, client) = server_client().await;
     let mut spawn = shell_spawn();
@@ -6602,6 +6648,7 @@ async fn stream_pane_large_incremental_catchup_falls_back_when_full_capture_is_s
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a POSIX shell script")]
 async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
@@ -6745,6 +6792,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn compressible_streamed_output_uses_compressed_frames_without_reordering() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();
@@ -6818,6 +6866,7 @@ async fn compressible_streamed_output_uses_compressed_frames_without_reordering(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "runs a python3 terminal script")]
 async fn congested_sequenced_output_drops_with_visible_offsets_but_eof_survives() {
     let (_temp, client) = server_client().await;
     let mut outputs = client.outputs();

@@ -17,6 +17,7 @@ const SECTION_PATCH: &str = "tracked.patch";
 const SECTION_BINARY_PATCH: &str = "tracked.binary";
 const SECTION_UNTRACKED: &str = "untracked.files";
 const SECTION_TRANSCRIPT: &str = "transcript.jsonl";
+const SECTION_SHARED: &str = "shared.diff";
 const SECTION_MANIFEST: &str = "manifest.json";
 const COMPRESSION_NONE: u8 = 0;
 const COMPRESSION_LZ4: u8 = 1;
@@ -27,6 +28,12 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPT_PACKAGE_BYTES: usize = 64 * 1024;
 const MAX_BINARY_PATCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BINARY_PATCH_FILES: usize = 64;
+const MAX_SHARED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Holds the briefing in a restored worktree. No shared change may touch it.
+pub const BRIEFING_FOLDER: &str = ".hyperlattice-fork";
+/// The briefing's name, there and next to its package.
+pub const BRIEFING: &str = "briefing.md";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffManifest {
@@ -49,6 +56,10 @@ pub struct WorkspaceManifest {
     pub base: Option<String>,
     pub bundle: BundleMode,
     pub include_ignored: bool,
+    /// Identifies the project when the package comes from another machine, whose folders and
+    /// remote are not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<hl_core::Repo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,8 +92,124 @@ pub struct SectionInfo {
     pub offset: u64,
 }
 
+/// Which commits a package carries along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commits {
+    /// None. The package can only be restored where they already are.
+    None,
+    /// Those that the upstream branch lacks, or all of them if there is no upstream.
+    Unpushed,
+    All,
+}
+
+/// The work in another machine's worktree, as far as it is shared.
+#[derive(Clone, Debug)]
+pub struct SharedWork {
+    pub repo: hl_core::Repo,
+    pub branch: Option<String>,
+    /// The commit that `files` changes. It is not part of the package.
+    pub head: String,
+    pub files: Vec<SharedFile>,
+    /// What could not be included, for a person to read.
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFile {
+    pub path: SharedPath,
+    pub change: SharedChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedChange {
+    Added(Vec<String>),
+    Modified(Vec<SharedHunk>),
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedHunk {
+    /// Numbered as in a unified diff.
+    pub old_start: u32,
+    pub lines: Vec<SharedLine>,
+}
+
+/// `None` stands for a line that was hidden before it was shared. The original is in the
+/// repository, so it is not needed. An added line has no original, so it is always known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedLine {
+    Same(Option<String>),
+    Removed(Option<String>),
+    Added(String),
+}
+
+/// A path from another machine that stays inside a worktree and out of Git's own files, on
+/// every platform.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SharedPath(String);
+
+impl TryFrom<String> for SharedPath {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let safe = portable_relative_path(&text).is_some()
+            && text.split('/').all(safe_component)
+            && !text
+                .split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(BRIEFING_FOLDER));
+        if safe {
+            Ok(Self(text))
+        } else {
+            Err(format!("{text:?} is not a safe path"))
+        }
+    }
+}
+
+impl From<SharedPath> for String {
+    fn from(path: SharedPath) -> Self {
+        path.0
+    }
+}
+
+impl std::fmt::Display for SharedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn safe_component(part: &str) -> bool {
+    // Windows drops trailing dots and spaces, and some file systems ignore certain characters
+    // outside ASCII, so `.git. ` can still mean `.git`.
+    let ascii: String = part.chars().filter(char::is_ascii).collect();
+    let stem = part.split('.').next().unwrap_or_default();
+    !part.is_empty()
+        && !part.ends_with(['.', ' '])
+        // A drive letter, or a hidden stream of another file.
+        && !part.contains(':')
+        && !part.chars().any(char::is_control)
+        && !ascii.eq_ignore_ascii_case(".git")
+        // The short name that Windows gives to `.git`.
+        && !ascii.to_ascii_lowercase().starts_with("git~")
+        && !(cfg!(windows) && is_windows_device(stem))
+}
+
+fn is_windows_device(stem: &str) -> bool {
+    let stem = stem.trim_end().to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) || stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+        .is_some_and(|port| port.chars().count() == 1 && !port.starts_with('0'))
+}
+
 pub struct CreateOptions<'a> {
-    pub full_history: bool,
+    pub commits: Commits,
     pub include_ignored: bool,
     pub transcript: Option<TranscriptInput<'a>>,
 }
@@ -498,7 +625,7 @@ fn valid_handoff_id(id: &str) -> bool {
 }
 
 fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
-    if !matches!(manifest.version, 1 | 2) {
+    if !matches!(manifest.version, 1..=3) {
         return Err(format!(
             "unsupported handoff format version {}",
             manifest.version
@@ -1773,7 +1900,7 @@ fn write_container(
     output: &Path,
     root: &Path,
     include_ignored: bool,
-    full_history: bool,
+    commits: Commits,
     head: &str,
     mut transcript: Option<TranscriptInput<'_>>,
 ) -> Result<CreateSummary, String> {
@@ -1794,10 +1921,9 @@ fn write_container(
     let binary_path = bundle_temp.path().join("tracked.binary");
     let untracked_path = bundle_temp.path().join("untracked.files.zst");
     let transcript_path = bundle_temp.path().join("transcript.jsonl.zst");
-    let direct_upstream = if full_history {
-        None
-    } else {
-        read_upstream_head(root)
+    let direct_upstream = match commits {
+        Commits::Unpushed => read_upstream_head(root),
+        Commits::None | Commits::All => None,
     };
     let (
         bundle_len,
@@ -1823,7 +1949,7 @@ fn write_container(
         let upstream_matches_head = direct_upstream.as_deref() == Some(head);
         let base_root = root.to_path_buf();
         let (base_sender, base_receiver) = std::sync::mpsc::channel();
-        let merge_base = (!full_history && !upstream_matches_head).then(|| {
+        let merge_base = (commits == Commits::Unpushed && !upstream_matches_head).then(|| {
             scope.spawn(move || {
                 let base = git_stdout(&base_root, &["merge-base", "HEAD", "@{upstream}"]);
                 let _ = base_sender.send(base);
@@ -1832,9 +1958,14 @@ fn write_container(
         let bundle_thread_path = bundle_path.clone();
         let upstream_at_head = direct_upstream.clone();
         let base_bundle = scope.spawn(move || {
-            if full_history {
-                let bundle_len = create_git_bundle(root, &bundle_thread_path, true, None, head)?;
-                return Ok::<_, String>((None, bundle_len));
+            match commits {
+                Commits::None => return Ok::<_, String>((None, None)),
+                Commits::All => {
+                    let bundle_len =
+                        create_git_bundle(root, &bundle_thread_path, true, None, head)?;
+                    return Ok((None, bundle_len));
+                }
+                Commits::Unpushed => {}
             }
             if upstream_at_head.as_deref() == Some(head) {
                 return Ok((upstream_at_head, None));
@@ -2004,6 +2135,7 @@ fn write_container(
             base: base.clone(),
             bundle: BundleMode::None,
             include_ignored,
+            repo: None,
         },
         session: transcript_title.map(|title| SessionManifest {
             title,
@@ -2015,7 +2147,7 @@ fn write_container(
     };
     manifest.workspace.bundle = if bundle_len.is_none() {
         BundleMode::None
-    } else if full_history || base.is_none() {
+    } else if commits == Commits::All || base.is_none() {
         BundleMode::Full
     } else {
         BundleMode::Incremental
@@ -2088,7 +2220,7 @@ pub fn create(
         &temporary_output,
         &root,
         options.include_ignored,
-        options.full_history,
+        options.commits,
         &head,
         options.transcript,
     )?;
@@ -2096,6 +2228,71 @@ pub fn create(
     summary.output = output.to_path_buf();
     summary.package_bytes = std::fs::metadata(output).map_err(err)?.len();
     Ok(summary)
+}
+
+/// Packages work from another machine. It has version 3, because older programs would restore
+/// it without the changes and not say so.
+pub fn create_shared(output: &Path, work: SharedWork) -> Result<CreateSummary, String> {
+    let manifest = HandoffManifest {
+        version: 3,
+        id: uuid::Uuid::new_v4().to_string(),
+        created_at: Utc::now(),
+        workspace: WorkspaceManifest {
+            source_root: PathBuf::new(),
+            head: work.head,
+            branch: work.branch,
+            upstream: None,
+            remote_url: None,
+            base: None,
+            bundle: BundleMode::None,
+            include_ignored: false,
+            repo: Some(work.repo),
+        },
+        session: None,
+        warnings: work.missing,
+    };
+    validate_manifest(&manifest)?;
+    let encoded = |error: serde_json::Error| format!("could not encode the package: {error}");
+    let manifest_json = serde_json::to_vec(&manifest).map_err(encoded)?;
+    if manifest_json.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("too many files could not be included to list them all".into());
+    }
+    let mut file = File::create_new(output).map_err(err)?;
+    file.write_all(CONTAINER_MAGIC).map_err(err)?;
+    let sections = vec![
+        write_section(&mut file, SECTION_SHARED, true, &mut |writer| {
+            serde_json::to_writer(io::BufWriter::new(writer), &work.files).map_err(encoded)
+        })?,
+        write_section(&mut file, SECTION_MANIFEST, false, &mut |writer| {
+            writer.write_all(&manifest_json).map_err(err)
+        })?,
+    ];
+    write_u16(&mut file, 0).map_err(err)?;
+    file.flush().map_err(err)?;
+    Ok(CreateSummary {
+        output: output.to_path_buf(),
+        package_bytes: file.metadata().map_err(err)?.len(),
+        manifest,
+        sections,
+    })
+}
+
+/// The changes in a package from another machine. `None` for any other package.
+pub fn shared_files(
+    input: &Path,
+    sections: &[SectionInfo],
+) -> Result<Option<Vec<SharedFile>>, String> {
+    let Some(section) = section_info(sections, SECTION_SHARED) else {
+        return Ok(None);
+    };
+    if section.uncompressed_len > MAX_SHARED_BYTES {
+        return Err("the changes in this package exceed the size limit".into());
+    }
+    let mut bytes = Vec::new();
+    copy_section(input, &section, &mut bytes, Some(MAX_SHARED_BYTES))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the changes in this package cannot be read: {error}"))
 }
 
 fn repository_key(manifest: &HandoffManifest) -> String {
@@ -2186,7 +2383,8 @@ fn initialize_repository(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn commit_exists(repository: &Path, commit: &str) -> bool {
+/// Whether the repository has the commit already, without fetching anything.
+pub fn commit_exists(repository: &Path, commit: &str) -> bool {
     git_ok(
         repository,
         &["cat-file", "-e", &format!("{commit}^{{commit}}")],
@@ -2383,8 +2581,139 @@ fn apply_patch_section(input: &Path, section: &SectionInfo, target: &Path) -> Re
     Ok(())
 }
 
+/// Applies changes that were made against the commit checked out in `root`. Returns what did
+/// not apply.
+fn apply_shared(files: &[SharedFile], root: &Path) -> Vec<String> {
+    // A file can take the place of a folder whose files were deleted.
+    let (deleted, rest): (Vec<_>, Vec<_>) = files
+        .iter()
+        .partition(|file| file.change == SharedChange::Deleted);
+    let mut problems = Vec::new();
+    for file in deleted.into_iter().chain(rest) {
+        match apply_shared_file(file, root) {
+            Ok(failed) => problems.extend(failed.into_iter().map(|line| {
+                format!(
+                    "{}: the change near line {line} did not fit and was not applied.",
+                    file.path
+                )
+            })),
+            Err(error) => problems.push(format!("{}: not applied. {error}.", file.path)),
+        }
+    }
+    problems
+}
+
+/// Returns the first lines of the hunks that did not fit.
+fn apply_shared_file(file: &SharedFile, root: &Path) -> Result<Vec<u32>, String> {
+    let relative = Path::new(&file.path.0);
+    if path_has_symlink_component(root, relative, false) {
+        return Err("A symbolic link is in the way".into());
+    }
+    let target = root.join(relative);
+    match &file.change {
+        SharedChange::Added(lines) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(err)?;
+            }
+            let mut text = lines.join("\n");
+            if !lines.is_empty() {
+                text.push('\n');
+            }
+            File::create_new(&target)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(err)?;
+            Ok(Vec::new())
+        }
+        SharedChange::Modified(hunks) => {
+            let old = std::fs::read_to_string(&target).map_err(err)?;
+            let (new, failed) = apply_hunks(&old, hunks);
+            std::fs::write(&target, new).map_err(err)?;
+            Ok(failed)
+        }
+        SharedChange::Deleted => {
+            std::fs::remove_file(&target).map_err(err)?;
+            let mut folder = target.parent();
+            while let Some(empty) = folder
+                && empty != root
+                && std::fs::remove_dir(empty).is_ok()
+            {
+                folder = empty.parent();
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Lines keep the ending they have in `old`, because the sender normalizes line endings and
+/// this checkout may not.
+fn apply_hunks(old: &str, hunks: &[SharedHunk]) -> (String, Vec<u32>) {
+    let ending = match old.split_once('\n') {
+        Some((first, _)) if first.ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let mut new = String::new();
+    let mut failed = Vec::new();
+    let mut copied = 0;
+    for hunk in hunks {
+        let known: Vec<&Option<String>> = hunk
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                SharedLine::Same(text) | SharedLine::Removed(text) => Some(text),
+                SharedLine::Added(_) => None,
+            })
+            .collect();
+        // Unified diffs number an empty side by the line before it.
+        let start = (hunk.old_start as usize).checked_sub(usize::from(!known.is_empty()));
+        let replaced = start
+            .filter(|start| *start >= copied)
+            .and_then(|start| Some((start, old.get(start..start.checked_add(known.len())?)?)))
+            .filter(|(_, lines)| {
+                lines.iter().zip(&known).all(|(line, known)| {
+                    known
+                        .as_deref()
+                        .is_none_or(|known| known == line.trim_end_matches(['\r', '\n']))
+                })
+            });
+        let Some((start, mut lines)) = replaced else {
+            failed.push(hunk.old_start);
+            continue;
+        };
+        new.extend(old[copied..start].iter().copied());
+        copied = start + known.len();
+        for line in &hunk.lines {
+            if let SharedLine::Added(text) = line {
+                if !new.is_empty() && !new.ends_with('\n') {
+                    new.push_str(ending);
+                }
+                new.push_str(text);
+                new.push_str(ending);
+            } else if let Some((original, rest)) = lines.split_first() {
+                lines = rest;
+                if matches!(line, SharedLine::Same(_)) {
+                    new.push_str(original);
+                }
+            }
+        }
+    }
+    new.extend(old[copied..].iter().copied());
+    (new, failed)
+}
+
 pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary, String> {
     let (manifest, sections) = inspect(input)?;
+    let shared = shared_files(input, &sections)?;
+    if shared.is_some() && options.repository.is_none() {
+        return Err(format!(
+            "this package holds changes but no commits; pass your clone of {} with --repo",
+            manifest
+                .workspace
+                .repo
+                .as_ref()
+                .map_or("the repository", |repo| repo.name.as_str())
+        ));
+    }
     let repository = options
         .repository
         .clone()
@@ -2540,6 +2869,9 @@ pub fn restore(input: &Path, options: &RestoreOptions) -> Result<RestoreSummary,
     if let Err(error) = result {
         remove_created_worktree(&repository, &options.target, &branch);
         return Err(error);
+    }
+    if let Some(files) = &shared {
+        warnings.extend(apply_shared(files, &options.target));
     }
     let transcript = if let Some(transcript) = transcript_output {
         std::fs::create_dir_all(&options.transcript_dir).map_err(err)?;
@@ -2836,7 +3168,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         run(&root, &["init", "-q"]);
         std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
-        run(&root, &["add", "tracked.txt"]);
+        // Restores check out with the machine's Git config, so a global `core.autocrlf`
+        // would otherwise rewrite the line endings these tests compare.
+        std::fs::write(root.join(".gitattributes"), "* -text\n").unwrap();
+        run(&root, &["add", "tracked.txt", ".gitattributes"]);
         commit(&root, "initial");
         run(temp, &["clone", "--bare", "-q", "repo", "origin.git"]);
         run(&root, &["remote", "add", "origin", "../origin.git"]);
@@ -2859,7 +3194,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: Some(TranscriptInput {
                     title: "demo".into(),
@@ -2936,7 +3271,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3003,7 +3338,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3064,7 +3399,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3101,7 +3436,7 @@ mod tests {
             &linked,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3181,7 +3516,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3209,7 +3544,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: true,
+                commits: Commits::All,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3251,7 +3586,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: false,
+                commits: Commits::Unpushed,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3306,7 +3641,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: false,
+                commits: Commits::Unpushed,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3338,7 +3673,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: false,
+                commits: Commits::Unpushed,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3367,7 +3702,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: false,
+                commits: Commits::Unpushed,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3403,7 +3738,7 @@ mod tests {
             &root,
             &package,
             CreateOptions {
-                full_history: false,
+                commits: Commits::Unpushed,
                 include_ignored: false,
                 transcript: None,
             },
@@ -3531,6 +3866,89 @@ mod tests {
             restore_untracked_archive(&mut bytes.as_slice(), temp.path(), false, &mut warnings)
                 .unwrap_err();
         assert!(error.contains("escapes the worktree"));
+    }
+
+    #[test]
+    fn shared_paths_cannot_reach_outside_the_worktree_or_into_git() {
+        for path in [
+            "a",
+            "src/a b.rs",
+            ".github/x.yml",
+            ".gitignore",
+            "a..b/c",
+            "é/ü",
+        ] {
+            assert!(SharedPath::try_from(path.to_owned()).is_ok(), "{path:?}");
+        }
+        for path in [
+            "",
+            "/etc/passwd",
+            "../a",
+            "a/../../b",
+            "./a",
+            "a//b",
+            "a/",
+            "C:/a",
+            "c:a",
+            r"a\b",
+            r"\\host\share",
+            ".git/hooks/post-checkout",
+            "sub/.GIT/config",
+            ".git./config",
+            ".git /config",
+            ".g\u{200c}it/config",
+            "GIT~1/config",
+            "a:stream",
+            "a\nb",
+            ".hyperlattice-fork/briefing.md",
+        ] {
+            assert!(SharedPath::try_from(path.to_owned()).is_err(), "{path:?}");
+            let json = serde_json::json!({ "path": path, "change": "deleted" });
+            assert!(serde_json::from_value::<SharedFile>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn hunks_keep_line_endings_and_refuse_text_they_do_not_match() {
+        let same = |text: &str| SharedLine::Same(Some(text.into()));
+        let removed = |text: &str| SharedLine::Removed(Some(text.into()));
+        let added = |text: &str| SharedLine::Added(text.into());
+        let hunk = |old_start, lines: Vec<SharedLine>| SharedHunk { old_start, lines };
+
+        let replace = hunk(1, vec![same("a"), removed("b"), added("B")]);
+        assert_eq!(
+            apply_hunks("a\r\nb\r\nc\r\n", std::slice::from_ref(&replace)),
+            ("a\r\nB\r\nc\r\n".into(), vec![])
+        );
+        let append = hunk(3, vec![same("c"), added("d")]);
+        assert_eq!(
+            apply_hunks("a\nX\nc", &[replace, append]),
+            ("a\nX\nc\nd\n".into(), vec![1])
+        );
+        let insert = hunk(1, vec![added("new")]);
+        assert_eq!(apply_hunks("a\nb\n", &[insert]).0, "a\nnew\nb\n");
+        let hidden = hunk(1, vec![SharedLine::Same(None), SharedLine::Removed(None)]);
+        assert_eq!(apply_hunks("a\nb\n", &[hidden]).0, "a\n");
+        for start in [0, 2, u32::MAX] {
+            let outside = hunk(start, vec![same("a"), same("b")]);
+            assert_eq!(apply_hunks("a\nb\n", &[outside]).1, [start]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_changes_do_not_follow_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, outside) = (temp.path().join("root"), temp.path().join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let file = SharedFile {
+            path: SharedPath::try_from("link/a".to_owned()).unwrap(),
+            change: SharedChange::Added(vec!["x".into()]),
+        };
+        assert_eq!(apply_shared(&[file], &root).len(), 1);
+        assert!(!outside.join("a").exists());
     }
 
     #[test]

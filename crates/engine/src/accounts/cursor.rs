@@ -51,30 +51,6 @@ fn spawn_cursor_command(
     Err(Failure::Unavailable("Cursor CLI not found"))
 }
 
-pub(crate) fn resolve_cli_program() -> &'static str {
-    let dirs: Vec<PathBuf> = crate::process::path_with_user_bins()
-        .or_else(|| std::env::var_os("PATH"))
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    for program in ["cursor-agent", "agent"] {
-        for dir in &dirs {
-            if cfg!(windows) {
-                for ext in ["exe", "cmd", "bat"] {
-                    if dir.join(format!("{program}.{ext}")).is_file() {
-                        return program;
-                    }
-                }
-            } else {
-                let candidate = dir.join(program);
-                if candidate.is_file() {
-                    return program;
-                }
-            }
-        }
-    }
-    "agent"
-}
-
 pub(super) async fn read(api_key: Option<&str>, isolated: bool) -> Result<Reading, Failure> {
     let child = spawn_cursor_command(&["status", "--format", "json"], api_key, isolated)?;
     let output = child

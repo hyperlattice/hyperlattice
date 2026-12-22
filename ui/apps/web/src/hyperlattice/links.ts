@@ -1,0 +1,176 @@
+import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { useState, useSyncExternalStore } from "react";
+import * as v from "valibot";
+
+const access = v.picklist(["none", "guest", "owner"]);
+/** What a linked device may do on another one: nothing, use its shared projects, or everything. */
+export type Access = v.InferOutput<typeof access>;
+
+const person = v.object({ id: v.string(), name: v.string() });
+const deviceId = v.pipe(v.string(), v.brand("DeviceId"));
+export type DeviceId = v.InferOutput<typeof deviceId>;
+const inviteId = v.pipe(v.string(), v.brand("InviteId"));
+export type InviteId = v.InferOutput<typeof inviteId>;
+
+const linkedDevice = v.object({
+  id: deviceId,
+  person,
+  name: v.string(),
+  /** What it may do here. */
+  gives: access,
+  /** What this device may do there. */
+  gets: access,
+  /** This device's agents (provider instance IDs) that it may run here, on your usage. */
+  ai: v.optional(v.array(v.string()), []),
+  online: v.boolean(),
+  /** Where its server answers on this computer. */
+  origin: v.string(),
+});
+export type LinkedDevice = v.InferOutput<typeof linkedDevice>;
+
+const invite = v.object({
+  id: inviteId,
+  access,
+  expires_at: v.string(),
+  /** Only known when it is made. */
+  link: v.nullable(v.string()),
+});
+export type Invite = v.InferOutput<typeof invite>;
+
+const links = v.object({
+  /** You and this device, as others see them. */
+  person,
+  name: v.string(),
+  paused: v.boolean(),
+  shared_projects: v.array(v.string()),
+  devices: v.array(linkedDevice),
+  invites: v.array(invite),
+});
+export type Links = v.InferOutput<typeof links>;
+
+const offer = v.object({ person: v.string(), device: v.string(), access });
+export type Offer = v.InferOutput<typeof offer>;
+
+/** The daemon's calls that the app passes on. See `Call` in crates/daemon/src/protocol.rs. */
+type Call =
+  | { method: "links" }
+  | { method: "invite_device"; params: { access: Access; ai: string[] } }
+  | { method: "withdraw_invite"; params: { id: InviteId } }
+  | { method: "read_invite"; params: { link: string } }
+  | { method: "accept_invite"; params: { link: string; gives: Access; ai: string[] } }
+  | { method: "sign_in"; params: { device: DeviceId } }
+  | { method: "unlink"; params: { device: DeviceId } }
+  | { method: "share_projects"; params: { projects: string[] } }
+  | { method: "share_ai"; params: { devices: DeviceId[]; ai: string[] } }
+  | { method: "introduce"; params: { name: string } }
+  | { method: "pause"; params: { paused: boolean } };
+
+const ask = (call: Call) => invoke<unknown>("links", { call });
+
+export const describe = (error: unknown) =>
+  error instanceof Error ? error.message : typeof error === "string" ? error : "Unknown error";
+
+type Snapshot = {
+  links: Links | null;
+  /** Why the links can't be read now. */
+  problem: string | null;
+  /** An invitation link that was opened outside the app. */
+  invitation: string | null;
+  /** The path of a thread, or a new one, that a link outside the app led to. */
+  destination: string | null;
+};
+
+const INTERVAL = 3000;
+let snapshot: Snapshot = { links: null, problem: null, invitation: null, destination: null };
+let timer: ReturnType<typeof setTimeout> | undefined;
+const listeners = new Set<() => void>();
+
+function publish(next: Partial<Snapshot>) {
+  const merged = { ...snapshot, ...next };
+  if (JSON.stringify(merged) === JSON.stringify(snapshot)) return;
+  snapshot = merged;
+  for (const listener of listeners) listener();
+}
+
+async function load() {
+  try {
+    const link = v.parse(v.nullable(v.string()), await invoke<unknown>("take_link"));
+    const destination = link === null ? null : promptLinkAppPath(link);
+    publish({
+      links: v.parse(links, await ask({ method: "links" })),
+      problem: null,
+      ...(link?.startsWith("hyperlattice://join/") ? { invitation: link } : {}),
+      ...(destination === null ? {} : { destination }),
+    });
+  } catch (error) {
+    publish({ problem: describe(error) });
+  }
+}
+
+async function poll() {
+  await load();
+  clearTimeout(timer);
+  if (listeners.size > 0) timer = setTimeout(() => void poll(), INTERVAL);
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  // Links need the app: a browser can show the interface, but can't reach the daemon.
+  if (listeners.size === 1 && isTauri()) void poll();
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) clearTimeout(timer);
+  };
+}
+
+export const readLinks = () => snapshot.links;
+export const useLinks = () => useSyncExternalStore(subscribe, () => snapshot);
+
+const change = async (call: Call) => {
+  const reply = await ask(call);
+  await load();
+  return reply;
+};
+
+export const device = {
+  dismissInvitation: () => publish({ invitation: null }),
+  arrive: () => publish({ destination: null }),
+  /** `ai` lists the agents here that a guest may run on your usage. Empty means they only watch. */
+  invite: async (gives: Access, ai: string[] = []) =>
+    v.parse(invite, await change({ method: "invite_device", params: { access: gives, ai } })),
+  withdraw: (id: InviteId) => change({ method: "withdraw_invite", params: { id } }),
+  read: async (link: string) =>
+    v.parse(offer, await ask({ method: "read_invite", params: { link } })),
+  accept: (link: string, gives: Access, ai: string[] = []) =>
+    change({ method: "accept_invite", params: { link, gives, ai } }),
+  signIn: async (id: DeviceId) =>
+    v.parse(v.string(), await ask({ method: "sign_in", params: { device: id } })),
+  unlink: (id: DeviceId) => change({ method: "unlink", params: { device: id } }),
+  share: (projects: string[]) => change({ method: "share_projects", params: { projects } }),
+  /** Replaces which agents here these devices may run. Takes effect at once. */
+  shareAi: (devices: DeviceId[], ai: string[]) =>
+    change({ method: "share_ai", params: { devices, ai } }),
+  introduce: (name: string) => change({ method: "introduce", params: { name } }),
+  pause: (paused: boolean) => change({ method: "pause", params: { paused } }),
+};
+
+/** Runs something a button asked for, and keeps what went wrong. */
+export function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const run = async (action: () => Promise<unknown>) => {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await action();
+      return true;
+    } catch (error) {
+      setProblem(describe(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, problem, run };
+}

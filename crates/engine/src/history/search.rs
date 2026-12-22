@@ -1612,7 +1612,7 @@ fn plan<'a>(existing: Option<&'a Doc>, found: &Found) -> Plan<'a> {
         return Plan::Rebuild;
     };
     match (&found.source, &doc.revision) {
-        (Source::Devin { .. } | Source::Cursor { .. }, Revision::Activity(at))
+        (Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_), Revision::Activity(at))
             if *at == found.updated_at =>
         {
             Plan::Keep
@@ -1648,6 +1648,15 @@ fn empty_doc(found: &Found, revision: Revision) -> Doc {
 
 fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
     match &found.source {
+        Source::Pi(path) => {
+            // A new entry can switch branches and invalidate earlier indexed messages.
+            let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
+            if let Ok(builder) = super::pi::load(path, true) {
+                push_events(&mut doc.committed, &builder.events);
+            }
+            doc.committed.compact();
+            doc
+        }
         Source::Devin { db, id } => {
             let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
             if let Ok(builder) = devin::load(db, id) {
@@ -1797,7 +1806,7 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
             };
             claude::build(std::iter::once(entry))
         }
-        Source::Devin { .. } | Source::Cursor { .. } => return,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return,
     };
     push_events(out, &builder.finish());
 }
@@ -2342,6 +2351,10 @@ mod tests {
                 AccountSlot::ClaudeMain,
                 FileFingerprint::at(path).unwrap().time(),
             ),
+            Source::Pi(path) => (
+                AccountSlot::PiMain,
+                FileFingerprint::at(path).unwrap().time(),
+            ),
             Source::Devin { .. } => (
                 AccountSlot::DevinMain,
                 DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
@@ -2406,7 +2419,7 @@ mod tests {
         found
             .iter()
             .map(|item| match &item.source {
-                Source::Codex(path) | Source::Claude(path) => Found {
+                Source::Codex(path) | Source::Claude(path) | Source::Pi(path) => Found {
                     updated_at: FileFingerprint::at(path).map_or(item.updated_at, |f| f.time()),
                     ..item.clone()
                 },

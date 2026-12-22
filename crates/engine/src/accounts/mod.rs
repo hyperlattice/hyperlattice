@@ -16,19 +16,19 @@ const HOMES_FILE: &str = "accounts.toml";
 
 pub type Link = Box<dyn Fn(String) + Send + Sync>;
 
-pub(crate) struct Reading {
+pub struct Reading {
     pub identity: Option<Identity>,
     pub windows: Vec<UsageWindow>,
 }
 
 #[derive(Debug)]
-pub(crate) enum Failure {
+pub enum Failure {
     SignedOut,
     Unavailable(&'static str),
 }
 
 impl Failure {
-    pub(crate) fn message(&self) -> &'static str {
+    pub fn message(&self) -> &'static str {
         match self {
             Self::SignedOut => "Signed out",
             Self::Unavailable(reason) => reason,
@@ -266,6 +266,7 @@ impl Profiles {
         match record.provider {
             ProviderId::Claude => claude::has_login(&dir),
             ProviderId::Cursor => cursor::has_login(&dir),
+            ProviderId::Pi => false,
             ProviderId::Codex | ProviderId::Devin => dir.join(login_name(record.provider)).exists(),
         }
     }
@@ -285,6 +286,7 @@ impl Profiles {
                         | AccountSlot::DevinMain
                         | AccountSlot::ClaudeMain
                         | AccountSlot::CursorMain
+                        | AccountSlot::PiMain
                 )
             )
             && !self.has_isolated_login(id)
@@ -360,6 +362,7 @@ impl Profiles {
                 .claude_store(id)
                 .is_some_and(|dir| claude::has_login(&dir)),
             ProviderId::Cursor => cursor::has_default_credentials(),
+            ProviderId::Pi => false,
         }
     }
 
@@ -418,7 +421,7 @@ fn slug_for(provider: ProviderId, label: &str) -> String {
 
 fn login_name(provider: ProviderId) -> &'static str {
     match provider {
-        ProviderId::Codex => "auth.json",
+        ProviderId::Codex | ProviderId::Pi => "auth.json",
         ProviderId::Devin => "credentials.toml",
         ProviderId::Claude | ProviderId::Cursor => ".credentials.json",
     }
@@ -485,6 +488,7 @@ pub(crate) async fn read(profiles: &Profiles, id: AccountId) -> Result<Reading, 
                 .await
             }
             ProviderId::Cursor => cursor::read(cursor_key.as_deref(), !adopted).await,
+            ProviderId::Pi => Err(Failure::Unavailable("Pi usage is managed by Pi")),
         }
     })
     .await
@@ -506,6 +510,7 @@ pub async fn sign_in(profiles: &Profiles, id: AccountId, link: Link) -> Result<(
             ProviderId::Devin => devin::login(&directory, link).await,
             ProviderId::Claude => Err("Sign in to Claude using the browser CLI flow"),
             ProviderId::Cursor => Err("Sign in to Cursor using the browser CLI flow"),
+            ProviderId::Pi => Err("Sign in through Pi"),
         }
     })
     .await
@@ -549,6 +554,7 @@ pub async fn save_token(
         ProviderId::Devin => devin::save_token(&directory, token.trim()).await,
         ProviderId::Claude => claude::save_api_key(&directory, token.trim()).await,
         ProviderId::Cursor => cursor::save_api_key(&directory, token.trim()).await,
+        ProviderId::Pi => Err("Manage credentials through Pi"),
         ProviderId::Codex => codex::save_api_key(directory, token.trim()).await,
     }
 }
@@ -559,6 +565,7 @@ pub fn check_home(provider: ProviderId, path: &Path) -> Result<PathBuf, &'static
         ProviderId::Claude => claude::check_home(path),
         ProviderId::Devin => Err("Devin accounts do not use a profile folder"),
         ProviderId::Cursor => Err("Cursor accounts do not use a profile folder"),
+        ProviderId::Pi => Err("Manage profiles through Pi"),
     }
 }
 
@@ -587,6 +594,7 @@ pub fn sign_out(profiles: &Profiles, id: AccountId) -> Result<bool, &'static str
     let result = match record.provider {
         ProviderId::Claude => claude::clear_credentials(&dir),
         ProviderId::Cursor => cursor::clear_credentials(&dir),
+        ProviderId::Pi => return Ok(false),
         ProviderId::Codex | ProviderId::Devin => {
             let file = dir.join(login_name(record.provider));
             if file.exists() {

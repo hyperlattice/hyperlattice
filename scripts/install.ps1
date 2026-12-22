@@ -94,7 +94,7 @@ try {
     }
 
     Write-Host "Hyperlattice is installed at $(Join-Path $InstallDir 'hyperlattice.exe')"
-    Write-Host "Open a new terminal, then run: hyperlattice"
+    Write-Host "Open a new terminal, then run: hyperlattice --help"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

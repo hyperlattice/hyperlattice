@@ -8,14 +8,16 @@ pub enum ProviderId {
     Claude,
     Devin,
     Cursor,
+    Pi,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 4] = [
+    pub const ALL: [ProviderId; 5] = [
         ProviderId::Codex,
         ProviderId::Claude,
         ProviderId::Devin,
         ProviderId::Cursor,
+        ProviderId::Pi,
     ];
 
     pub fn name(self) -> &'static str {
@@ -24,6 +26,7 @@ impl ProviderId {
             ProviderId::Claude => "Claude",
             ProviderId::Devin => "Devin",
             ProviderId::Cursor => "Cursor",
+            ProviderId::Pi => "Pi",
         }
     }
 
@@ -33,6 +36,7 @@ impl ProviderId {
             ProviderId::Claude => 'C',
             ProviderId::Devin => 'D',
             ProviderId::Cursor => 'R',
+            ProviderId::Pi => 'P',
         }
     }
 
@@ -42,6 +46,7 @@ impl ProviderId {
             ProviderId::Claude => "claude",
             ProviderId::Devin => "devin",
             ProviderId::Cursor => "cursor",
+            ProviderId::Pi => "pi",
         }
     }
 
@@ -51,6 +56,7 @@ impl ProviderId {
             ProviderId::Claude => &["claude"],
             ProviderId::Devin => &["devin"],
             ProviderId::Cursor => &["cursor-agent", "agent"],
+            ProviderId::Pi => &["pi"],
         }
     }
 
@@ -75,6 +81,7 @@ impl ProviderId {
                 LoginMethod::Token,
                 LoginMethod::Terminal,
             ],
+            ProviderId::Pi => &[],
             ProviderId::Cursor => &[
                 LoginMethod::Browser,
                 LoginMethod::Token,
@@ -156,16 +163,18 @@ pub enum AccountSlot {
     DevinAlt,
     ClaudeMain,
     CursorMain,
+    PiMain,
 }
 
 impl AccountSlot {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CodexMain,
         Self::CodexAlt,
         Self::DevinMain,
         Self::DevinAlt,
         Self::ClaudeMain,
         Self::CursorMain,
+        Self::PiMain,
     ];
 
     pub const USAGE: [Self; 4] = [
@@ -183,6 +192,7 @@ impl AccountSlot {
             Self::DevinAlt => 0x48594c04,
             Self::ClaudeMain => 0x48594c05,
             Self::CursorMain => 0x48594c06,
+            Self::PiMain => 0x48594c07,
         })
     }
 
@@ -196,12 +206,17 @@ impl AccountSlot {
             Self::DevinMain | Self::DevinAlt => ProviderId::Devin,
             Self::ClaudeMain => ProviderId::Claude,
             Self::CursorMain => ProviderId::Cursor,
+            Self::PiMain => ProviderId::Pi,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::CodexMain | Self::DevinMain | Self::ClaudeMain | Self::CursorMain => "Main",
+            Self::CodexMain
+            | Self::DevinMain
+            | Self::ClaudeMain
+            | Self::CursorMain
+            | Self::PiMain => "Main",
             Self::CodexAlt | Self::DevinAlt => "Alt",
         }
     }
@@ -214,6 +229,7 @@ impl AccountSlot {
             Self::DevinAlt => "devin-alt",
             Self::ClaudeMain => "claude-main",
             Self::CursorMain => "cursor-main",
+            Self::PiMain => "pi-main",
         }
     }
 }

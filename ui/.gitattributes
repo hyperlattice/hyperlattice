@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.patch -text
+*.glb binary
+*.tgz binary
+*.woff2 binary
+*.wasm binary
+*.mp3 binary
+*.png binary

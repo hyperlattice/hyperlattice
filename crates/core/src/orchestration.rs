@@ -1,6 +1,5 @@
 use crate::account::{AccountSlot, ProviderId};
 use crate::ids::{AccountId, OrchestrationRunId, ProjectId, SessionId, WorkerId};
-use crate::placement::WorkerPlacement;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,6 +45,7 @@ pub enum WorkerProvider {
     Claude,
     Devin,
     Cursor,
+    Pi,
     Hyperlattice,
 }
 
@@ -56,6 +56,7 @@ impl WorkerProvider {
             Self::Claude => "claude",
             Self::Devin => "devin",
             Self::Cursor => "cursor",
+            Self::Pi => "pi",
             Self::Hyperlattice => "hyperlattice",
         }
     }
@@ -92,6 +93,7 @@ impl std::str::FromStr for WorkerProvider {
             "claude" => Ok(Self::Claude),
             "devin" => Ok(Self::Devin),
             "cursor" => Ok(Self::Cursor),
+            "pi" => Ok(Self::Pi),
             "hyperlattice" => Ok(Self::Hyperlattice),
             _ => Err(()),
         }
@@ -105,6 +107,7 @@ impl From<ProviderId> for WorkerProvider {
             ProviderId::Claude => Self::Claude,
             ProviderId::Devin => Self::Devin,
             ProviderId::Cursor => Self::Cursor,
+            ProviderId::Pi => Self::Pi,
         }
     }
 }
@@ -116,6 +119,7 @@ impl WorkerProvider {
             Self::Claude => Some(ProviderId::Claude),
             Self::Devin => Some(ProviderId::Devin),
             Self::Cursor => Some(ProviderId::Cursor),
+            Self::Pi => Some(ProviderId::Pi),
             Self::Hyperlattice => None,
         }
     }
@@ -265,8 +269,6 @@ pub struct WorkerDescriptor {
     pub worktree: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<SharedText>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placement: Option<WorkerPlacement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -966,7 +968,6 @@ mod tests {
             owns: vec![Arc::from("crates/core/**")],
             worktree: Some(PathBuf::from("/tmp/worktree")),
             branch: Some(Arc::from("orchestration-schema")),
-            placement: None,
         }
     }
 

@@ -1,7 +1,9 @@
+pub mod activity;
 mod claude;
 mod codex;
 mod cursor;
 mod devin;
+mod pi;
 pub mod search;
 
 use chrono::{DateTime, Utc};
@@ -81,6 +83,7 @@ pub enum Source {
     Claude(PathBuf),
     Devin { db: PathBuf, id: String },
     Cursor { db: PathBuf, id: String },
+    Pi(PathBuf),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -89,9 +92,51 @@ pub struct Stores {
     pub claude: Vec<(AccountRef, PathBuf)>,
     pub devin: Option<(AccountRef, PathBuf)>,
     pub cursor: Option<(AccountRef, PathBuf)>,
+    pub pi: Option<(AccountRef, PathBuf)>,
 }
 
 impl Stores {
+    /// The session stores of every signed-in account on this machine.
+    pub fn discover(profiles: &crate::accounts::Profiles) -> Self {
+        let mut stores = Self::default();
+        for record in profiles.accounts() {
+            let (list, home) = match record.provider {
+                ProviderId::Codex => (&mut stores.codex, profiles.codex_store(record.id)),
+                ProviderId::Claude => (&mut stores.claude, profiles.claude_store(record.id)),
+                ProviderId::Devin | ProviderId::Cursor | ProviderId::Pi => continue,
+            };
+            if let Some(home) = home
+                && !list
+                    .iter()
+                    .any(|(_, known)| normalize(known) == normalize(&home))
+            {
+                let account = AccountRef {
+                    id: record.id,
+                    provider: record.provider,
+                    slug: record.slug.clone(),
+                };
+                list.push((account, home));
+            }
+        }
+        if profiles.adopt {
+            stores.devin = Self::default_devin_db()
+                .map(|db| (AccountRef::from_slot(AccountSlot::DevinMain), db));
+            stores.cursor = Self::default_cursor_acp_dir()
+                .map(|dir| (AccountRef::from_slot(AccountSlot::CursorMain), dir));
+            stores.pi = std::env::var_os("PI_CODING_AGENT_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".pi").join("agent")))
+                .map(|dir| {
+                    (
+                        AccountRef::from_slot(AccountSlot::PiMain),
+                        dir.join("sessions"),
+                    )
+                });
+        }
+        stores
+    }
+
     pub fn default_devin_db() -> Option<PathBuf> {
         dirs::data_dir()
             .map(|data| data.join("devin").join("cli").join("sessions.db"))
@@ -258,6 +303,11 @@ impl FileFingerprint {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum CachedHeader {
+    Pi {
+        id: String,
+        cwd: PathBuf,
+        title: String,
+    },
     Codex {
         id: String,
         cwd: PathBuf,
@@ -463,6 +513,10 @@ fn scan_key(stores: &Stores) -> String {
             matches!(name, "meta.json" | "store.db" | "store.db-wal")
         });
     }
+    if let Some((account, dir)) = &stores.pi {
+        hash.update(format!("pi:{}:{}\n", account.id, dir.display()));
+        collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| name.ends_with(".jsonl"));
+    }
     let chunks: Vec<String> = if files.len() < 512 {
         vec![fingerprint_chunk(&files)]
     } else {
@@ -555,6 +609,9 @@ fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Foun
     if let Some((account, dir)) = &stores.cursor {
         found.extend(cursor::scan(account, dir, PER_STORE));
     }
+    if let Some((account, dir)) = &stores.pi {
+        found.extend(pi::scan(account, dir, PER_STORE, cache));
+    }
     found
 }
 
@@ -562,6 +619,7 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     let builder = match source {
         Source::Codex(path) => codex::load(path)?,
         Source::Claude(path) => claude::load(path)?,
+        Source::Pi(path) => pi::load(path, true)?,
         Source::Devin { db, id } => devin::load(db, id)?,
         Source::Cursor { db, id } => cursor::load(db, id)?,
     };
@@ -572,6 +630,7 @@ pub fn load_without_tool_outputs(source: &Source) -> Result<Vec<AgentEvent>, Str
     let builder = match source {
         Source::Codex(path) => codex::load_light(path)?,
         Source::Claude(path) => claude::load_light(path)?,
+        Source::Pi(path) => pi::load(path, false)?,
         Source::Devin { db, id } => devin::load(db, id)?,
         Source::Cursor { db, id } => cursor::load(db, id)?,
     };
@@ -584,6 +643,7 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
         (Source::Codex(path), false) => codex::load_light_complete(path)?,
         (Source::Claude(path), true) => claude::load_complete(path)?,
         (Source::Claude(path), false) => claude::load_light_complete(path)?,
+        (Source::Pi(path), _) => pi::load(path, tool_content)?,
         (Source::Devin { db, id }, _) => devin::load(db, id)?,
         (Source::Cursor { db, id }, _) => cursor::load(db, id)?,
     };
@@ -811,7 +871,7 @@ fn builder_since_streaming(
     match source {
         Source::Codex(path) => Some(codex::build_since_streaming(path, options, builder, flush)),
         Source::Claude(path) => Some(claude::build_since_streaming(path, options, builder, flush)),
-        Source::Devin { .. } | Source::Cursor { .. } => None,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => None,
     }
 }
 
@@ -1024,7 +1084,7 @@ fn rebuild_journal(
 ) -> Result<Option<JournalImage>, String> {
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
-        Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return Ok(None),
     };
     if std::fs::create_dir_all(cache).is_err() {
         return Ok(None);
@@ -1199,7 +1259,7 @@ fn update_journal_incrementally(
     };
     let path = match source {
         Source::Codex(path) | Source::Claude(path) => path,
-        Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return Ok(None),
     };
     let events_path = journal_events_path(cache);
     let index_path = journal_index_path(cache);
@@ -1336,7 +1396,7 @@ fn journal_cache_path(source: &Source, cache_dir: &Path, tool_content: bool) -> 
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => return None,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return None,
     };
     Some(cache_dir.join(event_cache_key(kind, path, tool_content)))
 }
@@ -1373,7 +1433,7 @@ fn ensure_journal(
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => return Ok(None),
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return Ok(None),
     };
     let length = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
@@ -1502,7 +1562,7 @@ fn load_cached_page_impl(
             Source::Codex(path) | Source::Claude(path) => std::fs::metadata(path)
                 .map(|metadata| metadata.len() > image.header.parsed_offset)
                 .unwrap_or(false),
-            Source::Devin { .. } | Source::Cursor { .. } => false,
+            Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => false,
         };
         if source_incomplete
             && let Some(complete_state) = ensure_journal(source, cache_dir, tool_content, None)?
@@ -1670,7 +1730,7 @@ fn cached_journal_lag(source: &Source, cache_dir: &Path, tool_content: bool) -> 
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => return None,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return None,
     };
     let length = std::fs::metadata(path).ok()?.len();
     let cache = cache_dir.join(event_cache_key(kind, path, tool_content));
@@ -1767,7 +1827,10 @@ fn load_cached_inner(
     complete: bool,
     tool_content: bool,
 ) -> Result<Vec<AgentEvent>, String> {
-    if matches!(source, Source::Devin { .. } | Source::Cursor { .. }) {
+    if matches!(
+        source,
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_)
+    ) {
         return if complete {
             load_complete(source, tool_content)
         } else if tool_content {
@@ -2532,7 +2595,7 @@ pub fn count_matches_cached(
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } | Source::Cursor { .. } => {
+        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => {
             return Ok(direct_count(load_complete(source, true)?));
         }
     };
@@ -2599,7 +2662,9 @@ pub fn count_matches_cached(
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     match source {
         Source::Codex(path) => codex::turn_ids(path),
-        Source::Claude(_) | Source::Devin { .. } | Source::Cursor { .. } => Ok((Vec::new(), 0)),
+        Source::Claude(_) | Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => {
+            Ok((Vec::new(), 0))
+        }
     }
 }
 
@@ -4197,6 +4262,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let found = scan(&stores);
         assert_eq!(found.len(), 12);
@@ -4224,6 +4290,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let cache = dir.path().join("cache");
         let first = scan_cached(&stores, &cache);
@@ -4268,6 +4335,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let cache = dir.path().join("cache");
         assert_eq!(scan_cached(&stores, &cache)[0].title, "Original name");
@@ -4303,6 +4371,7 @@ mod tests {
             claude: Vec::new(),
             devin: None,
             cursor: None,
+            pi: None,
         };
         let found = scan(&stores);
         assert_eq!(found.len(), 1);
@@ -4320,6 +4389,7 @@ mod tests {
             claude: Vec::new(),
             devin: Some((AccountRef::from_slot(AccountSlot::DevinMain), db.clone())),
             cursor: None,
+            pi: None,
         };
         let before = scan_key(&stores);
         std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();

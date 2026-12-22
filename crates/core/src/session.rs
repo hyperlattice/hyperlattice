@@ -66,6 +66,7 @@ const WRAPPER_TAGS: &[&str] = &[
     "command-args",
     "turn_aborted",
     "t3_code_instructions",
+    "hyperlattice_instructions",
     "available_skills",
     "rules",
     "runtime_info",
@@ -152,6 +153,34 @@ fn find_closing_tag(text: &str, tag_lower: &str) -> Option<usize> {
         search = after;
     }
     None
+}
+
+/// What a person wrote in a message, without the blocks that tools add around it. Everything
+/// else stays as it is, including other tags.
+pub fn visible_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('<') {
+        let (before, tagged) = rest.split_at(at);
+        out.push_str(before);
+        match parse_opening_tag(tagged) {
+            Some((tag, open)) if WRAPPER_TAGS.contains(&tag.as_str()) => {
+                match find_closing_tag(&tagged[open..], &tag) {
+                    Some(end) => rest = &tagged[open + end..],
+                    None => {
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push('<');
+                rest = &tagged[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    strip_ansi(out.trim())
 }
 
 fn strip_wrapper_blocks(text: &str) -> String {
@@ -378,6 +407,27 @@ pub fn clean_session_title(raw: &str) -> Option<String> {
 
 pub fn display_session_title(title: &str, fallback: &str) -> String {
     clean_session_title(title).unwrap_or_else(|| fallback.to_owned())
+}
+
+/// A position in a session's immutable history event chain.
+///
+/// `seq` counts durable events. Presentation-only terminal events inferred at
+/// the current end of history are not counted until a later user turn makes
+/// them durable. `hash` is the chain hash of the event at `seq` and detects
+/// rewritten prefixes before a delta is served.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub seq: u64,
+    pub hash: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySearchHit {
+    pub session: SessionId,
+    pub title: String,
+    pub updated_at: DateTime<Utc>,
+    pub title_match: bool,
+    pub snippet: Option<String>,
 }
 
 #[cfg(test)]
