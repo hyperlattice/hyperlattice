@@ -521,6 +521,7 @@ mod tests {
             id: SessionId::from_u128(id),
             machine: hl_core::MachineId::from_u128(1),
             tool: Tool::Codex,
+            agent: None,
             native_id: native_id.into(),
             title: title.into(),
             state: ThreadState::Idle,

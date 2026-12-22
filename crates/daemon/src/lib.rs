@@ -4,6 +4,7 @@
 pub mod attribution;
 pub(crate) mod chat;
 pub mod client;
+mod clock;
 mod core;
 pub mod diff;
 mod fork;

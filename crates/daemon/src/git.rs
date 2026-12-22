@@ -258,6 +258,17 @@ pub(crate) fn merge_base(root: &Path, head: &str) -> Option<String> {
         })
 }
 
+/// The files that differ between two commits.
+pub(crate) fn changed(root: &Path, from: &str, to: &str) -> Result<Vec<String>, String> {
+    let args = ["diff", "--name-only", "--no-renames", "-z", from, to, "--"];
+    let names = output(git(root).args(args))?;
+    let names = names.split(|byte| *byte == 0);
+    Ok(names
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
 /// Identifies the project a worktree belongs to.
 pub fn repo(root: &Path) -> Repo {
     let remote = output(git(root).args(["config", "--get-regexp", r"^remote\..*\.url$"]))

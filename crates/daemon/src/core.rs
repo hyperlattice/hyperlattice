@@ -355,10 +355,12 @@ impl Core {
                 track.thread.title = found.title;
                 track.thread.updated_at = track.thread.updated_at.max(found.updated_at);
             } else {
+                let (tool, agent) = tool(&found);
                 let thread = Thread {
                     id,
                     machine: self.machine,
-                    tool: tool(&found),
+                    tool,
+                    agent,
                     native_id: found.native_id,
                     title: found.title,
                     state: ThreadState::Idle,
@@ -816,21 +818,25 @@ fn log_key(source: &Source) -> String {
     }
 }
 
-fn tool(found: &Found) -> Tool {
-    if origin(&found.source).is_some_and(|origin| {
-        origin
-            .to_ascii_lowercase()
-            .replace(['-', '_', ' '], "")
-            .starts_with("t3code")
-    }) {
-        return Tool::T3Code;
-    }
-    match found.account.provider {
+/// The tool a session belongs to, and the agent inside it if that is another one.
+fn tool(found: &Found) -> (Tool, Option<Tool>) {
+    let agent = match found.account.provider {
         ProviderId::Claude => Tool::ClaudeCode,
         ProviderId::Codex => Tool::Codex,
         ProviderId::Cursor => Tool::Cursor,
         ProviderId::Devin => Tool::Devin,
         ProviderId::Pi => Tool::Pi,
+    };
+    let hosted = origin(&found.source).is_some_and(|origin| {
+        origin
+            .to_ascii_lowercase()
+            .replace(['-', '_', ' '], "")
+            .starts_with("t3code")
+    });
+    if hosted {
+        (Tool::T3Code, Some(agent))
+    } else {
+        (agent, None)
     }
 }
 

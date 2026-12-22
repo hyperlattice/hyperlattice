@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "dev:ui": "cd ../../ui && npx --yes pnpm@12.26.0 dev",
+    "build:ui": "cd ../../ui && npx --yes pnpm@12.26.0 build",
     "tauri": "tauri"
   },
   "dependencies": {

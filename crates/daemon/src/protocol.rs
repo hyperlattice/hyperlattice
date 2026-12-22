@@ -371,6 +371,8 @@ pub struct ChangeQuery {
 #[serde(rename_all = "snake_case")]
 pub enum Base {
     Head,
+    /// Where the branch left the main line. Only the daemon's owner may ask for it.
+    Branch,
     /// How the worktree was when the thread started, or when the daemon first saw it.
     Thread(SessionId),
 }
@@ -392,6 +394,9 @@ pub struct FileDiff {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chat {
     pub version: String,
+    /// Sent together with `items`. Empty for tools whose logs don't say when things happened.
+    #[serde(default)]
+    pub turns: Vec<Turn>,
     /// `None` when the caller already has this version.
     pub items: Option<Vec<ChatItem>>,
     /// The log has older entries than `limit` allowed.
@@ -407,6 +412,17 @@ pub struct Chat {
     pub sending: bool,
     /// Why the last message sent from here failed.
     pub problem: Option<String>,
+}
+
+/// A message from a person and the work it started.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Turn {
+    /// The message's place in the session log.
+    pub seq: u64,
+    pub at: String,
+    /// When the log last grew because of it.
+    pub until: String,
+    pub model: Option<String>,
 }
 
 /// What happens to a message the caller writes in a chat.

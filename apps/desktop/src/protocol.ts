@@ -407,7 +407,7 @@ export const Settings = v.looseObject({
 });
 export type Settings = v.InferOutput<typeof Settings>;
 
-export type Base = "head" | { thread: ThreadId };
+export type Base = "head" | "branch" | { thread: ThreadId };
 
 type HubManagement =
   | { create: { address: string; name: string; token: string | null } }

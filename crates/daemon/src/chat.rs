@@ -1,6 +1,7 @@
 //! A thread's conversation: read from the tool's own session log, continued by sending the
 //! agent a message, and joined by other people once its owner opens it to them.
 
+use crate::clock::Clock;
 use crate::core::Message as CoreMessage;
 use crate::protocol::{Call, Chat, ChatItem, GuestMessage, Message, Reach, ToolFile};
 use crate::server::{Access, Shared, json};
@@ -49,6 +50,7 @@ struct Room {
     /// An agent started here is still answering.
     sending: bool,
     problem: Option<String>,
+    clock: Clock,
 }
 
 impl Chats {
@@ -165,7 +167,7 @@ async fn read(
     };
     let limit = limit.clamp(1, MAX_EVENTS);
     let reader = shared.clone();
-    let (version, items, earlier, reach) = blocking(move || {
+    let (version, items, turns, earlier, reach) = blocking(move || {
         let store = reader.reader()?;
         let view = match guest {
             Some(peer) => Some(share::open_chat(&store, &reader, peer, id)?.ok_or(NOT_OPEN)?),
@@ -181,7 +183,7 @@ async fn read(
         };
         let version = version(&source, limit);
         if known.as_ref() == Some(&version) {
-            return Ok((version, None, false, reach));
+            return Ok((version, None, Vec::new(), false, reach));
         }
         let cache = reader.home.folder().join("cache");
         // No log has this cursor, which asks for the newest events.
@@ -201,7 +203,13 @@ async fn read(
         if let Some(view) = &view {
             items = view.items(items, thread.cwd.as_deref());
         }
-        Ok((version, Some(items), base > 0, reach))
+        // Reading goes on without the lock, as other chats need it.
+        let take = || std::mem::take(&mut reader.chats.lock().entry(id).or_default().clock);
+        let mut clock = take();
+        clock.update(&source, |text| split_message(text).1);
+        let turns = clock.turns(&items);
+        reader.chats.lock().entry(id).or_default().clock = clock;
+        Ok((version, Some(items), turns, base > 0, reach))
     })
     .await
     .map_err(|error| match guest {
@@ -232,6 +240,7 @@ async fn read(
     Ok(Chat {
         version,
         items,
+        turns,
         earlier,
         open,
         viewers,

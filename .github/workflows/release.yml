@@ -95,8 +95,11 @@ jobs:
           node-version: 24
       # The installers are not signed yet, so Windows and macOS warn before opening them.
       - name: Build the installer
+        shell: bash
         working-directory: apps/desktop
-        run: npm ci && npm run tauri build
+        run: |
+          (cd ../../ui && npx --yes pnpm@12.26.0 install)
+          npm ci && npm run tauri build
       - name: Collect the installer
         shell: bash
         run: |

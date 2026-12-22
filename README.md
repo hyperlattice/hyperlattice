@@ -40,6 +40,7 @@ Shows the same threads with a live view of each edit, a replay of earlier ones, 
 Use Environment for a configured web app and Terminal for a persistent local shell in the thread's folder. Start a CLI agent inside that shell to interact with it there. Existing terminals opened elsewhere stay separate. Other people's sessions are read-only.
 
 ```sh
+(cd ui && npx --yes pnpm@12.26.0 install)
 cd apps/desktop
 npm ci
 npm run tauri build
@@ -70,7 +71,8 @@ The desktop app's settings page and `daemon.toml` in the config folder hold the 
 | `crates/loop` | Membership, claims, warnings and bounded agent context |
 | `crates/mcp` | Standard input/output server for agent tools |
 | `crates/hub` | Encrypted peer streams, organization membership and relay |
-| `apps/desktop` | The desktop app: a Tauri shell and a React frontend |
+| `apps/desktop` | The desktop app's Tauri shell |
+| `ui` | The desktop app's interface, an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code |
 
 ## License
 

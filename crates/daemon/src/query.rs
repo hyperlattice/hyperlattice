@@ -99,6 +99,30 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
             }
             0
         }
+        Base::Branch => {
+            let (Some(path), Some(head)) = (&tree.path, &tree.head) else {
+                return Err("this worktree has no commits here".into());
+            };
+            // A repository without a remote has no main line to compare with.
+            let from = git::merge_base(path, head).unwrap_or_else(|| head.clone());
+            let committed = git::changed(path, &from, head)?;
+            let clean: Vec<String> = committed
+                .into_iter()
+                .filter(|path| !tracked.contains_key(path))
+                .collect();
+            let every: Vec<String> = tracked.keys().chain(&clean).cloned().collect();
+            let mut before = git::files_at(path, &from, &every)?;
+            let mut committed = git::files_at(path, head, &clean)?;
+            for path in every {
+                let now = match tracked.get(&path) {
+                    Some(now) => now.clone(),
+                    None => committed.remove(&path).flatten(),
+                };
+                let before = before.remove(&path).flatten();
+                files.insert(path, (before, now));
+            }
+            0
+        }
         Base::Thread(thread) => {
             let start = store
                 .thread_start(thread)

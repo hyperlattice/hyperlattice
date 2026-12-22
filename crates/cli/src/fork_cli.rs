@@ -237,6 +237,7 @@ mod tests {
             id: SessionId::from_u128(1),
             machine: MachineId::from_u128(1),
             tool: Tool::Codex,
+            agent: None,
             native_id: "n".into(),
             title: "t".into(),
             state: ThreadState::Idle,

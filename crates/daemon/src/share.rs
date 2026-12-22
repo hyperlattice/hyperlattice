@@ -380,6 +380,9 @@ impl<'a> Sight<'a> {
         if !self.trees.contains_key(&worktree) {
             return Err(NO_TREE.into());
         }
+        if base == Base::Branch {
+            return Err("only uncommitted changes are shared".into());
+        }
         if let Base::Thread(thread) = base
             && !self.threads.contains_key(&thread)
         {

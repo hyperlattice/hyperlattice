@@ -12,7 +12,7 @@ The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) descr
 
 Each person keeps their own agent environment. Hyperlattice runs a small daemon on every machine that finds agent threads, watches the folders they work in, and shares a live picture with the people and agents in a loop. A desktop app shows that picture.
 
-The app is laid out like T3 Code. Machines are on the left, and each one opens to its threads. **The main area is the selected thread's chat.** You can read it as it happens, write to the agent, and join a teammate's chat live if they opened it. The diff, the edits as they happen, a preview and a terminal are optional panels on the right.
+The app uses T3 Code's own interface, copied into `ui/` and connected to the daemon. Machines are on the left, and each one opens to its threads. **The main area is the selected thread's chat.** You can read it as it happens, write to the agent, and join a teammate's chat live if they opened it. The diff, the edits as they happen, a preview and a terminal are optional panels on the right.
 
 The rule everything else follows: **watch the files, not the apps.** A diff comes from the filesystem and Git, so it works for any tool, including tools that don't exist yet. Reading a tool's session logs adds detail (who, why, what next) but is never required to see a change.
 
@@ -82,7 +82,8 @@ flowchart LR
 | `crates/daemon` | Discovery, watching, diffing, local API, peer sync, policy enforcement |
 | `crates/loop` | Claims, overlap detection, digests, channel. Pure logic over the context store, no I/O of its own |
 | `crates/mcp` | MCP server exposing the loop tools. A thin client of the daemon |
-| `apps/desktop` | Tauri shell and web frontend |
+| `apps/desktop` | Tauri shell |
+| `ui` | The interface: T3 Code's web app with `apps/web/src/hyperlattice/` answering its requests from the daemon |
 | `crates/hub` | Phase 7 only |
 
 The daemon is separate from the mux server. A crash in diffing must not kill anyone's terminals.
@@ -226,6 +227,14 @@ Find threads, map them to folders, watch, stream diffs.
 - [x] Installer for Windows and macOS, unsigned.
 
 **Exit:** use it daily for a week in place of opening an editor to check what an agent did. Write down every time you opened the editor anyway, and why.
+
+### Phase 2b: T3 Code's interface (M)
+
+- [x] Copy the web app and its packages, with our name and icons.
+- [x] Answer its requests from the daemon: threads, chats, sending, diffs, branches, settings.
+- [ ] Bring back what the previous interface had: machines as dropdowns, live join, approving a guest's message, the Edits panel, loops, the inbox, sharing settings, terminal and web preview.
+- [ ] Pages that have nothing behind them yet: starting threads, stopping a run, approvals, attachments, files, commits, pull requests, issues, scheduled tasks, usage.
+- [ ] Delete `apps/desktop/src`.
 
 ### Phase 3: second machine (M)
 

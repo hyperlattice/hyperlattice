@@ -922,6 +922,7 @@ mod tests {
             machine: MachineId::from_u128(1),
             id: SessionId::from_u128(1),
             tool: hl_core::Tool::Codex,
+            agent: None,
             native_id: "n".into(),
             title: "Fix".into(),
             state: hl_core::ThreadState::Idle,

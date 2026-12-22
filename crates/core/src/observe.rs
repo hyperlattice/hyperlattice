@@ -82,6 +82,10 @@ pub struct Thread {
     pub id: SessionId,
     pub machine: MachineId,
     pub tool: Tool,
+    /// The agent inside a `tool` that runs others. A T3 Code thread is a Claude Code or Codex
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Tool>,
     pub native_id: String,
     pub title: String,
     pub state: ThreadState,
