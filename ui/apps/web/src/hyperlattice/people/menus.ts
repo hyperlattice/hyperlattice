@@ -25,6 +25,7 @@ export type Choice =
   | { do: "show everyone" }
   | { do: "open"; opened: Opened }
   | { do: "pool" }
+  | { do: "message"; person: string }
   | { do: "pause"; paused: boolean }
   | { do: "copy"; text: string };
 
@@ -170,6 +171,7 @@ export function personMenu(
   const sharingEntries =
     guestLinks(person).length > 0 ? [theirAi(person), shareProjects] : [letThemIn];
   return [
+    { label: "Message", choice: { do: "message", person: person.key } },
     ...use,
     ...sharingEntries.map((entry, index) => ({ ...entry, apart: index === 0 })),
     { label: "Copy name", apart: true, choice: { do: "copy", text: person.name } },

@@ -28,10 +28,12 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+pub(crate) mod talk;
+
 const PROTOCOL: &[u8] = b"hyperlattice/link/1";
 const LINK: &str = "hyperlattice://join/";
 const INVITE_HOURS: i64 = 24;
-const MAX_MESSAGE: u16 = 8 * 1024;
+const MAX_MESSAGE: u16 = 32 * 1024;
 const PATIENCE: Duration = Duration::from_secs(20);
 const RETRY: Duration = Duration::from_secs(8);
 /// Local addresses for linked devices start here.
@@ -125,6 +127,8 @@ enum Ask {
     /// The rest of the stream is a connection to the server here.
     Server,
     Unlink,
+    /// A message for the person here, or a copy for their other device.
+    Tell(talk::Letter),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,6 +157,7 @@ pub(crate) struct Links {
     connections: Mutex<HashMap<EndpointId, Vec<Connection>>>,
     /// Links whose local address is being served.
     served: Mutex<HashSet<EndpointId>>,
+    talks: talk::Talks,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -164,16 +169,13 @@ fn digest(secret: &str) -> String {
 }
 
 /// Names come from other people, so they are cut to a sensible size.
+fn short(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    let name = name.trim();
+    if name.is_empty() { "Unnamed" } else { name }.to_owned()
+}
+
 fn tidy(mut card: Card) -> Card {
-    let short = |text: &str| {
-        let text: String = text.chars().filter(|c| !c.is_control()).take(60).collect();
-        let text = text.trim().to_owned();
-        if text.is_empty() {
-            "Unnamed".into()
-        } else {
-            text
-        }
-    };
     card.name = short(&card.name);
     card.person.name = short(&card.person.name);
     card
@@ -281,6 +283,7 @@ impl Links {
             endpoint: tokio::sync::Mutex::default(),
             connections: Mutex::default(),
             served: Mutex::default(),
+            talks: talk::Talks::load(home)?,
         };
         // The file may be older than the links, so nobody may come in before it is right.
         links.write_shared_ai(&shared_ai(&links.links()))?;
@@ -441,6 +444,9 @@ pub(crate) fn start(shared: &Arc<Shared>) {
                             if shared.links.live(link.id).is_none() {
                                 let shared = shared.clone();
                                 tokio::spawn(async move { greet(&shared, link.id).await });
+                            } else {
+                                let shared = shared.clone();
+                                tokio::spawn(async move { talk::deliver(&shared, link.id).await });
                             }
                         }
                     }
@@ -543,6 +549,7 @@ async fn answer_stream(
         } => join(&shared, &connection, &secret, tidy(from), gives),
         Ask::Greet { from, gives } => update(&shared, peer, tidy(from), gives),
         Ask::SignIn => sign_in_here(&shared, peer).await,
+        Ask::Tell(letter) => talk::receive(&shared, peer, &letter),
         Ask::Unlink => forget(&shared, peer).await.map(|()| Answer::Done),
     };
     let answer = answer.unwrap_or_else(|reason| Answer::Refused { reason });
@@ -568,6 +575,7 @@ fn join(
         .change(|saved| redeem(saved, &secret, peer, from, gives, port))?;
     let link = link.ok_or("This invitation was used or has expired. Ask for a new one.")?;
     note(format!("linked with {} ({peer})", link.name));
+    copy_talks(shared, before.as_ref(), &link);
     if before.is_none() {
         shared.links.remember(connection);
     }
@@ -589,11 +597,16 @@ fn update(shared: &Shared, peer: EndpointId, from: Card, gives: Access) -> Resul
     {
         shared.links.change(|saved| {
             if let Some(link) = saved.links.iter_mut().find(|link| link.id == peer) {
-                link.person = from.person;
+                link.person = from.person.clone();
                 link.name = from.name;
                 link.gets = gives;
             }
         })?;
+        let before = link.person.id;
+        let links = shared.links.links();
+        if before != from.person.id && !links.iter().any(|link| link.person.id == before) {
+            shared.links.talks.rename(before, &from.person)?;
+        }
     }
     Ok(Answer::Card {
         from: card(shared),
@@ -720,6 +733,22 @@ async fn greet(shared: &Arc<Shared>, id: EndpointId) {
     }
 }
 
+/// A device that has just become this person's gets their messages, and a friend's gets those that
+/// still wait. They leave a little later, because it may not know of the link yet.
+fn copy_talks(shared: &Shared, before: Option<&Link>, now: &Link) {
+    let talks = &shared.links.talks;
+    let done = if !talk::is_own(shared, now) {
+        talks.try_again(now.id, now.person.id)
+    } else if before.is_some_and(|before| talk::is_own(shared, before)) {
+        Ok(())
+    } else {
+        talks.copy_all(now.id)
+    };
+    if let Err(error) = done {
+        note(error);
+    }
+}
+
 /// After a device was linked again: sessions with its earlier rights end.
 fn retire(shared: &Arc<Shared>, before: Option<Link>, now: &Link) {
     let Some(before) = before else { return };
@@ -813,6 +842,7 @@ async fn forget(shared: &Arc<Shared>, id: EndpointId) -> Result<(), String> {
     shared
         .links
         .change(|saved| saved.links.retain(|link| link.id != id))?;
+    shared.links.talks.drop_device(id)?;
     let (shared, name) = (shared.clone(), link.name.clone());
     tokio::spawn(async move {
         // The goodbye may still be on its way.
@@ -1009,6 +1039,7 @@ pub(crate) async fn accept(
         shared.change_settings(|settings| settings.person = Some(from.person.name))?;
     }
     note(format!("linked with {} ({id})", link.name));
+    copy_talks(shared, before.as_ref(), &link);
     if before.is_none() {
         shared.links.remember(&connection);
     }

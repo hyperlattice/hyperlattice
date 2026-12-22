@@ -30,18 +30,23 @@ export function Tile({
   person,
   open,
   controls,
+  unread,
   onClick,
   onMenu,
   onOpenThread,
+  onMessage,
   onChooseAi,
 }: {
   person: Person;
   /** Their devices show below. */
   open: boolean;
   controls: string;
+  /** Messages from them. */
+  unread: number;
   onClick: () => void;
   onMenu: ShowMenu;
   onOpenThread: (thread: ScopedThreadRef) => void;
+  onMessage: () => void;
   onChooseAi: () => void;
 }) {
   const [card, setCard] = useState(false);
@@ -72,7 +77,7 @@ export function Tile({
         render={<button type="button" />}
         aria-expanded={open}
         aria-controls={open ? controls : undefined}
-        aria-label={`${you ? "You" : name}, ${label.toLowerCase()}`}
+        aria-label={`${you ? "You" : name}, ${label.toLowerCase()}${unread > 0 ? `, ${unread} unread` : ""}`}
         onClick={leave(onClick)}
         {...menuHandlers(leave(onMenu))}
         className="group relative flex min-w-0 cursor-pointer flex-col items-center gap-1 rounded-lg py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
@@ -98,6 +103,11 @@ export function Tile({
               ) : null}
             </span>
           ) : null}
+          {unread > 0 ? (
+            <span className="absolute -top-1 -right-1 min-w-4 rounded-full bg-warning px-1 text-center font-semibold text-2xs text-black leading-4 ring-2 ring-sidebar">
+              {unread > 99 ? "99+" : unread}
+            </span>
+          ) : null}
         </span>
         <span
           className={cn(
@@ -118,6 +128,7 @@ export function Tile({
         <PersonCard
           person={person}
           onOpenThread={leave(onOpenThread)}
+          onMessage={leave(onMessage)}
           onChooseAi={leave(onChooseAi)}
         />
       </PreviewCardPopup>

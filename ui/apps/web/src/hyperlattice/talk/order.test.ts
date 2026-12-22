@@ -1,0 +1,78 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import { arrivals } from "./notify";
+import { dayOf, entriesOf, preview, talkPath } from "./order";
+import type { Message, MessageId, Summary } from "./talks";
+
+const message = (id: string, minute: number, rest: Partial<Message> = {}) =>
+  ({
+    id,
+    mine: false,
+    text: id,
+    at: new Date(2026, 11, 22, 12, minute).toISOString(),
+    reply_to: null,
+    read: true,
+    delivered: true,
+    ...rest,
+  }) as Message;
+
+const heads = (list: Message[], newFrom: string | null = null) =>
+  entriesOf(list, newFrom as MessageId | null)
+    .filter((entry) => entry.heads)
+    .map((entry) => entry.message.id);
+
+describe("entriesOf", () => {
+  it("names the writer again after someone else, a pause, or where the new ones start", () => {
+    const list = [
+      message("a", 0),
+      message("b", 1),
+      message("c", 2, { mine: true }),
+      message("d", 3, { mine: true }),
+      message("e", 20, { mine: true }),
+    ];
+    expect(heads(list)).toEqual(["a", "c", "e"]);
+    expect(heads(list, "b")).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("puts replies under their message, and shows those without one", () => {
+    const lost = message("lost", 3, { reply_to: "gone" as MessageId });
+    const entries = entriesOf(
+      [message("a", 0), message("r", 9, { reply_to: "a" as MessageId }), message("b", 1), lost],
+      null,
+    );
+    expect(entries.map((entry) => [entry.message.id, entry.replies.length])).toEqual([
+      ["a", 1],
+      ["b", 0],
+      ["lost", 0],
+    ]);
+  });
+});
+
+it("reads markdown as one line of text", () => {
+  expect(preview("## Look\n\n- **this** [thread](hyperlattice://open/threads/a/b) `now`")).toBe(
+    "Look - this thread now",
+  );
+});
+
+it("says which day it was", () => {
+  const now = new Date(2026, 11, 22, 0, 5);
+  expect(dayOf(new Date(2026, 11, 22, 0, 1).toISOString(), now)).toBe("Today");
+  expect(dayOf(new Date(2026, 11, 21, 23, 59).toISOString(), now)).toBe("Yesterday");
+  expect(dayOf(new Date(2025, 0, 2).toISOString(), now)).toContain("2025");
+});
+
+it("leads to a thread", () => {
+  expect(talkPath("p", "m" as MessageId)).toBe("/messages?with=p&thread=m");
+  expect(talkPath("p")).toBe("/messages?with=p");
+});
+
+it("tells of each person's new messages once", () => {
+  const fresh = [message("new", 2), message("known", 1)];
+  const talks = [
+    { person: { id: "sam", name: "Sam" }, fresh },
+    { person: { id: "ana", name: "Ana" }, fresh: [message("old", 0)] },
+  ] as unknown as Summary[];
+  expect(arrivals(new Set(["known", "old"]), talks)).toEqual([
+    { person: talks[0]?.person, latest: fresh[0], count: 1 },
+  ]);
+});

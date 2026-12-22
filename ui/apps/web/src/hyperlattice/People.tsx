@@ -11,6 +11,7 @@ import { Fragment, lazy, Suspense, useEffect, useId, useRef, useState } from "re
 
 import { openCommandPalette } from "../commandPaletteBus";
 import { SidebarHeaderIconButton } from "../components/sidebar/SidebarThreadHeader";
+import { useSidebarMobile } from "../components/ui/sidebar";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
 import { useProjects } from "../state/entities";
@@ -29,6 +30,9 @@ import {
 } from "./people/menus";
 import { onlyShown, othersThan } from "./people/sharing";
 import { menuHandlers, Tile } from "./people/Tile";
+import { talkPath } from "./talk/order";
+import { TalkList } from "./talk/TalkList";
+import { useTalks } from "./talk/talks";
 
 const PoolDialog = lazy(async () => ({ default: (await import("./PoolDialog")).PoolDialog }));
 
@@ -52,6 +56,7 @@ export function People({
 }) {
   const { links, problem: unreachable, invitation, destination } = useLinks();
   const { history } = useRouter();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
   useEffect(() => {
     if (destination === null) return;
     device.arrive();
@@ -67,6 +72,7 @@ export function People({
   useSignIns();
   const people = usePeople();
   const projects = useProjects();
+  const talks = useTalks();
   const only = onlyShown(people, excluded);
   useKeptFilter(people, only, onFilter);
   if (!links) return null;
@@ -102,6 +108,9 @@ export function People({
         return setOpened(choice.opened);
       case "pool":
         return setPoolOpen(true);
+      case "message":
+        if (isMobile) setOpenMobile(false);
+        return history.push(talkPath(choice.person));
       case "pause":
         return void run(() => device.pause(choice.paused));
       case "copy":
@@ -169,6 +178,7 @@ export function People({
                   person={person}
                   open={open}
                   controls={drawer}
+                  unread={talks?.find((talk) => talk.person.id === person.key)?.unread ?? 0}
                   onClick={() => (open ? showEveryone() : showOnly(person))}
                   onMenu={menu(
                     personMenu(person, {
@@ -179,6 +189,7 @@ export function People({
                     }),
                   )}
                   onOpenThread={onOpenThread}
+                  onMessage={() => carryOut({ do: "message", person: person.key })}
                   onChooseAi={() => setOpened({ kind: "ai", person: person.key })}
                 />
                 {open ? (
@@ -188,6 +199,7 @@ export function People({
                     projects={projects}
                     active={active}
                     only={person === only}
+                    onMessage={() => carryOut({ do: "message", person: person.key })}
                     onStart={(project) =>
                       carryOut(
                         project
@@ -238,6 +250,7 @@ export function People({
           </p>
         ) : null}
       </section>
+      <TalkList people={people} />
       {poolOpen ? (
         <Suspense fallback={null}>
           <PoolDialog people={people} close={() => setPoolOpen(false)} />

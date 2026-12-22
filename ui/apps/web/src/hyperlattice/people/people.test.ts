@@ -64,6 +64,7 @@ it("offers others only Claude and Codex, and says why not the rest", () => {
 it("offers only what works for a person", () => {
   reset();
   expect(labels(menuOf(find("Sam")))).toEqual([
+    "Message",
     "New thread in",
     "Show only their threads",
     "AI they can use…",
@@ -71,8 +72,8 @@ it("offers only what works for a person", () => {
     "Copy name",
     "Disconnect…",
   ]);
-  expect(menuOf(find("Ivo"))[0]).toMatchObject({ detail: "Offline", choice: null });
-  expect(menuOf(find("Ana"))[0]).toMatchObject({ detail: "Watch only", choice: null });
+  expect(menuOf(find("Ivo"))[1]).toMatchObject({ detail: "Offline", choice: null });
+  expect(menuOf(find("Ana"))[1]).toMatchObject({ detail: "Watch only", choice: null });
   // She has no way in here, so there is no AI to choose for her.
   expect(labels(menuOf(find("Ana")))).not.toContain("AI they can use…");
   expect(labels(menuOf(find("Ana")))).toContain("Let them use this computer…");
@@ -90,7 +91,7 @@ it("offers only what works for a person", () => {
 
 it("starts a thread in the only project, or asks for the device and project", () => {
   reset();
-  expect(menuOf(find("Maximiliana"))[0]).toMatchObject({
+  expect(menuOf(find("Maximiliana"))[1]).toMatchObject({
     label: "New thread",
     choice: { do: "start", project: { environmentId: "max", projectId: "m1" } },
   });
@@ -104,7 +105,7 @@ it("starts a thread in the only project, or asks for the device and project", ()
     });
     next.projects.push({ ...next.projects[2]!, environmentId: "sam-pc", id: "d1" });
   });
-  const start = menuOf(find("Sam"))[0]!;
+  const start = menuOf(find("Sam"))[1]!;
   expect(start.label).toBe("New thread on");
   expect(start.entries!.map(({ label, entries }) => [label, labels(entries!)])).toEqual([
     ["Sam's MacBook Pro", ["field-guide", "hyperlattice"]],

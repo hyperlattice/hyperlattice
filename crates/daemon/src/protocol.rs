@@ -15,8 +15,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-/// Raised to 6 for `ShareAi`: a daemon that doesn't know it would drop the choice without a word.
-pub const VERSION: u32 = 6;
+/// Raised to 7 for messages between people.
+pub const VERSION: u32 = 7;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -256,6 +256,36 @@ pub enum Call {
     Pause {
         paused: bool,
     },
+    /// The conversations with other people. Replies with `Talks`, and with `seen` only once there
+    /// is a newer version than that, or after a while.
+    Talks {
+        #[serde(default)]
+        seen: Option<u64>,
+    },
+    /// Replies with `Talk`: the newest messages and their replies, or only those of one thread.
+    Talk {
+        person: Uuid,
+        #[serde(default)]
+        thread: Option<Uuid>,
+        limit: u32,
+    },
+    /// Sends someone a message. It waits here until one of their devices is online.
+    Tell {
+        person: Uuid,
+        /// Chosen by the client, so that trying again doesn't send it twice.
+        id: Uuid,
+        text: String,
+        #[serde(default)]
+        reply_to: Option<Uuid>,
+    },
+    /// The user has read these messages.
+    Heard {
+        messages: Vec<Uuid>,
+    },
+    /// Deletes a conversation on this device.
+    EndTalk {
+        person: Uuid,
+    },
 }
 
 /// What a linked device may do on another one.
@@ -319,6 +349,48 @@ pub struct Offer {
     pub person: String,
     pub device: String,
     pub access: Access,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TalkMessage {
+    pub id: Uuid,
+    /// This user wrote it, on one of their devices.
+    pub mine: bool,
+    /// Markdown.
+    pub text: String,
+    pub at: DateTime<Utc>,
+    /// The message that started the thread this one is in.
+    pub reply_to: Option<Uuid>,
+    pub read: bool,
+    /// One of their devices has it.
+    pub delivered: bool,
+}
+
+/// The messages with one person.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TalkSummary {
+    pub person: Person,
+    /// Whether a message can be sent.
+    pub connected: bool,
+    pub last: Option<TalkMessage>,
+    pub unread: u32,
+    /// The newest unread messages, latest first.
+    pub fresh: Vec<TalkMessage>,
+}
+
+/// Latest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Talks {
+    pub version: u64,
+    pub talks: Vec<TalkSummary>,
+}
+
+/// Oldest first, with the replies right after their message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Talk {
+    pub messages: Vec<TalkMessage>,
+    /// There are older ones.
+    pub more: bool,
 }
 
 /// Identifies the thread an agent call is made for.

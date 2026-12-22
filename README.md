@@ -20,6 +20,7 @@ Choose an agent under **Settings → Providers**, open a project, and start a th
 ## Work together
 
 - **People** links your computers or invites a teammate. To share just one thread in a browser, choose **Share with guest** from the thread menu.
+- **Messages** lets you chat with the people you link, with threads and links to your agents' threads. Messages wait until the other person is online.
 - **Live** shows cursors, clicks, and typing on linked desktops. Follow a teammate or Alt-click a message to point it out. Drafts stay private unless you enable sharing for that thread.
 - **AI sharing** is chosen per person. The model picker shows whose usage each choice draws on. With nothing shared, you still see each other's threads, and agents can look up what the others are changing.
 - **Backgrounds** puts moving ASCII art or your own picture, GIF or video behind the app, under **Settings → Appearance**.

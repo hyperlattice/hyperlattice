@@ -1,6 +1,6 @@
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { EllipsisIcon, LaptopIcon, MonitorIcon } from "lucide-react";
+import { EllipsisIcon, LaptopIcon, MessageCircleIcon, MonitorIcon } from "lucide-react";
 
 import { ProviderInstanceIcon } from "../../components/chat/ProviderInstanceIcon";
 import { cn } from "../../lib/utils";
@@ -16,6 +16,7 @@ export function Devices({
   projects,
   active,
   only,
+  onMessage,
   onStart,
   onMenu,
   onShowEveryone,
@@ -27,6 +28,7 @@ export function Devices({
   active: EnvironmentId | null;
   /** The thread list is down to this person. */
   only: boolean;
+  onMessage: () => void;
   /** No project: this device has none yet. */
   onStart: (project: Project | undefined) => void;
   onMenu: (device: Device) => ShowMenu;
@@ -42,6 +44,18 @@ export function Devices({
           aria-label={person.you ? "Your devices" : `${person.name}'s devices`}
           className="flex flex-col gap-px p-1"
         >
+          {person.you ? null : (
+            <li>
+              <button
+                type="button"
+                onClick={onMessage}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-sidebar-foreground text-sm outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              >
+                <MessageCircleIcon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
+                <span className="truncate">Message {shortName(person.name)}</span>
+              </button>
+            </li>
+          )}
           {person.devices.map((device) => (
             <DeviceRow
               key={device.key}

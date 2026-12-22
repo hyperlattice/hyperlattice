@@ -189,6 +189,14 @@ The app and the command line share in different ways, with different limits.
 - The owner's server enforces all of this, in `ui/apps/server/src/hyperlattice/guest.ts`. It refuses every request it does not name. Pause cuts off everyone but the owner's own devices, and unlinking ends the link on both sides.
 - "Share with guest" shares one thread through a public address while its link is open. Only the guest page can be reached there. Each message waits for the owner.
 
+### Messages between people
+
+- Linked people can write to each other, with threads and Markdown. The daemons send messages over the link, so no server keeps them. Each device has its own copy in `talks.db`.
+- A message waits in an outbox until one of the other person's devices is online. One person's devices also copy sent, received and read messages to each other.
+- A friend can only add messages to their own conversation. They cannot change a message, or mark one as read or delivered. Messages are untrusted input and never go to an agent.
+- Pause also holds back other people's messages. They arrive after you resume. Unlinking keeps the conversation, and you can delete it on your own device.
+- A person is known by the ID that their device reports. Someone you are linked with could run a changed app that claims another friend's ID, so links are only for people you trust.
+
 ### Sharing from the command line
 
 - Sharing is **off** until turned on, per worktree. Levels: Off, Loop, Org. A visible Pause button stops everything.
@@ -260,6 +268,7 @@ Find threads, map them to folders, watch, stream diffs.
 - [x] People at the top of the sidebar. Choosing a person shows their devices, and choosing a device starts a thread on it.
 - [x] Permanent links between devices, for someone else or for your own computers.
 - [x] Browser links to one thread for people without the app.
+- [x] Messages between linked people, with threads and notifications.
 - [ ] Try links between two computers on different networks, and a browser link through the real Cloudflare. Only tested on one computer, with a stand-in for Cloudflare and a fake agent.
 - [ ] An installer that includes the server and Node.
 - [ ] Bring back what the previous interface had: the Edits panel, loops and the inbox.

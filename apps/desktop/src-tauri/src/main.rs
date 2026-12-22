@@ -78,7 +78,12 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         | Call::ShareProjects { .. }
         | Call::ShareAi { .. }
         | Call::Introduce { .. }
-        | Call::Pause { .. } => {}
+        | Call::Pause { .. }
+        | Call::Talks { .. }
+        | Call::Talk { .. }
+        | Call::Tell { .. }
+        | Call::Heard { .. }
+        | Call::EndTalk { .. } => {}
         _ => return Err("The interface may not ask for this.".into()),
     }
     daemon(&paths)

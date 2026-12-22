@@ -3,6 +3,7 @@ import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
 
 import type { EnvironmentPresentation } from "../../state/environments";
 import type { Links } from "../links";
+import type { Message } from "../talk/talks";
 
 /** Stands in for the daemon and the connected environments in browser tests. */
 export const calls: { method: string; params?: Record<string, unknown> }[] = [];
@@ -154,6 +155,41 @@ export function reset(change: (next: ReturnType<typeof everyone>) => void = () =
 
 export const primary = "here" as EnvironmentId;
 
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+export const message = (
+  id: string,
+  text: string,
+  minutes: number,
+  rest: Partial<Message> = {},
+): Message =>
+  ({
+    id,
+    text,
+    at: ago(minutes),
+    mine: false,
+    reply_to: null,
+    read: true,
+    delivered: true,
+    ...rest,
+  }) as Message;
+
+/** What the daemon keeps of the messages with each person. */
+const messages = new Map<string, Message[]>();
+let version = 1;
+let news = Promise.withResolvers<void>();
+
+export function setMessages(person: string, list: Message[]) {
+  if (list.length === 0) messages.delete(person);
+  else messages.set(person, list);
+  version += 1;
+  news.resolve();
+  news = Promise.withResolvers();
+}
+
+const nameOf = (id: string) =>
+  world.links.devices.find((device) => device.person.id === id)?.person.name;
+
 const answers: Record<string, (params: never) => unknown> = {
   links: () => world.links,
   invite_device: ({ access }: { access: string }) => ({
@@ -179,6 +215,57 @@ const answers: Record<string, (params: never) => unknown> = {
     };
     return null;
   },
+  talks: async ({ seen }: { seen: number | null }) => {
+    if (seen === version) await news.promise;
+    return {
+      version,
+      talks: [...messages].map(([id, list]) => {
+        const fresh = list.filter(({ read }) => !read).toReversed();
+        return {
+          person: { id, name: nameOf(id) ?? "Someone who left" },
+          connected: nameOf(id) !== undefined,
+          last: list.at(-1) ?? null,
+          unread: fresh.length,
+          fresh,
+        };
+      }),
+    };
+  },
+  talk: ({ person, thread, limit }: { person: string; thread: string | null; limit: number }) => {
+    const list = messages.get(person) ?? [];
+    if (thread) {
+      return {
+        messages: list.filter(({ id, reply_to }) => id === thread || reply_to === thread),
+        more: false,
+      };
+    }
+    const roots = list.filter(({ reply_to }) => !list.some(({ id }) => id === reply_to));
+    return {
+      messages: roots
+        .slice(-limit)
+        .flatMap((root) => [root, ...list.filter(({ reply_to }) => reply_to === root.id)]),
+      more: roots.length > limit,
+    };
+  },
+  tell: (sent: { person: string; id: string; text: string; reply_to: Message["reply_to"] }) => {
+    const { person, id, text, reply_to } = sent;
+    const own = message(id, text, 0, { mine: true, delivered: false, reply_to });
+    setMessages(person, [...(messages.get(person) ?? []), own]);
+    return null;
+  },
+  heard: ({ messages: ids }: { messages: string[] }) => {
+    for (const [person, list] of [...messages]) {
+      setMessages(
+        person,
+        list.map((entry) => (ids.includes(entry.id) ? { ...entry, read: true } : entry)),
+      );
+    }
+    return null;
+  },
+  end_talk: ({ person }: { person: string }) => {
+    setMessages(person, []);
+    return null;
+  },
   pause: ({ paused }: { paused: boolean }) => {
     world.links = { ...world.links, paused };
     return null;
@@ -192,7 +279,7 @@ export const install = () =>
     __TAURI_INTERNALS__: {
       invoke: async (command: string, args: { call?: (typeof calls)[number] }) => {
         if (command !== "links" || !args.call) return null;
-        if (args.call.method !== "links") calls.push(args.call);
+        if (!["links", "talks", "talk"].includes(args.call.method)) calls.push(args.call);
         return answers[args.call.method]?.((args.call.params ?? {}) as never) ?? null;
       },
     },

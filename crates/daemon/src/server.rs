@@ -3,7 +3,7 @@
 use crate::chat::{self, Chats};
 use crate::core::{self, Message as CoreMessage, Options};
 use crate::hub::{self, Hub};
-use crate::links::{self, Links};
+use crate::links::{self, Links, talk};
 use crate::log::{self, note};
 use crate::loops::{self, Loops};
 use crate::peers::{self, Peers};
@@ -771,6 +771,20 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
         Call::Pause { paused } => shared
             .change_settings(|settings| settings.paused = paused)
             .map(|()| Value::Null),
+        Call::Talks { seen } => talk::talks(shared, seen).await.map(|talks| json(&talks)),
+        Call::Talk {
+            person,
+            thread,
+            limit,
+        } => talk::talk(shared, person, thread, limit).map(|talk| json(&talk)),
+        Call::Tell {
+            person,
+            id,
+            text,
+            reply_to,
+        } => talk::tell(shared, person, id, &text, reply_to).map(|()| Value::Null),
+        Call::Heard { messages } => talk::heard(shared, &messages).map(|()| Value::Null),
+        Call::EndTalk { person } => talk::end(shared, person).map(|()| Value::Null),
         _ => Err("unexpected request".into()),
     }
 }

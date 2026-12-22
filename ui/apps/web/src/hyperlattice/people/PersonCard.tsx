@@ -1,5 +1,6 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
+import { Button } from "../../components/ui/button";
 import { Initial } from "../Initial";
 import type { Person } from "../people-state";
 import { useOwnAgents } from "./parts";
@@ -21,10 +22,12 @@ export function stateOf(person: Person) {
 export function PersonCard({
   person,
   onOpenThread,
+  onMessage,
   onChooseAi,
 }: {
   person: Person;
   onOpenThread: (thread: ScopedThreadRef) => void;
+  onMessage: () => void;
   onChooseAi: () => void;
 }) {
   const mine = useOwnAgents();
@@ -35,13 +38,18 @@ export function PersonCard({
     <div className="w-72 text-sm">
       <div className="flex items-center gap-2.5 p-3">
         <Initial name={person.name} asleep={!online} className="size-9 shrink-0 rounded-[28%]" />
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="wrap-break-word font-medium leading-snug">
             {person.name}
             {person.you ? <span className="text-muted-foreground"> (you)</span> : null}
           </p>
           <p className="text-muted-foreground text-xs">{label}</p>
         </div>
+        {person.you ? null : (
+          <Button size="xs" variant="outline" onClick={onMessage}>
+            Message
+          </Button>
+        )}
       </div>
       {working.length > 0 ? (
         <div className="border-t border-border/65 p-1">
