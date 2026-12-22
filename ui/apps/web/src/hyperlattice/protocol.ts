@@ -12,7 +12,7 @@ const uuid = <const Name extends string>(name: Name) =>
 
 export const MachineId = uuid("MachineId");
 export const ThreadId = uuid("ThreadId");
-const WorktreeId = uuid("WorktreeId");
+export const WorktreeId = uuid("WorktreeId");
 const RepoId = uuid("RepoId");
 export const LoopId = uuid("LoopId");
 const ClaimId = uuid("ClaimId");
@@ -25,6 +25,9 @@ export type LoopId = v.InferOutput<typeof LoopId>;
 export type ClaimId = v.InferOutput<typeof ClaimId>;
 export type PostId = v.InferOutput<typeof PostId>;
 
+export const Tool = v.picklist(["t3_code", "claude_code", "codex", "cursor", "devin", "pi"]);
+export type Tool = v.InferOutput<typeof Tool>;
+
 export const Machine = v.object({
   id: MachineId,
   name: v.string(),
@@ -33,11 +36,10 @@ export const Machine = v.object({
   online: v.boolean(),
   /** `null` for this machine. */
   last_seen: v.nullable(v.string()),
+  /** What can be started on it. */
+  agents: v.optional(v.array(Tool), []),
 });
 export type Machine = v.InferOutput<typeof Machine>;
-
-const Tool = v.picklist(["t3_code", "claude_code", "codex", "cursor", "devin", "pi"]);
-export type Tool = v.InferOutput<typeof Tool>;
 
 const ThreadState = v.picklist(["working", "blocked", "idle"]);
 export type ThreadState = v.InferOutput<typeof ThreadState>;
@@ -361,6 +363,37 @@ export const Answer = v.union([
   v.object({ error: v.object({ id: v.number(), message: v.string() }) }),
 ]);
 
+const Freedom = v.picklist(["read", "edit", "full"]);
+export type Freedom = v.InferOutput<typeof Freedom>;
+
+const NewThread = v.object({
+  /** Chosen here, so that asking twice doesn't start two. */
+  id: v.string(),
+  worktree: WorktreeId,
+  agent: Tool,
+  model: v.nullable(v.string()),
+  freedom: Freedom,
+  open: v.boolean(),
+  text: v.string(),
+});
+export type NewThread = v.InferOutput<typeof NewThread>;
+
+/** Someone else wants to start a thread on this machine. */
+export const ThreadRequest = v.object({
+  machine: MachineId,
+  name: v.string(),
+  at: v.string(),
+  thread: NewThread,
+});
+export type ThreadRequest = v.InferOutput<typeof ThreadRequest>;
+
+export const Beginning = v.variant("state", [
+  v.object({ state: v.picklist(["waiting", "starting", "declined"]) }),
+  v.object({ state: v.literal("started"), thread: ThreadId }),
+  v.object({ state: v.literal("failed"), problem: v.string() }),
+]);
+export type Beginning = v.InferOutput<typeof Beginning>;
+
 /** What the daemon sends without being asked. */
 export const Push = v.union([
   v.object({ event: Event }),
@@ -370,6 +403,7 @@ export const Push = v.union([
   v.object({ forgotten: MachineId }),
   v.object({ loop_changed: LoopId }),
   v.object({ waiting: v.array(GuestMessage) }),
+  v.object({ requests: v.array(ThreadRequest) }),
 ]);
 export type Push = v.InferOutput<typeof Push>;
 
@@ -417,6 +451,8 @@ export const Settings = v.looseObject({
   sharing: v.record(v.string(), Sharing),
   /** Threads whose chats others may join. */
   open_chats: v.array(v.string()),
+  /** Machines whose people may start threads and write here without asking. */
+  welcome: v.optional(v.array(v.string()), []),
   environments: v.record(v.string(), v.string()),
   t3_code_url: v.string(),
 });
@@ -453,7 +489,10 @@ export type Call =
       params: { machine: MachineId; thread: ThreadId; known: string | null; limit: number };
     }
   | { method: "say"; params: { machine: MachineId; thread: ThreadId; text: string } }
-  | { method: "waiting" }
+  | { method: "begin"; params: { machine: MachineId; thread: NewThread } }
+  | { method: "begun"; params: { machine: MachineId; id: string } }
+  | { method: "waiting" | "requests" }
+  | { method: "answer_request"; params: { id: string; approve: boolean } }
   | { method: "admit"; params: { message: string; approve: boolean } }
   | { method: "subscribe"; params: { after: Cursor | null } }
   | { method: "save_settings"; params: Settings }

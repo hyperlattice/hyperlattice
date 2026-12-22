@@ -57,6 +57,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipScrollDismissArea, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { InlineButton } from "../ui/button";
+import { StartsOn } from "~/hyperlattice/Together";
 import { DraftProjectName } from "./DraftProjectName";
 import { DraftHeroProjectHeading } from "./DraftHeroProjectHeading";
 import { TriageDraftHero } from "./TriageDraftHero";
@@ -278,6 +279,7 @@ export function DraftHeroHeadline({
           <span className="min-w-0 truncate">{gt`In group ${{ name: groupName }}`}</span>
         </p>
       )}
+      {activeProjectRef ? <StartsOn {...activeProjectRef} /> : null}
     </div>
   );
 }

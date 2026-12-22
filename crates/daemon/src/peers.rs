@@ -1,7 +1,7 @@
 //! A pairing grants read access in each direction. Only the machine owning the data
 //! decides which of its worktrees a reader can see.
 
-use crate::client::Client;
+use crate::client::{self, Client};
 use crate::protocol::{Call, Cursor, Invitation, Message, Paired, Status, Subscribed, VERSION};
 use crate::route::{self, Address, Listener, Route};
 use crate::server::{Home, Origin, Shared, json, write_private};
@@ -325,6 +325,11 @@ pub async fn answer(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
                 return Err(e);
             }
             registry.requests.remove(&machine);
+            drop(registry);
+            // Pairing again later must not bring this back.
+            shared.change_settings(|settings| {
+                settings.welcome.remove(&machine);
+            })?;
             shared.push(Message::Forgotten(machine));
             shared.peers.changed.send_replace(());
             Ok(Value::Null)
@@ -335,7 +340,9 @@ pub async fn answer(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
                 Call::Diff { machine, .. }
                 | Call::File { machine, .. }
                 | Call::Chat { machine, .. }
-                | Call::Say { machine, .. } => *machine,
+                | Call::Say { machine, .. }
+                | Call::Begin { machine, .. }
+                | Call::Begun { machine, .. } => *machine,
                 _ => None,
             }
             .ok_or("choose a machine")?;
@@ -551,7 +558,7 @@ async fn follow(
     )
     .await?;
     let mut cursor = subscription.cursor;
-    let mut refresh = tokio::time::interval(Duration::from_secs(15));
+    let mut refresh = tokio::time::interval(Duration::from_secs(5));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     refresh.reset();
     if subscription.reset {
@@ -564,8 +571,15 @@ async fn follow(
             }
             request = rx.recv() => {
                 let (call,reply) = request.ok_or(())?;
+                let starting = matches!(call, Call::Begin { .. } | Call::Begun { .. });
                 let response = timeout(DEADLINE,client.call::<Value>(call)).await.map_err(|_|())?;
-                let _ = reply.send(response.map_err(|_|"the peer could not share this change".into()));
+                let _ = reply.send(response.map_err(|error| match error {
+                    // The person has to know why nothing started. It is still a stranger's text.
+                    client::Error::Refused(reason) if starting => {
+                        reason.chars().filter(|c| !c.is_control()).take(200).collect()
+                    }
+                    _ => "the peer could not share this change".into(),
+                }));
             }
             message = client.next() => match message.map_err(|_|())? {
                 Message::Reset(next) => {

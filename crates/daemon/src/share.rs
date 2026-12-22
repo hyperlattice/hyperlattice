@@ -135,6 +135,18 @@ pub(crate) fn open_chat<'a>(
     Ok(trees.map(|trees| OpenChat { sight, trees }))
 }
 
+/// Whether this peer can see a worktree at all.
+pub(crate) fn sees(
+    store: &Store,
+    shared: &Shared,
+    peer: MachineId,
+    worktree: WorktreeId,
+) -> Result<bool, String> {
+    let sight = Sight::open(store, shared, peer)?;
+    let tree = sight.trees.get(&worktree);
+    Ok(tree.is_some_and(|tree| tree.path.is_some()))
+}
+
 const HIDDEN_FILE: &str = "a file that isn't shared";
 
 impl OpenChat<'_> {

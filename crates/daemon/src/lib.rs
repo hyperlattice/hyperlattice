@@ -23,6 +23,7 @@ mod route;
 pub mod server;
 pub mod settings;
 mod share;
+mod start;
 pub mod store;
 pub mod watcher;
 pub mod wire;

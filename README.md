@@ -35,9 +35,9 @@ Who made a change is inferred. A change is certain when a session log names that
 
 ### Desktop app
 
-Shows the same threads with a live view of each edit, a replay of earlier ones, and a diff since the thread started or since the last commit. It starts the daemon if needed.
+Shows every thread as a chat, with its changes beside it. It starts the daemon if needed.
 
-Use Environment for a configured web app and Terminal for a persistent local shell in the thread's folder. Start a CLI agent inside that shell to interact with it there. Existing terminals opened elsewhere stay separate. Other people's sessions are read-only.
+The top of the sidebar lists the people you are connected with. Choose a person to see their devices, then choose a device to start a Claude Code or Codex thread on it. A thread that you start on someone else's device waits until they allow it. Press + to connect another device, and use the menu next to it to choose which projects others can see. Your own chats stay private until you turn on "Let people join" in a thread's details.
 
 ```sh
 (cd ui && npx --yes pnpm@12.26.0 install)

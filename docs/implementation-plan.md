@@ -175,7 +175,9 @@ This product shows one person's files to another. Get this wrong and nothing els
 - An owner can open one thread's chat to the people who can already see its worktree. They get messages, thoughts, commands and the names of shared files. Tool output, file contents and hidden file names are left out, and token-shaped strings are redacted.
 - What a guest writes in an open chat waits on the owner's machine. It reaches the agent only after the owner approves it, with the guest's name on it.
 - Policy is enforced by the daemon that owns the files, never by a peer or hub.
-- No remote command execution and no remote file writes. The only thing another person can send is a message that the owner approves first.
+- No remote command execution and no remote file writes. The only things another person can send are a message for an agent and a request to start a thread. Both wait for the owner of the machine.
+- A thread that someone else asked for runs on the owner's machine with the owner's account. It only starts in a shared worktree, never gets more than the right to edit that project, and its chat is open to everyone who can see the worktree. The owner sees the full text before allowing it.
+- An owner can turn off the asking for one machine. Its people can then start threads and write in open chats there at once, so an agent acts on their words without anyone looking first. This is off by default, is set per machine, and ends with the pairing.
 - Digests and messages from peers are untrusted input to an agent. Deliver them as labeled data, never as instructions.
 
 ## 8. Phases
@@ -232,8 +234,10 @@ Find threads, map them to folders, watch, stream diffs.
 
 - [x] Copy the web app and its packages, with our name and icons.
 - [x] Answer its requests from the daemon: threads, chats, sending, diffs, branches, settings.
-- [ ] Bring back what the previous interface had: machines as dropdowns, live join, approving a guest's message, the Edits panel, loops, the inbox, sharing settings, terminal and web preview.
-- [ ] Pages that have nothing behind them yet: starting threads, stopping a run, approvals, attachments, files, commits, pull requests, issues, scheduled tasks, usage.
+- [x] People at the top of the sidebar. Choosing a person shows their devices, and choosing a device starts a Claude Code or Codex thread on it.
+- [x] Inviting, joining, choosing what to share, pausing, and answering guests' messages and requests.
+- [ ] Bring back what else the previous interface had: the Edits panel, loops, the inbox, terminal and web preview.
+- [ ] Pages that have nothing behind them yet: starting a thread in a new worktree, stopping a run, approvals, attachments, files, commits, pull requests, issues, scheduled tasks, usage.
 - [ ] Delete `apps/desktop/src`.
 
 ### Phase 3: second machine (M)

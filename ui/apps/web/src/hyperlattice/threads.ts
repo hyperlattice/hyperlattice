@@ -23,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 
 import { type Conversation, roomOf, type Sent } from "./chats";
 import { type Marks, marksOf, since } from "./marks";
+import { firstMessageOf, modelOf, uiIdOf } from "./starts";
 import { hunksToPatch } from "./patch";
 import type {
   ChatItem,
@@ -37,7 +38,7 @@ import type {
 } from "./protocol";
 
 /** Stands for "whatever model the tool uses", which is all a session without a model says. */
-const UNKNOWN_MODEL = "default";
+export const UNKNOWN_MODEL = "default";
 
 const TOOLS = {
   t3_code: { driver: "t3code", name: "T3 Code" },
@@ -52,7 +53,9 @@ const at = (time: string) => DateTime.makeUnsafe(time);
 const maybeAt = (time: string | null | undefined) => (time ? at(time) : null);
 
 function selection(thread: Thread): ModelSelection {
-  const model = roomOf(thread.id)?.conversation?.turns.findLast((turn) => turn.model)?.model;
+  const model =
+    roomOf(thread.id)?.conversation?.turns.findLast((turn) => turn.model)?.model ??
+    modelOf(thread.id);
   return {
     instanceId: ProviderInstanceId.make(TOOLS[thread.agent ?? thread.tool].driver),
     model: model ?? UNKNOWN_MODEL,
@@ -72,11 +75,12 @@ function modelName(slug: string) {
 }
 
 /** The tools as the app's model pickers list them. */
-export function providersOf(threads: readonly Thread[]): ServerProvider[] {
+export function providersOf(threads: readonly Thread[], agents: readonly Tool[]): ServerProvider[] {
   const models = new Map<string, Set<string>>();
   const names = new Map<string, string>(
     Object.values(TOOLS).map(({ driver, name }) => [driver, name]),
   );
+  for (const agent of agents) models.set(TOOLS[agent].driver, new Set([UNKNOWN_MODEL]));
   for (const thread of threads) {
     const { instanceId, model } = selection(thread);
     const known = models.get(instanceId) ?? new Set();
@@ -138,6 +142,20 @@ export function layOut(
     });
   };
 
+  const repository = (tree: Worktree, updated: string) => {
+    const id = ProjectId.make(tree.repo.id);
+    if (projects.has(id)) return id;
+    const trees = [...worktrees.values()].filter(
+      (other) => other.machine === machine && other.repo.id === tree.repo.id,
+    );
+    const main =
+      trees.find(({ branch }) => branch === "main" || branch === "master") ??
+      trees.toSorted((a, b) => (a.path?.length ?? 0) - (b.path?.length ?? 0))[0];
+    // Other people's paths are never sent, so a repository stands under its name.
+    project(id, tree.repo.name, main?.path ?? tree.repo.name, updated);
+    return id;
+  };
+
   const places = new Map<ThreadId, Place>();
   for (const thread of threads) {
     if (thread.machine !== machine) continue;
@@ -145,17 +163,7 @@ export function layOut(
     const own = thread.worktrees.flatMap((id) => worktrees.get(id) ?? []);
     const tree = own.find(({ path }) => path && cwd && inside(cwd, path)) ?? own[0];
     if (tree) {
-      const id = ProjectId.make(tree.repo.id);
-      if (!projects.has(id)) {
-        const trees = [...worktrees.values()].filter(
-          (other) => other.machine === machine && other.repo.id === tree.repo.id,
-        );
-        const main =
-          trees.find(({ branch }) => branch === "main" || branch === "master") ??
-          trees.toSorted((a, b) => (a.path?.length ?? 0) - (b.path?.length ?? 0))[0];
-        // Other people's paths are never sent, so a repository stands under its name.
-        project(id, tree.repo.name, main?.path ?? tree.repo.name, thread.updated_at);
-      }
+      const id = repository(tree, thread.updated_at);
       const root = roots.get(id) ?? tree.repo.name;
       const folder = tree.path ?? root;
       places.set(thread.id, {
@@ -171,13 +179,15 @@ export function layOut(
       places.set(thread.id, { project: id, branch: null, worktree: null, folder });
     }
   }
+  // A thread can also start where there was none before.
+  for (const tree of worktrees.values()) if (tree.machine === machine) repository(tree, since);
   return { projects: [...projects.values()], places };
 }
 
 const runIdOf = (thread: ThreadId, seq: number | string) => RunId.make(`${thread}:${seq}`);
 
 function common(thread: Thread, place: Place, marks: Marks) {
-  const id = UiThreadId.make(thread.id);
+  const id = uiIdOf(thread.id);
   const modelSelection = selection(thread);
   return {
     id,
@@ -219,7 +229,7 @@ export function shellOf(thread: Thread, place: Place): OrchestrationV2ThreadShel
   const last = runs.at(-1)?.id ?? runIdOf(thread.id, "latest");
   const working = thread.state !== "idle";
   const updated = at(thread.updated_at);
-  const { deletedAt, ...fields } = common(thread, place, marksOf(thread.id));
+  const { deletedAt, ...fields } = common(thread, place, marksOf(uiIdOf(thread.id)));
   return {
     ...fields,
     deletedAt,
@@ -326,7 +336,7 @@ function runsOf(
     const seq = group.user?.seq;
     return {
       id: runIdOf(thread.id, group.key),
-      threadId: UiThreadId.make(thread.id),
+      threadId: uiIdOf(thread.id),
       ordinal: index + 1,
       providerInstanceId: fallback.instanceId,
       modelSelection: { ...fallback, model: model ?? fallback.model },
@@ -334,6 +344,7 @@ function runsOf(
       userMessageId: MessageId.make(
         group.sent?.messageId ??
           (seq === undefined ? undefined : names?.get(seq)) ??
+          (index === 0 ? firstMessageOf(thread.id) : undefined) ??
           `${thread.id}:${group.key}`,
       ),
       rootNodeId: null,
@@ -348,7 +359,10 @@ function runsOf(
   });
 }
 
-type Base = Omit<Extract<OrchestrationV2TurnItem, { type: "reasoning" }>, "type" | "text" | "streaming">;
+type Base = Omit<
+  Extract<OrchestrationV2TurnItem, { type: "reasoning" }>,
+  "type" | "text" | "streaming"
+>;
 
 const trimmed = (text: string, fallback: string) => text.trim() || fallback;
 
@@ -418,8 +432,7 @@ function rowsOf(item: ChatItem, base: Base, live: boolean): OrchestrationV2TurnI
           fileName: trimmed(file.path, "file"),
           additions: file.added,
           deletions: file.removed,
-          operation:
-            item.tool === "Delete" ? "delete" : item.name === "Write" ? "create" : "edit",
+          operation: item.tool === "Delete" ? "delete" : item.name === "Write" ? "create" : "edit",
           ...(file.hunks.length > 0 && {
             diffStr: `--- a/${file.path}\n+++ b/${file.path}\n${hunksToPatch(file.hunks)}`,
           }),
@@ -464,7 +477,7 @@ function itemsOf(
   sent: readonly Sent[],
   runs: readonly OrchestrationV2Run[],
 ) {
-  const threadId = UiThreadId.make(thread.id);
+  const threadId = uiIdOf(thread.id);
   const newest = conversation.items.at(-1);
   const rows: OrchestrationV2TurnItem[] = [];
   groupsOf(conversation, sent).forEach((group, index) => {
@@ -521,7 +534,7 @@ export function projectionOf(
   const sent = roomOf(thread.id)?.sent ?? [];
   const runs = runsOf(thread, conversation, sent);
   const turnItems = itemsOf(thread, conversation, sent, runs);
-  const app = common(thread, place, marksOf(thread.id));
+  const app = common(thread, place, marksOf(uiIdOf(thread.id)));
   return {
     thread: app,
     runs,
@@ -539,15 +552,13 @@ export function projectionOf(
     checkpoints: [],
     contextHandoffs: [],
     contextTransfers: [],
-    visibleTurnItems: turnItems.map(
-      (item, position): OrchestrationV2ProjectedTurnItem => ({
-        position,
-        visibility: "local",
-        sourceThreadId: item.threadId,
-        sourceItemId: item.id,
-        item,
-      }),
-    ),
+    visibleTurnItems: turnItems.map((item, position): OrchestrationV2ProjectedTurnItem => ({
+      position,
+      visibility: "local",
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    })),
     updatedAt: app.updatedAt,
   };
 }

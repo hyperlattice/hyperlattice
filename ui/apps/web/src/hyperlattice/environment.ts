@@ -28,7 +28,10 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadLaunchInput,
+  type OrchestrationV2ThreadLaunchResult,
   type OrchestrationV2ThreadStreamItem,
+  type RuntimeMode,
   type ReviewDiffPreviewInput,
   type ReviewDiffPreviewResult,
   type ReviewDiffFileContentsInput,
@@ -59,8 +62,25 @@ import { remember, roomOf, watchChat } from "./chats";
 import { daemon, describe } from "./daemon";
 import { type Marks, mark } from "./marks";
 import { filePatch, statOf } from "./patch";
-import { Diff, type FileDiff, type MachineId, ThreadId, type Worktree } from "./protocol";
-import { layOut, projectionOf, providersOf, shellOf } from "./threads";
+import {
+  Diff,
+  type FileDiff,
+  type Freedom,
+  type MachineId,
+  ThreadId,
+  type Tool,
+  type Worktree,
+} from "./protocol";
+import {
+  forgetStart,
+  sessionOf,
+  start,
+  startingChat,
+  startingOn,
+  uiIdOf,
+  watchStarts,
+} from "./starts";
+import { layOut, projectionOf, providersOf, shellOf, UNKNOWN_MODEL } from "./threads";
 
 const SETTINGS = "hyperlattice:interface-settings:v1";
 const DIFF_MS = 3000;
@@ -82,11 +102,20 @@ function platform() {
   return { os, arch: "x64" };
 }
 
+/** Someone else's device also says whose it is. */
+function labelOf(machine: MachineId) {
+  const { machines, status } = daemon.getSnapshot();
+  const known = machines.get(machine);
+  if (!known) return "This machine";
+  return known.owner && machine !== status?.machine.id
+    ? `${known.name} · ${known.owner}`
+    : known.name;
+}
+
 export function descriptorOf(machine: MachineId) {
-  const known = daemon.getSnapshot().machines.get(machine);
   return {
     environmentId: EnvironmentId.make(machine),
-    label: known?.name || "This machine",
+    label: labelOf(machine),
     platform: platform(),
     serverVersion: APP_VERSION,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
@@ -111,9 +140,12 @@ try {
 }
 
 function configOf(machine: MachineId): ServerConfig {
-  const { threads, status } = daemon.getSnapshot();
+  const { threads, status, machines } = daemon.getSnapshot();
   const here = status?.machine.id === machine;
-  const providers = providersOf([...threads.values()].filter((thread) => thread.machine === machine));
+  const providers = providersOf(
+    [...threads.values()].filter((thread) => thread.machine === machine),
+    machines.get(machine)?.agents ?? [],
+  );
   const build = (settings: unknown) =>
     decodeConfig({
       environment: descriptorOf(machine),
@@ -221,8 +253,40 @@ async function hashOf(text: string) {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+const FREEDOM = {
+  "approval-required": "read",
+  "auto-accept-edits": "edit",
+  auto: "edit",
+  "full-access": "full",
+} satisfies Record<RuntimeMode, Freedom>;
+
+const AGENTS: ReadonlyMap<string, Tool> = new Map([
+  ["claudeAgent", "claude_code"],
+  ["codex", "codex"],
+]);
+
+/** Whether others may join the next thread started on this device. Starts over each time. */
+let joinable = false;
+const joinableListeners = new Set<() => void>();
+export const nextThread = {
+  isJoinable: () => joinable,
+  setJoinable: (value: boolean) => {
+    joinable = value;
+    for (const listener of joinableListeners) listener();
+  },
+  subscribe: (listener: () => void) => {
+    joinableListeners.add(listener);
+    return () => {
+      joinableListeners.delete(listener);
+    };
+  },
+};
+
 function handlersFor(machine: MachineId) {
-  const own = () => [...daemon.getSnapshot().threads.values()].filter((t) => t.machine === machine);
+  const own = () => [
+    ...startingOn(machine),
+    ...[...daemon.getSnapshot().threads.values()].filter((thread) => thread.machine === machine),
+  ];
   const layout = () => layOut(machine, own(), daemon.getSnapshot().worktrees);
 
   const shells = () => {
@@ -239,9 +303,8 @@ function handlersFor(machine: MachineId) {
   };
 
   const find = (id: string) => {
-    const parsed = v.safeParse(ThreadId, id);
-    const thread = parsed.success ? daemon.getSnapshot().threads.get(parsed.output) : undefined;
-    return thread?.machine === machine ? thread : undefined;
+    const session = sessionOf(id);
+    return own().find((thread) => thread.id === session || thread.id === id);
   };
 
   /** The worktree in a folder. Another person's stands under its repository's name. */
@@ -249,7 +312,9 @@ function handlersFor(machine: MachineId) {
     const trees = [...daemon.getSnapshot().worktrees.values()].filter(
       (tree) => tree.machine === machine,
     );
-    return trees.find(({ path }) => path === folder) ?? trees.find(({ repo }) => repo.name === folder);
+    return (
+      trees.find(({ path }) => path === folder) ?? trees.find(({ repo }) => repo.name === folder)
+    );
   };
 
   const changesIn = async (tree: Worktree, base: "head" | "branch" = "head") => {
@@ -269,6 +334,47 @@ function handlersFor(machine: MachineId) {
       return { sequence: next() };
     });
 
+  const launch = (input: OrchestrationV2ThreadLaunchInput) =>
+    ask(async (): Promise<OrchestrationV2ThreadLaunchResult> => {
+      const { workspaceStrategy: place, initialMessage: message, modelSelection } = input;
+      if (!message?.text.trim()) throw new Error("Write a message first.");
+      if (message.attachments.length > 0) {
+        throw new Error("Hyperlattice can't send attachments yet.");
+      }
+      if (place.type === "worktree") {
+        throw new Error("Hyperlattice can't create worktrees yet. Choose the current checkout.");
+      }
+      const root = layout().projects.find(({ id }) => id === input.projectId)?.workspaceRoot;
+      const folder = place.type === "existing_worktree" ? place.worktreePath : root;
+      const tree = folder === undefined ? undefined : treeAt(folder);
+      if (!tree) throw new Error("Threads can only start in a Git repository here.");
+      const agent = AGENTS.get(modelSelection.instanceId);
+      if (!agent) throw new Error("Choose Claude or Codex to start a thread.");
+      const id = v.parse(ThreadId, input.threadId ?? crypto.randomUUID());
+      const thread = {
+        id,
+        machine,
+        worktree: tree.id,
+        agent,
+        model: modelSelection.model === UNKNOWN_MODEL ? null : modelSelection.model,
+        title: input.title,
+        text: message.text,
+        messageId: message.messageId ?? `${id}:first`,
+        at: new Date().toISOString(),
+      };
+      await start(thread, { freedom: FREEDOM[input.runtimeMode], open: joinable });
+      nextThread.setJoinable(false);
+      const found = find(id);
+      const at = found && layout().places.get(found.id);
+      const conversation = startingChat(id);
+      if (!found || !at || !conversation) throw new Error("The thread could not be shown.");
+      return {
+        threadId: uiIdOf(id),
+        projection: projectionOf(found, at, conversation),
+        resumed: false,
+      };
+    });
+
   const dispatch = (command: OrchestrationV2Command) => {
     const now = new Date().toISOString();
     const accepted = Effect.sync(() => ({ sequence: next() }));
@@ -276,6 +382,9 @@ function handlersFor(machine: MachineId) {
       case "message.dispatch": {
         const thread = find(command.threadId);
         if (!thread) return Effect.fail(failed(new Error("This thread no longer exists.")));
+        if (startingChat(thread.id)) {
+          return Effect.fail(failed(new Error("This thread hasn't started. Start a new one.")));
+        }
         if (command.attachments.length > 0) {
           return Effect.fail(failed(new Error("Hyperlattice can't send attachments yet.")));
         }
@@ -297,6 +406,7 @@ function handlersFor(machine: MachineId) {
       case "thread.mark-unread":
         return changeMarks(command.threadId, { visitedAt: null });
       case "thread.archive":
+        forgetStart(command.threadId);
         return changeMarks(command.threadId, { archivedAt: now });
       case "thread.unarchive":
         return changeMarks(command.threadId, { archivedAt: null });
@@ -338,20 +448,15 @@ function handlersFor(machine: MachineId) {
 
   return {
     [THREADS.dispatchCommand]: dispatch,
-    [THREADS.launchThread]: () =>
-      Effect.fail(
-        failed(new Error("Start new threads in your own tool for now. They appear here at once.")),
-      ),
+    [THREADS.launchThread]: launch,
 
     [THREADS.subscribeShell]: () =>
       Stream.merge(
         live(shells, watchThreads).pipe(
-          Stream.map(
-            (state): OrchestrationV2ShellStreamItem => ({
-              kind: "snapshot",
-              snapshot: { schemaVersion: 1, snapshotSequence: next(), ...state },
-            }),
-          ),
+          Stream.map((state): OrchestrationV2ShellStreamItem => ({
+            kind: "snapshot",
+            snapshot: { schemaVersion: 1, snapshotSequence: next(), ...state },
+          })),
           Stream.flatMap((item) =>
             Stream.make<ReadonlyArray<OrchestrationV2ShellStreamItem>>(item, {
               kind: "synchronized",
@@ -368,13 +473,29 @@ function handlersFor(machine: MachineId) {
         () => {
           const thread = find(input.threadId);
           const place = thread && layout().places.get(thread.id);
-          const conversation = thread && roomOf(thread.id)?.conversation;
+          const conversation =
+            thread && (startingChat(thread.id) ?? roomOf(thread.id)?.conversation);
           return thread && place && conversation ? projectionOf(thread, place, conversation) : null;
         },
         (changed) => {
-          const stops = [watchChat(machine, first.id, changed), watchThreads(changed)];
+          // A thread that starts gets its session, and so its log, while it is on screen.
+          let watched: ThreadId | null = null;
+          let stopChat = () => {};
+          const follow = () => {
+            const thread = find(input.threadId);
+            const session = thread && !startingChat(thread.id) ? thread.id : null;
+            if (session !== watched) {
+              stopChat();
+              watched = session;
+              stopChat = session ? watchChat(machine, session, changed) : () => {};
+            }
+            changed();
+          };
+          const stopThreads = watchThreads(follow);
+          follow();
           return () => {
-            for (const stop of stops) stop();
+            stopThreads();
+            stopChat();
           };
         },
       ).pipe(
@@ -439,11 +560,8 @@ function handlersFor(machine: MachineId) {
 
     [WS_METHODS.subscribeVcsStatus]: ({ cwd }: { readonly cwd: string }) =>
       polled(DIFF_MS, () => vcsStatus(cwd)).pipe(
-        Stream.map(
-          (local, index): VcsStatusStreamEvent =>
-            index === 0
-              ? { _tag: "snapshot", local, remote: null }
-              : { _tag: "localUpdated", local },
+        Stream.map((local, index): VcsStatusStreamEvent =>
+          index === 0 ? { _tag: "snapshot", local, remote: null } : { _tag: "localUpdated", local },
         ),
       ),
     [WS_METHODS.vcsRefreshStatus]: ({ cwd }: { readonly cwd: string }) =>
@@ -455,13 +573,10 @@ function handlersFor(machine: MachineId) {
         pr: null,
       })),
     [WS_METHODS.subscribeVcsBranch]: ({ cwd }: { readonly cwd: string }) =>
-      live(
-        (): VcsBranchStatus => {
-          const tree = treeAt(cwd);
-          return { refName: tree?.branch ?? null, isRepo: tree !== undefined };
-        },
-        watchThreads,
-      ),
+      live((): VcsBranchStatus => {
+        const tree = treeAt(cwd);
+        return { refName: tree?.branch ?? null, isRepo: tree !== undefined };
+      }, watchThreads),
     [WS_METHODS.vcsListRefs]: ({ cwd }: { readonly cwd: string }) =>
       Effect.sync(() => {
         const repository = treeAt(cwd)?.repo.id;
@@ -498,7 +613,10 @@ function handlersFor(machine: MachineId) {
         );
         const sourceOf = async (kind: "working-tree" | "branch-range") => {
           // Other people only share what isn't committed yet.
-          const base = kind === "branch-range" && daemon.getSnapshot().status?.machine.id === machine ? "branch" : "head";
+          const base =
+            kind === "branch-range" && daemon.getSnapshot().status?.machine.id === machine
+              ? "branch"
+              : "head";
           const all = tree ? await changesIn(tree, base) : [];
           const files = wanted.size > 0 ? all.filter(({ path }) => wanted.has(path)) : all;
           const diff = files.map(filePatch).join("");
@@ -597,10 +715,10 @@ function marksChanged() {
 
 function watchThreads(changed: () => void) {
   markListeners.add(changed);
-  const stop = daemon.subscribe(changed);
+  const stops = [daemon.subscribe(changed), watchStarts(changed)];
   return () => {
     markListeners.delete(changed);
-    stop();
+    for (const stop of stops) stop();
   };
 }
 
@@ -707,7 +825,10 @@ export const registrations: Stream.Stream<ReadonlyArray<PlatformConnectionRegist
   () => {
     const { machines, status } = daemon.getSnapshot();
     return status
-      ? { here: status.machine.id, all: [...machines.values()].map(({ id, name }) => ({ id, name })) }
+      ? {
+          here: status.machine.id,
+          all: [...machines.keys()].map((id) => ({ id, name: labelOf(id) })),
+        }
       : null;
   },
   (changed) => daemon.subscribe(changed),

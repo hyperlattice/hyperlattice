@@ -46,8 +46,9 @@ function recognize(room: Room, before: number, items: readonly ChatItem[]) {
   const names = new Map(room.names);
   const sent = [...room.sent];
   for (const item of items) {
+    // Someone else's daemon puts the sender's name above the message.
     if (item.kind !== "user" || item.seq <= before || names.has(item.seq)) continue;
-    const index = sent.findIndex(({ text }) => item.text.trim() === text.trim());
+    const index = sent.findIndex(({ text }) => item.text.trim().endsWith(text.trim()));
     const [match] = index === -1 ? [] : sent.splice(index, 1);
     if (match) names.set(item.seq, match.messageId);
   }
@@ -78,7 +79,8 @@ function open(machine: MachineId, thread: ThreadId): Room {
         Chat,
       );
       const before = room.conversation;
-      const changed = items !== null || JSON.stringify(aside(before)) !== JSON.stringify(aside(rest));
+      const changed =
+        items !== null || JSON.stringify(aside(before)) !== JSON.stringify(aside(rest));
       if (items) recognize(room, before?.items.at(-1)?.seq ?? -1, items);
       known = rest.version;
       const recovered = room.problem !== null;

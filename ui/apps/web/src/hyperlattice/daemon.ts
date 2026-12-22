@@ -21,6 +21,7 @@ import {
   Subscribed,
   Thread,
   type ThreadId,
+  ThreadRequest,
   Worktree,
   type WorktreeId,
 } from "./protocol";
@@ -58,6 +59,8 @@ export type Snapshot = {
   inbox: readonly Pending[];
   /** Messages from other people to agents here, which wait for approval. */
   waiting: readonly GuestMessage[];
+  /** Threads that others want to start here. */
+  requests: readonly ThreadRequest[];
   /** Why the loops and the inbox could not be read. */
   loopsProblem: string | null;
   hub: HubStatus | null;
@@ -84,6 +87,7 @@ class Daemon {
     collisions: new Map(),
     inbox: [],
     waiting: [],
+    requests: [],
     loopsProblem: null,
     hub: null,
   };
@@ -175,16 +179,19 @@ class Daemon {
     const missed: Push[] = [];
     this.#reads.add(missed);
     try {
-      const [status, settings, machines, threads, worktrees, waiting] = await Promise.all([
-        connection.call({ method: "status" }, Status),
-        connection.call({ method: "settings" }, Settings),
-        connection.call({ method: "machines" }, v.array(Machine)),
-        connection.call({ method: "threads" }, v.array(Thread)),
-        connection.call({ method: "worktrees" }, v.array(Worktree)),
-        connection.call({ method: "waiting" }, v.array(GuestMessage)),
-        this.#readLoops(connection),
-        this.#readHub(connection),
-      ]);
+      const [status, settings, machines, threads, worktrees, waiting, requests] = await Promise.all(
+        [
+          connection.call({ method: "status" }, Status),
+          connection.call({ method: "settings" }, Settings),
+          connection.call({ method: "machines" }, v.array(Machine)),
+          connection.call({ method: "threads" }, v.array(Thread)),
+          connection.call({ method: "worktrees" }, v.array(Worktree)),
+          connection.call({ method: "waiting" }, v.array(GuestMessage)),
+          connection.call({ method: "requests" }, v.array(ThreadRequest)),
+          this.#readLoops(connection),
+          this.#readHub(connection),
+        ],
+      );
       this.#update({
         link,
         status,
@@ -194,6 +201,7 @@ class Daemon {
         threads: byId(threads),
         worktrees: byId(worktrees),
         waiting,
+        requests,
       });
     } finally {
       this.#reads.delete(missed);
@@ -259,6 +267,10 @@ class Daemon {
       this.#forget(push.forgotten);
     } else if ("waiting" in push) {
       this.#update({ waiting: push.waiting });
+    } else if ("requests" in push) {
+      this.#update({ requests: push.requests });
+      // One that started also changed the settings.
+      this.#refresh.request();
     } else if ("loop_changed" in push) {
       this.#refreshLoops.request();
     } else if ("reset" in push) {
@@ -358,6 +370,17 @@ class Daemon {
   /** Sends a guest's message to the agent, or drops it. */
   async admit(message: string, approve: boolean) {
     await this.#live().call({ method: "admit", params: { message, approve } }, v.null());
+  }
+
+  /** Starts a thread that someone else asked for, or refuses it. */
+  async answer(id: string, approve: boolean) {
+    await this.#live().call({ method: "answer_request", params: { id, approve } }, v.null());
+  }
+
+  /** Changes a few settings without losing what the daemon changed meanwhile. */
+  async change(change: (settings: Settings) => Partial<Settings>) {
+    const settings = await this.#live().call({ method: "settings" }, Settings);
+    await this.saveSettings({ ...settings, ...change(settings) });
   }
 
   async invite() {

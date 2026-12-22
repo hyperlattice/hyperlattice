@@ -7,14 +7,14 @@ use crate::settings::Settings;
 use chrono::{DateTime, Utc};
 use hl_core::{
     Author, Body, ChangeKind, Claim, Digest, Event, Hunk, Loop, LoopAction, LoopId, Machine,
-    MachineId, PlanItem, Post, PostId, Presence, RequestId, Role, SessionId, ToolKind, ToolStatus,
-    Warning, WorktreeId,
+    MachineId, PlanItem, Post, PostId, Presence, RequestId, Role, SessionId, Tool, ToolKind,
+    ToolStatus, Warning, WorktreeId,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -93,6 +93,17 @@ pub enum Call {
         thread: SessionId,
         text: String,
     },
+    /// Starts a thread. From another machine it first waits for that machine's owner, unless
+    /// the owner let the caller in. Replies with `Beginning`.
+    Begin {
+        machine: Option<MachineId>,
+        thread: NewThread,
+    },
+    /// How a thread the caller asked for is doing. Replies with `Beginning`.
+    Begun {
+        machine: Option<MachineId>,
+        id: String,
+    },
     /// The caller's loops as this machine changed them, including changes from before the
     /// caller joined. Replies with `Vec<LoopOp>`, oldest first.
     LoopOps,
@@ -113,6 +124,13 @@ pub enum Call {
     /// Sends a waiting message to the agent, or drops it.
     Admit {
         message: String,
+        approve: bool,
+    },
+    /// Threads that other people want to start here. Replies with `Vec<ThreadRequest>`.
+    Requests,
+    /// Starts a thread that waits, or refuses it.
+    AnswerRequest {
+        id: String,
         approve: bool,
     },
     /// This machine, then every paired one. Replies with `Vec<Machine>`.
@@ -320,6 +338,9 @@ pub enum Message {
     LoopChanged(LoopId),
     /// All messages from other people that now wait for approval.
     Waiting(Vec<GuestMessage>),
+    /// All threads that other people now want to start here. Also sent when one started,
+    /// which changes the settings.
+    Requests(Vec<ThreadRequest>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -493,6 +514,54 @@ pub struct ToolFile {
     pub removed: usize,
     /// Never sent to other machines, which ask for the diff instead.
     pub hunks: Vec<Hunk>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewThread {
+    /// Chosen by whoever asks, so that asking twice doesn't start two.
+    pub id: String,
+    pub worktree: WorktreeId,
+    pub agent: Tool,
+    /// `None` for whatever the agent uses by itself.
+    pub model: Option<String>,
+    pub freedom: Freedom,
+    /// Whether others may join its chat. Always so when another machine asks.
+    pub open: bool,
+    pub text: String,
+}
+
+/// What an agent may do without asking, since nobody sits at its terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Freedom {
+    Read,
+    /// Also change files in the project.
+    Edit,
+    /// Anything its user can do. Never given to people on other machines.
+    Full,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadRequest {
+    pub machine: MachineId,
+    pub name: String,
+    pub at: DateTime<Utc>,
+    pub thread: NewThread,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Beginning {
+    /// The owner of the machine has not answered yet.
+    Waiting,
+    Starting,
+    Started {
+        thread: SessionId,
+    },
+    Declined,
+    Failed {
+        problem: String,
+    },
 }
 
 /// A message to an agent from someone who doesn't own its thread.

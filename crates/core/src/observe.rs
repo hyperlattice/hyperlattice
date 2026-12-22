@@ -18,6 +18,9 @@ pub struct Machine {
     pub online: bool,
     /// When its daemon was last heard from. `None` for this machine.
     pub last_seen: Option<DateTime<Utc>>,
+    /// The agents that can be started on it.
+    #[serde(default)]
+    pub agents: Vec<Tool>,
 }
 
 /// One project, wherever it is cloned. Two clones share an id when their normalized remote

@@ -1,7 +1,8 @@
 //! What a person can configure, kept in `daemon.toml` in the config folder.
 
 use crate::policy::DenyList;
-use hl_core::{SessionId, WorktreeId};
+use crate::protocol::Freedom;
+use hl_core::{MachineId, SessionId, WorktreeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -37,6 +38,11 @@ pub struct Settings {
     /// Threads whose chats others may read and write in, if they can also see the thread's
     /// worktree. Conversations are never shared otherwise.
     pub open_chats: BTreeSet<SessionId>,
+    /// Paired machines whose people may start threads here, and write in open chats, without
+    /// asking each time.
+    pub welcome: BTreeSet<MachineId>,
+    /// What the agents of threads started through Hyperlattice may do.
+    pub freedoms: BTreeMap<SessionId, Freedom>,
     /// Pages shown in the desktop app's Environment tab, by thread.
     pub environments: BTreeMap<SessionId, String>,
     /// The page for T3 Code threads without one of their own.
@@ -65,6 +71,8 @@ impl Default for Settings {
             search_budget: 200,
             changelogs: false,
             open_chats: BTreeSet::new(),
+            welcome: BTreeSet::new(),
+            freedoms: BTreeMap::new(),
             environments: BTreeMap::new(),
             t3_code_url: "http://127.0.0.1:3773".into(),
             paused: false,

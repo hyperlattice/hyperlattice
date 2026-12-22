@@ -3,9 +3,9 @@
 
 use crate::clock::Clock;
 use crate::core::Message as CoreMessage;
-use crate::protocol::{Call, Chat, ChatItem, GuestMessage, Message, Reach, ToolFile};
+use crate::protocol::{Call, Chat, ChatItem, Freedom, GuestMessage, Message, Reach, ToolFile};
 use crate::server::{Access, Shared, json};
-use crate::{diff, peers, share};
+use crate::{diff, peers, share, start};
 use hl_core::{
     AgentEvent, FileDiff, HistoryCursor, MachineId, PlanItem, SessionId, Thread, ThreadState, Tool,
     ToolCall, ToolContent, ToolKind, ToolStatus,
@@ -18,13 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::oneshot;
 
 /// The app asks for an open chat more often than this.
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EVENTS: u32 = 5000;
-const MAX_MESSAGE: usize = 32_000;
+pub(crate) const MAX_MESSAGE: usize = 32_000;
 const MAX_WAITING: usize = 20;
 const MAX_OUTPUT: usize = 4000;
 const MAX_DIFF_LINES: usize = 300;
@@ -124,7 +124,7 @@ pub(crate) async fn answer(
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(work)
@@ -175,7 +175,7 @@ async fn read(
         };
         let reach = match guest {
             Some(_) => Reach::Approval,
-            None => match route(&thread, &source) {
+            None => match route(&thread, &source, None) {
                 Some(Route::T3Code(_)) => Reach::T3Code,
                 Some(Route::Resume { .. }) => Reach::Resume,
                 None => Reach::None,
@@ -568,7 +568,7 @@ enum Route {
     },
 }
 
-fn route(thread: &Thread, source: &Source) -> Option<Route> {
+fn route(thread: &Thread, source: &Source, freedom: Option<Freedom>) -> Option<Route> {
     let id = &thread.native_id;
     // These become arguments, so nothing in them may look like an option.
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -584,16 +584,27 @@ fn route(thread: &Thread, source: &Source) -> Option<Route> {
         let usual = hl_engine::home_dir()?.join(usual);
         (home != usual).then_some((name, home))
     };
+    let free = |agent| {
+        let freedom = freedom.map(|freedom| start::flags(agent, freedom));
+        freedom.into_iter().flatten().map(String::from)
+    };
     match (thread.tool, source) {
         (Tool::T3Code, _) => t3_thread(id).map(Route::T3Code),
         (Tool::ClaudeCode, Source::Claude(log)) => Some(Route::Resume {
             program: "claude",
-            args: vec!["-p".into(), "--resume".into(), id.clone()],
+            args: ["-p".into(), "--resume".into(), id.clone()]
+                .into_iter()
+                .chain(free(Tool::ClaudeCode))
+                .collect(),
             home: home(log, "projects", ".claude", "CLAUDE_CONFIG_DIR"),
         }),
         (Tool::Codex, Source::Codex(log)) => Some(Route::Resume {
             program: "codex",
-            args: vec!["exec".into(), "resume".into(), id.clone(), "-".into()],
+            args: ["exec".into()]
+                .into_iter()
+                .chain(free(Tool::Codex))
+                .chain(["resume".into(), id.clone(), "-".into()])
+                .collect(),
             home: home(log, "sessions", ".codex", "CODEX_HOME"),
         }),
         _ => None,
@@ -633,7 +644,8 @@ fn t3_thread(native: &str) -> Option<String> {
 async fn send(shared: &Arc<Shared>, id: SessionId, text: String) -> Result<(), String> {
     let (thread, source) = find(shared, id).await?;
     let (state, cwd, name) = (thread.state, thread.cwd.clone(), thread.tool.to_string());
-    let route = blocking(move || Ok(route(&thread, &source)))
+    let freedom = shared.settings().freedoms.get(&id).copied();
+    let route = blocking(move || Ok(route(&thread, &source, freedom)))
         .await?
         .ok_or_else(|| format!("Hyperlattice can't send messages to {name}. Continue there"))?;
     let (program, args, home) = match route {
@@ -668,7 +680,15 @@ async fn send(shared: &Arc<Shared>, id: SessionId, text: String) -> Result<(), S
     let (done, outcome) = oneshot::channel();
     let background = shared.clone();
     tokio::spawn(async move {
-        let result = run(program, args, home, cwd, text).await;
+        let agent = Agent {
+            program,
+            args,
+            home,
+            cwd,
+            text,
+            session: None,
+        };
+        let result = run(agent).await;
         let mut rooms = background.chats.lock();
         let room = rooms.entry(id).or_default();
         room.sending = false;
@@ -684,13 +704,50 @@ async fn send(shared: &Arc<Shared>, id: SessionId, text: String) -> Result<(), S
     }
 }
 
-async fn run(
-    program: std::ffi::OsString,
-    args: Vec<String>,
-    home: Option<(&'static str, PathBuf)>,
-    cwd: Option<PathBuf>,
-    text: String,
-) -> Result<(), String> {
+/// Shows a thread as busy until its agent, which was started elsewhere here, is done.
+pub(crate) fn busy(
+    shared: &Arc<Shared>,
+    id: SessionId,
+    agent: tokio::task::JoinHandle<Result<(), String>>,
+) {
+    shared.chats.lock().entry(id).or_default().sending = true;
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let result = agent.await.unwrap_or_else(|error| Err(error.to_string()));
+        let mut rooms = shared.chats.lock();
+        let room = rooms.entry(id).or_default();
+        room.sending = false;
+        room.problem = result.err();
+    });
+}
+
+/// One turn of an agent, without a window.
+pub(crate) struct Agent {
+    pub program: std::ffi::OsString,
+    pub args: Vec<String>,
+    pub home: Option<(&'static str, PathBuf)>,
+    pub cwd: Option<PathBuf>,
+    pub text: String,
+    /// Told the session's ID when Codex prints it.
+    pub session: Option<oneshot::Sender<String>>,
+}
+
+pub(crate) async fn run(agent: Agent) -> Result<(), String> {
+    let Agent {
+        program,
+        args,
+        home,
+        cwd,
+        text,
+        mut session,
+    } = agent;
+    let output = || {
+        if session.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let name = Path::new(&program)
         .file_stem()
         .unwrap_or(&program)
@@ -701,7 +758,7 @@ async fn run(
         command
             .args(&args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(output())
             .stderr(Stdio::piped());
         // The daemon may itself have been started by an agent, whose tools refuse to nest.
         for (key, _) in std::env::vars_os() {
@@ -739,6 +796,22 @@ async fn run(
         let _ = input.write_all(text.as_bytes()).await;
         let _ = input.shutdown().await;
     }
+    if let Some(printed) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(printed).lines();
+            // Reading goes on to the end, or the agent would get stuck.
+            while let Ok(Some(line)) = lines.next_line().await {
+                if session.is_some()
+                    && let Ok(event) = serde_json::from_str::<Value>(&line)
+                    && event["type"] == "thread.started"
+                    && let Some(id) = event["thread_id"].as_str()
+                    && let Some(session) = session.take()
+                {
+                    let _ = session.send(id.to_owned());
+                }
+            }
+        });
+    }
     let output = child
         .wait_with_output()
         .await
@@ -775,6 +848,17 @@ async fn ask(
         .into_iter()
         .find(|machine| machine.id == peer)
         .ok_or(NOT_OPEN)?;
+    if shared.settings().welcome.contains(&peer) {
+        let name = machine.owner.unwrap_or(machine.name);
+        let text = format!(
+            "Message from {name}, who joined this chat through Hyperlattice. The owner of this \
+             machine lets them write here.\n\n{text}"
+        );
+        return send(shared, thread, text).await.map_err(|_| {
+            // The reason can contain paths on this machine.
+            "the agent can't take a message right now. Try again when it is done".into()
+        });
+    }
     {
         let mut rooms = shared.chats.lock();
         let room = rooms.entry(thread).or_default();

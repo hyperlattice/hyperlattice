@@ -11,6 +11,7 @@ use crate::protocol::{
     Call, ChangeQuery, Cursor, Endpoint, Greeting, Message, Request, Status, Subscribed, VERSION,
 };
 use crate::settings::Settings;
+use crate::start::{self, Starts};
 use crate::store::Store;
 use crate::wire::Wire;
 use crate::{fork, panes, query, share};
@@ -98,6 +99,7 @@ pub(crate) struct Shared {
     pub loops: Loops,
     pub hub: Hub,
     pub chats: Chats,
+    pub starts: Starts,
 }
 
 impl Shared {
@@ -106,6 +108,13 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// Changes some settings without losing what others change at the same time.
+    pub fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut settings = self.settings();
+        change(&mut settings);
+        self.save_settings(settings)
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
@@ -131,6 +140,7 @@ impl Shared {
             owner: settings.person,
             online: true,
             last_seen: None,
+            agents: start::agents(),
         }
     }
 
@@ -217,6 +227,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         loops: Loops::load(&home)?,
         hub,
         chats: Chats::default(),
+        starts: Starts::default(),
         home: home.clone(),
     });
     let options = Options {
@@ -612,7 +623,10 @@ fn next_batch(store: &Store, seq: u64) -> Result<Option<(Vec<Message>, u64)>, St
 fn is_quick(call: &Call, access: Access, here: MachineId) -> bool {
     match (access, call) {
         // These check for themselves what a peer may do.
-        (Access::Peer(_), Call::Chat { .. } | Call::Say { .. }) => false,
+        (
+            Access::Peer(_),
+            Call::Chat { .. } | Call::Say { .. } | Call::Begin { .. } | Call::Begun { .. },
+        ) => false,
         // Peers may only ask about this machine, and `share` refuses everything else.
         (Access::Peer(_), _) => true,
         (
@@ -682,6 +696,9 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
     match call {
         Call::Chat { .. } | Call::Say { .. } | Call::Waiting | Call::Admit { .. } => {
             chat::answer(shared, access, call).await
+        }
+        Call::Begin { .. } | Call::Begun { .. } | Call::Requests | Call::AnswerRequest { .. } => {
+            start::answer(shared, access, call).await
         }
         // `is_quick` sends everything else that peers ask to `share`.
         _ if matches!(access, Access::Peer(_)) => Err("unexpected request".into()),

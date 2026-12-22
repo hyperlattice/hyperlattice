@@ -81,6 +81,7 @@ pub fn members(shared: &Shared) -> Vec<Machine> {
             owner: Some(m.person),
             online: m.online,
             last_seen: None,
+            agents: Vec::new(),
         })
         .collect()
 }
