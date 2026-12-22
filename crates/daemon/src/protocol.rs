@@ -13,8 +13,9 @@ use hl_core::{
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use uuid::Uuid;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -201,6 +202,106 @@ pub enum Call {
     ManageHub {
         request: hl_hub::client::Management,
     },
+
+    /// Starts the server behind the app if needed. Replies with an address that signs this
+    /// user in to it once.
+    OpenWorkspace,
+    /// Replies with `Links`.
+    Links,
+    /// Makes a link that connects another device to this one. Replies with `DeviceInvite`.
+    InviteDevice {
+        access: Access,
+    },
+    WithdrawInvite {
+        id: Uuid,
+    },
+    /// Reads an invitation without using it. Replies with `Offer`.
+    ReadInvite {
+        link: String,
+    },
+    /// Links this device with the one that made the invitation. Replies with `Links`.
+    AcceptInvite {
+        link: String,
+        /// What the other device may do here.
+        gives: Access,
+    },
+    /// Replies with an address that signs this user in to a linked device's server once.
+    SignIn {
+        device: String,
+    },
+    Unlink {
+        device: String,
+    },
+    /// Chooses the projects that guests see, by their IDs in this machine's server.
+    ShareProjects {
+        projects: Vec<String>,
+    },
+    /// What other people call this user.
+    Introduce {
+        name: String,
+    },
+    /// Shuts other people out for now. The user's own devices stay connected.
+    Pause {
+        paused: bool,
+    },
+}
+
+/// What a linked device may do on another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    None,
+    /// Someone else: the shared projects, and agents that ask before they do more than edit.
+    Guest,
+    /// The same person: everything.
+    Owner,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Person {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Links {
+    /// This user and this device, as others see them.
+    pub person: Person,
+    pub name: String,
+    pub paused: bool,
+    pub shared_projects: Vec<String>,
+    pub devices: Vec<LinkedDevice>,
+    pub invites: Vec<DeviceInvite>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkedDevice {
+    pub id: String,
+    pub person: Person,
+    pub name: String,
+    /// What it may do here.
+    pub gives: Access,
+    /// What this device may do there.
+    pub gets: Access,
+    pub online: bool,
+    /// Where its server answers on this machine.
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceInvite {
+    pub id: Uuid,
+    pub access: Access,
+    pub expires_at: DateTime<Utc>,
+    /// Only known when it is made.
+    pub link: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Offer {
+    pub person: String,
+    pub device: String,
+    pub access: Access,
 }
 
 /// Identifies the thread an agent call is made for.

@@ -1,7 +1,6 @@
-import { EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
 import {
-  ChevronRightIcon,
   EllipsisIcon,
   FolderKeyIcon,
   LaptopIcon,
@@ -13,26 +12,20 @@ import {
   UnplugIcon,
   UserPlusIcon,
 } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { useId, useState } from "react";
 
-import {
-  Menu,
-  MenuCheckboxItem,
-  MenuItem,
-  MenuPopup,
-  MenuSeparator,
-  MenuTrigger,
-} from "../components/ui/menu";
+import { openCommandPalette } from "../commandPaletteBus";
 import { SidebarHeaderIconButton } from "../components/sidebar/SidebarThreadHeader";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../components/ui/menu";
 import { cn } from "../lib/utils";
 import { useProjects } from "../state/entities";
 import { Initial } from "./Initial";
-import { daemon, useDaemon } from "./daemon";
+import { device, useAction, useLinks } from "./links";
+import { type Device, type Person, usePeople } from "./people-state";
 import { type Opened, PeopleDialog } from "./PeopleDialogs";
-import { nameOf, peopleOf, type Person, useAction, workingOn } from "./group";
-import type { Machine } from "./protocol";
 
-const environmentOf = (machine: Machine) => EnvironmentId.make(machine.id);
+const environmentsOf = (person: Person) =>
+  person.devices.flatMap(({ environment }) => (environment === null ? [] : [environment]));
 
 /** Who is here. Choosing a person shows their devices, and choosing one starts a thread on it. */
 export function People({
@@ -48,30 +41,36 @@ export function People({
   /** The device of the thread on screen. */
   active: EnvironmentId | null;
 }) {
-  const snapshot = useDaemon();
-  const [alone, setAlone] = useState(false);
+  const { links, problem: unreachable, invitation } = useLinks();
+  const [picked, setPicked] = useState<string | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
   const { problem, run } = useAction();
   const heading = useId();
-  const people = peopleOf(snapshot);
-  const { settings, requests, waiting } = snapshot;
-  const everyone = people.flatMap(({ machines }) => machines.map(environmentOf));
+  const people = usePeople();
+  const everyone = people.flatMap(environmentsOf);
+  if (!links) return null;
 
   // The list below shows only the chosen person's threads, so its filter also says who that is.
   const chosen =
-    people.length > 1
-      ? people.find(({ machines }) => {
-          const theirs = new Set(machines.map(environmentOf));
-          return everyone.every((id) => excluded.has(id) !== theirs.has(id));
-        })
-      : alone
-        ? people[0]
-        : undefined;
+    people.find(({ key }) => key === picked) ??
+    people.find((person) => {
+      const theirs = new Set(environmentsOf(person));
+      return (
+        theirs.size > 0 &&
+        theirs.size < everyone.length &&
+        everyone.every((id) => excluded.has(id) !== theirs.has(id))
+      );
+    });
   const choose = (person: Person) => {
-    if (people.length < 2) return setAlone(!alone);
-    const theirs = new Set(person.machines.map(environmentOf));
-    onFilter(new Set(person === chosen ? [] : everyone.filter((id) => !theirs.has(id))));
+    const theirs = new Set(person === chosen ? [] : environmentsOf(person));
+    setPicked(person === chosen ? null : person.key);
+    onFilter(new Set(theirs.size === 0 ? [] : everyone.filter((id) => !theirs.has(id))));
   };
+  const close = () => {
+    setOpened(null);
+    device.dismissInvitation();
+  };
+  const trouble = problem ?? unreachable;
 
   return (
     <section aria-labelledby={heading} className="px-(--sidebar-content-inset) pt-1 pb-1">
@@ -84,7 +83,7 @@ export function People({
         </h2>
         <SidebarHeaderIconButton
           label="Add people and devices"
-          onClick={() => setOpened({ kind: "invite" })}
+          onClick={() => setOpened({ kind: "add" })}
         >
           <PlusIcon />
         </SidebarHeaderIconButton>
@@ -99,17 +98,14 @@ export function People({
           <MenuPopup align="end" className="w-56">
             <MenuItem onClick={() => setOpened({ kind: "share" })}>
               <FolderKeyIcon />
-              Choose what to share…
+              Choose shared projects…
             </MenuItem>
-            <MenuItem
-              disabled={!settings}
-              onClick={() => void run(() => daemon.change(({ paused }) => ({ paused: !paused })))}
-            >
-              {settings?.paused ? <PlayIcon /> : <PauseIcon />}
-              {settings?.paused ? "Resume sharing" : "Pause sharing"}
+            <MenuItem onClick={() => void run(() => device.pause(!links.paused))}>
+              {links.paused ? <PlayIcon /> : <PauseIcon />}
+              {links.paused ? "Resume sharing" : "Pause sharing"}
             </MenuItem>
             <MenuSeparator />
-            <MenuItem onClick={() => setOpened({ kind: "invite" })}>
+            <MenuItem onClick={() => setOpened({ kind: "add" })}>
               <UserPlusIcon />
               Add people and devices…
             </MenuItem>
@@ -133,11 +129,11 @@ export function People({
             className="col-span-full grid grid-rows-[1fr] transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none starting:grid-rows-[0fr] starting:opacity-0"
           >
             <ul className="mb-1 flex min-h-0 flex-col gap-px overflow-hidden rounded-xl bg-sidebar-control-surface p-1">
-              {chosen.machines.map((machine) => (
-                <Device
-                  key={machine.id}
-                  machine={machine}
-                  active={active === environmentOf(machine)}
+              {chosen.devices.map((entry) => (
+                <DeviceRow
+                  key={entry.key}
+                  device={entry}
+                  active={active !== null && active === entry.environment}
                   onNewThread={onNewThread}
                   open={setOpened}
                 />
@@ -148,7 +144,7 @@ export function People({
         {people.length === 1 ? (
           <button
             type="button"
-            onClick={() => setOpened({ kind: "invite" })}
+            onClick={() => setOpened({ kind: "add" })}
             className="group flex cursor-pointer flex-col items-center gap-1 rounded-xl p-1 text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span className="flex aspect-square w-full max-w-14 items-center justify-center rounded-[28%] border-[1.5px] border-sidebar-muted-foreground/35 border-dashed group-hover:border-sidebar-muted-foreground/70">
@@ -159,45 +155,29 @@ export function People({
         ) : null}
       </div>
 
-      <ul className="mt-1 flex flex-col gap-px empty:hidden">
-        {requests.map((request) => (
-          <Ask
-            key={request.thread.id}
-            name={request.name}
-            onClick={() => setOpened({ kind: "request", request })}
+      {links.paused ? (
+        <p className="mt-1 flex items-center gap-2 rounded-md px-2 py-1 text-sidebar-muted-foreground text-xs">
+          <PauseIcon className="size-3.5 shrink-0" />
+          <span className="flex-1">Sharing is paused</span>
+          <button
+            type="button"
+            className="cursor-pointer font-medium text-sidebar-foreground hover:underline"
+            onClick={() => void run(() => device.pause(false))}
           >
-            wants to start a thread
-          </Ask>
-        ))}
-        {waiting.map((message) => (
-          <Ask
-            key={message.id}
-            name={message.name}
-            onClick={() => setOpened({ kind: "message", message })}
-          >
-            wrote to your agent
-          </Ask>
-        ))}
-        {settings?.paused ? (
-          <li className="flex items-center gap-2 rounded-md px-2 py-1 text-sidebar-muted-foreground text-xs">
-            <PauseIcon className="size-3.5 shrink-0" />
-            <span className="flex-1">Sharing is paused</span>
-            <button
-              type="button"
-              className="cursor-pointer font-medium text-sidebar-foreground hover:underline"
-              onClick={() => void run(() => daemon.change(() => ({ paused: false })))}
-            >
-              Resume
-            </button>
-          </li>
-        ) : null}
-      </ul>
-      {problem ? (
-        <p role="alert" className="px-2 pt-1 text-destructive-foreground text-xs">
-          {problem}
+            Resume
+          </button>
         </p>
       ) : null}
-      <PeopleDialog opened={opened} close={() => setOpened(null)} />
+      {trouble ? (
+        <p role="alert" className="px-2 pt-1 text-destructive-foreground text-xs">
+          {trouble}
+        </p>
+      ) : null}
+      <PeopleDialog
+        opened={opened ?? (invitation === null ? null : { kind: "join", link: invitation })}
+        open={setOpened}
+        close={close}
+      />
     </section>
   );
 }
@@ -213,13 +193,15 @@ function Tile({
   quiet: boolean;
   onClick: () => void;
 }) {
-  const { name, you, online, working, asks } = person;
+  const { name, you, devices } = person;
+  const online = devices.some((entry) => entry.online);
+  const working = devices.reduce((sum, entry) => sum + entry.working, 0);
   const state = !online ? "offline" : working > 0 ? `${working} working` : "online";
   return (
     <button
       type="button"
       aria-expanded={chosen}
-      aria-label={`${you ? "You" : name}, ${state}${asks > 0 ? `, ${asks} waiting for you` : ""}`}
+      aria-label={`${you ? "You" : name}, ${state}`}
       title={you ? `${name} (you)` : name}
       onClick={onClick}
       className="group flex min-w-0 cursor-pointer flex-col items-center gap-1 rounded-xl p-1 outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -246,11 +228,6 @@ function Tile({
             ) : null}
           </span>
         ) : null}
-        {asks > 0 ? (
-          <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full border-2 border-sidebar bg-warning px-0.5 font-semibold text-[10px] text-black tabular-nums leading-none">
-            {asks}
-          </span>
-        ) : null}
       </span>
       <span
         className={cn(
@@ -264,55 +241,54 @@ function Tile({
   );
 }
 
-function Device({
-  machine,
+function DeviceRow({
+  device: { name, here, online, environment, link, problem, working },
   active,
   onNewThread,
   open,
 }: {
-  machine: Machine;
+  device: Device;
   active: boolean;
   onNewThread: (project: ScopedProjectRef) => void;
   open: (opened: Opened) => void;
 }) {
-  const { status, threads, settings } = useDaemon();
-  const environment = environmentOf(machine);
   const projects = useProjects()
     .filter(({ environmentId }) => environmentId === environment)
     .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const { problem, run } = useAction();
-  const here = machine.id === status?.machine.id;
-  const working = workingOn(machine.id, threads.values());
   const latest = projects[0];
-  const ready = machine.online && latest !== undefined && machine.agents.length > 0;
-  const welcome = settings?.welcome.includes(machine.id) ?? false;
-  const Icon = /book|laptop|air\b/i.test(machine.name) ? LaptopIcon : MonitorIcon;
+  // Nobody adds projects on someone else's device.
+  const mayAdd = link === null || link.gets === "owner";
+  const ready = online && environment !== null && (latest !== undefined || mayAdd);
+  const Icon = /book|laptop|air\b/i.test(name) ? LaptopIcon : MonitorIcon;
 
   let detail = projects.map(({ title }) => title).join(", ");
-  if (problem) detail = problem;
-  else if (!machine.online) detail = "Offline";
-  else if (!latest) detail = here ? "No projects yet" : "Nothing shared with you yet";
-  else if (machine.agents.length === 0) detail = "No Claude or Codex to start there";
+  if (link?.gets === "none") detail = "Can use your shared projects";
+  else if (link && !link.online) detail = "Offline";
+  else if (!online) detail = problem ?? "Connecting…";
+  else if (!latest) detail = mayAdd ? "Add a project" : "Nothing shared with you yet";
+
+  const start = () => {
+    if (environment !== null && latest) onNewThread(scopeProjectRef(environment, latest.id));
+    else openCommandPalette({ open: "add-project" });
+  };
 
   return (
     <li className="group/device relative flex items-center">
       <button
         type="button"
         disabled={!ready}
-        title={ready ? `New thread on ${machine.name}` : undefined}
-        onClick={() => latest && onNewThread(scopeProjectRef(environment, latest.id))}
+        title={ready ? `${latest ? "New thread" : "Add a project"} on ${name}` : detail}
+        onClick={start}
         className={cn(
           "flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:cursor-default disabled:hover:bg-transparent",
           active && "bg-sidebar-row-active",
-          !here && "pe-8",
+          link && "pe-8",
         )}
       >
         <Icon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
-        <span className={cn("min-w-0 flex-1", !machine.online && "opacity-60")}>
+        <span className={cn("min-w-0 flex-1", !online && "opacity-60")}>
           <span className="flex items-baseline gap-1.5">
-            <span className="truncate font-medium text-sidebar-foreground text-sm">
-              {machine.name}
-            </span>
+            <span className="truncate font-medium text-sidebar-foreground text-sm">{name}</span>
             <span className="shrink-0 text-2xs text-sidebar-muted-foreground">
               {working > 0 ? `${working} working` : here ? "This device" : ""}
             </span>
@@ -323,66 +299,28 @@ function Device({
           <SquarePenIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground opacity-0 group-focus-within/device:opacity-100 group-hover/device:opacity-100" />
         ) : null}
       </button>
-      {here ? null : (
+      {link ? (
         <Menu>
           <MenuTrigger
-            aria-label={`Options for ${machine.name}`}
+            aria-label={`Options for ${name}`}
             className="absolute right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
             <EllipsisIcon className="size-4" />
           </MenuTrigger>
-          <MenuPopup align="end" className="w-72">
-            <MenuCheckboxItem
-              checked={welcome}
-              onCheckedChange={(on) =>
-                void run(() =>
-                  daemon.change((now) => ({
-                    welcome: on
-                      ? [...new Set([...now.welcome, machine.id])]
-                      : now.welcome.filter((id) => id !== machine.id),
-                  })),
-                )
-              }
-            >
-              {nameOf(machine)} can start threads here without asking
-            </MenuCheckboxItem>
-            <MenuSeparator />
-            <MenuItem
-              variant="destructive"
-              onClick={() => open({ kind: "unpair", machine: machine.id })}
-            >
+          <MenuPopup align="end" className="w-52">
+            {link.gives === "guest" ? (
+              <MenuItem onClick={() => open({ kind: "share" })}>
+                <FolderKeyIcon />
+                Choose shared projects…
+              </MenuItem>
+            ) : null}
+            <MenuItem variant="destructive" onClick={() => open({ kind: "unlink", link })}>
               <UnplugIcon />
               Disconnect…
             </MenuItem>
           </MenuPopup>
         </Menu>
-      )}
-    </li>
-  );
-}
-
-function Ask({
-  name,
-  onClick,
-  children,
-}: {
-  name: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <li>
-      <button
-        type="button"
-        onClick={onClick}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-lg bg-warning/10 px-2 py-1.5 text-left text-xs outline-none hover:bg-warning/18 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-      >
-        <Initial name={name} className="size-5 shrink-0 rounded-md" />
-        <span className="min-w-0 flex-1 truncate">
-          <b className="font-medium">{name}</b> {children}
-        </span>
-        <ChevronRightIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-      </button>
+      ) : null}
     </li>
   );
 }

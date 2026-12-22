@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 eyre.workspace = true
 futures-util.workspace = true
@@ -21,6 +22,7 @@ hl-loop.workspace = true
 hl-mux.workspace = true
 if-addrs.workspace = true
 ignore.workspace = true
+iroh.workspace = true
 notify.workspace = true
 regex.workspace = true
 reqwest = {version="0.13",default-features=false,features=["rustls-no-provider","json"] }

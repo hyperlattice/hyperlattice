@@ -14,6 +14,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import type { Unresolved } from "~/i18n/messages";
+import { useHost } from "../../hyperlattice/people-state";
 import { useEnvironmentScope } from "../../state/session";
 
 interface ComposerPendingApprovalActionsProps {
@@ -56,6 +57,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
 }: ComposerPendingApprovalActionsProps) {
   const gt = useGT();
   const m = useMessages();
+  const host = useHost(environmentId);
   const canRememberApproval = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   // Provider options carry server-authored labels; only the built-in defaults are translated.
   const options: ReadonlyArray<ProviderApprovalOption> =
@@ -70,6 +72,9 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
       option.decision !== "accept" &&
       (option.scope !== "project" || canRememberApproval),
   );
+  if (host !== null) {
+    return <p className="text-muted-foreground text-sm">Waiting for {host} to allow this</p>;
+  }
 
   return (
     <>

@@ -3,32 +3,33 @@
   "productName": "Hyperlattice",
   "identifier": "dev.hyperlattice.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev:ui",
-    "beforeBuildCommand": "npm run build:ui",
-    "devUrl": "http://127.0.0.1:5733",
-    "frontendDist": "../../../ui/apps/web/dist"
+    "frontendDist": "../start"
   },
   "app": {
-    "windows": [
-      {
-        "title": "Hyperlattice",
-        "width": 1200,
-        "height": 800,
-        "minWidth": 760,
-        "minHeight": 480
-      }
-    ],
+    "withGlobalTauri": true,
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' data: blob: ipc: http://ipc.localhost ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:",
-      "dangerousDisableAssetCspModification": ["style-src"]
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
     }
   },
-  "plugins": { "deep-link": { "desktop": { "schemes": ["hyperlattice"] } } },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "hyperlattice"
+        ]
+      }
+    }
+  },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "app", "dmg"],
+    "targets": [
+      "nsis",
+      "app",
+      "dmg"
+    ],
     "category": "DeveloperTool",
-    "shortDescription": "See what your coding agents change, as they change it",
+    "shortDescription": "Coding agents on all your devices, together with others",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

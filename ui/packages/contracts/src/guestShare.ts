@@ -66,7 +66,8 @@ export type GuestShareCreateResult = typeof GuestShareCreateResult.Type;
 
 const GUEST_SHARE_CREATE_MESSAGES = {
   disabled: "Guest links are off. Turn them on in Settings > Labs.",
-  connect_unavailable: "Guest links need a running T3 Connect tunnel.",
+  connect_unavailable:
+    "This computer could not get a public address. Check its internet connection and try again.",
   thread_unavailable: "This thread cannot be shared.",
   read_failed: "Failed to read the shared thread.",
   changed: "The guest link changed while it was being created.",
@@ -117,6 +118,8 @@ export const GuestSubmitRequest = Schema.Struct({
 export type GuestSubmitRequest = typeof GuestSubmitRequest.Type;
 
 export const GUEST_ROUTE_PREFIX = "/api/guest";
+/** Closes a guest's WebSocket when its session is not valid (any more), like a 403. */
+export const GUEST_STREAM_REFUSED = 4403;
 /** The guest page and guest routes name the share they mean with this query parameter. */
 export const GUEST_SHARE_PARAM = "share";
 

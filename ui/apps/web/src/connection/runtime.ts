@@ -1,6 +1,6 @@
 import * as ClientState from "@t3tools/client-runtime/state/client-state";
 import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
-import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
+import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
@@ -13,7 +13,6 @@ import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
 
 import { isGuestPage } from "../guestPage";
-import { driver, registrations } from "../hyperlattice/environment";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 import * as Runtime from "../lib/runtime";
@@ -65,7 +64,6 @@ const layerProvidedClientConnection = layerClientState.pipe(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
       pingInterval: "10 seconds",
-      driver,
     }),
   ),
   Layer.provideMerge(
@@ -73,11 +71,6 @@ const layerProvidedClientConnection = layerClientState.pipe(
       Runtime.layer,
       layerProvidedConnectionPlatform,
       BackgroundActivityReporter.layerObserver,
-      // Last, so that it replaces the platform's own: machines come from Hyperlattice's daemon.
-      Layer.succeed(
-        PlatformConnectionSource.PlatformConnectionSource,
-        PlatformConnectionSource.PlatformConnectionSource.of({ registrations }),
-      ),
     ),
   ),
 );

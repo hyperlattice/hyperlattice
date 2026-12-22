@@ -1,0 +1,338 @@
+/**
+ * What someone else's linked device may do here. It sees only the projects the owner shares, and anything this file
+ * does not name is refused, so that new requests start out closed.
+ */
+import {
+  AssetCreateUrlInput,
+  AuthSettingsWriteScope,
+  EnvironmentAuthorizationError,
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2Command,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadLaunchInput,
+  type ProjectId,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+  type RuntimeMode,
+  ThreadId,
+  WS_METHODS,
+} from "@t3tools/contracts";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Read on every request, so it must not wait for a fiber.
+import { randomUUID } from "node:crypto";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- See below.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- See above.
+import * as NodePath from "node:path";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import * as ServerConfig from "../config.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { noteGuest } from "./guestThreads.ts";
+
+/** Written by the daemon: the IDs of the projects that guests see. */
+const SHARED_PROJECTS = "shared-projects.json";
+
+/** What a request needs: nothing more, a thread in a shared project, or a folder of one. */
+const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">> = {
+  [WS_METHODS.serverProbe]: "always",
+  [WS_METHODS.serverGetConfig]: "always",
+  [WS_METHODS.serverGetProviderRuntimeModeLimits]: "always",
+  [WS_METHODS.serverReportClientActivity]: "always",
+  [WS_METHODS.subscribeServerConfig]: "always",
+  [WS_METHODS.subscribeServerLifecycle]: "always",
+  [WS_METHODS.assetsPersistChatAttachments]: "always",
+  [WS_METHODS.attachmentsCreateUploadUrl]: "always",
+  [WS_METHODS.attachmentsDelete]: "always",
+  // These three check for themselves.
+  [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: "always",
+  [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: "always",
+  [ORCHESTRATION_V2_WS_METHODS.launchThread]: "always",
+  [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: "thread",
+  [ORCHESTRATION_V2_WS_METHODS.searchThread]: "thread",
+  [WS_METHODS.subscribeWorktreeSetup]: "thread",
+  [WS_METHODS.subscribeVcsStatus]: "folder",
+  [WS_METHODS.subscribeVcsBranch]: "folder",
+  [WS_METHODS.vcsRefreshBranch]: "folder",
+  [WS_METHODS.vcsRefreshStatus]: "folder",
+  [WS_METHODS.vcsListRefs]: "folder",
+  [WS_METHODS.assetsCreateUrl]: "asset",
+};
+
+const decodeThread = Schema.decodeUnknownOption(Schema.Struct({ threadId: ThreadId }));
+const decodeFolder = Schema.decodeUnknownOption(Schema.Struct({ cwd: Schema.String }));
+const decodeAsset = Schema.decodeUnknownOption(Schema.toType(AssetCreateUrlInput));
+const decodeShared = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+
+export class GuestRefusal extends Schema.TaggedError<GuestRefusal>()("GuestRefusal", {
+  message: Schema.String,
+}) {}
+
+const refuse = (message: string) => Effect.fail(new GuestRefusal({ message }));
+const NOT_SHARED = "This isn't shared with you.";
+const OWNER_DECIDES = "Only the owner of this device can do this.";
+
+/** Guests may let an agent edit the project. The owner answers whatever it asks beyond that. */
+const limited = (mode: RuntimeMode): RuntimeMode =>
+  mode === "approval-required" ? mode : "auto-accept-edits";
+const isLimited = (mode: RuntimeMode) => limited(mode) === mode;
+/** Agents that keep to that limit on every system. Cursor's has no file sandbox on Windows, for one. */
+const LIMITED_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "codex"]);
+export const forGuests = (driver: ProviderDriverKind) => LIMITED_DRIVERS.has(driver);
+
+const folderKey = (path: string) => {
+  const full = NodePath.resolve(path);
+  return process.platform === "win32" ? full.toLowerCase() : full;
+};
+
+export interface Guest {
+  readonly check: (
+    method: string,
+    payload: unknown,
+  ) => Effect.Effect<void, EnvironmentAuthorizationError>;
+  /** Leaves out what is not shared. The place in the stream is kept. */
+  readonly shell: (item: OrchestrationV2ShellStreamItem) => OrchestrationV2ShellStreamItem;
+  readonly command: (command: OrchestrationV2Command) => Effect.Effect<void, GuestRefusal>;
+  readonly launch: (
+    input: OrchestrationV2ThreadLaunchInput,
+  ) => Effect.Effect<OrchestrationV2ThreadLaunchInput, GuestRefusal>;
+}
+
+/** The guest on the other end of this connection, if it is one. */
+export const CurrentGuest = Context.Reference<Guest | null>("hyperlattice/CurrentGuest", {
+  defaultValue: () => null,
+});
+
+export const make = Effect.gen(function* () {
+  const { baseDir } = yield* ServerConfig.ServerConfig;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* ProjectService.ProjectService;
+  const providers = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const file = NodePath.join(baseDir, SHARED_PROJECTS);
+  // What this connection was shown. Worktrees are outside their project's folder.
+  const shown = new Set<ThreadId>();
+  const folders = new Set<string>();
+
+  const shared = (): ReadonlySet<string> => {
+    try {
+      return new Set(Option.getOrElse(decodeShared(NodeFS.readFileSync(file, "utf8")), () => []));
+    } catch {
+      return new Set();
+    }
+  };
+  const isShared = (project: ProjectId) => shared().has(project);
+
+  const threadOf = (id: ThreadId) =>
+    threads.getThreadShell(id).pipe(
+      Effect.orElseSucceed(() => null),
+      Effect.map((thread) => (thread !== null && isShared(thread.projectId) ? thread : null)),
+    );
+  const seesFolder = Effect.fnUntraced(function* (path: string) {
+    const key = folderKey(path);
+    if (folders.has(key)) return true;
+    for (const id of shared()) {
+      const project = yield* projects
+        .getById(id as ProjectId)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(project) && folderKey(project.value.workspaceRoot) === key) return true;
+    }
+    return false;
+  });
+  /** An agent must not start in a folder the guest merely names. */
+  const checkPlace = Effect.fnUntraced(function* (
+    strategy: { readonly type: string; readonly worktreePath?: string } | undefined,
+  ) {
+    if (strategy?.type !== "existing_worktree") return;
+    if (strategy.worktreePath === undefined || !(yield* seesFolder(strategy.worktreePath))) {
+      return yield* refuse(NOT_SHARED);
+    }
+  });
+  const checkAgent = Effect.fnUntraced(function* (id: ProviderInstanceId) {
+    const provider = yield* providers.getInstance(id);
+    if (provider === undefined || !forGuests(provider.driverKind)) {
+      return yield* refuse("On someone else's device you can only use Claude Code and Codex.");
+    }
+  });
+  const note = (thread: ThreadId) =>
+    Effect.try({
+      try: () => noteGuest(baseDir, thread),
+      catch: () => new GuestRefusal({ message: "The owner's device could not save this." }),
+    });
+  const sees = Effect.fnUntraced(function* (method: string, payload: unknown) {
+    switch (Object.hasOwn(ALLOWED, method) ? ALLOWED[method] : undefined) {
+      case "always":
+        return true;
+      case "thread": {
+        const input = decodeThread(payload);
+        return Option.isSome(input) && (yield* threadOf(input.value.threadId)) !== null;
+      }
+      case "folder": {
+        const input = decodeFolder(payload);
+        return Option.isSome(input) && (yield* seesFolder(input.value.cwd));
+      }
+      case "asset": {
+        const input = decodeAsset(payload);
+        if (Option.isNone(input)) return false;
+        const { resource } = input.value;
+        switch (resource._tag) {
+          // Its ID is random, and only comes with the thread it is in.
+          case "attachment":
+          case "environment-theme-background":
+            return true;
+          case "tool-output-image":
+            return (yield* threadOf(resource.threadId)) !== null;
+          case "project-favicon":
+            return yield* seesFolder(resource.cwd);
+          default:
+            return false;
+        }
+      }
+      default:
+        return false;
+    }
+  });
+
+  const show = (thread: { readonly id: ThreadId; readonly worktreePath: string | null }) => {
+    shown.add(thread.id);
+    if (thread.worktreePath !== null) folders.add(folderKey(thread.worktreePath));
+  };
+
+  return {
+    check: (method, payload) =>
+      sees(method, payload).pipe(
+        Effect.flatMap((allowed) =>
+          allowed
+            ? Effect.void
+            : Effect.fail(
+                new EnvironmentAuthorizationError({
+                  message: NOT_SHARED,
+                  requiredScope: AuthSettingsWriteScope,
+                }),
+              ),
+        ),
+      ),
+    shell: (item) => {
+      switch (item.kind) {
+        case "synchronized":
+        case "snapshot-required":
+        case "cursor":
+          return item;
+        case "snapshot": {
+          const visible = shared();
+          const { olderSettled: _older, ...snapshot } = item.snapshot;
+          const { resolvedRepositoryIdentityRoots: _roots, ...rest } = item;
+          const keep = <T extends { readonly projectId: ProjectId }>(threads: ReadonlyArray<T>) =>
+            threads.filter((thread) => visible.has(thread.projectId));
+          const kept = {
+            ...snapshot,
+            projects: snapshot.projects.filter((project) => visible.has(project.id)),
+            threads: keep(snapshot.threads),
+            archivedThreads: keep(snapshot.archivedThreads),
+          };
+          for (const project of kept.projects) folders.add(folderKey(project.workspaceRoot));
+          for (const thread of [...kept.threads, ...kept.archivedThreads]) show(thread);
+          return { ...rest, snapshot: kept };
+        }
+        case "project.updated":
+          if (!isShared(item.project.id)) return { kind: "cursor", sequence: item.sequence };
+          folders.add(folderKey(item.project.workspaceRoot));
+          return item;
+        case "project.removed":
+          return isShared(item.projectId) ? item : { kind: "cursor", sequence: item.sequence };
+        case "thread.updated":
+          if (isShared(item.thread.projectId)) {
+            show(item.thread);
+            return item;
+          }
+          // It may have moved out of a shared project.
+          return shown.delete(item.thread.id)
+            ? {
+                kind: "thread.removed",
+                sequence: item.sequence,
+                location: item.location,
+                threadId: item.thread.id,
+              }
+            : { kind: "cursor", sequence: item.sequence };
+        case "thread.patched":
+        case "thread.removed":
+          return shown.has(item.threadId) ? item : { kind: "cursor", sequence: item.sequence };
+        default: {
+          const _exhaustive: never = item;
+          return _exhaustive;
+        }
+      }
+    },
+    command: Effect.fnUntraced(function* (command) {
+      switch (command.type) {
+        case "message.dispatch": {
+          const thread = yield* threadOf(command.threadId);
+          if (thread === null) return yield* refuse(NOT_SHARED);
+          // Only the server itself sends these.
+          const own = [command.guestMessageId, command.notification, command.linkedSender];
+          if (own.some((field) => field !== undefined)) return yield* refuse(OWNER_DECIDES);
+          if (command.dispatchMode.type === "defer_start") {
+            yield* checkPlace(command.dispatchMode.workspaceStrategy);
+          }
+          if (!isLimited(thread.runtimeMode)) {
+            return yield* refuse(
+              "This thread's agent may do anything on its owner's device, so only they can write to it. Start a new thread, or ask them to lower its access.",
+            );
+          }
+          if (command.sourcePlanRef && !(yield* threadOf(command.sourcePlanRef.threadId))) {
+            return yield* refuse(NOT_SHARED);
+          }
+          yield* checkAgent((command.modelSelection ?? thread.modelSelection).instanceId);
+          return yield* note(thread.id);
+        }
+        case "thread.model-selection.set":
+        case "queued-run.edit": {
+          const thread = yield* threadOf(command.threadId);
+          if (thread === null) return yield* refuse(NOT_SHARED);
+          if (command.modelSelection) yield* checkAgent(command.modelSelection.instanceId);
+          return yield* note(thread.id);
+        }
+        case "run.interrupt":
+        case "thread.stop":
+        case "thread.visit":
+        case "thread.interaction-mode.set":
+        case "queued-run.cancel":
+        case "queued-run.reorder":
+        case "queue.resume":
+        case "queued-message.promote-to-steer":
+          if ((yield* threadOf(command.threadId)) === null) return yield* refuse(NOT_SHARED);
+          return;
+        default:
+          return yield* refuse(OWNER_DECIDES);
+      }
+    }),
+    launch: Effect.fnUntraced(function* (input) {
+      if (!isShared(input.projectId)) return yield* refuse(NOT_SHARED);
+      yield* checkPlace(input.workspaceStrategy);
+      yield* checkAgent(input.modelSelection.instanceId);
+      if (input.threadId !== undefined) {
+        const existing = yield* threads
+          .getThreadShell(input.threadId)
+          .pipe(Effect.mapError(() => new GuestRefusal({ message: NOT_SHARED })));
+        if (existing !== null && !(isShared(existing.projectId) && isLimited(existing.runtimeMode))) {
+          return yield* refuse(OWNER_DECIDES);
+        }
+      }
+      const threadId = input.threadId ?? ThreadId.make(randomUUID());
+      yield* note(threadId);
+      return { ...input, threadId, runtimeMode: limited(input.runtimeMode) };
+    }),
+  } satisfies Guest;
+});

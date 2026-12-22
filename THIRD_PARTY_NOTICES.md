@@ -2,7 +2,7 @@
 
 ## T3 Code
 
-The desktop app's interface in `ui/` is an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code, copied at commit `7249b0aff7ad555a6c8777729abadd4d3d7e059f` and changed. Hyperlattice is not made by, affiliated with, or endorsed by T3 Tools Inc. The license covers the code and not T3's names, logos or icons, which are replaced. See `ui/LICENSE` and `ui/TRADEMARK.md`.
+The desktop app's interface and server in `ui/` are an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code, copied at commit `7249b0aff7ad555a6c8777729abadd4d3d7e059f` and changed. Hyperlattice is not made by, affiliated with, or endorsed by T3 Tools Inc. The license covers the code and not T3's names, logos or icons, which are replaced. See `ui/LICENSE` and `ui/TRADEMARK.md`.
 
 The older interface in `apps/desktop/src` is adapted from the same project.
 

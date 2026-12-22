@@ -2,7 +2,7 @@
 
 Hyperlattice is being rebuilt as a coordination layer for coding agents across tools and machines. Keep using T3 Code, Claude Code, Codex, Cursor or whatever you like. Hyperlattice's job is to show what every agent is changing and warn before two of them collide.
 
-This is an experimental build. Start locally, then [pair machines](docs/peers.md), [set up a loop](docs/loops.md) or [host a relay](docs/hub.md). The [implementation plan](docs/implementation-plan.md) tracks the field trials and [benchmark](benchmarks/README.md) still needed before release. The last terminal UI is tagged `pre-purge`.
+This is an experimental build. Start with the [desktop app](#desktop-app). The command line can also [pair machines](docs/peers.md), [set up a loop](docs/loops.md) and [host a relay](docs/hub.md). The [implementation plan](docs/implementation-plan.md) tracks the field trials and [benchmark](benchmarks/README.md) still needed before release. The last terminal UI is tagged `pre-purge`.
 
 ## What works today
 
@@ -35,22 +35,33 @@ Who made a change is inferred. A change is certain when a session log names that
 
 ### Desktop app
 
-Shows every thread as a chat, with its changes beside it. It starts the daemon if needed.
+The app is T3 Code's interface and server with our name, plus a People section. Projects, threads, providers, approvals, diffs, terminals and settings work as they do in T3 Code. It uses the Claude Code, Codex and other tools that you are already signed in to. Set them up under Settings → Providers.
 
-The top of the sidebar lists the people you are connected with. Choose a person to see their devices, then choose a device to start a Claude Code or Codex thread on it. A thread that you start on someone else's device waits until they allow it. Press + to connect another device, and use the menu next to it to choose which projects others can see. Your own chats stay private until you turn on "Let people join" in a thread's details.
+There are three ways to work with others:
+
+| What you want | How | What they need |
+| --- | --- | --- |
+| Show one thread to someone | "Share with guest" in the thread's menu | A browser |
+| Let someone work in your projects | + next to People → "Someone else" | Hyperlattice |
+| Use another computer of yours | + next to People → "My own device" | Hyperlattice on that computer |
+
+The last two make a link that works once, within 24 hours. The devices then stay connected, across networks and without Tailscale. Choose a person, then a device, to start a thread there.
+
+Someone else sees every thread in the projects you share with them. They can start threads there without asking you, with your Claude Code or Codex and on your usage. Their agents may edit the project. Most other actions wait for you, but an agent can still read other files on your computer. Only invite people you trust. The menu next to People has Pause.
+
+"Share with guest" opens a temporary public address through Cloudflare while the link is open. The guest sees the thread, and each message they send waits for you.
+
+You need Node 24.10 or newer. There is no installer yet, so build it:
 
 ```sh
-(cd ui && npx --yes pnpm@12.26.0 install)
-cd apps/desktop
-npm ci
-npm run tauri build
+(cd ui && npx --yes pnpm@12.26.0 install && npx --yes pnpm@12.26.0 run build)
+cargo build --release -p hyperlattice -p hyperlattice-desktop --bin hyperlattice --bin hyperlattice-desktop
+target/release/hyperlattice-desktop
 ```
-
-The installer ends up in `target/release/bundle`.
 
 ### Settings
 
-The desktop app's settings page and `daemon.toml` in the config folder hold the same settings. That folder is `%APPDATA%\hyperlattice` on Windows and `~/.config/hyperlattice` elsewhere. Restart the daemon after editing the file by hand.
+The daemon reads `daemon.toml` in the config folder. The desktop app keeps its own settings in `workspace` there. The config folder is `%APPDATA%\hyperlattice` on Windows and `~/.config/hyperlattice` elsewhere. Restart the daemon after editing the file by hand.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -72,7 +83,7 @@ The desktop app's settings page and `daemon.toml` in the config folder hold the 
 | `crates/mcp` | Standard input/output server for agent tools |
 | `crates/hub` | Encrypted peer streams, organization membership and relay |
 | `apps/desktop` | The desktop app's Tauri shell |
-| `ui` | The desktop app's interface, an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code |
+| `ui` | The desktop app's interface and server, an unofficial derivative of the [T3 Code](https://github.com/pingdotgg/t3code) source code |
 
 ## License
 

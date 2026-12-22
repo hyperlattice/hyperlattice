@@ -4,7 +4,9 @@ Written December 21, 2026, after the pivot away from the TUI.
 
 **Implementation status, December 21.** Checkboxes indicate code or documentation present. The exit criteria are separate. Phases 3 through 5 and 7 have implementations but have not had field trials. The Windows release CLI and the desktop app are separate builds. No installer has been produced for this revision. The hub needs a security review before use with sensitive repositories.
 
-The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) describe setup. A desktop terminal starts a local shell in the thread's folder and can reconnect to that shell. It cannot take over a running external terminal. Only labeled mux panes report blocked state. Search budgets are local to each daemon and loop. Release monitoring covers an allowlist of public npm and Cargo packages.
+**The desktop app now runs T3 Code's own server**, not an imitation of it. Phase 2b describes this. Loops, the Edits panel and the inbox are not in the new interface yet.
+
+The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) describe setup from the command line. A desktop terminal starts a local shell in the thread's folder and can reconnect to that shell. It cannot take over a running external terminal. Only labeled mux panes report blocked state. Search budgets are local to each daemon and loop. Release monitoring covers an allowlist of public npm and Cargo packages.
 
 ## 1. What we are building
 
@@ -12,7 +14,7 @@ The [peer guide](peers.md), [loop guide](loops.md) and [hub guide](hub.md) descr
 
 Each person keeps their own agent environment. Hyperlattice runs a small daemon on every machine that finds agent threads, watches the folders they work in, and shares a live picture with the people and agents in a loop. A desktop app shows that picture.
 
-The app uses T3 Code's own interface, copied into `ui/` and connected to the daemon. Machines are on the left, and each one opens to its threads. **The main area is the selected thread's chat.** You can read it as it happens, write to the agent, and join a teammate's chat live if they opened it. The diff, the edits as they happen, a preview and a terminal are optional panels on the right.
+The app uses T3 Code's own interface and server, copied into `ui/` and started by the daemon. People are at the top left, each with their devices. **The main area is the selected thread's chat.** You can read it as it happens, write to the agent, and join a teammate's chat live if they opened it. The diff, the edits as they happen, a preview and a terminal are optional panels on the right.
 
 The rule everything else follows: **watch the files, not the apps.** A diff comes from the filesystem and Git, so it works for any tool, including tools that don't exist yet. Reading a tool's session logs adds detail (who, why, what next) but is never required to see a change.
 
@@ -83,7 +85,7 @@ flowchart LR
 | `crates/loop` | Claims, overlap detection, digests, channel. Pure logic over the context store, no I/O of its own |
 | `crates/mcp` | MCP server exposing the loop tools. A thin client of the daemon |
 | `apps/desktop` | Tauri shell |
-| `ui` | The interface: T3 Code's web app with `apps/web/src/hyperlattice/` answering its requests from the daemon |
+| `ui` | T3 Code's web app and server. Our parts are in `apps/web/src/hyperlattice/` and `apps/server/src/hyperlattice/` |
 | `crates/hub` | Phase 7 only |
 
 The daemon is separate from the mux server. A crash in diffing must not kill anyone's terminals.
@@ -95,7 +97,10 @@ The daemon is separate from the mux server. A crash in diffing must not kill any
 | Desktop framework | Tauri | Keeps the Rust engine in-process or one socket away, and gives us web diff and terminal components |
 | Diff component | CodeMirror merge for the Edits panel, plain hunks from the daemon for the Diff panel and the chat | It only renders visible lines and takes a custom gutter for attribution. Chosen without the Phase 0 spike, so large files are unproven |
 | App to daemon | Local WebSocket with JSON messages, bound to loopback with a token file | Easy to debug, and embedded web views can use it |
-| Daemon to daemon | Same protocol over Tailscale or an SSH tunnel | No server to run or secure until teams need one |
+| Interface to agents | T3 Code's server, one per machine, on loopback | Every feature works as in T3 Code, and newer versions can be merged in |
+| Device to device, in the app | iroh, paired with a link that works once | Works across networks without Tailscale or an account. Traffic is encrypted between the devices. Public relays only help them find each other or pass on encrypted data |
+| Someone without the app | T3 Code's guest page through a temporary Cloudflare tunnel, for one thread | They need only a browser |
+| Daemon to daemon, for loops | Same protocol over Tailscale or an SSH tunnel | No server to run or secure until teams need one |
 | Source of truth | The machine that owns the files | Peers cache. Nothing is uploaded to a third party |
 | File watching | `notify` crate with debounce, plus a periodic `git status` sweep | Watchers drop events, especially on large trees |
 
@@ -168,6 +173,21 @@ Messages from other people's agents wait for your approval by default. A per-loo
 
 This product shows one person's files to another. Get this wrong and nothing else matters.
 
+The app and the command line share in different ways, with different limits.
+
+### Links in the app
+
+- Nothing listens for other devices until an invitation is made or accepted. An invitation works once, for 24 hours.
+- A link for "My own device" gives full control in both directions. The app warns about this before it accepts one.
+- Someone else sees only the projects that the owner chose, with all of their threads. Chats are **not** redacted.
+- They can start threads there and write in them without asking. Those agents are held to "auto-accept edits" and must be Claude Code or Codex. Only the owner can answer approvals or raise the access. A guest cannot write in a thread that has more access.
+- Claude Code asks the owner before most commands. Codex runs commands in its own sandbox, which can write only in the project. **Either agent may read other files on the machine**, so a guest must be someone the owner trusts. The invitation says so.
+- Agents in threads that a guest has used cannot use the app's own tools, because those reach every project.
+- The owner's server enforces all of this, in `ui/apps/server/src/hyperlattice/guest.ts`. It refuses every request it does not name. Pause cuts off everyone but the owner's own devices, and unlinking ends the link on both sides.
+- "Share with guest" shares one thread through a public address while its link is open. Only the guest page can be reached there. Each message waits for the owner.
+
+### Sharing from the command line
+
 - Sharing is **off** until turned on, per worktree. Levels: Off, Loop, Org. A visible Pause button stops everything.
 - A built-in deny list (`.env*`, `*.pem`, `*.key`, `secrets/`, SSH and cloud credential files) applies before anything leaves the machine. Users can add entries, not remove built-ins. Git-ignored files are never shared.
 - Scan outgoing hunks for token-shaped strings and redact them. This reduces leaks but will not catch all of them; say so in the UI.
@@ -230,14 +250,17 @@ Find threads, map them to folders, watch, stream diffs.
 
 **Exit:** use it daily for a week in place of opening an editor to check what an agent did. Write down every time you opened the editor anyway, and why.
 
-### Phase 2b: T3 Code's interface (M)
+### Phase 2b: T3 Code's interface and server (M)
 
-- [x] Copy the web app and its packages, with our name and icons.
-- [x] Answer its requests from the daemon: threads, chats, sending, diffs, branches, settings.
-- [x] People at the top of the sidebar. Choosing a person shows their devices, and choosing a device starts a Claude Code or Codex thread on it.
-- [x] Inviting, joining, choosing what to share, pausing, and answering guests' messages and requests.
-- [ ] Bring back what else the previous interface had: the Edits panel, loops, the inbox, terminal and web preview.
-- [ ] Pages that have nothing behind them yet: starting a thread in a new worktree, stopping a run, approvals, attachments, files, commits, pull requests, issues, scheduled tasks, usage.
+- [x] Copy the web app, the server and their packages, with our name and icons.
+- [x] The daemon starts the server, keeps it running and ends it with everything it started.
+- [x] People at the top of the sidebar. Choosing a person shows their devices, and choosing a device starts a thread on it.
+- [x] Permanent links between devices, for someone else or for your own computers.
+- [x] Browser links to one thread for people without the app.
+- [ ] Try links between two computers on different networks, and a browser link through the real Cloudflare. Only tested on one computer, with a stand-in for Cloudflare and a fake agent.
+- [ ] An installer that includes the server and Node.
+- [ ] Bring back what the previous interface had: the Edits panel, loops and the inbox.
+- [ ] T3 Code features that need its own desktop shell: the built-in browser preview and connecting over SSH from the app.
 - [ ] Delete `apps/desktop/src`.
 
 ### Phase 3: second machine (M)

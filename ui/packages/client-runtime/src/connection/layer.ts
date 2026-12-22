@@ -181,8 +181,6 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
 export type ConnectionLayerOptions = RpcSession.RpcSessionOptions &
   RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorizationOptions & {
     readonly routeOrder?: ConnectionDriver.RouteOrder;
-    /** Hyperlattice: opens environments without a server of their own. */
-    readonly driver?: ConnectionDriver.ConnectionDriver["Service"];
   };
 
 export function layerWithOptions(options: ConnectionLayerOptions) {
@@ -195,13 +193,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       ),
     ),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(
-    Layer.provide(
-      options.driver
-        ? Layer.succeed(ConnectionDriver.ConnectionDriver, options.driver)
-        : layerDriver,
-    ),
-  );
+  const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
   const layerDiscovery = Layer.effect(
     RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,

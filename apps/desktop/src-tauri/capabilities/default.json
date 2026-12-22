@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window only calls the app's own commands",
-  "webviews": ["main"],
-  "permissions": ["core:default"]
+  "description": "The page shown while the app's server starts",
+  "windows": ["main"],
+  "permissions": ["allow-open-workspace"]
 }

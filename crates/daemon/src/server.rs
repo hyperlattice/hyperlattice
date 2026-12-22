@@ -3,6 +3,7 @@
 use crate::chat::{self, Chats};
 use crate::core::{self, Message as CoreMessage, Options};
 use crate::hub::{self, Hub};
+use crate::links::{self, Links};
 use crate::log::{self, note};
 use crate::loops::{self, Loops};
 use crate::peers::{self, Peers};
@@ -14,6 +15,7 @@ use crate::settings::Settings;
 use crate::start::{self, Starts};
 use crate::store::Store;
 use crate::wire::Wire;
+use crate::workspace::Workspace;
 use crate::{fork, panes, query, share};
 use hl_core::{Event, EventBody, LoopOp, Machine, MachineId};
 use hl_engine::history::Stores;
@@ -100,6 +102,8 @@ pub(crate) struct Shared {
     pub hub: Hub,
     pub chats: Chats,
     pub starts: Starts,
+    pub workspace: Workspace,
+    pub links: Links,
 }
 
 impl Shared {
@@ -124,8 +128,12 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         settings.save(&self.home.config)?;
+        let pausing = settings.paused && !current.paused;
         *current = settings.clone();
         drop(current);
+        if pausing {
+            self.links.refresh_guests();
+        }
         self.peers.settings_changed(settings.accept_peers);
         let _ = self.core.send(CoreMessage::Settings(Box::new(settings)));
         Ok(())
@@ -228,6 +236,8 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         hub,
         chats: Chats::default(),
         starts: Starts::default(),
+        workspace: Workspace::new(&home),
+        links: Links::load(&home)?,
         home: home.clone(),
     });
     let options = Options {
@@ -249,6 +259,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
     peers::start(&shared);
     hub::start(&shared);
     panes::start(&shared);
+    links::start(&shared);
     note(format!(
         "started version {} on {address}",
         env!("CARGO_PKG_VERSION")
@@ -277,6 +288,8 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         }
     };
     let _ = std::fs::remove_file(home.endpoint());
+    shared.links.close().await;
+    shared.workspace.stop().await;
     result.unwrap_or_else(|error| Err(format!("internal error: {error}")))
 }
 
@@ -720,6 +733,36 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
         Call::Hub | Call::ManageHub { .. } | Call::JoinHub { .. } | Call::LeaveHub => {
             hub::answer(shared, call).await
         }
+        Call::OpenWorkspace => links::open(&shared.workspace).await.map(|url| json(&url)),
+        Call::Links => {
+            // The interface asks regularly, so this also brings back its server.
+            let revived = shared.clone();
+            tokio::spawn(async move { revived.workspace.revive().await });
+            Ok(json(&links::view(shared)))
+        }
+        Call::InviteDevice { access } => links::invite(shared, access).await,
+        Call::WithdrawInvite { id } => links::withdraw(shared, id).map(|()| Value::Null),
+        Call::ReadInvite { link } => links::offer(&link).map(|offer| json(&offer)),
+        Call::AcceptInvite { link, gives } => links::accept(shared, &link, gives).await,
+        Call::SignIn { device } => links::sign_in(shared, &device).await.map(|url| json(&url)),
+        Call::Unlink { device } => links::unlink(shared, &device).await.map(|()| Value::Null),
+        Call::ShareProjects { projects } => {
+            shared.workspace.share(&projects)?;
+            // Their next connection starts with what is shared now.
+            shared.links.refresh_guests();
+            Ok(Value::Null)
+        }
+        Call::Introduce { name } => {
+            let name = name.trim().to_owned();
+            shared.change_settings(|settings| {
+                settings.person = Some(name).filter(|name| !name.is_empty())
+            })?;
+            shared.links.refresh_all();
+            Ok(Value::Null)
+        }
+        Call::Pause { paused } => shared
+            .change_settings(|settings| settings.paused = paused)
+            .map(|()| Value::Null),
         _ => Err("unexpected request".into()),
     }
 }

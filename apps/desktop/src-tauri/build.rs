@@ -1,13 +1,7 @@
-use std::path::Path;
-
 fn main() {
-    // The shell embeds the built frontend. A placeholder lets the workspace compile before
-    // anyone has run `npm run build`.
-    let page = Path::new("../dist/index.html");
-    if !page.exists() {
-        std::fs::create_dir_all("../dist").expect("cannot create apps/desktop/dist");
-        std::fs::write(page, "Run `npm run build` in apps/desktop first.")
-            .expect("cannot write apps/desktop/dist/index.html");
-    }
-    tauri_build::build();
+    // Naming the commands lets the capabilities decide which page may call which one.
+    const COMMANDS: &[&str] = &["open_workspace", "open_link", "take_link", "links"];
+    let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
+        .expect("cannot build the app's resources");
 }

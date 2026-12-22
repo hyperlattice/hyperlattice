@@ -70,6 +70,7 @@ import {
   unplacedGuestMessages,
 } from "./guestStream.logic";
 import { guestTurnItemSource } from "./guestTurnItemSource";
+import { openGuestStream } from "../../hyperlattice/guestStream";
 
 interface GuestEntry {
   /** Unspent invite from the URL hash, if this load came from a link. */
@@ -333,25 +334,25 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the guest EventSource stream and closes it on cleanup
   useEffect(() => {
-    const source = new EventSource(
+    const close = openGuestStream(
       `${GUEST_ROUTE_PREFIX}/stream?${GUEST_SHARE_PARAM}=${encodeURIComponent(shareId)}&compactTurnItems=1&dedupeBodies=1&compactIds=1&textDeltas=1&compactItemBodies=1&pruneOffWindowMessages=1`,
+      {
+        message: (data) => {
+          const event = parseGuestStreamEvent(data);
+          if (event === null) return;
+          if (event.type === "thread" && event.item.kind === "snapshot") {
+            snapshotGenRef.current += 1;
+            setHistoryLoad(null);
+          }
+          dispatch(event);
+          if (event.type === "ended") close();
+        },
+        refused: () => setRejected(true),
+      },
     );
-    source.addEventListener("message", (message) => {
-      const event = parseGuestStreamEvent(message.data);
-      if (event === null) return;
-      if (event.type === "thread" && event.item.kind === "snapshot") {
-        snapshotGenRef.current += 1;
-        setHistoryLoad(null);
-      }
-      dispatch(event);
-      if (event.type === "ended") source.close();
-    });
-    source.addEventListener("error", () => {
-      if (source.readyState === EventSource.CLOSED) setRejected(true);
-    });
     return () => {
       snapshotGenRef.current += 1;
-      source.close();
+      close();
     };
   }, [shareId]);
 

@@ -1,5 +1,5 @@
-import { CheckIcon, CopyIcon } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { CheckIcon, CopyIcon, MonitorSmartphoneIcon, UsersIcon } from "lucide-react";
+import { type ReactNode, useEffect, useId, useState } from "react";
 
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
@@ -17,39 +17,46 @@ import { Input } from "../components/ui/input";
 import { Switch } from "../components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "../components/ui/toggle-group";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
+import { useProjects } from "../state/entities";
+import { usePrimaryEnvironmentId } from "../state/environments";
 import { Initial } from "./Initial";
-import { daemon, useDaemon } from "./daemon";
-import { nameOf, TOOL_NAMES, useAction } from "./group";
-import type { Freedom, GuestMessage, Invitation, MachineId, ThreadRequest } from "./protocol";
+import {
+  type Access,
+  device,
+  type Invite,
+  type LinkedDevice,
+  type Offer,
+  useAction,
+  useLinks,
+} from "./links";
 
 /** What the sidebar has open on top of it. */
 export type Opened =
-  | { kind: "invite" }
+  | { kind: "add" }
+  | { kind: "join"; link: string }
   | { kind: "share" }
-  | { kind: "unpair"; machine: MachineId }
-  | { kind: "request"; request: ThreadRequest }
-  | { kind: "message"; message: GuestMessage };
+  | { kind: "unlink"; link: LinkedDevice };
 
-export function PeopleDialog({ opened, close }: { opened: Opened | null; close: () => void }) {
+type Navigation = { open: (opened: Opened) => void; close: () => void };
+
+export function PeopleDialog({ opened, ...navigation }: { opened: Opened | null } & Navigation) {
   return (
-    <Dialog open={opened !== null} onOpenChange={(open) => !open && close()}>
-      {opened ? <Content opened={opened} close={close} /> : null}
+    <Dialog open={opened !== null} onOpenChange={(open) => !open && navigation.close()}>
+      {opened ? <Content opened={opened} {...navigation} /> : null}
     </Dialog>
   );
 }
 
-function Content({ opened, close }: { opened: Opened; close: () => void }) {
+function Content({ opened, open, close }: { opened: Opened } & Navigation) {
   switch (opened.kind) {
-    case "invite":
-      return <Invite />;
+    case "add":
+      return <Add link={null} open={open} close={close} />;
+    case "join":
+      return <Add key={opened.link} link={opened.link} open={open} close={close} />;
     case "share":
       return <Share close={close} />;
-    case "unpair":
-      return <Unpair machine={opened.machine} close={close} />;
-    case "request":
-      return <Request request={opened.request} close={close} />;
-    case "message":
-      return <Message message={opened.message} close={close} />;
+    case "unlink":
+      return <Unlink link={opened.link} close={close} />;
     default: {
       const _exhaustive: never = opened;
       return _exhaustive;
@@ -64,48 +71,21 @@ const Problem = ({ children }: { children: string | null }) =>
     </p>
   ) : null;
 
-function Copyable({ label, text, big = false }: { label: string; text: string; big?: boolean }) {
-  const { copyToClipboard, isCopied } = useCopyToClipboard();
-  return (
-    <button
-      type="button"
-      aria-label={`Copy ${label}`}
-      onClick={() => copyToClipboard(text)}
-      className="group flex w-full cursor-pointer items-center gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <span
-        className={
-          big
-            ? "min-w-0 flex-1 wrap-anywhere font-mono text-lg tracking-wider"
-            : "min-w-0 flex-1 truncate font-mono text-sm"
-        }
-      >
-        {text}
-      </span>
-      {isCopied ? (
-        <CheckIcon className="size-4 shrink-0 text-success-foreground" />
-      ) : (
-        <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
-      )}
-    </button>
-  );
-}
+const Hint = ({ children }: { children: ReactNode }) => (
+  <p className="text-muted-foreground text-sm">{children}</p>
+);
 
 function YourName() {
-  const { settings, status } = useDaemon();
-  const [name, setName] = useState(settings?.person ?? "");
+  const { links } = useLinks();
+  const [name, setName] = useState(links?.person.name ?? "");
   const { problem, run } = useAction();
   const field = useId();
   const save = () => {
-    const person = name.trim() || null;
-    if (person !== (settings?.person ?? null)) void run(() => daemon.change(() => ({ person })));
+    if (name.trim() !== links?.person.name) void run(() => device.introduce(name.trim()));
   };
   return (
     <div className="flex items-center gap-3">
-      <Initial
-        name={name.trim() || (status?.machine.name ?? "You")}
-        className="size-14 shrink-0 rounded-2xl"
-      />
+      <Initial name={name.trim() || "?"} className="size-14 shrink-0 rounded-2xl" />
       <div className="min-w-0 flex-1 space-y-1.5">
         <label htmlFor={field} className="font-medium text-sm">
           Your name
@@ -125,15 +105,15 @@ function YourName() {
   );
 }
 
-function Invite() {
-  const [side, setSide] = useState<"invite" | "join">("invite");
+function Add({ link, open, close }: { link: string | null } & Navigation) {
+  const [side, setSide] = useState<"invite" | "join">(link === null ? "invite" : "join");
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
         <DialogTitle>Add people and devices</DialogTitle>
         <DialogDescription>
-          Connect a friend's computer, or another one of yours. Nothing is shared until you choose
-          projects.
+          Connect with one link. It works between any two networks and lasts until either of you
+          disconnects.
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>
@@ -148,127 +128,244 @@ function Invite() {
           className="w-full"
         >
           <ToggleGroupItem value="invite" className="flex-1">
-            Invite someone
+            Create a link
           </ToggleGroupItem>
           <ToggleGroupItem value="join" className="flex-1">
-            I have a code
+            I have a link
           </ToggleGroupItem>
         </ToggleGroup>
-        {side === "invite" ? <InviteSide /> : <JoinSide />}
+        {side === "invite" ? (
+          <InviteSide share={() => open({ kind: "share" })} />
+        ) : (
+          <JoinSide given={link ?? ""} close={close} />
+        )}
       </DialogPanel>
     </DialogPopup>
   );
 }
 
-function InviteSide() {
-  const [invitation, setInvitation] = useState<Invitation | null>(null);
+const WHO = [
+  {
+    gives: "guest",
+    Icon: UsersIcon,
+    title: "Someone else",
+    detail:
+      "They see the projects you share, and can start and continue threads there with your Claude Code and Codex, on your usage. Those agents may edit the project without asking. Most other actions wait for you, but an agent can read other files on this computer, so only invite people you trust.",
+  },
+  {
+    gives: "owner",
+    Icon: MonitorSmartphoneIcon,
+    title: "My own device",
+    detail:
+      "Each device can do everything on the other, including commands and files. Only for computers that are yours.",
+  },
+] satisfies { gives: Access; Icon: typeof UsersIcon; title: string; detail: string }[];
+
+function InviteSide({ share }: { share: () => void }) {
+  const { links } = useLinks();
+  const [invite, setInvite] = useState<Invite | null>(null);
   const { busy, problem, run } = useAction();
-  const create = () => void run(async () => setInvitation(await daemon.invite()));
-  if (!invitation) {
+  const shared = links?.shared_projects.length ?? 0;
+
+  if (invite?.link) {
     return (
       <div className="space-y-3">
-        <p className="text-muted-foreground text-sm">
-          You get a code that works once. Both computers need to be on the same Tailscale network,
-          or reach each other over SSH. Creating a code lets paired devices connect to this one.
-        </p>
-        <Problem>{problem}</Problem>
-        <Button className="w-full" disabled={busy} onClick={create}>
-          Create a code
-        </Button>
+        <Hint>
+          {invite.access === "owner"
+            ? "Open this link on your other device, with Hyperlattice installed. Send it to nobody else: it gives full control of this computer."
+            : "Send this link to them. They open it with Hyperlattice installed, or paste it under “I have a link”."}
+        </Hint>
+        <CopyLink link={invite.link} />
+        <Hint>
+          It works once, until{" "}
+          {new Date(invite.expires_at).toLocaleString([], {
+            weekday: "short",
+            hour: "numeric",
+            minute: "2-digit",
+          })}
+          . Keep this computer on until then.
+        </Hint>
+        {invite.access === "guest" ? (
+          <p className="text-sm">
+            {shared === 0
+              ? "You share no projects yet, so they will see nothing. "
+              : `They will see ${shared === 1 ? "the project" : `the ${shared} projects`} you share. `}
+            <button
+              type="button"
+              className="cursor-pointer font-medium underline underline-offset-2"
+              onClick={share}
+            >
+              Choose shared projects
+            </button>
+          </p>
+        ) : null}
       </div>
     );
   }
-  const until = new Date(invitation.expires_at).toLocaleTimeString([], { timeStyle: "short" });
   return (
     <div className="space-y-3">
-      <p className="text-muted-foreground text-sm">
-        On the other computer, press + next to People, choose “I have a code”, and enter these. The
-        code works once, until {until}. Only send it to that person.
+      <ul className="space-y-2">
+        {WHO.map(({ gives, Icon, title, detail }) => (
+          <li key={gives}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void run(async () => setInvite(await device.invite(gives)))}
+              className="flex w-full cursor-pointer gap-3 rounded-lg border border-border/65 p-3 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
+            >
+              <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <span className="space-y-0.5">
+                <span className="block font-medium text-sm">{title}</span>
+                <span className="block text-muted-foreground text-xs">{detail}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <p className="text-muted-foreground text-xs">
+        A link takes this computer online. Devices find each other through the public iroh relays,
+        which can't read what they send. For someone without the app, open a thread and choose “Share
+        with guest” in its menu.
       </p>
-      <Copyable label="the code" text={invitation.code} big />
-      {invitation.addresses.map((address) => (
-        <Copyable key={address} label="the address" text={address} />
-      ))}
-      {invitation.addresses.length === 0 ? (
-        <p className="text-sm text-warning-foreground">
-          No Tailscale address was found here. The other computer can use ssh://you@this-computer.
-        </p>
+      <Problem>{problem}</Problem>
+      {links && links.invites.length > 0 ? (
+        <ul className="divide-y divide-border/65 border-border/65 border-t">
+          {links.invites.map((open) => (
+            <li key={open.id} className="flex items-center gap-2 py-2 text-sm">
+              <span className="min-w-0 flex-1 truncate">
+                Open link for {open.access === "owner" ? "your own device" : "someone else"}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void run(() => device.withdraw(open.id))}
+              >
+                Withdraw
+              </Button>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );
 }
 
-function JoinSide() {
-  const [address, setAddress] = useState("");
-  const [code, setCode] = useState("");
-  const [joined, setJoined] = useState<string | null>(null);
+function CopyLink({ link }: { link: string }) {
+  const { copyToClipboard, isCopied } = useCopyToClipboard();
+  return (
+    <button
+      type="button"
+      aria-label="Copy the link"
+      onClick={() => copyToClipboard(link)}
+      className="group flex w-full cursor-pointer items-center gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="min-w-0 flex-1 truncate font-mono text-sm">{link}</span>
+      {isCopied ? (
+        <CheckIcon className="size-4 shrink-0 text-success-foreground" />
+      ) : (
+        <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
+      )}
+    </button>
+  );
+}
+
+function JoinSide({ given, close }: { given: string; close: () => void }) {
+  const [link, setLink] = useState(given);
+  const [offer, setOffer] = useState<Offer | null>(null);
+  const [unreadable, setUnreadable] = useState(false);
+  const [mutual, setMutual] = useState(false);
   const { busy, problem, run } = useAction();
-  if (joined) {
-    return (
-      <div className="flex items-center gap-3">
-        <Initial name={joined} className="size-10 rounded-xl" />
-        <p className="text-sm">
-          You and <b className="font-medium">{joined}</b> are connected. Now choose which projects
-          to share, from the menu next to People.
-        </p>
-      </div>
+
+  useEffect(() => {
+    let current = true;
+    setOffer(null);
+    setUnreadable(false);
+    if (link.trim() === "") return;
+    device.read(link.trim()).then(
+      (read) => current && setOffer(read),
+      () => current && setUnreadable(true),
     );
-  }
+    return () => {
+      current = false;
+    };
+  }, [link]);
+
   return (
     <form
       className="space-y-3"
       onSubmit={(event) => {
         event.preventDefault();
-        void run(async () => setJoined(nameOf(await daemon.join(address.trim(), code.trim()))));
+        void run(() => device.accept(link.trim(), mutual ? "guest" : "none")).then(
+          (done) => done && close(),
+        );
       }}
     >
       <Input
-        aria-label="Address"
-        placeholder="Address, or ssh://user@computer"
-        value={address}
-        onChange={(event) => setAddress(event.currentTarget.value)}
-      />
-      <Input
-        aria-label="Code"
-        placeholder="Code"
+        aria-label="Link"
+        placeholder="hyperlattice://join/…"
         autoComplete="off"
-        value={code}
-        onChange={(event) => setCode(event.currentTarget.value)}
+        value={link}
+        onChange={(event) => setLink(event.currentTarget.value)}
       />
+      {unreadable ? <Problem>This is not an invitation link.</Problem> : null}
+      {offer ? (
+        <>
+          <div className="flex items-center gap-3">
+            <Initial name={offer.person} className="size-10 shrink-0 rounded-xl" />
+            <p className="min-w-0 text-sm">
+              <b className="font-medium">{offer.person}</b> invites you to{" "}
+              <b className="font-medium">{offer.device}</b>.
+            </p>
+          </div>
+          {offer.access === "owner" ? (
+            <p className="rounded-lg bg-warning/10 p-3 text-sm">
+              This link is for your own second device. Whoever made it gets full control of this
+              computer: its files, commands and agents. Only connect if you made the link yourself.
+            </p>
+          ) : (
+            <label className="flex cursor-pointer items-start gap-2 text-sm">
+              <Checkbox className="mt-0.5" checked={mutual} onCheckedChange={setMutual} />
+              <span>
+                Also let them use this device
+                <span className="block text-muted-foreground text-xs">
+                  Only the projects you share, with your agents and your usage.
+                </span>
+              </span>
+            </label>
+          )}
+        </>
+      ) : null}
       <Problem>{problem}</Problem>
-      <Button type="submit" className="w-full" disabled={busy || !address.trim() || !code.trim()}>
-        Connect
+      <Button type="submit" className="w-full" disabled={busy || !offer}>
+        {busy ? "Connecting…" : offer?.access === "owner" ? "This is my link, connect" : "Connect"}
       </Button>
     </form>
   );
 }
 
 function Share({ close }: { close: () => void }) {
-  const { worktrees, settings, status } = useDaemon();
+  const { links } = useLinks();
+  const primary = usePrimaryEnvironmentId();
   const [search, setSearch] = useState("");
   const { busy, problem, run } = useAction();
-  const here = [...worktrees.values()].filter((tree) => tree.machine === status?.machine.id);
+  const projects = useProjects().filter(({ environmentId }) => environmentId === primary);
   const looked = search.trim().toLowerCase();
-  const shown = here
-    .filter((tree) =>
-      `${tree.repo.name} ${tree.branch} ${tree.path}`.toLowerCase().includes(looked),
-    )
-    .sort(
-      (a, b) =>
-        a.repo.name.localeCompare(b.repo.name) || (a.path ?? "").localeCompare(b.path ?? ""),
-    );
+  const shown = projects
+    .filter((project) => `${project.title} ${project.workspaceRoot}`.toLowerCase().includes(looked))
+    .toSorted((a, b) => a.title.localeCompare(b.title));
+  const shared = links?.shared_projects ?? [];
   return (
     <DialogPopup className="max-w-xl">
       <DialogHeader>
-        <DialogTitle>Choose what to share</DialogTitle>
+        <DialogTitle>Choose shared projects</DialogTitle>
         <DialogDescription>
-          Everyone you're connected with can see a shared project's threads and changes as they
-          happen, and can ask to start threads in it. You allow each one. Chats stay private until
-          you open them.
+          Everyone you connected with as someone else sees these projects with all their threads,
+          and can start and continue threads in them. Your own devices see everything anyway.
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>
-        {here.length > 8 ? (
+        {projects.length > 8 ? (
           <Input
             type="search"
             aria-label="Search projects"
@@ -278,45 +375,38 @@ function Share({ close }: { close: () => void }) {
           />
         ) : null}
         <ul className="divide-y divide-border/65">
-          {shown.map((tree) => {
-            const level = settings?.sharing[tree.id] ?? "off";
-            const toggle = (on: boolean) =>
-              void run(() =>
-                daemon.change(({ sharing }) => ({
-                  sharing: { ...sharing, [tree.id]: on ? "org" : "off" },
-                })),
-              );
-            return (
-              <li key={tree.id}>
-                <label className="flex cursor-pointer items-center gap-3 py-2.5">
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-baseline gap-2">
-                      <span className="truncate font-medium text-sm">{tree.repo.name}</span>
-                      <span className="truncate text-muted-foreground text-xs">{tree.branch}</span>
-                    </span>
-                    <span className="block truncate text-muted-foreground text-xs">
-                      {tree.path}
-                      {level === "loop" ? " · only with its loops" : ""}
-                    </span>
+          {shown.map((project) => (
+            <li key={project.id}>
+              <label className="flex cursor-pointer items-center gap-3 py-2.5">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium text-sm">{project.title}</span>
+                  <span className="block truncate text-muted-foreground text-xs">
+                    {project.workspaceRoot}
                   </span>
-                  <Switch
-                    checked={level !== "off"}
-                    disabled={busy || !settings}
-                    onCheckedChange={toggle}
-                  />
-                </label>
-              </li>
-            );
-          })}
+                </span>
+                <Switch
+                  checked={shared.includes(project.id)}
+                  disabled={busy}
+                  onCheckedChange={(on) =>
+                    void run(() =>
+                      device.share(
+                        on
+                          ? [...shared, project.id]
+                          : shared.filter((id) => id !== project.id),
+                      ),
+                    )
+                  }
+                />
+              </label>
+            </li>
+          ))}
         </ul>
         {shown.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            {looked ? "No project matches." : "Projects appear here once an agent has used them."}
-          </p>
+          <Hint>{looked ? "No project matches." : "Add a project first."}</Hint>
         ) : null}
         <p className="text-muted-foreground text-xs">
-          Files that Git ignores, and names that look like secrets, are never shared. Text that
-          looks like a key is removed, but this doesn't catch everything.
+          They see what your threads say and do, which can include text from any file an agent read.
+          Don't share a project whose threads contain secrets.
         </p>
         <Problem>{problem}</Problem>
       </DialogPanel>
@@ -327,17 +417,15 @@ function Share({ close }: { close: () => void }) {
   );
 }
 
-function Unpair({ machine, close }: { machine: MachineId; close: () => void }) {
-  const { machines } = useDaemon();
+function Unlink({ link, close }: { link: LinkedDevice; close: () => void }) {
   const { busy, problem, run } = useAction();
-  const name = machines.get(machine)?.name ?? "this device";
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
-        <DialogTitle>Disconnect {name}?</DialogTitle>
+        <DialogTitle>Disconnect {link.name}?</DialogTitle>
         <DialogDescription>
-          It can no longer see anything here, and you can't see it. You need a new code to connect
-          again.
+          Neither device can use the other any more. Threads stay where they are. You need a new
+          link to connect again.
         </DialogDescription>
         <Problem>{problem}</Problem>
       </DialogHeader>
@@ -348,127 +436,9 @@ function Unpair({ machine, close }: { machine: MachineId; close: () => void }) {
         <Button
           variant="destructive"
           disabled={busy}
-          onClick={() => void run(() => daemon.unpair(machine)).then((done) => done && close())}
+          onClick={() => void run(() => device.unlink(link.id)).then((done) => done && close())}
         >
           Disconnect
-        </Button>
-      </DialogFooter>
-    </DialogPopup>
-  );
-}
-
-const MAY = {
-  read: "It can read this project, but can't change files.",
-  edit: "It can change files in this project and use what your own agent settings allow.",
-  full: "It can do anything you can do on this computer.",
-} satisfies Record<Freedom, string>;
-
-function Request({ request, close }: { request: ThreadRequest; close: () => void }) {
-  const { machines, worktrees, status } = useDaemon();
-  const { thread } = request;
-  const tree = worktrees.get(thread.worktree);
-  const model = thread.model ? ` (${thread.model})` : "";
-  return (
-    <Answer
-      from={request}
-      title={`${request.name} wants to start a thread`}
-      detail={`${TOOL_NAMES[thread.agent]}${model} would work in ${tree?.repo.name ?? "a project"}${
-        tree?.branch ? ` on ${tree.branch}` : ""
-      }, on ${status?.machine.name ?? "this computer"} and with your account.`}
-      text={thread.text}
-      notes={[MAY[thread.freedom], "Everyone who can see this project can open the thread."]}
-      device={machines.get(request.machine)?.name ?? "their device"}
-      allow="Start it"
-      answer={(approve) => daemon.answer(thread.id, approve)}
-      close={close}
-    />
-  );
-}
-
-function Message({ message, close }: { message: GuestMessage; close: () => void }) {
-  const { machines, threads } = useDaemon();
-  return (
-    <Answer
-      from={message}
-      title={`${message.name} wrote to your agent`}
-      detail={`In “${threads.get(message.thread)?.title ?? "a thread"}”. Your agent gets it once you allow it.`}
-      text={message.text}
-      notes={[]}
-      device={machines.get(message.machine)?.name ?? "their device"}
-      allow="Send to the agent"
-      answer={(approve) => daemon.admit(message.id, approve)}
-      close={close}
-    />
-  );
-}
-
-/** Shows what someone else wants to happen here. Their words are only ever plain text. */
-function Answer({
-  from,
-  title,
-  detail,
-  text,
-  notes,
-  device,
-  allow,
-  answer,
-  close,
-}: {
-  from: { name: string; machine: MachineId };
-  title: string;
-  detail: string;
-  text: string;
-  notes: readonly string[];
-  device: string;
-  allow: string;
-  answer: (approve: boolean) => Promise<void>;
-  close: () => void;
-}) {
-  const [always, setAlways] = useState(false);
-  const { busy, problem, run } = useAction();
-  const reply = (approve: boolean) =>
-    void run(async () => {
-      await answer(approve);
-      if (approve && always) {
-        await daemon.change(({ welcome }) => ({
-          welcome: [...new Set([...welcome, from.machine])],
-        }));
-      }
-    }).then((done) => done && close());
-  const list: ReactNode = notes.map((note) => <li key={note}>{note}</li>);
-  return (
-    <DialogPopup className="max-w-lg">
-      <DialogHeader>
-        <div className="flex items-center gap-3 pe-8">
-          <Initial name={from.name} className="size-11 shrink-0 rounded-xl" />
-          <DialogTitle className="text-lg">{title}</DialogTitle>
-        </div>
-        <DialogDescription>{detail}</DialogDescription>
-      </DialogHeader>
-      <DialogPanel>
-        <p className="max-h-72 overflow-y-auto whitespace-pre-wrap wrap-anywhere rounded-lg border border-border/65 bg-muted/40 p-3 text-sm">
-          {text}
-        </p>
-        <ul className="list-disc space-y-1 ps-4 text-muted-foreground text-sm empty:hidden">
-          {list}
-        </ul>
-        <label className="flex cursor-pointer items-start gap-2 text-sm">
-          <Checkbox className="mt-0.5" checked={always} onCheckedChange={setAlways} />
-          <span>
-            Don't ask again for {device}
-            <span className="block text-muted-foreground text-xs">
-              It can then start threads and write in open chats here right away.
-            </span>
-          </span>
-        </label>
-        <Problem>{problem}</Problem>
-      </DialogPanel>
-      <DialogFooter>
-        <Button variant="outline" disabled={busy} onClick={() => reply(false)}>
-          Decline
-        </Button>
-        <Button disabled={busy} onClick={() => reply(true)}>
-          {allow}
         </Button>
       </DialogFooter>
     </DialogPopup>

@@ -4,8 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "pnpm --filter @t3tools/web dev",
-    "build": "pnpm --filter @t3tools/web build",
-    "typecheck": "pnpm --filter @t3tools/web exec tsc --noEmit"
+    "build": "node scripts/build.mjs",
+    "typecheck": "pnpm --parallel --filter @t3tools/web --filter t3 exec tsc --noEmit"
   },
   "devDependencies": {
     "@types/node": "catalog:",

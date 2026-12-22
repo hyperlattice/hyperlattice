@@ -8,6 +8,8 @@ export function rebrand(text: string) {
   return text
     .replaceAll("T3 Code", "Hyperlattice")
     .replaceAll("T3 Connect", "Hyperlattice Connect")
+    // The list of current models still comes from upstream, as a raw file.
+    .replace(/(?<!raw\.githubusercontent\.com\/)pingdotgg\/t3code/g, "hyperlattice/hyperlattice")
     .replace(/\bT3 (?=(?:server|system|desktop|team|home|environment|host)\b)/g, "Hyperlattice ");
 }
 

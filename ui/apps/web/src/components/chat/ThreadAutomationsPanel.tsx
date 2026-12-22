@@ -26,6 +26,7 @@ import { cn } from "../../lib/utils";
 import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
 import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { useEnvironmentQuery } from "../../state/query";
+import { useHost } from "~/hyperlattice/people-state";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -87,6 +88,7 @@ export function ThreadAutomationsPanel(props: {
     serverEnvironment.scheduledTasksLive({ environmentId: props.environmentId, input: {} }),
     useMessages(),
   );
+  const host = useHost(props.environmentId);
   const setTaskEnabled = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "thread automation toggle",
   });
@@ -284,7 +286,7 @@ export function ThreadAutomationsPanel(props: {
         ))}
       </ul>
       {/* Kept last: the details card treats a section whose last child is empty as empty. */}
-      {tasksQuery.error !== null ? (
+      {tasksQuery.error !== null && host === null ? (
         <p className="px-2.5 py-1.5 text-2xs text-destructive">
           <T>
             Could not load automations: <Var>{tasksQuery.error}</Var>

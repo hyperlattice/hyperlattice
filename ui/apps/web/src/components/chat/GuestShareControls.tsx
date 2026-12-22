@@ -132,7 +132,9 @@ function GuestShareDialog({
             <T>
               The guest sees the thread as you do, including command output and the agent&apos;s
               reasoning. Each message they send waits for you.
-            </T>
+            </T>{" "}
+            They only need a browser: while the link is open, this thread has a temporary public
+            address from Cloudflare.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
