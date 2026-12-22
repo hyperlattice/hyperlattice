@@ -17,6 +17,7 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -29,11 +30,12 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
-import { type Guest, make, SHARED_PROJECTS } from "./guest.ts";
+import { type Guest, make } from "./guest.ts";
 import { guestConfigEvents } from "./guestConfig.ts";
 import { guestMessages, namingAi, noteMessage } from "./guestMessages.ts";
 import { cancelWithdrawn, watch } from "./guestQueue.ts";
 import { SHARED_AI } from "./sharedAi.ts";
+import { SHARING } from "./sharing.ts";
 import { guestLink } from "./subjects.ts";
 
 const LINK = "a1b2";
@@ -64,11 +66,16 @@ const write = (file: string, content: unknown) =>
     path.join(baseDir, file),
     typeof content === "string" ? content : JSON.stringify(content),
   );
-const share = (...ai: string[]) => write(SHARED_AI, { [LINK]: ai, other: ["claudeAgent", "codex"] });
+const share = (...ai: string[]) =>
+  write(SHARED_AI, { [LINK]: ai, other: ["claudeAgent", "codex"] });
+
+const everything = { since: "2026-01-01T00:00:00.000Z", past: true, show: [], hide: [] };
+const shareProject = () =>
+  write(SHARING, { [LINK]: { [project]: everything }, other: { [project]: everything } });
 
 beforeEach(() => {
   baseDir = fs.mkdtempSync(path.join(tmpdir(), "hl-guest-"));
-  write(SHARED_PROJECTS, [project]);
+  shareProject();
   current = {
     projectId: project,
     runtimeMode: "auto-accept-edits",
@@ -88,7 +95,13 @@ const drivers: Record<string, string> = {
 
 /** Only what guests' requests reach. */
 const services = () => {
-  const shell = () => ({ id: thread, worktreePath: null, ...current });
+  const shell = () => ({
+    id: thread,
+    worktreePath: null,
+    createdAt: DateTime.makeUnsafe(0),
+    lineage: { parentThreadId: null },
+    ...current,
+  });
   const threads = {
     getThreadShell: (id: ThreadId) => Effect.succeed(id === thread ? shell() : null),
     getThreadRecords: () =>
@@ -338,7 +351,7 @@ describe("waiting messages", () => {
 
   it("of a guest are cancelled when the project is taken back", () => {
     waitingFrom(LINK, "mine");
-    write(SHARED_PROJECTS, []);
+    write(SHARING, {});
     sweep();
     expect(cancelled()).toEqual(["mine"]);
   });

@@ -1,6 +1,7 @@
 //! The per-machine daemon: finds agent threads, watches the worktrees they write to, and
 //! streams attributed diffs.
 
+mod apps;
 pub mod attribution;
 pub(crate) mod chat;
 pub mod client;

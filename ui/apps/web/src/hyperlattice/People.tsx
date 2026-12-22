@@ -32,7 +32,7 @@ import { onlyShown, othersThan } from "./people/sharing";
 import { menuHandlers, Tile } from "./people/Tile";
 import { talkPath } from "./talk/order";
 import { TalkList } from "./talk/TalkList";
-import { useTalks } from "./talk/talks";
+import { newMessageId, say, toPersonId, useTalks } from "./talk/talks";
 
 const PoolDialog = lazy(async () => ({ default: (await import("./PoolDialog")).PoolDialog }));
 
@@ -111,6 +111,16 @@ export function People({
       case "message":
         if (isMobile) setOpenMobile(false);
         return history.push(talkPath(choice.person));
+      case "ask for past":
+        return void run(async () => {
+          await say.tell(
+            toPersonId(choice.person),
+            newMessageId(),
+            "Can you share your earlier threads with me?",
+            null,
+          );
+          history.push(talkPath(choice.person));
+        });
       case "pause":
         return void run(() => device.pause(choice.paused));
       case "copy":
@@ -259,7 +269,6 @@ export function People({
       <PeopleDialog
         opened={opened ?? (invitation === null ? null : { kind: "join", link: invitation })}
         people={people}
-        open={setOpened}
         close={close}
       />
     </>

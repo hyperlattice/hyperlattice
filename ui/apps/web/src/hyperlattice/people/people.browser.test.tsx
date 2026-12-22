@@ -121,7 +121,9 @@ it("gives a new link no AI unless you turn it on", async () => {
   await userEvent.click(page.getByRole("button", { name: "Add people and devices" }));
   await userEvent.click(page.getByRole("button", { name: "Create link" }));
   await vi.waitFor(() =>
-    expect(calls).toEqual([{ method: "invite_device", params: { access: "guest", ai: [] } }]),
+    expect(calls).toEqual([
+      { method: "invite_device", params: { access: "guest", ai: [], projects: [], past: false } },
+    ]),
   );
 });
 
@@ -132,7 +134,9 @@ it("sends no AI along with a link for your own device", async () => {
   await userEvent.click(page.getByRole("radio", { name: "My own device" }));
   await userEvent.click(page.getByRole("button", { name: "Create link" }));
   await vi.waitFor(() =>
-    expect(calls).toEqual([{ method: "invite_device", params: { access: "owner", ai: [] } }]),
+    expect(calls).toEqual([
+      { method: "invite_device", params: { access: "owner", ai: [], projects: [], past: false } },
+    ]),
   );
 });
 

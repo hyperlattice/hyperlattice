@@ -1,5 +1,5 @@
 /**
- * What someone else's linked device may do here. It sees only the projects the owner shares, runs only the agents the
+ * What someone else's linked device may do here. It sees only the threads the owner shares, runs only the agents the
  * owner lets it run, and anything this file does not name is refused, so that new requests start out closed.
  */
 import {
@@ -17,13 +17,13 @@ import {
   type ProviderInstanceId,
   type RunId,
   type RuntimeMode,
+  seesThread,
+  type ShareableThread,
   ThreadId,
   WS_METHODS,
 } from "@t3tools/contracts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Read on every request, so it must not wait for a fiber.
 import { randomUUID } from "node:crypto";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- See below.
-import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- See above.
 import * as NodePath from "node:path";
 import * as Context from "effect/Context";
@@ -39,11 +39,9 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import { noteMessage } from "./guestMessages.ts";
 import { noteGuest } from "./guestThreads.ts";
 import { sharedAi } from "./sharedAi.ts";
+import { familyOf, sees as mayRead, shareable, sharesOf } from "./sharing.ts";
 
-/** Written by the daemon: the IDs of the projects that guests see. */
-export const SHARED_PROJECTS = "shared-projects.json";
-
-/** What a request needs: nothing more, a thread in a shared project, or a folder of one. */
+/** What a request needs: nothing more, a shared thread, or a folder of a shared project. */
 const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">> = {
   [WS_METHODS.serverProbe]: "always",
   [WS_METHODS.serverGetConfig]: "always",
@@ -79,18 +77,6 @@ const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">
 const decodeThread = Schema.decodeUnknownOption(Schema.Struct({ threadId: ThreadId }));
 const decodeFolder = Schema.decodeUnknownOption(Schema.Struct({ cwd: Schema.String }));
 const decodeAsset = Schema.decodeUnknownOption(Schema.toType(AssetCreateUrlInput));
-const decodeShared = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(Schema.String)),
-);
-
-export const sharedProjects = (baseDir: string): ReadonlySet<string> => {
-  try {
-    const file = NodePath.join(baseDir, SHARED_PROJECTS);
-    return new Set(Option.getOrElse(decodeShared(NodeFS.readFileSync(file, "utf8")), () => []));
-  } catch {
-    return new Set();
-  }
-};
 
 export class GuestRefusal extends Schema.TaggedError<GuestRefusal>()("GuestRefusal", {
   message: Schema.String,
@@ -99,8 +85,7 @@ export class GuestRefusal extends Schema.TaggedError<GuestRefusal>()("GuestRefus
 const refuse = (message: string) => Effect.fail(new GuestRefusal({ message }));
 const NOT_SHARED = "This isn't shared with you.";
 const OWNER_DECIDES = "Only the owner of this device can do this.";
-const NO_AI =
-  "The owner hasn't shared this AI with you. You can still watch, or use your own.";
+const NO_AI = "The owner hasn't shared this AI with you. You can still watch, or use your own.";
 /** Fields of a message that only the server itself sets. */
 const SERVER_FIELDS = [
   "guestMessageId",
@@ -161,19 +146,23 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
   const shown = new Set<ThreadId>();
   const folders = new Set<string>();
 
-  const shared = () => sharedProjects(baseDir);
-  const isShared = (project: ProjectId) => shared().has(project);
+  /** Every thread this connection has heard of, seen or not: others may come out of it. */
+  const known = new Map<string, ShareableThread>();
+  const shares = () => sharesOf(baseDir, link);
+  const isShared = (project: ProjectId) => Object.hasOwn(shares(), project);
+  const seesShell = (thread: Parameters<typeof shareable>[0], now = shares()) =>
+    seesThread(now, shareable(thread), (id) => known.get(id));
   const ai = () => sharedAi(baseDir, link);
 
-  const threadOf = (id: ThreadId) =>
-    threads.getThreadShell(id).pipe(
-      Effect.orElseSucceed(() => null),
-      Effect.map((thread) => (thread !== null && isShared(thread.projectId) ? thread : null)),
-    );
+  const threadOf = Effect.fnUntraced(function* (id: ThreadId) {
+    const thread = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
+    if (thread === null || !isShared(thread.projectId)) return null;
+    return mayRead(shares(), yield* familyOf(threads, thread)) ? thread : null;
+  });
   const seesFolder = Effect.fnUntraced(function* (path: string) {
     const key = folderKey(path);
     if (folders.has(key)) return true;
-    for (const id of shared()) {
+    for (const id of Object.keys(shares())) {
       const project = yield* projects
         .getById(id as ProjectId)
         .pipe(Effect.orElseSucceed(() => Option.none()));
@@ -308,14 +297,17 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
         case "cursor":
           return item;
         case "snapshot": {
-          const visible = shared();
+          const visible = shares();
           const { olderSettled: _older, ...snapshot } = item.snapshot;
+          for (const thread of [...snapshot.threads, ...snapshot.archivedThreads]) {
+            known.set(thread.id, shareable(thread));
+          }
           const { resolvedRepositoryIdentityRoots: _roots, ...rest } = item;
-          const keep = <T extends { readonly projectId: ProjectId }>(threads: ReadonlyArray<T>) =>
-            threads.filter((thread) => visible.has(thread.projectId));
+          const keep = <T extends Parameters<typeof shareable>[0]>(threads: ReadonlyArray<T>) =>
+            threads.filter((thread) => seesShell(thread, visible));
           const kept = {
             ...snapshot,
-            projects: snapshot.projects.filter((project) => visible.has(project.id)),
+            projects: snapshot.projects.filter((project) => Object.hasOwn(visible, project.id)),
             threads: keep(snapshot.threads),
             archivedThreads: keep(snapshot.archivedThreads),
           };
@@ -330,7 +322,8 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
         case "project.removed":
           return isShared(item.projectId) ? item : { kind: "cursor", sequence: item.sequence };
         case "thread.updated":
-          if (isShared(item.thread.projectId)) {
+          known.set(item.thread.id, shareable(item.thread));
+          if (seesShell(item.thread)) {
             show(item.thread);
             return item;
           }
@@ -432,7 +425,10 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
         const existing = yield* threads
           .getThreadShell(input.threadId)
           .pipe(Effect.mapError(() => new GuestRefusal({ message: NOT_SHARED })));
-        if (existing !== null && !(isShared(existing.projectId) && isLimited(existing.runtimeMode))) {
+        if (
+          existing !== null &&
+          !(isLimited(existing.runtimeMode) && (yield* threadOf(existing.id)) !== null)
+        ) {
           return yield* refuse(OWNER_DECIDES);
         }
       }

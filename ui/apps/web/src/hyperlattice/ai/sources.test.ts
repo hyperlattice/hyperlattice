@@ -55,6 +55,7 @@ describe("whose device it is", () => {
     gives: "none",
     gets: "guest",
     ai: [],
+    shares: {},
     online: true,
     origin: "http://localhost:47431",
   };
@@ -62,7 +63,6 @@ describe("whose device it is", () => {
     person: { id: "roy", name: "Roy" },
     name: "PC",
     paused: false,
-    shared_projects: [],
     devices: [link],
     invites: [],
   };

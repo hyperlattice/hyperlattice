@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 
 import { ProviderInstanceIcon } from "../../components/chat/ProviderInstanceIcon";
+import { Checkbox } from "../../components/ui/checkbox";
 import { Switch } from "../../components/ui/switch";
 import { cn } from "../../lib/utils";
+import { useProjects } from "../../state/entities";
 import {
   useEnvironmentProvidersIgnoringCheckedAt,
   usePrimaryEnvironmentId,
@@ -102,22 +104,48 @@ export function AgentChoices({
 }
 
 /** What turning an agent on for someone means. */
-export function AgentTerms({ any }: { any: boolean }) {
+export const AgentTerms = ({ any }: { any: boolean }) => (
+  <p className="text-muted-foreground text-xs">
+    {any
+      ? "Uses your plan, and can read files on this computer. Only for people you trust, if your provider allows it."
+      : "All off: they only watch."}
+  </p>
+);
+
+/** Picks from the projects on this computer. */
+export function ProjectChoices({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: readonly string[];
+  onChange: (ids: string[]) => void;
+  disabled?: boolean;
+}) {
+  const primary = usePrimaryEnvironmentId();
+  const projects = useProjects()
+    .filter(({ environmentId }) => environmentId === primary)
+    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  if (projects.length === 0) return <Hint>Add a project first.</Hint>;
   return (
-    <div className="space-y-2 text-muted-foreground text-xs">
-      <p>
-        Threads they start run on this computer with your account and count against your limits.
-        Your sign-in never leaves this computer. With everything off they can only watch.
-      </p>
-      {any ? (
-        <p>
-          Those agents may edit your shared projects without asking, and an agent can read other
-          files on this computer. Only turn this on for people you trust.
-        </p>
-      ) : null}
-      <p>
-        A provider's terms may not allow others to use a personal subscription. Check them first.
-      </p>
-    </div>
+    <ul className="max-h-40 overflow-y-auto rounded-lg border border-border/65 p-1">
+      {projects.map(({ id, title, workspaceRoot }) => (
+        <li key={id}>
+          <label
+            title={workspaceRoot}
+            className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent"
+          >
+            <Checkbox
+              checked={value.includes(id)}
+              disabled={disabled}
+              onCheckedChange={(on) =>
+                onChange(on ? [...value, id] : value.filter((other) => other !== id))
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">{title}</span>
+          </label>
+        </li>
+      ))}
+    </ul>
   );
 }

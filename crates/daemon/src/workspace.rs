@@ -255,20 +255,6 @@ impl Workspace {
         Ok(())
     }
 
-    /// The projects that guests see. The server reads this for every request.
-    pub fn shared(&self) -> Vec<String> {
-        std::fs::read(self.folder.join("shared-projects.json"))
-            .ok()
-            .and_then(|text| serde_json::from_slice(&text).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn share(&self, projects: &[String]) -> Result<(), String> {
-        let file = self.folder.join("shared-projects.json");
-        write_private(&file, &serde_json::to_vec(projects).unwrap_or_default())
-            .map_err(|error| format!("{}: {error}", file.display()))
-    }
-
     pub async fn stop(&self) {
         let Some(server) = self.running.lock().await.take() else {
             return;
@@ -304,7 +290,7 @@ impl Workspace {
 }
 
 /// Whether the app's server answers on `port`. It refuses requests while it starts.
-async fn answers(port: u16) -> bool {
+pub(crate) async fn answers(port: u16) -> bool {
     let ask = async {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let request = "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";

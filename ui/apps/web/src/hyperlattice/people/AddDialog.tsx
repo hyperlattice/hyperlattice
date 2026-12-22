@@ -18,7 +18,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { Initial } from "../Initial";
 import { type Access, device, type Invite, type Offer, useAction, useLinks } from "../links";
-import { AgentChoices, AgentTerms, Hint, Problem, TextButton, useOwnAgents } from "./parts";
+import { AgentChoices, AgentTerms, Hint, Problem, ProjectChoices, useOwnAgents } from "./parts";
 import { shortName } from "./sharing";
 
 type Side = "invite" | "join";
@@ -57,13 +57,10 @@ export function YourName() {
 export function Add({
   link,
   gives = "guest",
-  share,
   close,
 }: {
   link: string | null;
   gives?: Gives;
-  /** Opens the list of shared projects instead. */
-  share: () => void;
   close: () => void;
 }) {
   const [side, setSide] = useState<Side>(link === null ? "invite" : "join");
@@ -92,13 +89,10 @@ export function Add({
     <DialogPopup className="max-w-md">
       <DialogHeader>
         <DialogTitle>Add people and devices</DialogTitle>
-        <DialogDescription>
-          Connect with one link. It works between any two networks and lasts until either of you
-          disconnects.
-        </DialogDescription>
+        <DialogDescription>One link connects you, on any network.</DialogDescription>
       </DialogHeader>
       {side === "invite" ? (
-        <InviteSide top={top} first={gives} share={share} />
+        <InviteSide top={top} first={gives} />
       ) : (
         <JoinSide top={top} given={link ?? ""} close={close} />
       )}
@@ -111,27 +105,24 @@ const WHO = [
     gives: "guest",
     Icon: UsersIcon,
     title: "Someone else",
-    detail:
-      "They see the projects you share and follow every thread in them live. They run agents here only if you turn that on below.",
+    detail: "Sees only what you share.",
   },
   {
     gives: "owner",
     Icon: MonitorSmartphoneIcon,
     title: "My own device",
-    detail:
-      "Each device can do everything on the other, including commands and files. Only for computers that are yours.",
+    detail: "Full control both ways. Only for your own computers.",
   },
 ] satisfies { gives: Gives; Icon: typeof UsersIcon; title: string; detail: string }[];
 
-function InviteSide({ top, first, share }: { top: ReactNode; first: Gives; share: () => void }) {
+function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
   const { links } = useLinks();
   const [gives, setGives] = useState<Gives>(first);
   const [ai, setAi] = useState<string[]>([]);
+  const [projects, setProjects] = useState<string[]>([]);
+  const [past, setPast] = useState(false);
   const [invite, setInvite] = useState<Invite | null>(null);
   const { busy, problem, run } = useAction();
-  const own = useOwnAgents();
-  const names = (own ?? []).filter(({ id }) => ai.includes(id)).map(({ name }) => name);
-  const shared = links?.shared_projects.length ?? 0;
 
   if (invite?.link) {
     return (
@@ -139,27 +130,19 @@ function InviteSide({ top, first, share }: { top: ReactNode; first: Gives; share
         {top}
         <Hint>
           {invite.access === "owner"
-            ? "Open this link on your other device, with Hyperlattice installed. Send it to nobody else: it gives full control of this computer."
-            : "Send this link to them. They open it with Hyperlattice installed, or paste it under “I have a link”."}
+            ? "Open it on your other device. It gives full control, so send it to nobody."
+            : "Send it to them. They need Hyperlattice."}
         </Hint>
         <CopyLink link={invite.link} />
         <Hint>
-          It works once, until{" "}
+          Works once, until{" "}
           {new Date(invite.expires_at).toLocaleString([], {
             weekday: "short",
             hour: "numeric",
             minute: "2-digit",
           })}
-          . Keep this computer on until then.
+          . Keep this computer on.
         </Hint>
-        {invite.access === "guest" ? (
-          <p className="text-sm">
-            {shared === 0
-              ? "You share no projects yet, so they will see nothing. "
-              : `They will see ${shared === 1 ? "the project" : `the ${shared} projects`} you share${names.length > 0 ? ` and can use your ${names.join(", ")} there` : ""}. `}
-            <TextButton onClick={share}>Choose shared projects</TextButton>
-          </p>
-        ) : null}
       </DialogPanel>
     );
   }
@@ -191,17 +174,24 @@ function InviteSide({ top, first, share }: { top: ReactNode; first: Gives; share
           ))}
         </RadioGroup>
         {gives === "guest" ? (
-          <section className="space-y-2" aria-label="AI they can use">
-            <h3 className="font-medium text-sm">AI they can use</h3>
-            <AgentChoices value={ai} onChange={setAi} disabled={busy} />
-            <AgentTerms any={ai.length > 0} />
-          </section>
+          <>
+            <section className="space-y-2" aria-label="Projects they see">
+              <h3 className="font-medium text-sm">Projects they see</h3>
+              <ProjectChoices value={projects} onChange={setProjects} disabled={busy} />
+              {projects.length > 0 ? (
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox checked={past} disabled={busy} onCheckedChange={setPast} />
+                  Also show my old threads
+                </label>
+              ) : null}
+            </section>
+            <section className="space-y-2" aria-label="AI they can use">
+              <h3 className="font-medium text-sm">AI they can use</h3>
+              <AgentChoices value={ai} onChange={setAi} disabled={busy} />
+              <AgentTerms any={ai.length > 0} />
+            </section>
+          </>
         ) : null}
-        <p className="text-muted-foreground text-xs">
-          A link takes this computer online. Devices find each other through the public iroh relays,
-          which can't read what they send. For someone without the app, open a thread and choose
-          “Share with guest” in its menu.
-        </p>
         {links && links.invites.length > 0 ? (
           <ul className="divide-y divide-border/65 border-border/65 border-t">
             {links.invites.map((open) => (
@@ -230,7 +220,11 @@ function InviteSide({ top, first, share }: { top: ReactNode; first: Gives; share
             disabled={busy}
             onClick={() =>
               void run(async () =>
-                setInvite(await device.invite(gives, gives === "guest" ? ai : [])),
+                setInvite(
+                  await (gives === "guest"
+                    ? device.invite(gives, ai, projects, past)
+                    : device.invite(gives)),
+                ),
               )
             }
           >
@@ -318,9 +312,8 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
             </div>
             {offer.access === "owner" ? (
               <p className="rounded-lg bg-warning/10 p-3 text-sm">
-                This link is for your own second device. Whoever made it gets full control of this
-                computer: its files, commands and agents. Only connect if you made the link
-                yourself.
+                This gives whoever made the link full control of this computer. Only connect if that
+                was you.
               </p>
             ) : (
               <>
@@ -329,7 +322,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
                     <span className="block font-medium text-foreground text-sm">
                       Your own AI comes with you: {mine.map(({ name }) => name).join(", ")}
                     </span>
-                    Threads you run with it stay on this computer and use your copy of the project.
+                    What you run with it stays on this computer.
                   </p>
                 ) : null}
                 <label className="flex cursor-pointer items-start gap-2 text-sm">
@@ -337,7 +330,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
                   <span>
                     Also let them use this device
                     <span className="block text-muted-foreground text-xs">
-                      They see the projects you share and follow the threads in them.
+                      Nothing is shared until you choose it.
                     </span>
                   </span>
                 </label>

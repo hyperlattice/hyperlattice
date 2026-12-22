@@ -66,6 +66,7 @@ const link = (
     gives: "guest",
     gets: "guest",
     ai: [],
+    shares: {},
     online: true,
     origin: `http://localhost:${port}`,
     ...rest,
@@ -76,7 +77,6 @@ const everyone = () => ({
     person: { id: "person-you", name: "Roy" },
     name: "Studio PC",
     paused: false,
-    shared_projects: ["p1"],
     devices: [
       link("sam-mac", "Sam Okafor", "Sam's MacBook Pro", 47431, { ai: ["claudeAgent"] }),
       link("sam-pc", "Sam Okafor", "Sam's desktop", 47432, { ai: ["claudeAgent"], online: false }),
