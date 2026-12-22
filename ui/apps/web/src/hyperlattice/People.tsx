@@ -4,6 +4,7 @@ import { useRouter } from "@tanstack/react-router";
 import {
   EllipsisIcon,
   FolderKeyIcon,
+  LibraryIcon,
   LaptopIcon,
   MonitorIcon,
   PauseIcon,
@@ -13,7 +14,7 @@ import {
   UnplugIcon,
   UserPlusIcon,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 
 import { openCommandPalette } from "../commandPaletteBus";
 import { SidebarHeaderIconButton } from "../components/sidebar/SidebarThreadHeader";
@@ -24,6 +25,8 @@ import { Initial } from "./Initial";
 import { device, useAction, useLinks } from "./links";
 import { type Device, type Person, usePeople } from "./people-state";
 import { type Opened, PeopleDialog } from "./PeopleDialogs";
+
+const PoolDialog = lazy(async () => ({ default: (await import("./PoolDialog")).PoolDialog }));
 
 const environmentsOf = (person: Person) =>
   person.devices.flatMap(({ environment }) => (environment === null ? [] : [environment]));
@@ -51,6 +54,7 @@ export function People({
   }, [destination, history]);
   const [picked, setPicked] = useState<string | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
+  const [poolOpen, setPoolOpen] = useState(false);
   const { problem, run } = useAction();
   const heading = useId();
   const people = usePeople();
@@ -88,6 +92,9 @@ export function People({
         >
           People
         </h2>
+        <SidebarHeaderIconButton label="Shared skills and themes" onClick={() => setPoolOpen(true)}>
+          <LibraryIcon />
+        </SidebarHeaderIconButton>
         <SidebarHeaderIconButton
           label="Add people and devices"
           onClick={() => setOpened({ kind: "add" })}
@@ -180,6 +187,7 @@ export function People({
           {trouble}
         </p>
       ) : null}
+      {poolOpen && <Suspense fallback={null}><PoolDialog people={people} close={() => setPoolOpen(false)} /></Suspense>}
       <PeopleDialog
         opened={opened ?? (invitation === null ? null : { kind: "join", link: invitation })}
         open={setOpened}

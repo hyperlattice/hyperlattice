@@ -44,6 +44,7 @@ import { flushSync } from "react-dom";
 import { observeResize } from "~/lib/observeResize";
 import { preserveReadingPosition } from "~/lib/preserveReadingPosition";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { registerLiveTimeline } from "../../hyperlattice/pointerTimeline";
 
 const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
 const EMPTY_PENDING_APPROVALS: ReadonlyArray<PendingApproval> = [];
@@ -1681,6 +1682,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       }
     });
     const detachViewport = viewport ? onViewportAttach?.(viewport) : undefined;
+    const detachLive = viewport && list ? registerLiveTimeline(viewport, list) : undefined;
     const stopRememberingRelease = viewport?.onFollowReleased(rememberReleasedPosition);
     let contentSizeFrame: number | null = null;
     // LegendList lays rows out from layout effects; the next frame sees them settled.
@@ -1715,6 +1717,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       headerSizeRef.current = 0;
       if (contentSizeFrame !== null) cancelAnimationFrame(contentSizeFrame);
       detachViewport?.();
+      detachLive?.();
       viewport?.dispose();
       if (viewportRef.current === viewport) viewportRef.current = null;
       setAttachedViewport((current) => (current === viewport ? null : current));

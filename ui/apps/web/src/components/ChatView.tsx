@@ -388,6 +388,8 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { LiveChat } from "../hyperlattice/LiveChat";
+import type { DraftChange } from "../hyperlattice/liveSession";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -704,6 +706,9 @@ export default function ChatView(props: ChatViewProps) {
           lastVisitedAt: fallbackLastVisitedAt,
         });
   const promptRef = useRef("");
+  const liveColumn = useRef<HTMLDivElement>(null);
+  const liveStatus = useRef<HTMLDivElement>(null);
+  const liveDraft = useRef<DraftChange | null>(null);
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const queuedRunEdit = useQueuedRunEdit({
@@ -4170,8 +4175,9 @@ export default function ChatView(props: ChatViewProps) {
       )}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
+        ref={liveColumn}
         className={cn(
-          "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
+          "relative flex min-h-0 min-w-0 flex-col overflow-x-hidden",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
         )}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
@@ -4229,7 +4235,19 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
-            />
+            >
+              {isServerThread && !backgroundThread && !rightPanelMaximized ? (
+                <LiveChat
+                  key={activeThreadKey}
+                  environment={activeThread.environmentId}
+                  thread={activeThread.id}
+                  project={activeThread.projectId}
+                  root={liveColumn}
+                  status={liveStatus}
+                  draft={liveDraft}
+                />
+              ) : null}
+            </ChatHeader>
           </header>
         )}
 
@@ -4465,6 +4483,7 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
+                    <div ref={liveStatus} className="empty:hidden" />
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
@@ -4499,6 +4518,7 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                liveDraft={liveDraft}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}

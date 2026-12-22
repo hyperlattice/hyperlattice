@@ -1,7 +1,7 @@
 const HUES = [18, 48, 82, 140, 172, 215, 262, 300, 345] as const;
 
 /** Spreads names well, so that people with the same letter rarely share a color. */
-function hueOf(name: string) {
+export function hueOf(name: string) {
   let value = 0x811c9dc5;
   for (const char of name.trim().toLowerCase()) {
     value = Math.imul(value ^ (char.codePointAt(0) ?? 0), 0x01000193);

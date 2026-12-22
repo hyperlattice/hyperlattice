@@ -35,7 +35,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import { noteGuest } from "./guestThreads.ts";
 
 /** Written by the daemon: the IDs of the projects that guests see. */
-const SHARED_PROJECTS = "shared-projects.json";
+export const SHARED_PROJECTS = "shared-projects.json";
 
 /** What a request needs: nothing more, a thread in a shared project, or a folder of one. */
 const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">> = {
@@ -76,6 +76,15 @@ const decodeAsset = Schema.decodeUnknownOption(Schema.toType(AssetCreateUrlInput
 const decodeShared = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.String)),
 );
+
+export const sharedProjects = (baseDir: string): ReadonlySet<string> => {
+  try {
+    const file = NodePath.join(baseDir, SHARED_PROJECTS);
+    return new Set(Option.getOrElse(decodeShared(NodeFS.readFileSync(file, "utf8")), () => []));
+  } catch {
+    return new Set();
+  }
+};
 
 export class GuestRefusal extends Schema.TaggedError<GuestRefusal>()("GuestRefusal", {
   message: Schema.String,
@@ -121,18 +130,11 @@ export const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
   const providers = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-  const file = NodePath.join(baseDir, SHARED_PROJECTS);
   // What this connection was shown. Worktrees are outside their project's folder.
   const shown = new Set<ThreadId>();
   const folders = new Set<string>();
 
-  const shared = (): ReadonlySet<string> => {
-    try {
-      return new Set(Option.getOrElse(decodeShared(NodeFS.readFileSync(file, "utf8")), () => []));
-    } catch {
-      return new Set();
-    }
-  };
+  const shared = () => sharedProjects(baseDir);
   const isShared = (project: ProjectId) => shared().has(project);
 
   const threadOf = (id: ThreadId) =>

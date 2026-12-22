@@ -1,4 +1,5 @@
 import { copySnapshot } from "./copySnapshot";
+import type { DraftChange } from "../../hyperlattice/liveSession";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
@@ -511,6 +512,7 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
+  liveDraft?: React.RefObject<DraftChange | null>;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -1622,6 +1624,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
 
   const isComposerApprovalState = activePendingApproval !== null;
+  const privateInput = isComposerApprovalState || activePendingProgress !== null;
+  useLayoutEffect(() => {
+    if (!prompt || privateInput) props.liveDraft?.current?.("", 0, false);
+  }, [prompt, privateInput, props.liveDraft]);
   // A send declines the approvals shown here to redirect the agent, so it steers the waiting
   // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
   const followUpBehavior = pendingApprovals.some(
@@ -2107,6 +2113,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     onTypingGuardDraftChange();
+    if (privateInput || fromHistory) {
+      props.liveDraft?.current?.("", 0, false);
+    } else {
+      props.liveDraft?.current?.(nextPrompt, expandedCursor, textChanged);
+    }
     if (textChanged) pendingPromptHistoryRef.current = null;
     promptRef.current = nextPrompt;
     setPrompt(nextPrompt);

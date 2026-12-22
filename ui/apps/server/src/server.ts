@@ -283,6 +283,8 @@ import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as QuickTunnel from "./hyperlattice/quickTunnel.ts";
+import { liveRouteLayer } from "./hyperlattice/live.ts";
+import { poolRouteLayer } from "./hyperlattice/pool.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
@@ -1021,6 +1023,8 @@ const layerMakeRoutes = Layer.mergeAll(
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
+    liveRouteLayer,
+    poolRouteLayer,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
