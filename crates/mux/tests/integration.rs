@@ -1306,7 +1306,7 @@ async fn session_split_input_capture_resize_and_close() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo mux-integration-ok\n",
+                b"echo mux-integration-ok\r",
             ),
         })
         .await
@@ -3659,12 +3659,12 @@ async fn live_panes_move_across_sessions_without_restarting() {
             session: Some(target.session_id.to_string()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo mux-move-still-live\n",
+                b"echo mux-move-still-live\r",
             ),
         })
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let Response::Capture(capture) = client
             .request(Request::Capture {

@@ -884,6 +884,12 @@ async fn title_identifies_an_unnamed_agent_and_shells_stay_undetected() {
     let pane = new_shell(&client, temp.path(), "titled").await;
     client.input(&pane, b"fakeui\r").await.unwrap();
 
+    // A quiet shell counts as idle too, so this first waits for the agent's title.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pane_info(&client, &pane).await.program_records.is_empty() {
+        assert!(Instant::now() < deadline, "the title named no agent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let idle = wait_for_state(&client, &pane, AgentState::Idle).await;
     assert_eq!(idle.name, None);
     assert_eq!(idle.kind, None);
