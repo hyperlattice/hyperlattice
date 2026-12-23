@@ -249,13 +249,12 @@ export const make = Effect.fn("Guest.make")(function* (link: string, name: strin
     const takenIn = Effect.fnUntraced(function* (id: ThreadId) {
       if (seen.has(id)) return false;
       seen.add(id);
-      if ((yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null))) === null) {
-        return false;
-      }
       const taken = yield* threads.getMessagesById(id, [message]).pipe(Effect.mapError(unread));
       return taken.has(message);
     });
-    if (yield* takenIn(thread)) return yield* refuse(NOT_WRITER);
+    // Only this one may be missing. A shell is slow to read, so not one for each listed thread.
+    const known = yield* threads.getThreadShell(thread).pipe(Effect.orElseSucceed(() => null));
+    if (known !== null && (yield* takenIn(thread))) return yield* refuse(NOT_WRITER);
     for (const location of ["active", "archive"] as const) {
       const snapshot = yield* threads.getShellSnapshot({ location }).pipe(Effect.mapError(unread));
       for (const other of [...snapshot.threads, ...snapshot.archivedThreads]) {

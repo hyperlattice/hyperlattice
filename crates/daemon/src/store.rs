@@ -132,6 +132,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS events_by_file ON events (worktree, path, seq);
              CREATE INDEX IF NOT EXISTS events_by_thread ON events (thread, seq);
+             CREATE INDEX IF NOT EXISTS events_by_tree ON events (worktree, seq)
+                 WHERE type = 'change';
              CREATE TABLE IF NOT EXISTS blobs (
                  hash TEXT PRIMARY KEY, opaque TEXT, data BLOB NOT NULL
              );
