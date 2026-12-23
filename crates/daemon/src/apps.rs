@@ -111,20 +111,48 @@ fn known(id: &str) -> Option<&'static (&'static str, &'static str, Source)> {
     KNOWN.iter().find(|(known, ..)| *known == id)
 }
 
-/// Where to get an app that isn't on this computer.
-fn missing(id: &str) -> Option<String> {
-    match known(id)?.2 {
-        Source::Orca if orca().is_none() => Some("https://orca.dev/download".into()),
-        Source::T3 if t3().is_none() => Some("https://t3.codes".into()),
-        _ => None,
+/// The part of an address that says whose page it is.
+fn site(address: &str) -> Option<String> {
+    let url = Url::parse(address).ok()?;
+    let host = url.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    Some(
+        url.port()
+            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+    )
+}
+
+fn shown(app: &Saved) -> App {
+    let source = known(&app.id).map(|(.., source)| source);
+    let installed = match source {
+        Some(Source::Orca) => orca().is_some(),
+        Some(Source::T3) => t3().is_some(),
+        Some(Source::Page(_)) | None => true,
+    };
+    App {
+        id: app.id.clone(),
+        name: app.name.clone(),
+        site: match source {
+            Some(Source::Page(url)) => site(url),
+            Some(Source::Orca | Source::T3) => None,
+            None => app.url.as_deref().and_then(site),
+        },
+        installed,
+        // T3 Code has none: this app sends nobody to its makers.
+        get: match source {
+            Some(Source::Orca) if !installed => Some("https://orca.dev/download".into()),
+            _ => None,
+        },
+        serves: matches!(source, Some(Source::Orca)),
     }
 }
 
-fn shown(id: &str, name: &str) -> App {
-    App {
-        id: id.into(),
-        name: name.into(),
-        get: missing(id),
+/// One of the apps on offer, as it is kept.
+fn offered((id, name, _): &(&str, &str, Source)) -> Saved {
+    Saved {
+        id: (*id).into(),
+        name: (*name).into(),
+        url: None,
     }
 }
 
@@ -167,9 +195,11 @@ impl Apps {
             more: KNOWN
                 .iter()
                 .filter(|(id, ..)| saved.iter().all(|app| app.id != *id))
-                .map(|(id, name, _)| shown(id, name))
+                .map(|known| shown(&offered(known)))
+                // The user could do nothing with the others.
+                .filter(|app| app.installed || app.get.is_some())
                 .collect(),
-            mine: saved.iter().map(|app| shown(&app.id, &app.name)).collect(),
+            mine: saved.iter().map(shown).collect(),
         }
     }
 
@@ -189,23 +219,20 @@ impl Apps {
 
     /// Keeps an app, given its ID or a web address. Returns its ID.
     pub fn add(&self, app: &str) -> Result<String, String> {
-        let new = if let Some((id, name, _)) = known(app) {
-            Saved {
-                id: (*id).into(),
-                name: (*name).into(),
-                url: None,
-            }
+        let new = if let Some(known) = known(app) {
+            offered(known)
         } else {
-            let url = address(app)?;
-            let host = url.host_str().unwrap_or_default();
-            let name = host.strip_prefix("www.").unwrap_or(host);
-            Saved {
-                id: format!("web-{}", uuid::Uuid::new_v4().simple()),
-                name: url
-                    .port()
-                    .map_or_else(|| name.to_owned(), |port| format!("{name}:{port}")),
-                url: Some(url.into()),
-            }
+            let url: String = address(app)?.into();
+            let same = |(.., source): &&(_, _, Source)| matches!(source, Source::Page(page) if *page == url);
+            // With an entry of its own, it would ask for a second sign-in.
+            KNOWN.iter().find(same).map_or_else(
+                || Saved {
+                    id: format!("web-{}", uuid::Uuid::new_v4().simple()),
+                    name: site(&url).unwrap_or_default(),
+                    url: Some(url.clone()),
+                },
+                offered,
+            )
         };
         self.change(|saved| {
             let same = |old: &&Saved| old.id == new.id || (new.url.is_some() && old.url == new.url);
@@ -505,4 +532,113 @@ async fn open_t3() -> Result<String, String> {
         .as_str()
         .ok_or("T3 Code didn't let us in. Update it first.")?;
     Ok(format!("http://127.0.0.1:{port}/pair#token={code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apps() -> (tempfile::TempDir, Apps) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        (dir, Apps::new(&home))
+    }
+
+    fn ids(apps: &[App]) -> Vec<&str> {
+        apps.iter().map(|app| app.id.as_str()).collect()
+    }
+
+    #[test]
+    fn reads_addresses_as_people_type_them() {
+        for (typed, meant) in [
+            ("example.com", "https://example.com/"),
+            (" example.com/a?b=1 ", "https://example.com/a?b=1"),
+            ("example.com:8443", "https://example.com:8443/"),
+            ("localhost:3000", "http://localhost:3000/"),
+            ("192.168.1.4:8080/x", "http://192.168.1.4:8080/x"),
+            ("http://example.com", "http://example.com/"),
+        ] {
+            assert_eq!(address(typed).unwrap().as_str(), meant, "{typed}");
+        }
+        for typed in [
+            "",
+            "hello",
+            "two words.com",
+            "file:///C:/secrets.txt",
+            "javascript://example.com/%0aalert(1)",
+            "https://user:password@example.com",
+        ] {
+            assert!(address(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_an_app_once_until_it_is_removed() {
+        let (_dir, apps) = apps();
+        assert!(apps.view().mine.is_empty());
+        assert_eq!(apps.add("claude").unwrap(), "claude");
+        // The same page, typed as an address.
+        assert_eq!(apps.add("claude.ai").unwrap(), "claude");
+        let own = apps.add("www.example.com:8443/board").unwrap();
+        assert_eq!(apps.add("https://www.example.com:8443/board").unwrap(), own);
+
+        let view = apps.view();
+        assert_eq!(ids(&view.mine), ["claude", own.as_str()]);
+        assert!(!ids(&view.more).contains(&"claude"));
+        assert_eq!(view.mine[0].site.as_deref(), Some("claude.ai"));
+        assert_eq!(view.mine[1].name, "example.com:8443");
+        assert_eq!(
+            apps.open(&own).await.unwrap(),
+            "https://www.example.com:8443/board"
+        );
+
+        apps.remove(&own).await.unwrap();
+        assert_eq!(ids(&apps.view().mine), ["claude"]);
+        assert!(apps.open(&own).await.is_err());
+        apps.remove("claude").await.unwrap();
+        assert!(ids(&apps.view().more).contains(&"claude"));
+    }
+
+    #[test]
+    fn keeps_a_limited_number() {
+        let (_dir, apps) = apps();
+        for number in 0..MAX_APPS {
+            apps.add(&format!("site{number}.example.com")).unwrap();
+        }
+        assert!(apps.add("one-more.example.com").is_err());
+        assert!(apps.add("site0.example.com").is_ok());
+    }
+
+    #[test]
+    fn sends_nobody_to_the_makers_of_t3_code() {
+        let (_dir, apps) = apps();
+        apps.add("t3code").unwrap();
+        let View { mine, more } = apps.view();
+        for app in mine.iter().chain(&more) {
+            let leads = [&app.site, &app.get];
+            assert!(
+                leads.into_iter().flatten().all(|to| !to.contains("t3.")),
+                "{} leads to T3",
+                app.id
+            );
+        }
+        // On offer only if there is something to do with it.
+        assert!(more.iter().all(|app| app.installed || app.get.is_some()));
+    }
+
+    #[test]
+    fn opens_only_pages_of_this_computer_for_a_program() {
+        assert!(local("http://127.0.0.1:6768/#token").is_some());
+        for address in [
+            "",
+            "https://127.0.0.1:6768/",
+            "http://192.168.1.4:6768/",
+            "http://127.0.0.1.example.com/",
+        ] {
+            assert!(local(address).is_none(), "{address}");
+        }
+    }
 }

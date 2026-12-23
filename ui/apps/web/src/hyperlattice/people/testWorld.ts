@@ -2,6 +2,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
 
 import type { EnvironmentPresentation } from "../../state/environments";
+import type { App, Apps, Page } from "../apps/apps";
 import type { Links } from "../links";
 import type { Message } from "../talk/talks";
 
@@ -190,7 +191,81 @@ export function setMessages(person: string, list: Message[]) {
 const nameOf = (id: string) =>
   world.links.devices.find((device) => device.person.id === id)?.person.name;
 
+const app = (id: string, name: string, rest: Partial<App> = {}) =>
+  ({
+    id,
+    name,
+    site: `${id}.example.com`,
+    installed: true,
+    get: null,
+    serves: false,
+    ...rest,
+  }) as App;
+
+const everyApp = () => ({
+  apps: {
+    mine: [app("claude", "Claude"), app("orca", "Orca", { site: null, serves: true })],
+    more: [
+      app("devin", "Devin"),
+      app("other", "Other", { site: null, installed: false, get: "https://other.example.com/get" }),
+    ],
+  } as Apps,
+  pages: [] as Page[],
+  /** What the window was asked to do with apps, in order. */
+  asked: [] as { command: string; [key: string]: unknown }[],
+  /** Makes opening an app fail with this. */
+  failure: null as string | null,
+  /** Whether apps open in the window, and not in the browser. */
+  inside: true,
+});
+/** The apps, and the pages of them that the window has. */
+export let shelf = everyApp();
+
+export function resetApps(change: (next: ReturnType<typeof everyApp>) => void = () => {}) {
+  shelf = everyApp();
+  change(shelf);
+}
+
+const byId = (id: string) => (entry: { id: string }) => entry.id === id;
+
+/** What the window itself does. */
+const commands: Record<string, (args: never) => unknown> = {
+  app_pages: () => shelf.pages,
+  open_app: ({ id }: { id: Page["id"] }) => {
+    if (shelf.failure !== null) throw shelf.failure;
+    if (shelf.inside && !shelf.pages.some(byId(id))) {
+      const site = shelf.apps.mine.find(byId(id))?.site ?? "127.0.0.1:6768";
+      shelf.pages = [...shelf.pages, { id, site, secure: true, loading: false }];
+    }
+    return shelf.inside;
+  },
+  app_action: ({ id, action }: { id: string; action: string }) => {
+    if (action === "close") shelf.pages = shelf.pages.filter((page) => page.id !== id);
+    return null;
+  },
+  place_app: () => null,
+  forget_app: ({ id }: { id: string }) => {
+    shelf.pages = shelf.pages.filter((page) => page.id !== id);
+    return null;
+  },
+};
+
 const answers: Record<string, (params: never) => unknown> = {
+  apps: () => shelf.apps,
+  add_app: ({ app: which }: { app: string }) => {
+    const offered = shelf.apps.more.find(byId(which));
+    if (!offered && !which.includes(".")) throw "This is not a web address.";
+    const added = offered ?? app("web-1", which, { site: which });
+    shelf.apps = {
+      mine: [...shelf.apps.mine, added],
+      more: shelf.apps.more.filter((other) => other !== offered),
+    };
+    return added.id;
+  },
+  remove_app: ({ id }: { id: string }) => {
+    shelf.apps = { ...shelf.apps, mine: shelf.apps.mine.filter((other) => other.id !== id) };
+    return null;
+  },
   links: () => world.links,
   invite_device: ({ access }: { access: string }) => ({
     id: "invite",
@@ -278,8 +353,12 @@ export const install = () =>
     isTauri: true,
     __TAURI_INTERNALS__: {
       invoke: async (command: string, args: { call?: (typeof calls)[number] }) => {
-        if (command !== "links" || !args.call) return null;
-        if (!["links", "talks", "talk"].includes(args.call.method)) calls.push(args.call);
+        if (command !== "links" || !args.call) {
+          if (!(command in commands)) return null;
+          if (command !== "app_pages") shelf.asked.push({ command, ...args });
+          return commands[command]?.(args as never) ?? null;
+        }
+        if (!["links", "talks", "talk", "apps"].includes(args.call.method)) calls.push(args.call);
         return answers[args.call.method]?.((args.call.params ?? {}) as never) ?? null;
       },
     },

@@ -15,6 +15,7 @@ import { useSidebarMobile } from "../components/ui/sidebar";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
 import { useProjects } from "../state/entities";
+import { AppList } from "./apps/AppList";
 import { device, useAction, useLinks } from "./links";
 import { type Person, usePeople, useSignIns } from "./people-state";
 import { type Opened, PeopleDialog } from "./PeopleDialogs";
@@ -266,6 +267,7 @@ export function People({
         ) : null}
       </section>
       <TalkList people={people} />
+      <AppList />
       {poolOpen ? (
         <Suspense fallback={null}>
           <PoolDialog people={people} close={() => setPoolOpen(false)} />

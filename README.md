@@ -29,6 +29,7 @@ To bring in a teammate, both of you need the app running:
 - **Messages** lets you chat with the people you link, with threads and links to your agents' threads. Messages wait until the other person is online.
 - **Live** shows cursors, clicks, and typing on linked desktops. Follow a teammate or Alt-click a message to point it out. Drafts stay private unless you enable sharing for that thread.
 - **AI sharing** is chosen per person. The model picker shows whose usage each choice draws on. Without one, someone only watches the threads you share: they can't start, change or stop anything. Agents can look up what the others are changing.
+- **Apps** opens Claude, Cursor, ChatGPT or any web address inside the window, each with its own sign-in. Orca and T3 Code work too if they are installed. Click **+** next to **Apps** to add one. On Linux, apps open in your browser.
 - **Backgrounds** puts moving ASCII art or your own picture, GIF or video behind the app, under **Settings → Appearance**.
 - **Shared skills and themes** lets you exchange color palettes and review skills before installing them. Check each file because agents can run scripts.
 

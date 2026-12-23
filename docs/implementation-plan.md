@@ -198,6 +198,16 @@ The app and the command line share in different ways, with different limits.
 - Pause also holds back other people's messages. They arrive after you resume. Unlinking keeps the conversation, and you can delete it on your own device.
 - A person is known by the ID that their device reports. The first device to report an ID keeps it. Another device that claims the same ID shows up as a separate person, so it gets none of what the first one was given, and no messages meant for it. This also applies to a friend's own second computer, so share with each. A name proves nothing: anyone can type any name.
 
+### Other apps in the window
+
+- An app such as Claude, Cursor, Orca, T3 Code or any web address opens as a page of its own in the window. It has its own cookies in `apps/<id>` in the data folder, and may use none of Hyperlattice's commands: the permissions in `apps/desktop/src-tauri/capabilities` name the interface's page only.
+- An app cannot open Hyperlattice's own address. The header shows whose page is on screen, because an app can lead to another site that asks for a password.
+- Orca runs on loopback only, started by the daemon, and ends when you quit it, remove it or stop the daemon. T3 Code must already be open. Both are asked for a sign-in through their own programs. That address is never shown or logged. Orca's is kept in a file that only you can read, so that a daemon that crashed finds its Orca again.
+- Hyperlattice does not lead to T3 Code's makers. It offers T3 Code only where it is installed.
+- Removing an app deletes what its page kept on this computer. **Known gap:** on macOS that only works while its page is open.
+- An app's page is always above the interface. It is hidden while a menu or a dialog lies over it, and keeps running. Notices do not hide it, so an app can cover one. While an app has the keyboard, Hyperlattice's shortcuts do not work.
+- On Linux, apps open in the browser.
+
 ### Sharing from the command line
 
 - Sharing is **off** until turned on, per worktree. Levels: Off, Loop, Org. A visible Pause button stops everything.
@@ -270,6 +280,8 @@ Find threads, map them to folders, watch, stream diffs.
 - [x] Permanent links between devices, for someone else or for your own computers.
 - [x] Browser links to one thread for people without the app.
 - [x] Messages between linked people, with threads and notifications.
+- [x] Other apps in the window, with a section in the sidebar.
+- [ ] Try real Orca and T3 Code in the window. The interface is only tested in a browser with a stand-in for the window.
 - [ ] Try links between two computers on different networks, and a browser link through the real Cloudflare. Only tested on one computer, with a stand-in for Cloudflare and a fake agent.
 - [ ] An installer that includes the server and Node.
 - [ ] Bring back what the previous interface had: the Edits panel, loops and the inbox.

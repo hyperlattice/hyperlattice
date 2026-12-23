@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
 use tauri::{Manager, State, Theme, Url, Webview, WebviewUrl, WebviewWindowBuilder, Window};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -230,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))
         .plugin(tauri_plugin_deep_link::init())
         .manage(Opened::default())
-        .manage(apps::Places::default())
+        .manage(apps::Apps::default())
         .manage(paths)
         .setup(|app| {
             // An installer does this too, but the program also runs without one.
@@ -260,6 +260,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = open_outside(url);
                     }
                     stays
+                })
+                // Another page of the window leaves no room for an app.
+                .on_page_load(|window, load| {
+                    if load.event() == PageLoadEvent::Started {
+                        apps::hide_all(window.app_handle());
+                    }
                 })
                 .on_new_window(move |url, _| {
                     if belongs(&url, &popups.state::<Opened>()) {
@@ -294,7 +300,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window_control,
             apps::place_app,
             apps::open_app,
-            apps::app_action
+            apps::app_action,
+            apps::app_pages,
+            apps::forget_app
         ])
         .run(tauri::generate_context!())?;
     Ok(())

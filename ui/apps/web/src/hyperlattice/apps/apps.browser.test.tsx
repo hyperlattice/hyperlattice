@@ -1,0 +1,236 @@
+import "../../index.css";
+
+import { useLocation } from "@tanstack/react-router";
+import { type ReactNode, StrictMode } from "react";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { render } from "../../../test/render";
+import { calls, install, primary, reset, resetApps, shelf, world } from "../people/testWorld";
+import type { Area } from "./place";
+
+vi.mock("../../state/environments", async (original) => ({
+  ...(await original<object>()),
+  useEnvironments: () => ({ isReady: true, environments: world.environments }),
+  useEnvironmentProvidersIgnoringCheckedAt: () => world.providers,
+  usePrimaryEnvironmentId: () => primary,
+}));
+vi.mock("../../state/entities", async (original) => ({
+  ...(await original<object>()),
+  useProjects: () => world.projects,
+  useQuietThreadShells: () => world.threads,
+}));
+
+install();
+const { People } = await import("../People");
+const { AppsPage } = await import("./AppsPage");
+const { SidebarProvider } = await import("../../components/ui/sidebar");
+
+function App(): ReactNode {
+  const { pathname, search } = useLocation();
+  return (
+    <StrictMode>
+      <SidebarProvider>
+        <div className="flex h-dvh w-full bg-background text-foreground">
+          <div className="w-64 shrink-0 bg-sidebar text-sidebar-foreground">
+            <People
+              excluded={new Set()}
+              onFilter={() => {}}
+              onNewThread={() => {}}
+              onOpenThread={() => {}}
+              active={null}
+            />
+          </div>
+          {pathname === "/apps" ? <AppsPage search={search as object} /> : <p>Elsewhere</p>}
+        </div>
+      </SidebarProvider>
+    </StrictMode>
+  );
+}
+
+const sidebar = () => page.getByRole("region", { name: "Apps" });
+const row = (name: string | RegExp) => sidebar().getByRole("button", { name });
+const item = (name: string | RegExp) => page.getByRole("menuitem", { name });
+const asked = (command: string) => shelf.asked.filter((entry) => entry.command === command);
+/** Where the window was last told to put an app. */
+const placed = (id: string) =>
+  asked("place_app").findLast((entry) => entry.id === id)?.area as Area | null | undefined;
+
+beforeEach(async () => {
+  await page.viewport(1280, 800);
+  reset();
+  resetApps();
+});
+
+it("opens an app beside the sidebar, once, and says whose page it is", async () => {
+  await using _ = await render(<App />, { router: "/" });
+  await userEvent.click(row(/^Claude/));
+  await expect.element(page.getByRole("heading", { name: "Claude" })).toBeVisible();
+  await expect.element(page.getByText("claude.example.com")).toBeVisible();
+  await expect.element(row(/^Claude Open/)).toHaveAttribute("aria-current", "page");
+  // React mounts twice here. A sign-in that works once must not be asked for twice.
+  expect(asked("open_app")).toEqual([{ command: "open_app", id: "claude" }]);
+
+  const slot = document.querySelector("[data-app-slot]")!.getBoundingClientRect();
+  const scale = window.devicePixelRatio;
+  await vi.waitFor(() =>
+    expect(placed("claude")).toEqual({
+      x: slot.x * scale,
+      y: slot.y * scale,
+      width: slot.width * scale,
+      height: slot.height * scale,
+    }),
+  );
+  expect(slot.x).toBeGreaterThanOrEqual(256);
+  expect(slot.y).toBeGreaterThan(0);
+});
+
+it("follows the size of the window", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  await vi.waitFor(() => expect(placed("claude")).toBeTruthy());
+  const before = placed("claude")!;
+  await page.viewport(1000, 600);
+  await vi.waitFor(() => {
+    expect(placed("claude")!.width).toBeLessThan(before.width);
+    expect(placed("claude")!.height).toBeLessThan(before.height);
+  });
+});
+
+it("makes room for menus and dialogs, then comes back", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  await vi.waitFor(() => expect(placed("claude")).toBeTruthy());
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  await expect.element(item("Remove…")).toBeVisible();
+  await vi.waitFor(() => expect(placed("claude")).toBeNull());
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(placed("claude")).toBeTruthy());
+
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  await userEvent.click(item("Remove…"));
+  await expect.element(page.getByRole("alertdialog", { name: "Remove Claude?" })).toBeVisible();
+  await vi.waitFor(() => expect(placed("claude")).toBeNull());
+  await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+  await vi.waitFor(() => expect(placed("claude")).toBeTruthy());
+  expect(asked("forget_app")).toEqual([]);
+});
+
+it("hides an app when you go to another one, and keeps it running", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  await vi.waitFor(() => expect(placed("claude")).toBeTruthy());
+  await userEvent.click(row(/^Orca/));
+  await vi.waitFor(() => {
+    expect(placed("claude")).toBeNull();
+    expect(placed("orca")).toBeTruthy();
+  });
+  await expect.element(row(/^Claude Open/)).toBeVisible();
+  expect(asked("app_action")).toEqual([]);
+  // A program's own address says nothing, and may sign in.
+  expect(page.getByText("127.0.0.1").elements()).toHaveLength(0);
+});
+
+it("steers the page from its toolbar", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  for (const name of ["Back", "Forward", "Reload"]) {
+    const button = page.getByRole("button", { name, exact: true });
+    await expect.element(button).toBeEnabled();
+    await userEvent.click(button);
+  }
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  await userEvent.click(item("Open in browser"));
+  await vi.waitFor(() =>
+    expect(asked("app_action").map(({ action }) => action)).toEqual([
+      "back",
+      "forward",
+      "reload",
+      "outside",
+    ]),
+  );
+});
+
+it("says why an app did not open, and tries again", async () => {
+  resetApps((next) => {
+    next.failure = "Orca is already open. Quit it, then try again.";
+  });
+  await using _ = await render(<App />, { router: "/apps?app=orca" });
+  await expect.element(page.getByRole("alert")).toHaveTextContent(shelf.failure!);
+  await expect.element(page.getByRole("button", { name: "Reload" })).toBeDisabled();
+  shelf.failure = null;
+  await userEvent.click(page.getByRole("button", { name: "Try again" }));
+  await expect.element(page.getByRole("button", { name: "Reload" })).toBeEnabled();
+  expect(page.getByRole("alert").elements()).toHaveLength(0);
+});
+
+it("quits an app and what runs in it", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=orca" });
+  await expect.element(row(/^Orca Open/)).toBeVisible();
+  await userEvent.click(row(/^Orca Open/), { button: "right" });
+  await userEvent.click(item("Quit, Stops its agents"));
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual({ method: "quit_app", params: { id: "orca" } }),
+  );
+  expect(asked("app_action")).toContainEqual({
+    command: "app_action",
+    id: "orca",
+    action: "close",
+  });
+  await expect.element(page.getByText("Open another app here")).toBeVisible();
+  // It must not start again by itself.
+  expect(asked("open_app")).toHaveLength(1);
+});
+
+it("adds an app on offer or a web address, and opens it", async () => {
+  await using _ = await render(<App />, { router: "/" });
+  await userEvent.click(page.getByRole("button", { name: "Add an app" }));
+  await userEvent.click(page.getByRole("button", { name: "Add Devin" }));
+  await expect.element(page.getByRole("heading", { name: "Devin" })).toBeVisible();
+  await expect.element(row(/^Devin Open/)).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Add an app" }));
+  const address = page.getByRole("textbox", { name: "Web address" });
+  await userEvent.fill(address, "nonsense");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("alert")).toHaveTextContent("This is not a web address.");
+  await expect.element(address).toHaveValue("nonsense");
+  await userEvent.fill(address, "board.example.com");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("heading", { name: "board.example.com" })).toBeVisible();
+  expect(asked("open_app").map(({ id }) => id)).toEqual(["devin", "web-1"]);
+});
+
+it("offers a program that is missing without adding it", async () => {
+  await using _ = await render(<App />, { router: "/apps" });
+  await expect.element(page.getByRole("button", { name: "Get Other" })).toBeVisible();
+  expect(page.getByRole("button", { name: "Add Other" }).elements()).toHaveLength(0);
+});
+
+it("opens nothing for a program that was uninstalled", async () => {
+  resetApps((next) => {
+    next.apps.mine[1]!.installed = false;
+  });
+  await using _ = await render(<App />, { router: "/apps?app=orca" });
+  await expect.element(page.getByText("Orca isn't installed on this computer")).toBeVisible();
+  // Without a place to get it from, there is nothing to press.
+  expect(page.getByRole("button", { name: "Get Orca" }).elements()).toHaveLength(0);
+});
+
+it("removes an app after asking, and leaves its page", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  await userEvent.click(row(/^Claude/), { button: "right" });
+  await userEvent.click(item("Remove…"));
+  expect(asked("forget_app")).toEqual([]);
+  await userEvent.click(page.getByRole("button", { name: "Remove", exact: true }));
+  await expect.element(page.getByText("Open another app here")).toBeVisible();
+  expect(asked("forget_app")).toEqual([{ command: "forget_app", id: "claude" }]);
+  expect(calls).toContainEqual({ method: "remove_app", params: { id: "claude" } });
+  await expect.element(row(/^Claude/)).not.toBeInTheDocument();
+});
+
+it("says so when an app opened in the browser", async () => {
+  resetApps((next) => {
+    next.inside = false;
+  });
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  await expect.element(page.getByText("Claude is open in your browser.")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Open it again" }));
+  await vi.waitFor(() => expect(asked("open_app")).toHaveLength(2));
+});

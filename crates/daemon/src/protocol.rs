@@ -419,8 +419,14 @@ pub struct Apps {
 pub struct App {
     pub id: String,
     pub name: String,
-    /// Where to get it, if it has to be installed first.
+    /// The site that it is on. A program on this computer has none.
+    pub site: Option<String>,
+    /// A program can only be opened once it is on this computer.
+    pub installed: bool,
+    /// Where to get it, if it isn't installed and there is such a place.
     pub get: Option<String>,
+    /// Its program is started here for it. `QuitApp` ends that, with every agent in it.
+    pub serves: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
