@@ -289,7 +289,9 @@ pub(crate) fn from_now(projects: Vec<String>, past: bool) -> BTreeMap<String, Sh
 
 /// Remembers what was hidden in a project that is no longer shared.
 fn stash(hidden: &mut BTreeMap<String, BTreeSet<String>>, project: &str, share: &Share) {
-    if !share.hide.is_empty() {
+    if share.hide.is_empty() {
+        hidden.remove(project);
+    } else {
         hidden.insert(project.to_owned(), share.hide.clone());
     }
 }
@@ -1537,6 +1539,66 @@ mod tests {
         share(Sees::All);
         let shares = device.links.link(guest).unwrap().shares;
         assert!(shares["app"].hide.contains("secret"));
+    }
+
+    #[test]
+    fn showing_a_thread_survives_unshare_and_a_new_invitation() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let to = [guest.to_string()];
+        let share = |sees| device.links.share_project(&to, "app", sees).unwrap();
+        share(Sees::All);
+        device
+            .links
+            .share_thread(&to, "app", "secret", false)
+            .unwrap();
+        share(Sees::Nothing);
+        device.invite(Access::Guest, &[]);
+        device
+            .links
+            .change(|saved| {
+                saved.invites[0].shares = from_now(vec!["app".into()], true);
+            })
+            .unwrap();
+        device.redeem(guest);
+        device
+            .links
+            .share_thread(&to, "app", "secret", true)
+            .unwrap();
+        share(Sees::Nothing);
+        share(Sees::All);
+        let link = device.links.link(guest).unwrap();
+        assert!(
+            !link.shares["app"].hide.contains("secret"),
+            "unhiding must stick after the project is shared again: {:?}",
+            link.shares["app"].hide
+        );
+        assert!(!link.hidden.contains_key("app"));
+    }
+
+    #[test]
+    fn unsharing_clears_a_saved_hide_list_when_nothing_is_hidden() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let to = [guest.to_string()];
+        let share = |sees| device.links.share_project(&to, "app", sees).unwrap();
+        share(Sees::All);
+        device
+            .links
+            .change(|saved| {
+                saved.links[0]
+                    .hidden
+                    .insert("app".into(), ["secret".into()].into());
+            })
+            .unwrap();
+        share(Sees::Nothing);
+        share(Sees::All);
+        let link = device.links.link(guest).unwrap();
+        assert!(
+            !link.shares["app"].hide.contains("secret"),
+            "a thread that was shown must not become hidden again: {:?}",
+            link.shares["app"].hide
+        );
     }
 
     #[test]

@@ -148,6 +148,20 @@ const signed = (
   return name === null ? rest : { ...rest, sender: { name } };
 };
 
+/** The launch the owner's own devices send. A client may have copied a sender, or made it up. */
+export const ownerLaunch = (
+  input: OrchestrationV2ThreadLaunchInput,
+): OrchestrationV2ThreadLaunchInput =>
+  input.initialMessage?.context === undefined
+    ? input
+    : {
+        ...input,
+        initialMessage: {
+          ...input.initialMessage,
+          context: signed(input.initialMessage.context, null),
+        },
+      };
+
 /** What the owner's own devices send. */
 export const ownerCommand = Effect.fn("Guest.ownerCommand")(function* (
   command: OrchestrationV2Command,
@@ -229,10 +243,25 @@ export const make = Effect.fn("Guest.make")(function* (link: string, name: strin
   const checkWriter = Effect.fnUntraced(function* (thread: ThreadId, message: MessageId) {
     const writer = guestMessages(baseDir).get(message)?.link;
     if (writer === link) return;
-    const taken = yield* threads
-      .getMessagesById(thread, [message])
-      .pipe(Effect.mapError(() => new GuestRefusal({ message: "This thread can't be read." })));
-    if (writer !== undefined || taken.has(message)) return yield* refuse(NOT_WRITER);
+    if (writer !== undefined) return yield* refuse(NOT_WRITER);
+    const unread = () => new GuestRefusal({ message: "This thread can't be read." });
+    const seen = new Set<ThreadId>();
+    const takenIn = Effect.fnUntraced(function* (id: ThreadId) {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      if ((yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null))) === null) {
+        return false;
+      }
+      const taken = yield* threads.getMessagesById(id, [message]).pipe(Effect.mapError(unread));
+      return taken.has(message);
+    });
+    if (yield* takenIn(thread)) return yield* refuse(NOT_WRITER);
+    for (const location of ["active", "archive"] as const) {
+      const snapshot = yield* threads.getShellSnapshot({ location }).pipe(Effect.mapError(unread));
+      for (const other of [...snapshot.threads, ...snapshot.archivedThreads]) {
+        if (yield* takenIn(other.id)) return yield* refuse(NOT_WRITER);
+      }
+    }
   });
   /** A thread that this guest may give work to. */
   const writable = Effect.fnUntraced(function* (id: ThreadId) {
@@ -483,12 +512,12 @@ export const make = Effect.fn("Guest.make")(function* (link: string, name: strin
         ) {
           return yield* refuse(OWNER_DECIDES);
         }
-        if (existing !== null && input.initialMessage?.messageId !== undefined) {
-          yield* checkWriter(existing.id, input.initialMessage.messageId);
-        }
       }
       const threadId = input.threadId ?? ThreadId.make(randomUUID());
       const messageId = input.initialMessage?.messageId ?? MessageId.make(randomUUID());
+      if (input.initialMessage?.messageId !== undefined) {
+        yield* checkWriter(threadId, input.initialMessage.messageId);
+      }
       yield* note(threadId, input.initialMessage && messageId);
       return {
         ...input,

@@ -3803,7 +3803,7 @@ const layerWsRpc = (
             }).pipe(
               Effect.andThen(Guest.CurrentGuest),
               Effect.flatMap((guest) =>
-                guest === null ? Effect.succeed(requested) : guest.launch(requested),
+                guest === null ? Effect.succeed(Guest.ownerLaunch(requested)) : guest.launch(requested),
               ),
               Effect.mapError(
                 (cause) =>
