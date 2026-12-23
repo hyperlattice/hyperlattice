@@ -179,12 +179,13 @@ The app and the command line share in different ways, with different limits.
 
 - Nothing listens for other devices until an invitation is made or accepted. An invitation works once, for 24 hours.
 - A link for "My own device" gives full control in both directions. The app warns about this before it accepts one.
-- Someone else sees only the projects that the owner chose, with all of their threads. Chats are **not** redacted.
-- A credential never leaves the device that signed in. The owner chooses, for each person, which of the owner's agents that person may run on the owner's subscriptions. The choice is made in the invitation and can change at any time. Nobody gets an agent by default, and someone without one can still watch, read diffs, share a live cursor and stop a run.
-- With an agent, they can start threads there and write in them without asking. Those agents are held to "auto-accept edits" and must be Claude Code or Codex. Only the owner can answer approvals or raise the access. A guest cannot write in a thread that has more access. A guest also cannot start messages that wait for an agent they may not run.
+- Someone else sees only the projects that the owner chose. In each, they see threads made since they joined, or since the project was shared if that was later, unless the owner shows older ones. The owner can hide single threads, and a thread that came out of a hidden one is hidden too. A hidden thread stays hidden when its project is shared again. Chats are **not** redacted, and the app says so where projects are shared.
+- A credential never leaves the device that signed in. The owner chooses, for each person, which of the owner's agents that person may run on the owner's subscriptions. The choice is made in the invitation and can change at any time. Nobody gets an agent by default, and someone without one can watch, read diffs and share a live cursor, but cannot start, change, cancel or stop anything.
+- With an agent, they can start threads there, write in shared ones and stop runs without asking. Those agents are held to "auto-accept edits" and must be Claude Code or Codex. Only the owner can answer approvals or raise the access. A guest cannot write in a thread that has more access. A guest also cannot start messages that wait for an agent they may not run, or change a waiting message that someone else wrote. The owner can cancel a guest's waiting message, but not reword it.
+- A message names the guest who wrote it. The owner's server adds the name and ignores what the guest's app claims. Messages from before this have no name.
 - Claude Code asks the owner before most commands. Codex runs commands in its own sandbox, which can write only in the project. **Either agent may read other files on the machine**, so a guest must be someone the owner trusts. The invitation says so.
 - Agents in threads that a guest has used cannot use the app's own tools, because those reach every project.
-- When the owner takes an agent back, the guest's connection starts again without it and their waiting messages are cancelled within about a second. A run that has already started goes on until someone stops it, and the server may still continue it by itself after a restart or a usage limit.
+- When the owner takes an agent back, the guest's connection starts again without it and within a few seconds their waiting messages are cancelled and their running turns are stopped. The same happens when the owner takes a project back, pauses sharing or unlinks them. Files that a turn already changed stay changed, and resuming does not bring cancelled messages back. **Known gap:** a turn that the server continues by itself, after a restart or a usage limit, no longer counts as the guest's, so it is not stopped.
 - The daemon writes these choices to `shared-ai.json`, by link. If the server cannot read that file, guests may run nothing. A thread that a guest wrote in is also named by an agent that the guest may run, not by the owner's usual one.
 - The owner's server enforces all of this, in `ui/apps/server/src/hyperlattice/guest.ts`. It refuses every request it does not name. Pause cuts off everyone but the owner's own devices, and unlinking ends the link on both sides.
 - "Share with guest" shares one thread through a public address while its link is open. Only the guest page can be reached there. Each message waits for the owner.
@@ -195,7 +196,17 @@ The app and the command line share in different ways, with different limits.
 - A message waits in an outbox until one of the other person's devices is online. One person's devices also copy sent, received and read messages to each other.
 - A friend can only add messages to their own conversation. They cannot change a message, or mark one as read or delivered. Messages are untrusted input and never go to an agent.
 - Pause also holds back other people's messages. They arrive after you resume. Unlinking keeps the conversation, and you can delete it on your own device.
-- A person is known by the ID that their device reports. Someone you are linked with could run a changed app that claims another friend's ID, so links are only for people you trust.
+- A person is known by the ID that their device reports. The first device to report an ID keeps it. Another device that claims the same ID shows up as a separate person, so it gets none of what the first one was given, and no messages meant for it. This also applies to a friend's own second computer, so share with each. A name proves nothing: anyone can type any name.
+
+### Other apps in the window
+
+- An app such as Claude, Cursor, Orca, T3 Code or any web address opens as a page of its own in the window. It has its own cookies in `apps/<id>` in the data folder, and may use none of Hyperlattice's commands: the permissions in `apps/desktop/src-tauri/capabilities` name the interface's page only.
+- An app cannot open Hyperlattice's own address. The header shows whose page is on screen, because an app can lead to another site that asks for a password.
+- Orca runs on loopback only, started by the daemon, and ends when you quit it, remove it or stop the daemon. T3 Code must already be open. Both are asked for a sign-in through their own programs. That address is never shown or logged. Orca's is kept in a file that only you can read, so that a daemon that crashed finds its Orca again.
+- Hyperlattice does not lead to T3 Code's makers. It offers T3 Code only where it is installed.
+- Removing an app deletes what its page kept on this computer. **Known gap:** on macOS that only works while its page is open.
+- An app's page is always above the interface. It is hidden while a menu or a dialog lies over it, and keeps running. Notices do not hide it, so an app can cover one. While an app has the keyboard, Hyperlattice's shortcuts do not work.
+- On Linux, apps open in the browser.
 
 ### Sharing from the command line
 
@@ -269,6 +280,8 @@ Find threads, map them to folders, watch, stream diffs.
 - [x] Permanent links between devices, for someone else or for your own computers.
 - [x] Browser links to one thread for people without the app.
 - [x] Messages between linked people, with threads and notifications.
+- [x] Other apps in the window, with a section in the sidebar.
+- [ ] Try real Orca and T3 Code in the window. The interface is only tested in a browser with a stand-in for the window.
 - [ ] Try links between two computers on different networks, and a browser link through the real Cloudflare. Only tested on one computer, with a stand-in for Cloudflare and a fake agent.
 - [ ] An installer that includes the server and Node.
 - [ ] Bring back what the previous interface had: the Edits panel, loops and the inbox.

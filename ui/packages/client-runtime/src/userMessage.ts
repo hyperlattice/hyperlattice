@@ -142,7 +142,12 @@ export function resolveUserMessagePresentation(message: {
   readonly createdBy?: OrchestrationV2Actor;
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId | undefined;
-  readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
+  readonly context?:
+    | {
+        readonly guest?: GuestMessageAttribution | undefined;
+        readonly sender?: { readonly name: string } | undefined;
+      }
+    | undefined;
 }): {
   readonly text: string;
   readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
@@ -207,10 +212,13 @@ export function resolveUserMessageGrouping(
     value?.role === "user" && resolveUserMessagePresentation(value).attribution === null;
   const isSteer = (value: GroupableUserMessage | undefined) =>
     value?.inputIntent === "steer" || value?.inputIntent === "promoted_queued_to_steer";
-  const groupedWithPrevious = isOwnMessage(message) && isOwnMessage(previous);
+  const sameSender = (other: GroupableUserMessage | undefined) =>
+    other?.context?.sender?.name === message?.context?.sender?.name;
+  const groupedWithPrevious =
+    isOwnMessage(message) && isOwnMessage(previous) && sameSender(previous);
   return {
     groupedWithPrevious,
-    groupedWithNext: isOwnMessage(message) && isOwnMessage(next),
+    groupedWithNext: isOwnMessage(message) && isOwnMessage(next) && sameSender(next),
     continuesSteer: groupedWithPrevious && isSteer(message) && isSteer(previous),
   };
 }

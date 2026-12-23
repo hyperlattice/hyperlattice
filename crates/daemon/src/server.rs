@@ -1,5 +1,6 @@
 //! Runs the daemon: one process per data folder, answering clients on the loopback interface.
 
+use crate::apps::Apps;
 use crate::chat::{self, Chats};
 use crate::core::{self, Message as CoreMessage, Options};
 use crate::hub::{self, Hub};
@@ -105,6 +106,7 @@ pub(crate) struct Shared {
     pub chats: Chats,
     pub starts: Starts,
     pub workspace: Workspace,
+    pub apps: Apps,
     pub links: Links,
 }
 
@@ -130,15 +132,21 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         settings.save(&self.home.config)?;
-        let pausing = settings.paused && !current.paused;
+        let changed = settings.paused != current.paused;
         *current = settings.clone();
+        // Before anyone else changes it again. Without its files, the server lets no guest in.
+        let paused = if changed {
+            self.links.pause(settings.paused)
+        } else {
+            Ok(())
+        };
         drop(current);
-        if pausing {
+        if changed && settings.paused {
             self.links.refresh_guests();
         }
         self.peers.settings_changed(settings.accept_peers);
         let _ = self.core.send(CoreMessage::Settings(Box::new(settings)));
-        Ok(())
+        paused
     }
 
     /// This machine, as others see it.
@@ -244,7 +252,8 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         chats: Chats::default(),
         starts: Starts::default(),
         workspace: Workspace::new(&home),
-        links: Links::load(&home)?,
+        apps: Apps::new(&home),
+        links: Links::load(&home, settings.paused)?,
         home: home.clone(),
     });
     let options = Options {
@@ -296,6 +305,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
     };
     let _ = std::fs::remove_file(home.endpoint());
     shared.links.close().await;
+    shared.apps.stop().await;
     shared.workspace.stop().await;
     result.unwrap_or_else(|error| Err(format!("internal error: {error}")))
 }
@@ -747,18 +757,34 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
             tokio::spawn(async move { revived.workspace.revive().await });
             Ok(json(&links::view(shared)))
         }
-        Call::InviteDevice { access, ai } => links::invite(shared, access, ai).await,
+        Call::InviteDevice {
+            access,
+            ai,
+            projects,
+            past,
+        } => links::invite(shared, access, ai, links::from_now(projects, past)).await,
         Call::WithdrawInvite { id } => links::withdraw(shared, id).map(|()| Value::Null),
         Call::ReadInvite { link } => links::offer(&link).map(|offer| json(&offer)),
         Call::AcceptInvite { link, gives, ai } => links::accept(shared, &link, gives, ai).await,
         Call::SignIn { device } => links::sign_in(shared, &device).await.map(|url| json(&url)),
         Call::Unlink { device } => links::unlink(shared, &device).await.map(|()| Value::Null),
-        Call::ShareProjects { projects } => {
-            shared.workspace.share(&projects)?;
-            // Their next connection starts with what is shared now.
-            shared.links.refresh_guests();
-            Ok(Value::Null)
-        }
+        Call::ShareProject {
+            devices,
+            project,
+            sees,
+        } => shared
+            .links
+            .share_project(&devices, &project, sees)
+            .map(|()| Value::Null),
+        Call::ShareThread {
+            devices,
+            project,
+            thread,
+            on,
+        } => shared
+            .links
+            .share_thread(&devices, &project, &thread, on)
+            .map(|()| Value::Null),
         Call::ShareAi { devices, ai } => shared.links.share_ai(&devices, ai).map(|()| Value::Null),
         Call::Introduce { name } => {
             let name = name.trim().to_owned();
@@ -771,6 +797,14 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
         Call::Pause { paused } => shared
             .change_settings(|settings| settings.paused = paused)
             .map(|()| Value::Null),
+        Call::Apps => Ok(json(&shared.apps.view())),
+        Call::AddApp { app } => shared.apps.add(&app).map(|id| json(&id)),
+        Call::RemoveApp { id } => shared.apps.remove(&id).await.map(|()| Value::Null),
+        Call::OpenApp { id } => shared.apps.open(&id).await.map(|url| json(&url)),
+        Call::QuitApp { id } => {
+            shared.apps.quit(&id).await;
+            Ok(Value::Null)
+        }
         Call::Talks { seen } => talk::talks(shared, seen).await.map(|talks| json(&talks)),
         Call::Talk {
             person,

@@ -11,12 +11,13 @@ use hl_core::{
     ToolStatus, Warning, WorktreeId,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-/// Raised to 7 for messages between people.
-pub const VERSION: u32 = 7;
+/// Raised to 8 for sharing with one person at a time, and for other apps.
+pub const VERSION: u32 = 8;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
@@ -215,6 +216,12 @@ pub enum Call {
         /// See `LinkedDevice::ai`.
         #[serde(default)]
         ai: Vec<String>,
+        /// The projects that they see from now on.
+        #[serde(default)]
+        projects: Vec<String>,
+        /// Also what is in those projects already.
+        #[serde(default)]
+        past: bool,
     },
     WithdrawInvite {
         id: Uuid,
@@ -239,9 +246,18 @@ pub enum Call {
     Unlink {
         device: String,
     },
-    /// Chooses the projects that guests see, by their IDs in this machine's server.
-    ShareProjects {
-        projects: Vec<String>,
+    /// Chooses what guests see of a project, by its ID in this machine's server.
+    ShareProject {
+        devices: Vec<String>,
+        project: String,
+        sees: Sees,
+    },
+    /// Shows one thread to these devices, or hides it from them, whatever `Sees` says.
+    ShareThread {
+        devices: Vec<String>,
+        project: String,
+        thread: String,
+        on: bool,
     },
     /// Replaces which agents here these devices may run. Changes all of them, or none.
     ShareAi {
@@ -255,6 +271,23 @@ pub enum Call {
     /// Shuts other people out for now. The user's own devices stay connected.
     Pause {
         paused: bool,
+    },
+    /// Other apps that open inside this one. Replies with `Apps`.
+    Apps,
+    /// Keeps an app, given its ID or a web address. Replies with its ID.
+    AddApp {
+        app: String,
+    },
+    RemoveApp {
+        id: String,
+    },
+    /// Replies with the address that opens it, which may sign in.
+    OpenApp {
+        id: String,
+    },
+    /// Ends what was started for it.
+    QuitApp {
+        id: String,
     },
     /// The conversations with other people. Replies with `Talks`, and with `seen` only once there
     /// is a newer version than that, or after a while.
@@ -311,9 +344,30 @@ pub struct Links {
     pub person: Person,
     pub name: String,
     pub paused: bool,
-    pub shared_projects: Vec<String>,
     pub devices: Vec<LinkedDevice>,
     pub invites: Vec<DeviceInvite>,
+}
+
+/// How much of a project someone else sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sees {
+    Nothing,
+    /// Threads from now on.
+    New,
+    All,
+}
+
+/// What of one project someone else sees. `seesThread` in the interface's contracts reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// Threads from before this stay hidden, unless `past` or `show` says otherwise.
+    pub since: DateTime<Utc>,
+    pub past: bool,
+    #[serde(default)]
+    pub show: BTreeSet<String>,
+    #[serde(default)]
+    pub hide: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -330,6 +384,9 @@ pub struct LinkedDevice {
     /// own devices may run them all, and list none.
     #[serde(default)]
     pub ai: Vec<String>,
+    /// What a guest sees here, by project.
+    #[serde(default)]
+    pub shares: BTreeMap<String, Share>,
     pub online: bool,
     /// Where its server answers on this machine.
     pub origin: String,
@@ -349,6 +406,27 @@ pub struct Offer {
     pub person: String,
     pub device: String,
     pub access: Access,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Apps {
+    pub mine: Vec<App>,
+    /// Those that the user can add.
+    pub more: Vec<App>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    /// The site that it is on. A program on this computer has none.
+    pub site: Option<String>,
+    /// A program can only be opened once it is on this computer.
+    pub installed: bool,
+    /// Where to get it, if it isn't installed and there is such a place.
+    pub get: Option<String>,
+    /// Its program is started here for it. `QuitApp` ends that, with every agent in it.
+    pub serves: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

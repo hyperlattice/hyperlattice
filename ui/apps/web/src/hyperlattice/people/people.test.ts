@@ -67,8 +67,9 @@ it("offers only what works for a person", () => {
     "Message",
     "New thread in",
     "Show only their threads",
+    "Ask for earlier threads",
+    "Share projects…",
     "AI they can use…",
-    "Choose shared projects…",
     "Copy name",
     "Disconnect…",
   ]);

@@ -13,6 +13,15 @@ export type DeviceId = v.InferOutput<typeof deviceId>;
 const inviteId = v.pipe(v.string(), v.brand("InviteId"));
 export type InviteId = v.InferOutput<typeof inviteId>;
 
+const share = v.object({
+  since: v.string(),
+  past: v.boolean(),
+  show: v.array(v.string()),
+  hide: v.array(v.string()),
+});
+/** How much of a project someone sees: nothing, its threads from now on, or all of them. */
+export type Sees = "nothing" | "new" | "all";
+
 const linkedDevice = v.object({
   id: deviceId,
   person,
@@ -23,6 +32,8 @@ const linkedDevice = v.object({
   gets: access,
   /** This device's agents (provider instance IDs) that it may run here, on your usage. */
   ai: v.optional(v.array(v.string()), []),
+  /** What it sees here, by project. `seesThread` reads it. */
+  shares: v.optional(v.record(v.string(), share), {}),
   online: v.boolean(),
   /** Where its server answers on this computer. */
   origin: v.string(),
@@ -43,7 +54,6 @@ const links = v.object({
   person,
   name: v.string(),
   paused: v.boolean(),
-  shared_projects: v.array(v.string()),
   devices: v.array(linkedDevice),
   invites: v.array(invite),
 });
@@ -55,13 +65,20 @@ export type Offer = v.InferOutput<typeof offer>;
 /** The daemon's calls that the app passes on. See `Call` in crates/daemon/src/protocol.rs. */
 type Call =
   | { method: "links" }
-  | { method: "invite_device"; params: { access: Access; ai: string[] } }
+  | {
+      method: "invite_device";
+      params: { access: Access; ai: string[]; projects: string[]; past: boolean };
+    }
   | { method: "withdraw_invite"; params: { id: InviteId } }
   | { method: "read_invite"; params: { link: string } }
   | { method: "accept_invite"; params: { link: string; gives: Access; ai: string[] } }
   | { method: "sign_in"; params: { device: DeviceId } }
   | { method: "unlink"; params: { device: DeviceId } }
-  | { method: "share_projects"; params: { projects: string[] } }
+  | { method: "share_project"; params: { devices: DeviceId[]; project: string; sees: Sees } }
+  | {
+      method: "share_thread";
+      params: { devices: DeviceId[]; project: string; thread: string; on: boolean };
+    }
   | { method: "share_ai"; params: { devices: DeviceId[]; ai: string[] } }
   | { method: "introduce"; params: { name: string } }
   | { method: "pause"; params: { paused: boolean } };
@@ -137,8 +154,11 @@ export const device = {
   dismissInvitation: () => publish({ invitation: null }),
   arrive: () => publish({ destination: null }),
   /** `ai` lists the agents here that a guest may run on your usage. Empty means they only watch. */
-  invite: async (gives: Access, ai: string[] = []) =>
-    v.parse(invite, await change({ method: "invite_device", params: { access: gives, ai } })),
+  invite: async (gives: Access, ai: string[] = [], projects: string[] = [], past = false) =>
+    v.parse(
+      invite,
+      await change({ method: "invite_device", params: { access: gives, ai, projects, past } }),
+    ),
   withdraw: (id: InviteId) => change({ method: "withdraw_invite", params: { id } }),
   read: async (link: string) =>
     v.parse(offer, await ask({ method: "read_invite", params: { link } })),
@@ -147,7 +167,10 @@ export const device = {
   signIn: async (id: DeviceId) =>
     v.parse(v.string(), await ask({ method: "sign_in", params: { device: id } })),
   unlink: (id: DeviceId) => change({ method: "unlink", params: { device: id } }),
-  share: (projects: string[]) => change({ method: "share_projects", params: { projects } }),
+  shareProject: (devices: DeviceId[], project: string, sees: Sees) =>
+    change({ method: "share_project", params: { devices, project, sees } }),
+  shareThread: (devices: DeviceId[], project: string, thread: string, on: boolean) =>
+    change({ method: "share_thread", params: { devices, project, thread, on } }),
   /** Replaces which agents here these devices may run. Takes effect at once. */
   shareAi: (devices: DeviceId[], ai: string[]) =>
     change({ method: "share_ai", params: { devices, ai } }),

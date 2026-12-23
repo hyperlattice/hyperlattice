@@ -26,6 +26,7 @@ export type Choice =
   | { do: "open"; opened: Opened }
   | { do: "pool" }
   | { do: "message"; person: string }
+  | { do: "ask for past"; person: string }
   | { do: "pause"; paused: boolean }
   | { do: "copy"; text: string };
 
@@ -117,10 +118,10 @@ const sharing = (paused: boolean): Entry => ({
   choice: { do: "pause", paused: !paused },
 });
 
-const shareProjects: Entry = {
-  label: "Choose shared projects…",
-  choice: open({ kind: "share" }),
-};
+const share = (person: Person): Entry => ({
+  label: "Share projects…",
+  choice: open({ kind: "share", person: person.key }),
+});
 
 const theirAi = (person: Person): Entry => ({
   label: "AI they can use…",
@@ -169,10 +170,19 @@ export function personMenu(
   }
   const links = person.devices.flatMap(({ link }) => (link ? [link] : []));
   const sharingEntries =
-    guestLinks(person).length > 0 ? [theirAi(person), shareProjects] : [letThemIn];
+    guestLinks(person).length > 0 ? [share(person), theirAi(person)] : [letThemIn];
+  const visits = links.some(({ gets }) => gets === "guest");
   return [
     { label: "Message", choice: { do: "message", person: person.key } },
     ...use,
+    ...(visits
+      ? [
+          {
+            label: "Ask for earlier threads",
+            choice: { do: "ask for past", person: person.key },
+          } satisfies Entry,
+        ]
+      : []),
     ...sharingEntries.map((entry, index) => ({ ...entry, apart: index === 0 })),
     { label: "Copy name", apart: true, choice: { do: "copy", text: person.name } },
     {
@@ -204,7 +214,6 @@ export function deviceMenu(person: Person, device: Device, projects: readonly Pr
 
 export const sectionMenu = (paused: boolean): Entry[] => [
   { label: "Add people and devices…", choice: open({ kind: "add" }) },
-  { ...shareProjects, apart: true },
-  { label: "Shared skills and themes…", choice: { do: "pool" } },
+  { label: "Shared skills and themes…", apart: true, choice: { do: "pool" } },
   { ...sharing(paused), apart: true },
 ];
