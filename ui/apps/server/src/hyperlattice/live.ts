@@ -21,7 +21,7 @@ import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { makeLiveRoom } from "./liveRoom.ts";
 import { audience, familyOf, SHARING } from "./sharing.ts";
-import { guestLink } from "./subjects.ts";
+import { guestLink, guestName } from "./subjects.ts";
 
 /** Each client drains its own queue. Drop a stalled connection rather than stall the room. */
 const serve = Effect.fnUntraced(function* (
@@ -136,13 +136,9 @@ export const liveRouteLayer = Layer.unwrap(
 
         let guest: { name: string; link: string } | null = null;
         if (link !== null) {
-          // The daemon sets this session's label to “person · device” at pairing.
-          const active = yield* sessions.listActive().pipe(Effect.orElseSucceed(() => []));
-          const row = active.find(
-            (item) => item.sessionId === sessionId && item.subject === subject,
-          );
-          if (!row) return HttpServerResponse.empty({ status: 403 });
-          guest = { name: row.client.label?.split(" · ")[0]?.trim() || "Guest", link };
+          const name = yield* guestName(sessions, result.success);
+          if (name === null) return HttpServerResponse.empty({ status: 403 });
+          guest = { name, link };
         }
         const transport = NodeHttpServerRequest.toIncomingMessage(request).socket;
         const socket = yield* request.upgrade;

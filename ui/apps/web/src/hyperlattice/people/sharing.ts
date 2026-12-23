@@ -86,6 +86,16 @@ export function theyCanUse(person: Person, mine: readonly OwnAgent[] | null): Re
 }
 
 const LIST = new Intl.ListFormat("en", { type: "unit" });
+const SENTENCE = new Intl.ListFormat("en", { type: "conjunction" });
+export const sayList = (names: readonly string[]) => SENTENCE.format(names);
+
+/** Names are what people call themselves, so two may claim the same one. */
+export const sharesName = (person: Person, people: readonly Person[]) =>
+  people.some(
+    (other) =>
+      other.key !== person.key &&
+      other.name.trim().toLowerCase() === person.name.trim().toLowerCase(),
+  );
 
 export function sayReach(reach: Reach, side: "you" | "they"): string {
   switch (reach.kind) {

@@ -358,6 +358,7 @@ pub(crate) struct Completion {
     active: bool,
     unseen: bool,
     seen: bool,
+    named: bool,
 }
 
 impl Completion {
@@ -372,12 +373,14 @@ impl Completion {
     pub(crate) fn observe(&mut self, raw: PaneActivity, named: bool) -> PaneActivity {
         let entered = self.last != Some(raw);
         self.last = Some(raw);
+        let newly_named = named && !self.named;
+        self.named = named;
         match raw {
             PaneActivity::Working
             | PaneActivity::WaitingForApproval
             | PaneActivity::WaitingForInput => self.begin_work(),
             PaneActivity::Running => {
-                if named && entered {
+                if named && (entered || newly_named) {
                     self.begin_work();
                 }
             }
@@ -2504,6 +2507,17 @@ mod tests {
             ),
             "<hl-agent from=\"worker\" pane=\"pane:1\" state=\"blocked\" kind=\"permission\"/>"
         );
+    }
+
+    #[test]
+    fn a_pane_named_while_it_runs_still_finishes() {
+        let mut pane = Completion::default();
+        assert_eq!(
+            pane.observe(PaneActivity::Running, false),
+            PaneActivity::Running
+        );
+        pane.observe(PaneActivity::Running, true);
+        assert_eq!(pane.observe(PaneActivity::Idle, true), PaneActivity::Done);
     }
 
     #[test]

@@ -24,7 +24,7 @@ import { useProjects, useVisibleThreadShells } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { device, type LinkedDevice, type Sees, useAction } from "../links";
 import type { Person } from "../people-state";
-import { Hint, Problem, TextButton } from "./parts";
+import { Hint, Problem, SecretsWarning, TextButton } from "./parts";
 import { sees } from "./seen";
 import { guestLinks, shortName } from "./sharing";
 
@@ -62,6 +62,7 @@ export function Share({ person, close }: { person: Person; close: () => void }) 
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>
+        {devices.length > 0 ? <SecretsWarning /> : null}
         {projects.length > 8 ? (
           <Input
             type="search"

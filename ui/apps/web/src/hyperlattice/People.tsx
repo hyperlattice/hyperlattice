@@ -28,7 +28,7 @@ import {
   toChoice,
   toItems,
 } from "./people/menus";
-import { onlyShown, othersThan } from "./people/sharing";
+import { onlyShown, othersThan, sharesName } from "./people/sharing";
 import { menuHandlers, Tile } from "./people/Tile";
 import { talkPath } from "./talk/order";
 import { TalkList } from "./talk/TalkList";
@@ -209,7 +209,9 @@ export function People({
                     projects={projects}
                     active={active}
                     only={person === only}
+                    sameName={sharesName(person, people)}
                     onMessage={() => carryOut({ do: "message", person: person.key })}
+                    onShare={() => setOpened({ kind: "share", person: person.key })}
                     onStart={(project) =>
                       carryOut(
                         project
@@ -244,7 +246,10 @@ export function People({
         {links.paused ? (
           <p className="mt-1 flex items-center gap-2 rounded-md px-2 py-1 text-sidebar-muted-foreground text-xs">
             <PauseIcon className="size-3.5 shrink-0" />
-            <span className="flex-1">Sharing is paused</span>
+            <span className="flex-1">
+              <span className="block">Sharing is paused</span>
+              <span className="block">What others had running here was stopped.</span>
+            </span>
             <button
               type="button"
               className="cursor-pointer rounded-sm font-medium text-sidebar-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"

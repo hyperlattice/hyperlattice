@@ -25,6 +25,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -70,6 +71,9 @@ struct Link {
     /// What it sees here, by project. Only guests have it.
     #[serde(default)]
     shares: BTreeMap<String, Share>,
+    /// Threads that stay hidden when their project, not shared now, is shared again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hidden: BTreeMap<String, BTreeSet<String>>,
     /// Where its server answers on this machine.
     port: u16,
 }
@@ -97,6 +101,41 @@ struct Saved {
     links: Vec<Link>,
     #[serde(default)]
     invites: Vec<Invite>,
+    /// The devices that may go by a person's ID. Everyone linked with someone learns their ID, so
+    /// it proves nothing. It stays after a device is unlinked, as that person's messages do.
+    #[serde(default)]
+    known: BTreeMap<Uuid, BTreeSet<EndpointId>>,
+}
+
+impl Saved {
+    /// Whose device this is. Another device can't join a person just by claiming their ID: it
+    /// stays who it was, or becomes someone of its own.
+    fn person_of(&mut self, device: EndpointId, claimed: Uuid) -> Uuid {
+        let free = |id: &Uuid| {
+            *id != self.person
+                && self
+                    .known
+                    .get(id)
+                    .is_none_or(|devices| devices.contains(&device))
+        };
+        let id = if free(&claimed) {
+            claimed
+        } else {
+            self.links
+                .iter()
+                .filter(|link| link.id == device)
+                .map(|link| link.person.id)
+                .find(free)
+                .unwrap_or_else(|| own_id(device))
+        };
+        self.known.entry(id).or_default().insert(device);
+        id
+    }
+}
+
+/// The ID of a person of whom only this device is known.
+fn own_id(device: EndpointId) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, device.as_bytes())
 }
 
 /// How a device introduces itself.
@@ -164,6 +203,8 @@ pub(crate) struct Links {
     file: PathBuf,
     folder: PathBuf,
     saved: Mutex<Saved>,
+    /// While sharing is paused, the server's files grant guests nothing.
+    paused: AtomicBool,
     endpoint: tokio::sync::Mutex<Option<Endpoint>>,
     connections: Mutex<HashMap<EndpointId, Vec<Connection>>>,
     /// Links whose local address is being served.
@@ -246,6 +287,15 @@ pub(crate) fn from_now(projects: Vec<String>, past: bool) -> BTreeMap<String, Sh
         .collect()
 }
 
+/// Remembers what was hidden in a project that is no longer shared.
+fn stash(hidden: &mut BTreeMap<String, BTreeSet<String>>, project: &str, share: &Share) {
+    if share.hide.is_empty() {
+        hidden.remove(project);
+    } else {
+        hidden.insert(project.to_owned(), share.hide.clone());
+    }
+}
+
 /// Turns an invitation into a link.
 fn redeem(
     saved: &mut Saved,
@@ -261,9 +311,28 @@ fn redeem(
         .position(|invite| invite.secret == secret)?;
     let invite = saved.invites.remove(found);
     let mut person = from.person;
-    if invite.access == Access::Owner {
+    person.id = if invite.access == Access::Owner {
         // The joining device becomes this person's, but it sent its card before that.
-        person.id = saved.person;
+        saved.person
+    } else {
+        saved.person_of(peer, person.id)
+    };
+    let mut shares = invite.shares;
+    for share in shares.values_mut() {
+        // “New threads” are new to whoever joins, not to whoever made the invitation.
+        share.since = Utc::now();
+    }
+    let mut hidden = BTreeMap::new();
+    if let Some(before) = saved.links.iter().find(|link| link.id == peer) {
+        hidden.clone_from(&before.hidden);
+        for (project, share) in &before.shares {
+            stash(&mut hidden, project, share);
+        }
+    }
+    for (project, share) in &mut shares {
+        share
+            .hide
+            .extend(hidden.remove(project).unwrap_or_default());
     }
     let link = Link {
         id: peer,
@@ -272,7 +341,8 @@ fn redeem(
         gives: invite.access,
         gets: gives,
         ai: kept(invite.access, invite.ai),
-        shares: kept(invite.access, invite.shares),
+        shares: kept(invite.access, shares),
+        hidden: kept(invite.access, hidden),
         port,
     };
     saved.links.retain(|link| link.id != peer);
@@ -289,7 +359,7 @@ fn subject(link: &Link) -> String {
 }
 
 impl Links {
-    pub fn load(home: &Home) -> Result<Self, String> {
+    pub fn load(home: &Home, paused: bool) -> Result<Self, String> {
         let file = home.folder().join("links.json");
         let mut saved = match std::fs::read(&file) {
             Ok(text) => serde_json::from_slice(&text)
@@ -299,9 +369,17 @@ impl Links {
                 person: Uuid::new_v4(),
                 links: Vec::new(),
                 invites: Vec::new(),
+                known: BTreeMap::new(),
             },
             Err(error) => return Err(format!("{}: {error}", file.display())),
         };
+        // Devices that were grouped before their IDs were checked stay so.
+        for link in &saved.links {
+            if link.person.id != saved.person {
+                let devices = saved.known.entry(link.person.id).or_default();
+                devices.insert(link.id);
+            }
+        }
         let folder = workspace::folder(home);
         let old = folder.join(SHARED_PROJECTS);
         if let Some(projects) = std::fs::read(&old)
@@ -316,6 +394,7 @@ impl Links {
             file,
             folder,
             saved: Mutex::new(saved),
+            paused: AtomicBool::new(paused),
             endpoint: tokio::sync::Mutex::default(),
             connections: Mutex::default(),
             served: Mutex::default(),
@@ -332,6 +411,11 @@ impl Links {
 
     /// Tells the server what guests may do.
     fn write_rights(&self, links: &[Link]) -> Result<(), String> {
+        let links = if self.paused.load(Ordering::SeqCst) {
+            &[]
+        } else {
+            links
+        };
         create_private_folder(&self.folder)
             .map_err(|error| format!("{}: {error}", self.folder.display()))?;
         for (name, text) in [
@@ -353,17 +437,36 @@ impl Links {
         }
     }
 
+    /// Pauses or resumes what guests may do. The server also cancels and stops their work.
+    pub fn pause(&self, paused: bool) -> Result<(), String> {
+        // Holding on to the links keeps a change to them from writing the files in between.
+        let saved = lock(&self.saved);
+        self.paused.store(paused, Ordering::SeqCst);
+        let written = self.write_rights(&saved.links);
+        if written.is_err() {
+            for name in [SHARED_AI, SHARING] {
+                let _ = std::fs::remove_file(self.folder.join(name));
+            }
+        }
+        written
+    }
+
     /// Changes what is remembered. Nothing changes if it can't be written down.
     fn change<T>(&self, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
         let mut saved = lock(&self.saved);
-        let before = (saved.person, saved.links.clone(), saved.invites.clone());
+        let before = (
+            saved.person,
+            saved.links.clone(),
+            saved.invites.clone(),
+            saved.known.clone(),
+        );
         let now = Utc::now();
         saved.invites.retain(|invite| invite.expires_at > now);
         let result = change(&mut saved);
         let text = serde_json::to_vec_pretty(&*saved).unwrap_or_default();
         // This comes first, so a link is never in use without its restriction.
         if let Err(error) = self.write_rights(&saved.links) {
-            (saved.person, saved.links, saved.invites) = before;
+            (saved.person, saved.links, saved.invites, saved.known) = before;
             self.restore_rights(&saved.links);
             return Err(error);
         }
@@ -373,7 +476,7 @@ impl Links {
             .map_or(Ok(()), create_private_folder)
             .and_then(|()| write_private(&self.file, &text));
         if let Err(error) = written {
-            (saved.person, saved.links, saved.invites) = before;
+            (saved.person, saved.links, saved.invites, saved.known) = before;
             self.restore_rights(&saved.links);
             return Err(format!("{}: {error}", self.file.display()));
         }
@@ -439,13 +542,24 @@ impl Links {
         project: &str,
         sees: Sees,
     ) -> Result<(), String> {
-        let new = from_now(vec![project.to_owned()], sees == Sees::All);
+        let new = Share {
+            since: Utc::now(),
+            past: sees == Sees::All,
+            show: BTreeSet::new(),
+            hide: BTreeSet::new(),
+        };
         self.allow(devices, |link| match link.shares.get_mut(project) {
             _ if sees == Sees::Nothing => {
-                link.shares.remove(project);
+                if let Some(share) = link.shares.remove(project) {
+                    stash(&mut link.hidden, project, &share);
+                }
             }
             Some(share) => share.past = sees == Sees::All,
-            None => link.shares.extend(new.clone()),
+            None => {
+                let mut share = new.clone();
+                share.hide = link.hidden.remove(project).unwrap_or_default();
+                link.shares.insert(project.to_owned(), share);
+            }
         })
     }
 
@@ -683,6 +797,20 @@ fn join(
     })
 }
 
+/// Takes over what a linked device says about itself. Replies with whose it is.
+fn introduce(saved: &mut Saved, peer: EndpointId, from: Card, gives: Access) -> Option<Person> {
+    let found = saved.links.iter().position(|link| link.id == peer)?;
+    let mut person = from.person;
+    if saved.links[found].gives != Access::Owner {
+        person.id = saved.person_of(peer, person.id);
+    }
+    let link = &mut saved.links[found];
+    link.person = person.clone();
+    link.name = from.name;
+    link.gets = gives;
+    Some(person)
+}
+
 fn update(shared: &Shared, peer: EndpointId, from: Card, gives: Access) -> Result<Answer, String> {
     let Some(link) = shared.links.link(peer) else {
         return Ok(Answer::Stranger);
@@ -692,17 +820,16 @@ fn update(shared: &Shared, peer: EndpointId, from: Card, gives: Access) -> Resul
         || link.person.id != from.person.id
         || link.person.name != from.person.name
     {
-        shared.links.change(|saved| {
-            if let Some(link) = saved.links.iter_mut().find(|link| link.id == peer) {
-                link.person = from.person.clone();
-                link.name = from.name;
-                link.gets = gives;
-            }
-        })?;
+        let person = shared
+            .links
+            .change(|saved| introduce(saved, peer, from, gives))?;
         let before = link.person.id;
         let links = shared.links.links();
-        if before != from.person.id && !links.iter().any(|link| link.person.id == before) {
-            shared.links.talks.rename(before, &from.person)?;
+        if let Some(person) = person
+            && before != person.id
+            && !links.iter().any(|link| link.person.id == before)
+        {
+            shared.links.talks.rename(before, &person)?;
         }
     }
     Ok(Answer::Card {
@@ -850,7 +977,7 @@ fn copy_talks(shared: &Shared, before: Option<&Link>, now: &Link) {
 fn retire(shared: &Arc<Shared>, before: Option<Link>, now: &Link) {
     let Some(before) = before else { return };
     let shared = shared.clone();
-    if before.gives == now.gives && before.ai != now.ai {
+    if before.gives == now.gives && (before.ai != now.ai || before.shares != now.shares) {
         let id = now.id;
         tokio::spawn(async move {
             // The answer to its invitation may still be on its way.
@@ -1118,7 +1245,7 @@ pub(crate) async fn accept(
         }
     };
     let port = port_for(shared, before.as_ref())?;
-    let link = Link {
+    let mut link = Link {
         id,
         name: from.name,
         gives,
@@ -1131,12 +1258,21 @@ pub(crate) async fn accept(
                 .map(|link| link.shares.clone())
                 .unwrap_or_default(),
         ),
+        hidden: kept(
+            gives,
+            before
+                .as_ref()
+                .map(|link| link.hidden.clone())
+                .unwrap_or_default(),
+        ),
         port,
         person: from.person.clone(),
     };
     shared.links.change(|saved| {
         if gives == Access::Owner {
             saved.person = from.person.id;
+        } else {
+            link.person.id = saved.person_of(id, from.person.id);
         }
         saved.links.retain(|link| link.id != id);
         saved.links.push(link.clone());
@@ -1207,7 +1343,7 @@ mod tests {
 
     fn device() -> Device {
         let dir = tempfile::tempdir().unwrap();
-        let links = Links::load(&home(&dir)).unwrap();
+        let links = Links::load(&home(&dir), false).unwrap();
         Device { dir, links }
     }
 
@@ -1222,6 +1358,7 @@ mod tests {
                 gets: Access::Guest,
                 ai: ids(ai),
                 shares: BTreeMap::new(),
+                hidden: BTreeMap::new(),
                 port: 1,
             };
             self.links.change(|saved| saved.links.push(link)).unwrap();
@@ -1243,8 +1380,12 @@ mod tests {
         }
 
         fn redeem(&self, peer: EndpointId) -> Link {
+            self.redeem_as(peer, person())
+        }
+
+        fn redeem_as(&self, peer: EndpointId, person: Person) -> Link {
             let card = Card {
-                person: person(),
+                person,
                 name: "Laptop".into(),
             };
             let secret = digest("secret");
@@ -1260,8 +1401,13 @@ mod tests {
             serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
         }
 
+        fn sharing(&self) -> Value {
+            let file = home(&self.dir).data.join("workspace").join(SHARING);
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+        }
+
         fn restart(self) -> Self {
-            let links = Links::load(&home(&self.dir)).unwrap();
+            let links = Links::load(&home(&self.dir), false).unwrap();
             Self {
                 dir: self.dir,
                 links,
@@ -1358,6 +1504,232 @@ mod tests {
     }
 
     #[test]
+    fn new_threads_only_counts_from_joining_not_from_the_invitation() {
+        let device = device();
+        device.invite(Access::Guest, &[]);
+        let asked = Utc::now() - chrono::Duration::hours(20);
+        device
+            .links
+            .change(|saved| {
+                saved.invites[0].shares = from_now(vec!["app".into()], false);
+                saved.invites[0].shares.get_mut("app").unwrap().since = asked;
+            })
+            .unwrap();
+        let joining = Utc::now();
+        let link = device.redeem(SecretKey::generate().public());
+        assert!(link.shares["app"].since >= joining);
+        assert!(!link.shares["app"].past);
+    }
+
+    #[test]
+    fn a_hidden_thread_stays_hidden_when_its_project_is_shared_again() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let to = [guest.to_string()];
+        let share = |sees| device.links.share_project(&to, "app", sees).unwrap();
+        share(Sees::All);
+        device
+            .links
+            .share_thread(&to, "app", "secret", false)
+            .unwrap();
+        for sees in [Sees::New, Sees::All, Sees::Nothing] {
+            share(sees);
+        }
+        assert!(device.links.link(guest).unwrap().shares.is_empty());
+        share(Sees::All);
+        let shares = device.links.link(guest).unwrap().shares;
+        assert!(shares["app"].hide.contains("secret"));
+    }
+
+    #[test]
+    fn showing_a_thread_survives_unshare_and_a_new_invitation() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let to = [guest.to_string()];
+        let share = |sees| device.links.share_project(&to, "app", sees).unwrap();
+        share(Sees::All);
+        device
+            .links
+            .share_thread(&to, "app", "secret", false)
+            .unwrap();
+        share(Sees::Nothing);
+        device.invite(Access::Guest, &[]);
+        device
+            .links
+            .change(|saved| {
+                saved.invites[0].shares = from_now(vec!["app".into()], true);
+            })
+            .unwrap();
+        device.redeem(guest);
+        device
+            .links
+            .share_thread(&to, "app", "secret", true)
+            .unwrap();
+        share(Sees::Nothing);
+        share(Sees::All);
+        let link = device.links.link(guest).unwrap();
+        assert!(
+            !link.shares["app"].hide.contains("secret"),
+            "unhiding must stick after the project is shared again: {:?}",
+            link.shares["app"].hide
+        );
+        assert!(!link.hidden.contains_key("app"));
+    }
+
+    #[test]
+    fn unsharing_clears_a_saved_hide_list_when_nothing_is_hidden() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let to = [guest.to_string()];
+        let share = |sees| device.links.share_project(&to, "app", sees).unwrap();
+        share(Sees::All);
+        device
+            .links
+            .change(|saved| {
+                saved.links[0]
+                    .hidden
+                    .insert("app".into(), ["secret".into()].into());
+            })
+            .unwrap();
+        share(Sees::Nothing);
+        share(Sees::All);
+        let link = device.links.link(guest).unwrap();
+        assert!(
+            !link.shares["app"].hide.contains("secret"),
+            "a thread that was shown must not become hidden again: {:?}",
+            link.shares["app"].hide
+        );
+    }
+
+    #[test]
+    fn projects_from_before_the_choice_show_new_threads_only() {
+        let device = device();
+        let guest = device.link(Access::Guest, &[]);
+        let own = device.link(Access::Owner, &[]);
+        let old = home(&device.dir)
+            .data
+            .join("workspace")
+            .join(SHARED_PROJECTS);
+        std::fs::write(&old, r#"["app"]"#).unwrap();
+        let updating = Utc::now();
+        let device = device.restart();
+        let share = &device.links.link(guest).unwrap().shares["app"];
+        assert!(!share.past && share.since >= updating);
+        assert!(device.links.link(own).unwrap().shares.is_empty());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_device_cannot_join_as_someone_who_is_known() {
+        let device = device();
+        let [first, second] = [(); 2].map(|()| SecretKey::generate().public());
+        let sam = person();
+        device.invite(Access::Guest, &["codex"]);
+        assert_eq!(device.redeem_as(first, sam.clone()).person.id, sam.id);
+        device.invite(Access::Guest, &[]);
+        let other = device.redeem_as(second, sam.clone()).person;
+        assert_ne!(other.id, sam.id);
+        assert_eq!(other.name, sam.name);
+        // The same device is still the same person, also after a restart.
+        let device = device.restart();
+        device.invite(Access::Guest, &[]);
+        assert_eq!(device.redeem_as(second, sam.clone()).person.id, other.id);
+        device.invite(Access::Guest, &[]);
+        assert_eq!(
+            device.redeem_as(first, sam).person.id,
+            first_id(&device, first)
+        );
+
+        // Nor as the person here, whose ID every linked device knows.
+        let me = Person {
+            id: lock(&device.links.saved).person,
+            name: "Me".into(),
+        };
+        device.invite(Access::Guest, &[]);
+        let third = SecretKey::generate().public();
+        assert_ne!(device.redeem_as(third, me.clone()).person.id, me.id);
+        device.invite(Access::Owner, &[]);
+        assert_eq!(device.redeem_as(third, me.clone()).person.id, me.id);
+    }
+
+    #[test]
+    fn a_linked_device_cannot_turn_into_someone_else() {
+        let device = device();
+        let [sam, eve] = [(); 2].map(|()| device.link(Access::Guest, &[]));
+        // Links from before the check are known after a start.
+        let device = device.restart();
+        let person_of = |id| device.links.link(id).unwrap().person;
+        let says = |peer, person: &Person| {
+            let from = Card {
+                person: person.clone(),
+                name: "Laptop".into(),
+            };
+            let gives = Access::Guest;
+            device
+                .links
+                .change(|saved| introduce(saved, peer, from, gives))
+                .unwrap();
+        };
+        let (was, theirs) = (person_of(eve), person_of(sam));
+        says(eve, &theirs);
+        assert_eq!(person_of(eve).id, was.id);
+        // Their messages stay here after they unlink, so their ID isn't free either.
+        device
+            .links
+            .change(|saved| saved.links.retain(|link| link.id != sam))
+            .unwrap();
+        says(eve, &theirs);
+        assert_eq!(person_of(eve).id, was.id);
+        // Becoming one of a new person's devices is fine.
+        let new = person();
+        says(eve, &new);
+        assert_eq!(person_of(eve).id, new.id);
+    }
+
+    #[test]
+    fn a_pause_grants_nothing_until_it_ends() {
+        let device = device();
+        let guest = device.link(Access::Guest, &["codex"]);
+        let to = [guest.to_string()];
+        device.links.share_project(&to, "app", Sees::All).unwrap();
+        let (ai, sharing) = (device.written(), device.sharing());
+        assert_ne!(sharing, json!({}));
+        device.links.pause(true).unwrap();
+        assert_eq!((device.written(), device.sharing()), (json!({}), json!({})));
+        // Neither a change nor a new link ends it.
+        device.links.share_ai(&to, ids(&["claudeAgent"])).unwrap();
+        device.links.share_ai(&to, ids(&["codex"])).unwrap();
+        device.invite(Access::Guest, &["codex"]);
+        device.redeem(SecretKey::generate().public());
+        assert_eq!((device.written(), device.sharing()), (json!({}), json!({})));
+        device.links.pause(false).unwrap();
+        assert_eq!(device.written()[guest.to_string()], ai[guest.to_string()]);
+        assert_eq!(
+            device.sharing()[guest.to_string()],
+            sharing[guest.to_string()]
+        );
+        // It lasts over a restart.
+        let links = Links::load(&home(&device.dir), true).unwrap();
+        assert!(!links.links().is_empty());
+        assert_eq!((device.written(), device.sharing()), (json!({}), json!({})));
+    }
+
+    #[test]
+    fn a_pause_that_cannot_be_written_shares_nothing() {
+        let device = device();
+        device.link(Access::Guest, &["codex"]);
+        let folder = home(&device.dir).data.join("workspace");
+        std::fs::remove_file(folder.join(SHARED_AI)).unwrap();
+        std::fs::create_dir_all(folder.join(SHARED_AI).join("in the way")).unwrap();
+        assert!(device.links.pause(true).is_err());
+        assert!(!folder.join(SHARING).exists());
+    }
+
+    fn first_id(device: &Device, id: EndpointId) -> Uuid {
+        device.links.link(id).unwrap().person.id
+    }
+
+    #[test]
     fn an_unlinked_device_disappears() {
         let device = device();
         let [stays, goes] = [(); 2].map(|()| device.link(Access::Guest, &["codex"]));
@@ -1400,7 +1772,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(device.links.link(guest).unwrap().ai, ["codex"]);
-        assert!(Links::load(&home(&device.dir)).is_err());
+        assert!(Links::load(&home(&device.dir), false).is_err());
     }
 
     #[test]

@@ -18,8 +18,17 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { Initial } from "../Initial";
 import { type Access, device, type Invite, type Offer, useAction, useLinks } from "../links";
-import { AgentChoices, AgentTerms, Hint, Problem, ProjectChoices, useOwnAgents } from "./parts";
-import { shortName } from "./sharing";
+import {
+  AgentChoices,
+  AgentTerms,
+  Hint,
+  Problem,
+  ProjectChoices,
+  SecretsWarning,
+  useOwnAgents,
+  useOwnProjects,
+} from "./parts";
+import { sayList, shortName } from "./sharing";
 
 type Side = "invite" | "join";
 type Gives = Exclude<Access, "none">;
@@ -89,7 +98,9 @@ export function Add({
     <DialogPopup className="max-w-md">
       <DialogHeader>
         <DialogTitle>Add people and devices</DialogTitle>
-        <DialogDescription>One link connects you, on any network.</DialogDescription>
+        <DialogDescription>
+          One link connects you, on any network. You choose what they see and use.
+        </DialogDescription>
       </DialogHeader>
       {side === "invite" ? (
         <InviteSide top={top} first={gives} />
@@ -123,6 +134,8 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
   const [past, setPast] = useState(false);
   const [invite, setInvite] = useState<Invite | null>(null);
   const { busy, problem, run } = useAction();
+  const seen = useOwnProjects().filter(({ id }) => projects.includes(id));
+  const lent = (useOwnAgents() ?? []).filter(({ id }) => ai.includes(id));
 
   if (invite?.link) {
     return (
@@ -134,6 +147,24 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
             : "Send it to them. They need Hyperlattice."}
         </Hint>
         <CopyLink link={invite.link} />
+        {invite.access === "guest" ? (
+          <ul className="space-y-1 rounded-lg border border-border/65 p-3 text-sm">
+            <li>
+              {seen.length === 0
+                ? "They see none of your threads yet."
+                : `They see ${past ? "all" : "new"} threads in ${sayList(seen.map(({ title }) => title))}.`}
+            </li>
+            <li>
+              They can use{" "}
+              {lent.length === 0
+                ? "nothing, they only watch."
+                : `${sayList(lent.map(({ name }) => name))} on your account.`}
+            </li>
+            <li className="text-muted-foreground text-xs">
+              You can change this any time: click their name under People.
+            </li>
+          </ul>
+        ) : null}
         <Hint>
           Works once, until{" "}
           {new Date(invite.expires_at).toLocaleString([], {
@@ -179,10 +210,13 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
               <h3 className="font-medium text-sm">Projects they see</h3>
               <ProjectChoices value={projects} onChange={setProjects} disabled={busy} />
               {projects.length > 0 ? (
-                <label className="flex cursor-pointer items-center gap-2 text-sm">
-                  <Checkbox checked={past} disabled={busy} onCheckedChange={setPast} />
-                  Also show my old threads
-                </label>
+                <>
+                  <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <Checkbox checked={past} disabled={busy} onCheckedChange={setPast} />
+                    Also show threads from before they join
+                  </label>
+                  <SecretsWarning />
+                </>
               ) : null}
             </section>
             <section className="space-y-2" aria-label="AI they can use">
@@ -261,6 +295,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
   const [unreadable, setUnreadable] = useState(false);
   const [mutual, setMutual] = useState(false);
   const [ai, setAi] = useState<string[]>([]);
+  const [joined, setJoined] = useState<Offer | null>(null);
   const { busy, problem, run } = useAction();
   const mine = (useOwnAgents() ?? []).filter(
     ({ provider }) => provider.auth.status !== "unauthenticated",
@@ -280,6 +315,31 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
     };
   }, [link]);
 
+  if (joined) {
+    const name = shortName(joined.person);
+    return (
+      <>
+        <DialogPanel>
+          <p role="status" className="font-medium text-sm">
+            You're connected with {joined.person}
+          </p>
+          <Hint>
+            {joined.access === "owner"
+              ? "This device is now one of yours. Click your own tile under People to start a thread on another one."
+              : `Click ${name} under People to see the threads they share with you.`}
+          </Hint>
+          {joined.access === "guest" && mutual ? (
+            <Hint>They see none of your projects yet. Click {name}, then “Share projects”.</Hint>
+          ) : null}
+        </DialogPanel>
+        <DialogFooter>
+          <Button className="w-full" onClick={close}>
+            Done
+          </Button>
+        </DialogFooter>
+      </>
+    );
+  }
   return (
     <form
       className="contents"
@@ -287,7 +347,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
         event.preventDefault();
         const guest = mutual && offer?.access === "guest";
         void run(() => device.accept(link.trim(), guest ? "guest" : "none", guest ? ai : [])).then(
-          (done) => done && close(),
+          (done) => done && setJoined(offer),
         );
       }}
     >

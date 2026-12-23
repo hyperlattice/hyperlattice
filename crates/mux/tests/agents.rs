@@ -886,8 +886,16 @@ async fn title_identifies_an_unnamed_agent_and_shells_stay_undetected() {
 
     // A quiet shell counts as idle too, so this first waits for the agent's title.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while pane_info(&client, &pane).await.program_records.is_empty() {
-        assert!(Instant::now() < deadline, "the title named no agent");
+    loop {
+        let info = pane_info(&client, &pane).await;
+        if !info.program_records.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the title named no agent: {:?}",
+            info.title
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let idle = wait_for_state(&client, &pane, AgentState::Idle).await;

@@ -104,13 +104,60 @@ export function AgentChoices({
 }
 
 /** What turning an agent on for someone means. */
-export const AgentTerms = ({ any }: { any: boolean }) => (
-  <p className="text-muted-foreground text-xs">
-    {any
-      ? "Uses your plan, and can read files on this computer. Only for people you trust, if your provider allows it."
-      : "All off: they only watch."}
-  </p>
+export const AgentTerms = ({ any }: { any: boolean }) =>
+  any ? (
+    <Warning ref={reveal}>
+      <li>It runs on this computer with your account, and counts against your limits.</li>
+      <li>
+        It can change your shared projects without asking you, and read other files on this
+        computer. Only turn it on for people you trust.
+      </li>
+      <li>
+        Your provider may not allow others to use a personal plan. Check its terms before you turn
+        it on.
+      </li>
+    </Warning>
+  ) : (
+    <p className="text-muted-foreground text-xs">
+      All off: they only watch. They can't start, change or stop anything.
+    </p>
+  );
+
+/** What sharing a project shows. */
+export const SecretsWarning = () => (
+  <Warning>
+    <li>
+      They can read whole threads, with anything secret in them: keys, passwords, and files that an
+      agent printed. Nothing is blacked out.
+    </li>
+  </Warning>
 );
+
+/** What just appeared may be below the visible part of a dialog. */
+const reveal = (element: HTMLElement | null) => element?.scrollIntoView({ block: "nearest" });
+
+const Warning = ({
+  children,
+  ref,
+}: {
+  children: ReactNode;
+  ref?: (element: HTMLUListElement | null) => void;
+}) => (
+  <ul
+    ref={ref}
+    className="list-disc space-y-1 rounded-lg bg-warning/10 py-2 ps-6 pe-3 text-xs"
+  >
+    {children}
+  </ul>
+);
+
+/** The projects on this computer, newest first. */
+export function useOwnProjects() {
+  const primary = usePrimaryEnvironmentId();
+  return useProjects()
+    .filter(({ environmentId }) => environmentId === primary)
+    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
 
 /** Picks from the projects on this computer. */
 export function ProjectChoices({
@@ -122,10 +169,7 @@ export function ProjectChoices({
   onChange: (ids: string[]) => void;
   disabled?: boolean;
 }) {
-  const primary = usePrimaryEnvironmentId();
-  const projects = useProjects()
-    .filter(({ environmentId }) => environmentId === primary)
-    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const projects = useOwnProjects();
   if (projects.length === 0) return <Hint>Add a project first.</Hint>;
   return (
     <ul className="max-h-40 overflow-y-auto rounded-lg border border-border/65 p-1">

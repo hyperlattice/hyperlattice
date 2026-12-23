@@ -8,6 +8,7 @@ import {
   EnvironmentAuthorizationError,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationMessageContext,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ShellStreamItem,
@@ -36,7 +37,7 @@ import { queuedRunModelSelection } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
-import { noteMessage } from "./guestMessages.ts";
+import { guestMessages, noteMessage } from "./guestMessages.ts";
 import { noteGuest } from "./guestThreads.ts";
 import { sharedAi } from "./sharedAi.ts";
 import { familyOf, sees as mayRead, shareable, sharesOf } from "./sharing.ts";
@@ -86,6 +87,7 @@ const refuse = (message: string) => Effect.fail(new GuestRefusal({ message }));
 const NOT_SHARED = "This isn't shared with you.";
 const OWNER_DECIDES = "Only the owner of this device can do this.";
 const NO_AI = "The owner hasn't shared this AI with you. You can still watch, or use your own.";
+const NOT_WRITER = "Only its writer or the owner can change this message.";
 /** Fields of a message that only the server itself sets. */
 const SERVER_FIELDS = [
   "guestMessageId",
@@ -137,7 +139,50 @@ export const CurrentGuest = Context.Reference<Guest | null>("hyperlattice/Curren
   defaultValue: () => null,
 });
 
-export const make = Effect.fn("Guest.make")(function* (link: string) {
+/** Says who wrote a message. A client may have copied this from another message, or made it up. */
+const signed = (
+  context: OrchestrationMessageContext | undefined,
+  name: string | null,
+): OrchestrationMessageContext => {
+  const { sender: _sender, ...rest } = context ?? { version: 1 as const, records: [] };
+  return name === null ? rest : { ...rest, sender: { name } };
+};
+
+/** The launch the owner's own devices send. A client may have copied a sender, or made it up. */
+export const ownerLaunch = (
+  input: OrchestrationV2ThreadLaunchInput,
+): OrchestrationV2ThreadLaunchInput =>
+  input.initialMessage?.context === undefined
+    ? input
+    : {
+        ...input,
+        initialMessage: {
+          ...input.initialMessage,
+          context: signed(input.initialMessage.context, null),
+        },
+      };
+
+/** What the owner's own devices send. */
+export const ownerCommand = Effect.fn("Guest.ownerCommand")(function* (
+  command: OrchestrationV2Command,
+) {
+  if (command.type === "queued-run.edit") {
+    const { baseDir } = yield* ServerConfig.ServerConfig;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const { runs } = yield* threads
+      .getThreadRecords(command.threadId, ["runs"], { runIds: [command.runId] })
+      .pipe(Effect.mapError(() => new GuestRefusal({ message: "This message can't be read." })));
+    const run = runs.find(({ id }) => id === command.runId);
+    if (run !== undefined && guestMessages(baseDir).has(run.userMessageId)) {
+      return yield* refuse("Someone else wrote this message. You can cancel it, not change it.");
+    }
+  }
+  return "context" in command && command.context !== undefined
+    ? { ...command, context: signed(command.context, null) }
+    : command;
+});
+
+export const make = Effect.fn("Guest.make")(function* (link: string, name: string) {
   const { baseDir } = yield* ServerConfig.ServerConfig;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
@@ -194,6 +239,30 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
       },
       catch: () => new GuestRefusal({ message: "The owner's device could not save this." }),
     });
+  /** A guest names its messages itself. It must not take over one that is someone else's. */
+  const checkWriter = Effect.fnUntraced(function* (thread: ThreadId, message: MessageId) {
+    const writer = guestMessages(baseDir).get(message)?.link;
+    if (writer === link) return;
+    if (writer !== undefined) return yield* refuse(NOT_WRITER);
+    const unread = () => new GuestRefusal({ message: "This thread can't be read." });
+    const seen = new Set<ThreadId>();
+    const takenIn = Effect.fnUntraced(function* (id: ThreadId) {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      if ((yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null))) === null) {
+        return false;
+      }
+      const taken = yield* threads.getMessagesById(id, [message]).pipe(Effect.mapError(unread));
+      return taken.has(message);
+    });
+    if (yield* takenIn(thread)) return yield* refuse(NOT_WRITER);
+    for (const location of ["active", "archive"] as const) {
+      const snapshot = yield* threads.getShellSnapshot({ location }).pipe(Effect.mapError(unread));
+      for (const other of [...snapshot.threads, ...snapshot.archivedThreads]) {
+        if (yield* takenIn(other.id)) return yield* refuse(NOT_WRITER);
+      }
+    }
+  });
   /** A thread that this guest may give work to. */
   const writable = Effect.fnUntraced(function* (id: ThreadId) {
     const thread = yield* threadOf(id);
@@ -364,8 +433,9 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
           yield* checkAgent(modelSelection.instanceId);
           // Sending also releases the messages that Stop held back.
           yield* checkWaiting(thread.id, (run) => run.queueHeld === true);
+          yield* checkWriter(thread.id, command.messageId);
           yield* note(thread.id, command.messageId);
-          return { ...command, modelSelection };
+          return { ...command, modelSelection, context: signed(command.context, name) };
         }
         case "thread.model-selection.set": {
           const thread = yield* writable(command.threadId);
@@ -376,10 +446,19 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
         case "queued-run.edit": {
           const thread = yield* writable(command.threadId);
           const { run, selection } = yield* waitingRun(thread.id, command.runId);
+          // It would put words in someone else's mouth.
+          if (guestMessages(baseDir).get(run.userMessageId)?.link !== link) {
+            return yield* refuse(NOT_WRITER);
+          }
           const modelSelection = command.modelSelection ?? selection;
           yield* checkAgent(modelSelection.instanceId);
           yield* note(thread.id, run.userMessageId);
-          return { ...command, modelSelection };
+          return {
+            ...command,
+            modelSelection,
+            // Without it, the message keeps the context it has.
+            ...(command.context && { context: signed(command.context, name) }),
+          };
         }
         case "queued-message.promote-to-steer": {
           const thread = yield* writable(command.threadId);
@@ -404,13 +483,15 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
           // The interface sets it before it sends a message, which may name another AI.
           if (ai().size === 0) return yield* refuse(NO_AI);
           return command;
+        // Whoever may only watch doesn't stop anyone's work either.
         case "run.interrupt":
-          if ((yield* threadOf(command.threadId)) === null) return yield* refuse(NOT_SHARED);
-          // Otherwise the next waiting message starts.
-          return { ...command, holdQueue: true };
         case "thread.stop":
-        case "thread.visit":
         case "queued-run.cancel":
+          if ((yield* threadOf(command.threadId)) === null) return yield* refuse(NOT_SHARED);
+          if (ai().size === 0) return yield* refuse(NO_AI);
+          // Without holdQueue, the next waiting message starts.
+          return command.type === "run.interrupt" ? { ...command, holdQueue: true } : command;
+        case "thread.visit":
           if ((yield* threadOf(command.threadId)) === null) return yield* refuse(NOT_SHARED);
           return command;
         default:
@@ -434,12 +515,21 @@ export const make = Effect.fn("Guest.make")(function* (link: string) {
       }
       const threadId = input.threadId ?? ThreadId.make(randomUUID());
       const messageId = input.initialMessage?.messageId ?? MessageId.make(randomUUID());
+      if (input.initialMessage?.messageId !== undefined) {
+        yield* checkWriter(threadId, input.initialMessage.messageId);
+      }
       yield* note(threadId, input.initialMessage && messageId);
       return {
         ...input,
         threadId,
         runtimeMode: limited(input.runtimeMode),
-        ...(input.initialMessage && { initialMessage: { ...input.initialMessage, messageId } }),
+        ...(input.initialMessage && {
+          initialMessage: {
+            ...input.initialMessage,
+            messageId,
+            context: signed(input.initialMessage.context, name),
+          },
+        }),
       };
     }),
   } satisfies Guest;

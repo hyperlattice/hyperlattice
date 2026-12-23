@@ -152,6 +152,9 @@ function Unlink({
           {links.length > 1
             ? `This disconnects ${links.map((link) => link.name).join(" and ")}. `
             : ""}
+          {links.some(({ gives }) => gives === "guest")
+            ? "What they have running or waiting on this computer stops. "
+            : ""}
           Threads stay where they are. You need a new link to connect again.
         </DialogDescription>
         <Problem>{problem}</Problem>
