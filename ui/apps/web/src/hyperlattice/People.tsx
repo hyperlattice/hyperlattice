@@ -31,6 +31,7 @@ import {
 } from "./people/menus";
 import { onlyShown, othersThan, sharesName } from "./people/sharing";
 import { menuHandlers, Tile } from "./people/Tile";
+import { RoomList } from "./rooms/RoomList";
 import { talkPath } from "./talk/order";
 import { TalkList } from "./talk/TalkList";
 import { newMessageId, say, toPersonId, useTalks } from "./talk/talks";
@@ -267,6 +268,7 @@ export function People({
         ) : null}
       </section>
       <TalkList people={people} />
+      <RoomList />
       <AppList />
       {poolOpen ? (
         <Suspense fallback={null}>

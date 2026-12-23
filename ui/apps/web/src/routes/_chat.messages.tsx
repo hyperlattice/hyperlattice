@@ -9,6 +9,7 @@ export const Route = createFileRoute("/_chat/messages")({
   validateSearch: (raw: Record<string, unknown>): MessagesSearch => ({
     with: id(raw.with),
     thread: id(raw.thread),
+    room: id(raw.room),
   }),
   component: function MessagesRoute() {
     return <MessagesPage search={Route.useSearch()} />;

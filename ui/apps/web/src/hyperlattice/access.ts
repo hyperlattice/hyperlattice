@@ -8,6 +8,8 @@ import {
   type EnvironmentId,
   LIVE_PATH,
   POOL_PATH,
+  type RoomAction,
+  ROOMS_PATH,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -89,6 +91,9 @@ export const poolRequest = (
 
 export const activityRequest = (id: EnvironmentId, report: ActivityReport) =>
   request(id, ACTIVITY_PATH, "", report);
+
+export const roomsRequest = (id: EnvironmentId, path: string, action?: RoomAction) =>
+  request(id, ROOMS_PATH, path, action);
 
 /** Use the same refreshed credentials and request proofs as the environment's built-in routes. */
 async function request(

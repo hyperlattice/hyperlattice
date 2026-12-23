@@ -87,3 +87,4 @@ export * from "./hyperlattice/activity.ts";
 export * from "./hyperlattice/live.ts";
 export * from "./hyperlattice/sharing.ts";
 export * from "./hyperlattice/pool.ts";
+export * from "./hyperlattice/rooms.ts";
