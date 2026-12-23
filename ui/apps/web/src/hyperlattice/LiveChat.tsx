@@ -23,6 +23,7 @@ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../componen
 import { Switch } from "../components/ui/switch";
 import { useOwnerWindow } from "../lib/ownerWindow";
 import { cn } from "../lib/utils";
+import { useThreadShell } from "../state/entities";
 import {
   useEnvironmentConnected,
   useEnvironmentHttpBaseUrl,
@@ -32,6 +33,7 @@ import { liveSocketUrl } from "./access";
 import { OthersActivity } from "./activity/OthersActivity";
 import { Initial } from "./Initial";
 import { useLinks } from "./links";
+import { viewersOf } from "./people/seen";
 import { LivePointers } from "./LivePointers";
 import { type DraftChange, LiveSession, typingSession } from "./liveSession";
 
@@ -74,17 +76,15 @@ function Presence({ status: _status, ...props }: Props & { lane: HTMLElement | n
     doc.addEventListener("visibilitychange", changed);
     return () => doc.removeEventListener("visibilitychange", changed);
   }, [doc]);
+  const shell = useThreadShell(
+    local ? { environmentId: props.environment, threadId: props.thread } : null,
+  );
+  const watched = shell !== null && viewersOf(links, shell).length > 0;
   if (!links || links.paused || !online || !url || hidden) return null;
   const origin = new URL(url).origin;
   const link = links.devices.find((item) => item.origin === origin && item.gets !== "none");
   if (!local && !link) return null;
-  return (
-    <Room
-      {...props}
-      name={links.person.name}
-      ownOnly={local && !links.shared_projects.includes(props.project)}
-    />
-  );
+  return <Room {...props} name={links.person.name} ownOnly={local && !watched} />;
 }
 
 type Point = Extract<LiveServerMessage, { type: "point" }>;

@@ -1,23 +1,31 @@
-import { ProjectId, ThreadId, type LiveServerMessage } from "@t3tools/contracts";
+import { ThreadId, type LiveServerMessage } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { makeLiveRoom } from "./liveRoom.ts";
 
 const typing = { type: "typing", typing: { draft: { text: "planning", caret: 8 } } };
 const at = { x: 0.5, y: 0.4, anchor: "composer" };
-const project = ProjectId.make("work");
+const project = "work";
 const thread = ThreadId.make("chat");
 
 function setup() {
   const shared = new Set<string>([project]);
   const room = makeLiveRoom(
-    (id) => Effect.succeed(id === "private" ? ProjectId.make("personal") : project),
-    () => shared,
+    (id) =>
+      Effect.succeed([
+        { id, project: id === "private" ? "personal" : project, created: 0, parent: null },
+      ]),
+    ([{ project }]) => new Set(shared.has(project) ? ["Sam", "Lee"] : []),
   );
   function join(name: string | null, target: string = thread) {
     const messages: LiveServerMessage[] = [];
     const stop = vi.fn();
-    const client = room.connect(name, (message) => messages.push(message), stop, 0);
+    const client = room.connect(
+      name === null ? null : { name, link: name },
+      (message) => messages.push(message),
+      stop,
+      0,
+    );
     const send = (message: unknown, time = 0) =>
       Effect.runSync(client.receive(JSON.stringify(message), time));
     send({ type: "hello", visible: true, name: "Owner" });
@@ -109,7 +117,7 @@ describe("live room", () => {
     room.refreshSharing();
     expect(guest.stop).toHaveBeenCalledOnce();
     const owner = join(null);
-    room.threadChanged(thread, ProjectId.make("personal"));
+    room.threadChanged(thread, "personal");
     expect(owner.stop).toHaveBeenCalledOnce();
     const next = join(null);
     room.threadChanged(thread, null);

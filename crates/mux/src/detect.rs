@@ -926,6 +926,10 @@ impl ManifestSet {
             .trim_start_matches(|ch: char| !ch.is_alphanumeric())
             .trim_end()
             .to_lowercase();
+        // An elevated Windows console puts this before every title, translated on other systems.
+        let lower = lower
+            .strip_prefix("administrator:")
+            .map_or(lower.as_str(), str::trim_start);
         let by_prefix = self.entries.iter().find(|entry| {
             entry.manifest.title_prefixes.iter().any(|prefix| {
                 lower

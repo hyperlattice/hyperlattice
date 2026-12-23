@@ -15,6 +15,7 @@ import { useSidebarMobile } from "../components/ui/sidebar";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
 import { useProjects } from "../state/entities";
+import { AppList } from "./apps/AppList";
 import { device, useAction, useLinks } from "./links";
 import { type Person, usePeople, useSignIns } from "./people-state";
 import { type Opened, PeopleDialog } from "./PeopleDialogs";
@@ -28,11 +29,11 @@ import {
   toChoice,
   toItems,
 } from "./people/menus";
-import { onlyShown, othersThan } from "./people/sharing";
+import { onlyShown, othersThan, sharesName } from "./people/sharing";
 import { menuHandlers, Tile } from "./people/Tile";
 import { talkPath } from "./talk/order";
 import { TalkList } from "./talk/TalkList";
-import { useTalks } from "./talk/talks";
+import { newMessageId, say, toPersonId, useTalks } from "./talk/talks";
 
 const PoolDialog = lazy(async () => ({ default: (await import("./PoolDialog")).PoolDialog }));
 
@@ -111,6 +112,16 @@ export function People({
       case "message":
         if (isMobile) setOpenMobile(false);
         return history.push(talkPath(choice.person));
+      case "ask for past":
+        return void run(async () => {
+          await say.tell(
+            toPersonId(choice.person),
+            newMessageId(),
+            "Can you share your earlier threads with me?",
+            null,
+          );
+          history.push(talkPath(choice.person));
+        });
       case "pause":
         return void run(() => device.pause(choice.paused));
       case "copy":
@@ -199,7 +210,9 @@ export function People({
                     projects={projects}
                     active={active}
                     only={person === only}
+                    sameName={sharesName(person, people)}
                     onMessage={() => carryOut({ do: "message", person: person.key })}
+                    onShare={() => setOpened({ kind: "share", person: person.key })}
                     onStart={(project) =>
                       carryOut(
                         project
@@ -234,7 +247,10 @@ export function People({
         {links.paused ? (
           <p className="mt-1 flex items-center gap-2 rounded-md px-2 py-1 text-sidebar-muted-foreground text-xs">
             <PauseIcon className="size-3.5 shrink-0" />
-            <span className="flex-1">Sharing is paused</span>
+            <span className="flex-1">
+              <span className="block">Sharing is paused</span>
+              <span className="block">What others had running here was stopped.</span>
+            </span>
             <button
               type="button"
               className="cursor-pointer rounded-sm font-medium text-sidebar-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
@@ -251,6 +267,7 @@ export function People({
         ) : null}
       </section>
       <TalkList people={people} />
+      <AppList />
       {poolOpen ? (
         <Suspense fallback={null}>
           <PoolDialog people={people} close={() => setPoolOpen(false)} />
@@ -259,7 +276,6 @@ export function People({
       <PeopleDialog
         opened={opened ?? (invitation === null ? null : { kind: "join", link: invitation })}
         people={people}
-        open={setOpened}
         close={close}
       />
     </>

@@ -1,4 +1,6 @@
-# Pair two machines
+# Pair two machines from the command line
+
+This is the older system for the `hyperlattice` command. It is separate from **People** in the desktop app, which needs no Tailscale or SSH. A machine paired here does not appear there, and its sharing levels do not apply there.
 
 Start the daemon on each machine with `hyperlattice daemon start`. Both machines need the same protocol version. Keep Tailscale running with its command on PATH, or use an existing SSH login that works without a password prompt. Ordinary LAN and public addresses are refused.
 

@@ -68,6 +68,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { useWriter, Writer } from "../../hyperlattice/people/Writer";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -686,7 +687,8 @@ function UserTimelineRow({
   const userMessage = resolveUserMessagePresentation(row.message);
   const ownerAuthor =
     use(OwnerMessageAuthorContext) ?? gt({ context: "author of the user's own message" })`You`;
-  const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
+  const writer = useWriter(row.message, ctx.activeThreadEnvironmentId);
+  const author = userMessage.attribution === "t3code" ? "T3 Code" : (writer ?? ownerAuthor);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
   const [expanded, setExpanded] = useState(false);
@@ -1153,6 +1155,11 @@ function UserTimelineRow({
       {userMessage.guestName !== undefined ? (
         <div aria-hidden>
           <GuestMessageName name={userMessage.guestName} />
+        </div>
+      ) : null}
+      {writer !== null && !row.groupedWithPrevious ? (
+        <div aria-hidden className="contents">
+          <Writer name={writer} />
         </div>
       ) : null}
       {(row.message.inputIntent === "steer" ||

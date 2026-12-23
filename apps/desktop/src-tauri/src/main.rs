@@ -3,6 +3,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
+
 use hl_daemon::client::Client;
 use hl_daemon::launch;
 use hl_daemon::protocol::Call;
@@ -13,9 +15,9 @@ use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
-use tauri::{Manager, State, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, State, Theme, Url, Webview, WebviewUrl, WebviewWindowBuilder, Window};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 /// The app starts itself with this flag to run the daemon, so an installer has one program.
@@ -51,7 +53,7 @@ async fn daemon(paths: &Paths) -> Result<Client, String> {
 /// Starts what is not running yet, then shows the interface.
 #[tauri::command]
 async fn open_workspace(
-    window: WebviewWindow,
+    webview: Webview,
     paths: State<'_, Paths>,
     opened: State<'_, Opened>,
 ) -> Result<(), String> {
@@ -61,7 +63,7 @@ async fn open_workspace(
         .await
         .map_err(|error| error.to_string())?;
     *lock(&opened.interface) = Some(address.clone());
-    window.navigate(address).map_err(|error| error.to_string())
+    webview.navigate(address).map_err(|error| error.to_string())
 }
 
 /// Passes on what the People section asks for.
@@ -75,7 +77,8 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         | Call::AcceptInvite { .. }
         | Call::SignIn { .. }
         | Call::Unlink { .. }
-        | Call::ShareProjects { .. }
+        | Call::ShareProject { .. }
+        | Call::ShareThread { .. }
         | Call::ShareAi { .. }
         | Call::Introduce { .. }
         | Call::Pause { .. }
@@ -83,7 +86,11 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         | Call::Talk { .. }
         | Call::Tell { .. }
         | Call::Heard { .. }
-        | Call::EndTalk { .. } => {}
+        | Call::EndTalk { .. }
+        | Call::Apps
+        | Call::AddApp { .. }
+        | Call::RemoveApp { .. }
+        | Call::QuitApp { .. } => {}
         _ => return Err("The interface may not ask for this.".into()),
     }
     daemon(&paths)
@@ -123,7 +130,7 @@ struct WindowState {
 
 /// What the page's own title bar may do to the window.
 #[tauri::command]
-fn window_control(window: WebviewWindow, action: WindowAction) -> tauri::Result<WindowState> {
+fn window_control(window: Window, action: WindowAction) -> tauri::Result<WindowState> {
     let fullscreen = window.is_fullscreen()?;
     match action {
         WindowAction::Minimize => window.minimize()?,
@@ -180,7 +187,7 @@ fn receive(app: &tauri::AppHandle, link: &str) {
     if link.starts_with(SCHEME) {
         *lock(&app.state::<Opened>().link) = Some(link.to_owned());
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
@@ -223,6 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))
         .plugin(tauri_plugin_deep_link::init())
         .manage(Opened::default())
+        .manage(apps::Apps::default())
         .manage(paths)
         .setup(|app| {
             // An installer does this too, but the program also runs without one.
@@ -252,6 +260,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = open_outside(url);
                     }
                     stays
+                })
+                // Another page of the window leaves no room for an app.
+                .on_page_load(|window, load| {
+                    if load.event() == PageLoadEvent::Started {
+                        apps::hide_all(window.app_handle());
+                    }
                 })
                 .on_new_window(move |url, _| {
                     if belongs(&url, &popups.state::<Opened>()) {
@@ -283,7 +297,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             links,
             take_link,
             open_link,
-            window_control
+            window_control,
+            apps::place_app,
+            apps::open_app,
+            apps::app_action,
+            apps::app_pages,
+            apps::forget_app
         ])
         .run(tauri::generate_context!())?;
     Ok(())

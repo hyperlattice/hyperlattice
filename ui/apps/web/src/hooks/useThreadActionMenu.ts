@@ -63,6 +63,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import { chooseSeenBy, seenByMenu } from "../hyperlattice/people/seen";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
@@ -182,6 +183,8 @@ export function useThreadActionMenu(input: {
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();
       if (!api) return;
+      const seen = chooseSeenBy(action);
+      if (seen) return void (await settlePromise(() => seen));
       if (
         threadActionRequiresOperate(action) &&
         !(isThreadTriageAction(action)
@@ -439,7 +442,7 @@ export function useThreadActionMenu(input: {
           return;
       }
     };
-    return { items, run };
+    return { items: [...items, ...seenByMenu<ThreadActionMenuId>(threadRef)], run };
   };
 
   const openMenu = (position: { x: number; y: number }, source?: ContextMenuSource) => {

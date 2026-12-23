@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-pages"
+description = "Enables the app_pages command without any pre-configured scope."
+commands.allow = ["app_pages"]
+
+[[permission]]
+identifier = "deny-app-pages"
+description = "Denies the app_pages command without any pre-configured scope."
+commands.deny = ["app_pages"]

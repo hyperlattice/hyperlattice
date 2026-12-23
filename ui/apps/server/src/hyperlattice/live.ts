@@ -19,15 +19,15 @@ import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { SessionStore } from "../auth/SessionStore.ts";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { SHARED_PROJECTS, sharedProjects } from "./guest.ts";
 import { makeLiveRoom } from "./liveRoom.ts";
-import { isGuest } from "./subjects.ts";
+import { audience, familyOf, SHARING } from "./sharing.ts";
+import { guestLink, guestName } from "./subjects.ts";
 
 /** Each client drains its own queue. Drop a stalled connection rather than stall the room. */
 const serve = Effect.fnUntraced(function* (
   socket: Socket.Socket,
   room: ReturnType<typeof makeLiveRoom>,
-  guestName: string | null,
+  guest: { readonly name: string; readonly link: string } | null,
   stalled: () => boolean,
 ) {
   const reader = yield* socket.reader;
@@ -38,7 +38,7 @@ const serve = Effect.fnUntraced(function* (
     Deferred.doneUnsafe(done, Effect.void);
   };
   const client = room.connect(
-    guestName,
+    guest,
     (message) => {
       if (!Queue.offerUnsafe(out, message)) stop();
     },
@@ -74,13 +74,13 @@ export const liveRouteLayer = Layer.unwrap(
     const fs = yield* FileSystem.FileSystem;
     const room = makeLiveRoom(
       (thread) =>
-        threads.getThreadLinkMetadata([thread]).pipe(
-          Effect.map((rows) =>
-            Object.hasOwn(rows, thread) ? (rows[thread]?.projectId ?? null) : null,
-          ),
+        threads.getThreadShell(thread).pipe(
           Effect.orElseSucceed(() => null),
+          Effect.flatMap((shell) =>
+            shell === null ? Effect.succeed(null) : familyOf(threads, shell),
+          ),
         ),
-      () => sharedProjects(baseDir),
+      (family) => audience(baseDir, family),
     );
 
     // A thread may move out of a shared project. Invalidate the lookup on a move
@@ -99,7 +99,7 @@ export const liveRouteLayer = Layer.unwrap(
       Effect.forkScoped,
     );
     yield* fs.watch(baseDir).pipe(
-      Stream.filter((event) => event.path.endsWith(SHARED_PROJECTS)),
+      Stream.filter((event) => event.path.endsWith(SHARING)),
       Stream.runForEach(() => Effect.sync(room.refreshSharing)),
       Effect.ignore,
       Effect.forkScoped,
@@ -126,28 +126,24 @@ export const liveRouteLayer = Layer.unwrap(
         const result = yield* auth.authenticateWebSocketUpgrade(request, "rpc").pipe(Effect.result);
         if (result._tag === "Failure") return HttpServerResponse.empty({ status: 401 });
         const { scopes, sessionId, subject, proofKeyThumbprint } = result.success;
-        const guest = isGuest(subject);
+        const link = guestLink(subject);
         if (
           !scopes.includes(AuthOrchestrationReadScope) ||
           !scopes.includes(AuthOrchestrationOperateScope) ||
-          (!guest && !scopes.includes(AuthAccessWriteScope))
+          (link === null && !scopes.includes(AuthAccessWriteScope))
         )
           return HttpServerResponse.empty({ status: 403 });
 
-        let guestName: string | null = null;
-        if (guest) {
-          // The daemon sets this session's label to “person · device” at pairing.
-          const active = yield* sessions.listActive().pipe(Effect.orElseSucceed(() => []));
-          const row = active.find(
-            (item) => item.sessionId === sessionId && item.subject === subject,
-          );
-          if (!row) return HttpServerResponse.empty({ status: 403 });
-          guestName = row.client.label?.split(" · ")[0]?.trim() || "Guest";
+        let guest: { name: string; link: string } | null = null;
+        if (link !== null) {
+          const name = yield* guestName(sessions, result.success);
+          if (name === null) return HttpServerResponse.empty({ status: 403 });
+          guest = { name, link };
         }
         const transport = NodeHttpServerRequest.toIncomingMessage(request).socket;
         const socket = yield* request.upgrade;
         yield* Effect.raceFirst(
-          serve(socket, room, guestName, () => transport.writableLength > 256 * 1024),
+          serve(socket, room, guest, () => transport.writableLength > 256 * 1024),
           sessions.awaitInvalidation(sessionId, proofKeyThumbprint),
         ).pipe(Effect.scoped, Effect.ignore);
         return HttpServerResponse.empty();

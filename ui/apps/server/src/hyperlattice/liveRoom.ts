@@ -6,12 +6,13 @@ import {
   type LivePeer,
   LivePeerId,
   type LiveServerMessage,
-  type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import type { Family } from "./sharing.ts";
 
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(LiveClientMessage));
 const cleared = { at: null, scroll: null, typing: null };
@@ -21,9 +22,12 @@ const IDLE_MS = 90_000;
 interface Window {
   peer: LivePeer;
   visible: boolean;
-  project: ProjectId | null;
+  /** The guest's link, or null for the owner. */
+  link: string | null;
+  family: Family | null;
   opening: ThreadId | null;
-  shared: boolean;
+  /** The guests who may read the thread, as one text to compare. */
+  audience: string;
   lastFrame: number;
   lastTyping: number;
   /** Rebuild visibility on membership changes, never on the pointer hot path. */
@@ -38,15 +42,15 @@ function canSee(to: Window, from: Window) {
     from.visible &&
     from.peer.thread !== null &&
     to.peer.thread === from.peer.thread &&
-    to.project === from.project &&
-    to.shared === from.shared
+    to.audience === from.audience
   );
 }
 
 export function makeLiveRoom(
-  projectOf: (thread: ThreadId) => Effect.Effect<ProjectId | null>,
-  sharedProjects: () => ReadonlySet<string>,
+  lookUp: (thread: ThreadId) => Effect.Effect<Family | null>,
+  audience: (family: Family) => ReadonlySet<string>,
 ) {
+  const listed = (links: ReadonlySet<string>) => JSON.stringify([...links].sort());
   const windows = new Set<Window>();
 
   function here(to: Window) {
@@ -75,24 +79,18 @@ export function makeLiveRoom(
     for (const to of from.viewers) to.send(message);
   }
 
-  // Never replay a private draft when a project becomes shared. Affected windows rejoin
+  // Never replay a private draft when a thread becomes shared. Affected windows rejoin
   // with a fresh lookup, as they do when the daemon closes links on a permissions change.
   function refreshSharing() {
-    if (!windows.size) return;
-    const shared = sharedProjects();
     for (const client of windows) {
-      if (client.project && shared.has(client.project) !== client.shared) client.close();
+      if (client.family && listed(audience(client.family)) !== client.audience) client.close();
     }
   }
 
-  function threadChanged(thread: ThreadId, project: ProjectId | null) {
+  function threadChanged(thread: ThreadId, project: string | null) {
     for (const client of windows) {
-      if (
-        client.opening === thread ||
-        (client.peer.thread === thread && client.project !== project)
-      ) {
-        client.close();
-      }
+      const before = client.family?.find(({ id }) => id === thread);
+      if (client.opening === thread || (before && before.project !== project)) client.close();
     }
   }
 
@@ -107,14 +105,20 @@ export function makeLiveRoom(
     }
   }
 
-  function connect(guestName: string | null, send: Window["send"], stop: () => void, now: number) {
+  function connect(
+    guest: { readonly name: string; readonly link: string } | null,
+    send: Window["send"],
+    stop: () => void,
+    now: number,
+  ) {
     const id = LivePeerId.make(crypto.randomUUID());
     const client: Window = {
-      peer: { id, owner: guestName === null, name: "", thread: null, ...cleared },
+      peer: { id, owner: guest === null, name: "", thread: null, ...cleared },
       visible: false,
-      project: null,
+      link: guest?.link ?? null,
+      family: null,
       opening: null,
-      shared: false,
+      audience: "",
       lastFrame: now,
       lastTyping: 0,
       viewers: new Set(),
@@ -151,7 +155,7 @@ export function makeLiveRoom(
       const msg = decoded.value;
       if (msg.type === "hello") {
         const first = !client.peer.name;
-        const name = (guestName ?? msg.name).trim() || (client.peer.owner ? "Owner" : "Guest");
+        const name = (guest?.name ?? msg.name).trim() || (client.peer.owner ? "Owner" : "Guest");
         if (first) refreshSharing();
         if (!first && name === client.peer.name && msg.visible === client.visible) return;
         client.visible = msg.visible;
@@ -163,13 +167,13 @@ export function makeLiveRoom(
       if (!client.peer.name) return client.close();
       if (msg.type === "open") {
         client.opening = msg.thread;
-        const project = msg.thread ? yield* projectOf(msg.thread) : null;
+        const family = msg.thread ? yield* lookUp(msg.thread) : null;
         client.opening = null;
         if (!windows.has(client)) return;
-        const shared = project !== null && sharedProjects().has(project);
-        const allowed = project !== null && (shared || client.peer.owner);
-        client.project = allowed ? project : null;
-        client.shared = shared;
+        const readers = family ? audience(family) : new Set<string>();
+        const allowed = family !== null && (client.link === null || readers.has(client.link));
+        client.family = allowed ? family : null;
+        client.audience = listed(readers);
         client.peer = { ...client.peer, thread: allowed ? msg.thread : null, ...cleared };
         here(client);
         announce(client);
