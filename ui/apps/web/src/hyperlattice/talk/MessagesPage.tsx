@@ -23,6 +23,8 @@ import { type Person, usePeople } from "../people-state";
 import { Hint, Problem, TextButton } from "../people/parts";
 import { stateOf } from "../people/PersonCard";
 import { shortName } from "../people/sharing";
+import { RoomPage } from "../rooms/RoomPage";
+import { isRoomId } from "../rooms/rooms";
 import { Composer } from "./Composer";
 import { Messages, type Names } from "./Messages";
 import { entriesOf, talkPath } from "./order";
@@ -30,7 +32,12 @@ import { type Message, type MessageId, say, toPersonId, useTalk, useTalks } from
 
 const PAGE = 60;
 
-export type MessagesSearch = { with?: string | undefined; thread?: string | undefined };
+export type MessagesSearch = {
+  with?: string | undefined;
+  thread?: string | undefined;
+  /** A group chat with bots, instead of a person. */
+  room?: string | undefined;
+};
 
 export function MessagesPage({ search }: { search: MessagesSearch }) {
   const { links, problem } = useLinks();
@@ -42,6 +49,13 @@ export function MessagesPage({ search }: { search: MessagesSearch }) {
   // They stay readable after you disconnect.
   const name = person?.name ?? summary?.person.name;
 
+  if (isRoomId(search.room)) {
+    return (
+      <Shell>
+        <RoomPage key={search.room} id={search.room} you={links?.person.name ?? "You"} />
+      </Shell>
+    );
+  }
   if (search.with === undefined || !links || name === undefined) {
     const others = people.filter(({ you }) => !you);
     return (

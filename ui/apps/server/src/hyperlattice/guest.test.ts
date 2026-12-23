@@ -62,6 +62,7 @@ let current: { projectId: ProjectId; runtimeMode: RuntimeMode; modelSelection: M
 let queue: Queued[];
 let sent: OrchestrationV2Command[];
 let open = new Set<ThreadId>();
+let shellReads = 0;
 
 const write = (file: string, content: unknown) =>
   fs.writeFileSync(
@@ -106,7 +107,11 @@ const services = () => {
     ...current,
   });
   const threads = {
-    getThreadShell: (id: ThreadId) => Effect.succeed(open.has(id) ? { ...shell(), id } : null),
+    getThreadShell: (id: ThreadId) =>
+      Effect.sync(() => {
+        shellReads += 1;
+        return open.has(id) ? { ...shell(), id } : null;
+      }),
     getThreadRecords: () =>
       Effect.succeed({
         thread: shell(),
@@ -461,6 +466,17 @@ describe("waiting messages", () => {
     };
     expect(attempt(claim).refused).toMatch(/Only its writer/);
     expect(guestMessages(baseDir).has("message-q")).toBe(false);
+  });
+
+  it("are checked without reading the shell of every thread", () => {
+    const reads = (id: string) => {
+      shellReads = 0;
+      expect(attempt(message({ messageId: MessageId.make(id) }))).toHaveProperty("ran");
+      return shellReads;
+    };
+    const before = reads("first");
+    for (let i = 0; i < 50; i++) open.add(ThreadId.make(`thread-${i}`));
+    expect(reads("second")).toBe(before);
   });
 
   it("are checked by the AI they run on", () => {

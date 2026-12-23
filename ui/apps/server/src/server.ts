@@ -286,6 +286,7 @@ import * as QuickTunnel from "./hyperlattice/quickTunnel.ts";
 import { activityRouteLayer } from "./hyperlattice/activity.ts";
 import { liveRouteLayer } from "./hyperlattice/live.ts";
 import { poolRouteLayer } from "./hyperlattice/pool.ts";
+import { roomRouteLayer } from "./hyperlattice/rooms.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
@@ -1026,6 +1027,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Ws.layer,
     liveRouteLayer,
     poolRouteLayer,
+    roomRouteLayer,
     activityRouteLayer,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,

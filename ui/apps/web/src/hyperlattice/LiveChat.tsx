@@ -23,7 +23,7 @@ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../componen
 import { Switch } from "../components/ui/switch";
 import { useOwnerWindow } from "../lib/ownerWindow";
 import { cn } from "../lib/utils";
-import { useThreadShell } from "../state/entities";
+import { useQuietThreadShell } from "../state/entities";
 import {
   useEnvironmentConnected,
   useEnvironmentHttpBaseUrl,
@@ -76,7 +76,7 @@ function Presence({ status: _status, ...props }: Props & { lane: HTMLElement | n
     doc.addEventListener("visibilitychange", changed);
     return () => doc.removeEventListener("visibilitychange", changed);
   }, [doc]);
-  const shell = useThreadShell(
+  const shell = useQuietThreadShell(
     local ? { environmentId: props.environment, threadId: props.thread } : null,
   );
   const watched = shell !== null && viewersOf(links, shell).length > 0;

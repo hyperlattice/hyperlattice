@@ -198,6 +198,21 @@ The app and the command line share in different ways, with different limits.
 - Pause also holds back other people's messages. They arrive after you resume. Unlinking keeps the conversation, and you can delete it on your own device.
 - A person is known by the ID that their device reports. The first device to report an ID keeps it. Another device that claims the same ID shows up as a separate person, so it gets none of what the first one was given, and no messages meant for it. This also applies to a friend's own second computer, so share with each. A name proves nothing: anyone can type any name.
 
+### Group chats with bots
+
+- Hyperlattice runs no bot. You connect one that you already have, such as a Grok Bot, by the address and key of its webhook. A chat holds only you and your bots, never linked people. It is kept in `rooms.db`, which also holds the keys, unencrypted. The app never gets a saved key back.
+- A bot is called with the message, up to 20 messages before it, and an address for its answer. That goes to whoever runs the bot, and the dialog where you connect one says what it sees. The key is never sent to another site than the one it was entered for.
+- The answer comes back through the same temporary Cloudflare tunnel as "Share with guest", which stays open for 24 hours after the last call. A bot on this computer needs no tunnel. The address has a secret token that names one bot in one chat and can only add a message there. It ends when the bot leaves the chat.
+- Bots write unasked only if you turn on check-ins, which ask them every 1 to 24 hours whether they have news. This is off by default.
+- With several bots in a chat, only mentioned ones are called. Bots can call each other by mention, 6 times in a row at most until you write again.
+- What a bot writes is untrusted. It is never sent to an agent in a thread.
+- **Known gaps:** the tunnel gets a new address after a restart, so an answer to the old one is lost. Grok has no documented way to read a bot's reply, so the bot has to send it, as its instructions say.
+
+### Services for agents
+
+- Settings → Tools lists well-known MCP servers, such as Linear, to add in one click. Every agent on that machine gets them. The list has only addresses from the service's own documentation, and only services that the app can sign in to without registering first.
+- Signing in inside the app needs the MCP gateway, which is off by default, in Labs.
+
 ### Other apps in the window
 
 - An app such as Claude, Cursor, Orca, T3 Code or any web address opens as a page of its own in the window. It has its own cookies in `apps/<id>` in the data folder, and may use none of Hyperlattice's commands: the permissions in `apps/desktop/src-tauri/capabilities` name the interface's page only.
@@ -281,6 +296,8 @@ Find threads, map them to folders, watch, stream diffs.
 - [x] Browser links to one thread for people without the app.
 - [x] Messages between linked people, with threads and notifications.
 - [x] Other apps in the window, with a section in the sidebar.
+- [x] Group chats with your own bots, and a list of MCP services to add.
+- [ ] Try a real Grok Bot through the real tunnel, and sign in to each listed service. Only tested with a stand-in bot on one computer.
 - [ ] Try real Orca and T3 Code in the window. The interface is only tested in a browser with a stand-in for the window.
 - [ ] Try links between two computers on different networks, and a browser link through the real Cloudflare. Only tested on one computer, with a stand-in for Cloudflare and a fake agent.
 - [ ] An installer that includes the server and Node.

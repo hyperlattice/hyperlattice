@@ -23,6 +23,7 @@ import { T, useGT, useMessages } from "gt-react";
 import { BuildingIcon, CheckIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 
+import { PopularServices } from "../../hyperlattice/connections/PopularServices";
 import { resolveThreadOpenRoute } from "../../lib/sideChatPane";
 import { readThreadShell } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -336,6 +337,14 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
           ) : null
         }
       />
+      {canEdit && addLockedReason === undefined ? (
+        <PopularServices
+          environmentId={environmentId}
+          servers={configs}
+          canSignIn={settings.mcpGatewayEnabled}
+          onAdded={setSignInNext}
+        />
+      ) : null}
       {canManage ? (
         <AgentMcpServerRows
           environmentId={environmentId}

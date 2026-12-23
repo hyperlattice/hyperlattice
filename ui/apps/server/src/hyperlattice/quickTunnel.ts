@@ -23,9 +23,9 @@ import * as ServerConfig from "../config.ts";
 const START_TIMEOUT_MS = 40_000;
 const LOOPBACK = "127.0.0.1";
 
-/** The guest page and the files it loads. Nothing else can be reached from outside. */
-const PUBLIC =
-  /^\/(?:guest|api\/guest\/[\w-]+|assets\/[^/\\%]+|[\w-]+\.(?:png|ico|webmanifest))$/;
+/** The guest page with the files it loads, and where bots answer. Nothing else can be reached. */
+export const PUBLIC =
+  /^\/(?:guest|api\/guest\/[\w-]+|api\/hyperlattice\/bot\/[\w-]+|assets\/[^/\\%]+|[\w-]+\.(?:png|ico|webmanifest))$/;
 const STREAMS = new Set([`${GUEST_ROUTE_PREFIX}/stream`, GUEST_COMMAND_OUTPUT_ROUTE]);
 
 export class QuickTunnelError extends Schema.TaggedError<QuickTunnelError>()("QuickTunnelError", {
@@ -51,7 +51,8 @@ const pathOf = (request: NodeHttp.IncomingMessage) => (request.url ?? "").split(
 const passOn =
   (port: number): NodeHttp.RequestListener =>
   (request, response) => {
-    if (!PUBLIC.test(pathOf(request))) {
+    // No other site may ask for permission. The server would also write a bot's address to its trace.
+    if (!PUBLIC.test(pathOf(request)) || request.method === "OPTIONS") {
       response.writeHead(404).end();
       return;
     }
@@ -158,6 +159,8 @@ async function start(options: {
   readonly program: string;
   readonly folder: string;
   readonly port: number;
+  /** Ends the program, also while it starts, so that it never outlives the server. */
+  readonly signal: AbortSignal;
 }): Promise<Tunnel> {
   const gate = NodeHttp.createServer(passOn(options.port));
   gate.on("upgrade", relayStream(options.port));
@@ -173,7 +176,7 @@ async function start(options: {
   const child: ChildProcess = spawn(
     options.program,
     ["tunnel", "--config", config, "--url", `http://${LOOPBACK}:${address.port}`],
-    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, signal: options.signal },
   );
   const close = () => {
     child.kill();
@@ -207,7 +210,8 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const one = yield* Semaphore.make(1);
   let tunnel: Tunnel | null = null;
-  let uses: ReadonlyArray<Effect.Effect<boolean>> = [];
+  const uses = new Set<Effect.Effect<boolean>>();
+  const stop = new AbortController();
 
   const close = Effect.sync(() => {
     tunnel?.close();
@@ -222,15 +226,16 @@ const make = Effect.gen(function* () {
         const found = yield* relayClient.resolve;
         const program =
           found.status === "available" ? found : yield* relayClient.install;
-        tunnel = yield* Effect.tryPromise(() =>
+        tunnel = yield* Effect.tryPromise((signal) =>
           start({
             program: program.executablePath,
             folder: config.stateDir,
             port: config.port,
+            signal: AbortSignal.any([signal, stop.signal]),
           }),
         );
       }
-      uses = [...uses, needed];
+      uses.add(needed);
       return tunnel.hostname;
     }).pipe(
       one.withPermits(1),
@@ -239,11 +244,11 @@ const make = Effect.gen(function* () {
 
   const tidy = Effect.gen(function* () {
     if (tunnel === null) return;
-    uses = yield* Effect.filter(uses, (needed) => needed);
-    if (uses.length === 0) yield* close;
+    for (const needed of uses) if (!(yield* needed)) uses.delete(needed);
+    if (uses.size === 0) yield* close;
   }).pipe(one.withPermits(1));
   yield* tidy.pipe(Effect.repeat(Schedule.spaced("20 seconds")), Effect.forkScoped);
-  yield* Effect.addFinalizer(() => close);
+  yield* Effect.addFinalizer(() => Effect.andThen(Effect.sync(() => stop.abort()), close));
 
   return QuickTunnel.of({ hostname, open });
 });

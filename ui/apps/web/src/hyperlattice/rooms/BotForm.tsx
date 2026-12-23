@@ -1,0 +1,211 @@
+import type { BotId, RoomBot } from "@t3tools/contracts";
+import { CheckIcon, CopyIcon } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+
+import { Button } from "../../components/ui/button";
+import {
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { useAction } from "../links";
+import { Problem } from "../people/parts";
+import { Delete } from "./Delete";
+import { newBotId, theRoom, useRooms } from "./rooms";
+
+const ASK_GROK =
+  "Make a routine with a webhook trigger. Each time it runs, do what `instructions` in the request's JSON body says.";
+
+/** Where a bot takes messages. It is shown in place of the group chat's form. */
+export function BotForm({
+  bot,
+  back,
+  onSaved,
+  onDeleted,
+}: {
+  /** `null` for a new one. */
+  bot: RoomBot | null;
+  back: () => void;
+  onSaved: (id: BotId) => void;
+  onDeleted: (id: BotId) => void;
+}) {
+  const [id] = useState(() => bot?.id ?? newBotId());
+  const [name, setName] = useState(bot?.name ?? "");
+  const [url, setUrl] = useState(bot?.url ?? "");
+  const [key, setKey] = useState("");
+  const [deleted, setDeleted] = useState<RoomBot | null>(null);
+  const { busy, problem, run } = useAction();
+  const urlField = useId();
+  const keyField = useId();
+  const chats = useRooms()?.rooms.filter(({ bots }) => bots.includes(id)).length ?? 0;
+  const save = () =>
+    run(() =>
+      theRoom.saveBot({
+        id,
+        name: name.trim(),
+        url: url.trim(),
+        key: key.trim() === "" ? null : key.trim(),
+      }),
+    );
+  return (
+    <DialogPopup className="max-w-md">
+      <DialogHeader>
+        <DialogTitle>{bot ? `Edit ${bot.name}` : "Add a bot"}</DialogTitle>
+        <DialogDescription>
+          Hyperlattice calls your bot's webhook when there is a message for it.
+        </DialogDescription>
+      </DialogHeader>
+      <form
+        className="contents"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save().then((done) => done && onSaved(id));
+        }}
+      >
+        <DialogPanel>
+          <NameField value={name} placeholder="Grok" onChange={setName} />
+          <section
+            aria-label="With Grok Bot"
+            className="space-y-2 rounded-lg border border-border/65 p-3"
+          >
+            <h3 className="font-medium text-sm">With Grok Bot</h3>
+            <p className="text-muted-foreground text-xs">Send it this:</p>
+            <CopyText text={ASK_GROK} />
+            <p className="text-muted-foreground text-xs">
+              Then open that routine's Webhook section in Grok, and copy its address and key here.
+              Any other bot that takes a webhook works the same way.
+            </p>
+          </section>
+          <div className="space-y-1.5">
+            <label htmlFor={urlField} className="font-medium text-sm">
+              Webhook address
+            </label>
+            <Input
+              id={urlField}
+              value={url}
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={2000}
+              placeholder="https://"
+              onChange={(event) => setUrl(event.currentTarget.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor={keyField} className="font-medium text-sm">
+              Key
+            </label>
+            <Input
+              id={keyField}
+              type="password"
+              value={key}
+              autoComplete="off"
+              maxLength={4000}
+              placeholder={bot?.hasKey ? "Leave empty to keep the saved key" : ""}
+              onChange={(event) => setKey(event.currentTarget.value)}
+            />
+            <p className="text-muted-foreground text-xs">
+              It is kept on this computer and only sent to the address above.
+            </p>
+          </div>
+          <ul className="list-disc space-y-1 rounded-lg bg-warning/10 py-2 ps-6 pe-3 text-xs">
+            <li>A bot sees the last 20 messages of the chats it is in.</li>
+            <li>Each message to a bot is a run on its plan.</li>
+            <li>
+              A bot on the internet answers through a temporary Cloudflare address. It is open for a
+              day after the last call.
+            </li>
+          </ul>
+        </DialogPanel>
+        <DialogFooter>
+          <div className="w-full space-y-2">
+            <Problem>{problem}</Problem>
+            <div className="flex gap-2">
+              {bot ? (
+                <Button
+                  variant="destructive-outline"
+                  disabled={busy}
+                  onClick={() => setDeleted(bot)}
+                >
+                  Delete…
+                </Button>
+              ) : null}
+              <span className="flex-1" />
+              <Button variant="outline" disabled={busy} onClick={back}>
+                Back
+              </Button>
+              <Button type="submit" disabled={busy || name.trim() === "" || url.trim() === ""}>
+                {busy ? "Saving…" : bot ? "Save" : "Add"}
+              </Button>
+            </div>
+          </div>
+        </DialogFooter>
+      </form>
+      <Delete
+        what={deleted}
+        remove={() => theRoom.removeBot(id)}
+        close={() => setDeleted(null)}
+        onDeleted={() => onDeleted(id)}
+      >
+        {chats === 0 ? "" : `It leaves ${chats === 1 ? "1 group chat" : `${chats} group chats`}. `}
+        Its key is deleted here. What it wrote stays, and the bot itself is not changed.
+      </Delete>
+    </DialogPopup>
+  );
+}
+
+/** The name comes first in both forms of the dialog. */
+export function NameField({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const field = useRef<HTMLInputElement>(null);
+  // The button that led to this form is gone, and the focus with it.
+  useEffect(() => field.current?.focus(), []);
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="font-medium text-sm">
+        Name
+      </label>
+      <Input
+        ref={field}
+        id={id}
+        value={value}
+        maxLength={40}
+        autoComplete="off"
+        placeholder={placeholder}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      />
+    </div>
+  );
+}
+
+function CopyText({ text }: { text: string }) {
+  const { copyToClipboard, isCopied } = useCopyToClipboard();
+  return (
+    <button
+      type="button"
+      aria-label="Copy the text for Grok Bot"
+      onClick={() => copyToClipboard(text)}
+      className="group flex w-full cursor-pointer items-start gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="min-w-0 flex-1 text-xs">{text}</span>
+      {isCopied ? (
+        <CheckIcon className="size-4 shrink-0 text-success-foreground" />
+      ) : (
+        <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
+      )}
+    </button>
+  );
+}
