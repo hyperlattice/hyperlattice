@@ -29,7 +29,7 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
-import { type Guest, make, ownerCommand } from "./guest.ts";
+import { type Guest, make, ownerCommand, ownerLaunch } from "./guest.ts";
 import { guestConfigEvents } from "./guestConfig.ts";
 import { guestMessages, namingAi, noteMessage } from "./guestMessages.ts";
 import { cancelWithdrawn, watch } from "./guestQueue.ts";
@@ -54,12 +54,14 @@ interface Queued {
   /** Runs on whatever the thread is set to. */
   readonly follows?: boolean;
   readonly running?: boolean;
+  readonly status?: "queued" | "preparing" | "starting" | "running" | "waiting";
 }
 
 let baseDir: string;
 let current: { projectId: ProjectId; runtimeMode: RuntimeMode; modelSelection: ModelSelection };
 let queue: Queued[];
 let sent: OrchestrationV2Command[];
+let open = new Set<ThreadId>();
 
 const write = (file: string, content: unknown) =>
   fs.writeFileSync(
@@ -83,6 +85,7 @@ beforeEach(() => {
   };
   queue = [];
   sent = [];
+  open = new Set([thread]);
 });
 afterEach(() => fs.rmSync(baseDir, { recursive: true, force: true }));
 
@@ -103,33 +106,43 @@ const services = () => {
     ...current,
   });
   const threads = {
-    getThreadShell: (id: ThreadId) => Effect.succeed(id === thread ? shell() : null),
+    getThreadShell: (id: ThreadId) => Effect.succeed(open.has(id) ? { ...shell(), id } : null),
     getThreadRecords: () =>
       Effect.succeed({
         thread: shell(),
-        runs: queue.map(({ id, ai, held, running }) => ({
+        runs: queue.map(({ id, ai, held, running, status }) => ({
           id,
-          status: running ? "running" : "queued",
+          status: status ?? (running ? "running" : "queued"),
           queueHeld: held === true,
           userMessageId: `message-${id}`,
           modelSelection: ai,
         })),
       }),
-    getMessagesById: (_thread: ThreadId, ids: ReadonlyArray<string>) =>
+    getMessagesById: (id: ThreadId, ids: ReadonlyArray<string>) =>
       Effect.succeed(
-        new Map(
-          queue.flatMap(({ id, follows }) =>
-            ids.includes(`message-${id}`)
-              ? [
-                  [
-                    `message-${id}`,
-                    { id: `message-${id}`, ...(follows && { followsThreadSelection: true }) },
-                  ] as const,
-                ]
-              : [],
-          ),
-        ),
+        id !== thread
+          ? new Map()
+          : new Map(
+              queue.flatMap(({ id, follows }) =>
+                ids.includes(`message-${id}`)
+                  ? [
+                      [
+                        `message-${id}`,
+                        { id: `message-${id}`, ...(follows && { followsThreadSelection: true }) },
+                      ] as const,
+                    ]
+                  : [],
+              ),
+            ),
       ),
+    getShellSnapshot: (options?: { location?: "active" | "archive" }) =>
+      Effect.succeed({
+        schemaVersion: 1,
+        snapshotSequence: 0,
+        threads:
+          options?.location === "archive" ? [] : [...open].map((id) => ({ ...shell(), id })),
+        archivedThreads: [],
+      }),
     dispatch: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         sent.push(command);
@@ -356,6 +369,18 @@ describe("who wrote a message", () => {
       context: { version: 1, records: [] },
     });
     expect(Exit.isSuccess(sent) && sent.value).not.toMatchObject({ context: { sender: {} } });
+    const started = ownerLaunch({
+      commandId: CommandId.make("c"),
+      projectId: project,
+      title: "New",
+      modelSelection: on("claudeAgent"),
+      runtimeMode: "auto-accept-edits",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      initialMessage: { text: "Hello", attachments: [], context: forged },
+    } as unknown as OrchestrationV2ThreadLaunchInput);
+    expect(started.initialMessage).toMatchObject({ context: { version: 1, records: [] } });
+    expect(started.initialMessage).not.toMatchObject({ context: { sender: {} } });
   });
 
   it("does not let the owner reword a guest's waiting message", () => {
@@ -394,6 +419,48 @@ describe("waiting messages", () => {
     // The same request may come again when a connection drops.
     wrote(LINK);
     expect(attempt(claim)).toHaveProperty("ran");
+  });
+
+  it("cannot start a thread with the ID of a message that already exists", () => {
+    queue = [{ id: "q", ai: on("claudeAgent") }];
+    const started = (more: object = {}) => {
+      const input = {
+        commandId: CommandId.make("c"),
+        projectId: project,
+        title: "New",
+        modelSelection: on("claudeAgent"),
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: {
+          text: "Hello",
+          attachments: [],
+          messageId: MessageId.make("message-q"),
+        },
+        ...more,
+      } as unknown as OrchestrationV2ThreadLaunchInput;
+      return Effect.runSyncExit(guest().launch(input));
+    };
+    expect(Exit.isFailure(started())).toBe(true);
+    expect(guestMessages(baseDir).has("message-q")).toBe(false);
+    expect(Exit.isFailure(started({ threadId: ThreadId.make("fresh") }))).toBe(true);
+    expect(guestMessages(baseDir).has("message-q")).toBe(false);
+    wrote("other");
+    expect(Exit.isFailure(started())).toBe(true);
+    expect(guestMessages(baseDir).get("message-q")).toMatchObject({ link: "other" });
+  });
+
+  it("cannot claim a message that lives in another thread", () => {
+    queue = [{ id: "q", ai: on("claudeAgent") }];
+    const elsewhere = ThreadId.make("other");
+    open.add(elsewhere);
+    const claim = {
+      commandId: CommandId.make("c"),
+      threadId: elsewhere,
+      ...message({ messageId: MessageId.make("message-q"), threadId: elsewhere }),
+    };
+    expect(attempt(claim).refused).toMatch(/Only its writer/);
+    expect(guestMessages(baseDir).has("message-q")).toBe(false);
   });
 
   it("are checked by the AI they run on", () => {
@@ -462,6 +529,21 @@ describe("waiting messages", () => {
     // What the owner has waiting goes on.
     expect(sent[0]).not.toHaveProperty("holdQueue");
   });
+
+  it.each(["preparing", "starting", "waiting"] as const)(
+    "that are still %s are stopped, and no one else's",
+    (status) => {
+      queue = [{ id: "owner", ai: on("claudeAgent"), status }];
+      noteMessage(baseDir, MessageId.make("message-mine"), thread, LINK);
+      queue.push({ id: "mine", ai: on("claudeAgent"), status });
+      sweep();
+      expect(sent).toEqual([]);
+      write(SHARED_AI, {});
+      write(SHARING, {});
+      sweep();
+      expect(sent).toMatchObject([{ type: "run.interrupt", runId: "mine" }]);
+    },
+  );
 
   it("are looked at by themselves after a change", async () => {
     const run = Effect.gen(function* () {
