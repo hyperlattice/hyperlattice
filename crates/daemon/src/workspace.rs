@@ -331,7 +331,7 @@ fn server() -> Result<PathBuf, String> {
         .chain([source])
         .map(|folder| folder.join(PROGRAM))
         .find(|program| program.is_file())
-        .ok_or_else(|| "A part of Hyperlattice is missing: its server. Install it again.".into())
+        .ok_or_else(|| "Hyperlattice's server isn't built yet. In the ui folder, install its packages and run its build. README.md has the commands.".into())
 }
 
 fn node() -> Result<PathBuf, String> {

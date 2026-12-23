@@ -132,15 +132,21 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         settings.save(&self.home.config)?;
-        let pausing = settings.paused && !current.paused;
+        let changed = settings.paused != current.paused;
         *current = settings.clone();
+        // Before anyone else changes it again. Without its files, the server lets no guest in.
+        let paused = if changed {
+            self.links.pause(settings.paused)
+        } else {
+            Ok(())
+        };
         drop(current);
-        if pausing {
+        if changed && settings.paused {
             self.links.refresh_guests();
         }
         self.peers.settings_changed(settings.accept_peers);
         let _ = self.core.send(CoreMessage::Settings(Box::new(settings)));
-        Ok(())
+        paused
     }
 
     /// This machine, as others see it.
@@ -247,7 +253,7 @@ async fn serve(home: Home, stores: Box<dyn Fn() -> Stores + Send>) -> Result<(),
         starts: Starts::default(),
         workspace: Workspace::new(&home),
         apps: Apps::new(&home),
-        links: Links::load(&home)?,
+        links: Links::load(&home, settings.paused)?,
         home: home.clone(),
     });
     let options = Options {

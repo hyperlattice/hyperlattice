@@ -1,12 +1,18 @@
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { EllipsisIcon, LaptopIcon, MessageCircleIcon, MonitorIcon } from "lucide-react";
+import {
+  EllipsisIcon,
+  FolderOpenIcon,
+  LaptopIcon,
+  MessageCircleIcon,
+  MonitorIcon,
+} from "lucide-react";
 
 import { ProviderInstanceIcon } from "../../components/chat/ProviderInstanceIcon";
 import { cn } from "../../lib/utils";
 import type { Device, Person } from "../people-state";
 import { blocked, mayAddProjects, type Project, projectsOn } from "./menus";
-import { shortName } from "./sharing";
+import { guestLinks, shortName } from "./sharing";
 import { menuHandlers, type ShowMenu } from "./Tile";
 
 /** Someone's devices, below their tile. Choosing one starts a thread there. */
@@ -16,7 +22,9 @@ export function Devices({
   projects,
   active,
   only,
+  sameName,
   onMessage,
+  onShare,
   onStart,
   onMenu,
   onShowEveryone,
@@ -28,7 +36,10 @@ export function Devices({
   active: EnvironmentId | null;
   /** The thread list is down to this person. */
   only: boolean;
+  /** Someone else goes by the same name. */
+  sameName: boolean;
   onMessage: () => void;
+  onShare: () => void;
   /** No project: this device has none yet. */
   onStart: (project: Project | undefined) => void;
   onMenu: (device: Device) => ShowMenu;
@@ -56,6 +67,25 @@ export function Devices({
               </button>
             </li>
           )}
+          {guestLinks(person).length > 0 ? (
+            <li>
+              <button
+                type="button"
+                onClick={onShare}
+                aria-label={`Share projects with ${shortName(person.name)}`}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-sidebar-foreground text-sm outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              >
+                <FolderOpenIcon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
+                <span className="truncate">Share projects</span>
+              </button>
+            </li>
+          ) : null}
+          {sameName ? (
+            <li className="px-2 py-1 text-sidebar-muted-foreground text-xs">
+              Someone else is also called {person.name.trim()}. It may be their other device, or
+              another person. What you share with one doesn't reach the other.
+            </li>
+          ) : null}
           {person.devices.map((device) => (
             <DeviceRow
               key={device.key}

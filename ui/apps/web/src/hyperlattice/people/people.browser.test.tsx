@@ -194,3 +194,60 @@ it("disconnects every device of a person", async () => {
     ]),
   );
 });
+
+const SECRETS = /anything secret in them/;
+
+it("says what lending an agent means, before it is lent", async () => {
+  await using _ = await render(<Harness />);
+  await userEvent.click(page.getByRole("button", { name: "Add people and devices" }));
+  await expect.element(page.getByText(/they only watch/)).toBeInTheDocument();
+  await userEvent.click(page.getByRole("switch", { name: /^Codex/ }));
+  await expect.element(page.getByText(/counts against your limits/)).toBeVisible();
+  await expect.element(page.getByText(/without asking you/)).toBeVisible();
+  await expect.element(page.getByText(/other files on this computer/)).toBeVisible();
+  await expect.element(page.getByText(/may not allow/)).toBeInViewport({ ratio: 1 });
+});
+
+it("warns about secrets where projects are shared, and repeats what the link shares", async () => {
+  await using _ = await render(<Harness />);
+  await userEvent.click(page.getByRole("button", { name: "Add people and devices" }));
+  expect(page.getByText(SECRETS).elements()).toHaveLength(0);
+  await userEvent.click(page.getByRole("checkbox", { name: "notes" }));
+  await expect.element(page.getByText(SECRETS)).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Create link" }));
+  await expect.element(page.getByText("They see new threads in notes.")).toBeVisible();
+  await expect.element(page.getByText("They can use nothing, they only watch.")).toBeVisible();
+});
+
+it("offers sharing without a right click", async () => {
+  await using _ = await render(<Harness />);
+  await userEvent.click(sam());
+  await userEvent.click(page.getByRole("button", { name: "Share projects with Sam" }));
+  await expect.element(page.getByRole("dialog", { name: "Share with Sam" })).toBeVisible();
+  await expect.element(page.getByText(SECRETS)).toBeVisible();
+});
+
+it("says what comes next after joining", async () => {
+  await using _ = await render(<Harness />);
+  await userEvent.click(page.getByRole("button", { name: "Add people and devices" }));
+  await userEvent.click(page.getByRole("button", { name: "I have a link" }));
+  await userEvent.fill(page.getByRole("textbox", { name: "Link" }), "hyperlattice://join/abc");
+  await userEvent.click(page.getByRole("button", { name: "Connect", exact: true }));
+  await expect.element(page.getByText("You're connected with Sam Okafor")).toBeVisible();
+  await expect.element(page.getByText(/Click Sam under People/)).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Done" }));
+  expect(page.getByRole("dialog").elements()).toHaveLength(0);
+});
+
+it("points out two people with the same name", async () => {
+  await using _ = await render(<Harness />);
+  await userEvent.click(sam());
+  expect(page.getByText(/Someone else is also called/).elements()).toHaveLength(0);
+  await userEvent.click(page.getByRole("button", { name: "Show all" }));
+  reset(({ links }) => {
+    links.devices[2]!.person.name = "sam okafor ";
+  });
+  await using _again = await render(<Harness />);
+  await userEvent.click(sam().first());
+  await expect.element(page.getByText(/Someone else is also called/).first()).toBeVisible();
+});

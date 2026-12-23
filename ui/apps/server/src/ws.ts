@@ -256,7 +256,7 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as Guest from "./hyperlattice/guest.ts";
 import * as GuestConfig from "./hyperlattice/guestConfig.ts";
 import * as GuestQueue from "./hyperlattice/guestQueue.ts";
-import { guestLink } from "./hyperlattice/subjects.ts";
+import { guestLink, guestName } from "./hyperlattice/subjects.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
@@ -3226,7 +3226,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
           }).pipe(
             Effect.andThen(Guest.CurrentGuest),
             Effect.flatMap((guest) =>
-              guest === null ? Effect.succeed(command) : guest.command(command),
+              guest === null ? Guest.ownerCommand(command) : guest.command(command),
             ),
             Effect.mapError(
               (cause) =>
@@ -5161,7 +5161,10 @@ export const makeWsRoute = <E, R>(
         url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
       );
       const link = guestLink(session.subject);
-      const guest = link === null ? null : yield* Guest.make(link);
+      const guest =
+        link === null
+          ? null
+          : yield* Guest.make(link, (yield* guestName(sessions, session)) ?? "Guest");
       const recordUsage = (method: string, payload: unknown) => {
           // Anonymous product signal: the feature and its enum variant,
           // credited to the connecting client's surface only.

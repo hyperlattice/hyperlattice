@@ -793,6 +793,9 @@ fn detect_identify_agent_from_title() {
         ("✳ Claude Code", Some("claude")),
         ("⠐ claude --resume", Some("claude")),
         ("codex.exe", Some("codex")),
+        // What an elevated Windows console makes of `title Claude Code`.
+        ("Administrator:  Claude Code", Some("claude")),
+        ("Administrator: C:\\Windows\\system32\\cmd.exe", None),
         ("OpenCode", Some("opencode")),
         ("OpenCoder", None),
         ("~/src/claude", None),
