@@ -1,4 +1,3 @@
-import { hasToolsSettings } from "@t3tools/client-runtime/tools-settings";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
@@ -29,16 +28,11 @@ export function useHasSecretProvidersEnvironment() {
   );
 }
 
-/** Keep Tools reachable after removal so the user can turn an agent's server back on. */
+/** Hyperlattice shows Tools always: its popular services are how people find out about MCP servers. */
 export function useHasMcpGatewayEnvironment() {
   const { environments } = useEnvironments();
   const hasFailures = useAtomValue(hasMcpFailuresAtom);
-  return (
-    hasFailures ||
-    environments.some(
-      ({ serverConfig }) => serverConfig !== null && hasToolsSettings(serverConfig.settings),
-    )
-  );
+  return hasFailures || environments.some(({ serverConfig }) => serverConfig !== null);
 }
 
 export function useAvailableSettingsSearchItems() {
