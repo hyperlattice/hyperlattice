@@ -16,6 +16,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { readPrimaryEnvironmentId } from "../../state/environments";
 import { roomsRequest } from "../access";
 import { describe } from "../links";
+import { keepUnchanged } from "../talk/order";
 
 /** The group chats of this computer. Its server keeps them and talks to the bots. */
 async function ask(path: string, body?: RoomAction) {
@@ -114,7 +115,8 @@ export function useRoomPage(room: RoomId, limit: number) {
     ask(`/messages?${new URLSearchParams({ room, limit: String(limit) }).toString()}`)
       .then((reply) => {
         if (!current) return;
-        setPage(Schema.decodeUnknownSync(RoomPage)(reply));
+        const next = Schema.decodeUnknownSync(RoomPage)(reply);
+        setPage((before) => keepUnchanged(before, next));
         setProblem(null);
       })
       .catch((error: unknown) => current && setProblem(describe(error)));

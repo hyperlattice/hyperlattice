@@ -7,6 +7,7 @@ import { WorkspacePageHeader } from "../../components/WorkspacePageHeader";
 import { ownsTitleBar } from "../../env";
 import { useApps } from "../apps/apps";
 import { describe } from "../links";
+import { whileShown } from "../whileShown";
 
 type Session = {
   id: string;
@@ -34,7 +35,8 @@ const tools: Record<string, string> = {
   pi: "Pi",
 };
 
-function usePoll<T>(read: () => Promise<T>, delay: number) {
+/** `read` gets what it gave before. If that is still true, giving it back saves a render. */
+function usePoll<T>(read: (before: T | undefined) => Promise<T>, delay: number) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const latest = useRef(read);
@@ -43,30 +45,50 @@ function usePoll<T>(read: () => Promise<T>, delay: number) {
   });
   useEffect(() => {
     if (!isTauri()) return;
-    let done = false,
-      timer: ReturnType<typeof setTimeout>;
-    async function poll() {
+    let done = false;
+    let before: T | undefined;
+    const stop = whileShown(async () => {
       try {
-        const result = await latest.current();
-        if (!done) {
-          setData(result);
-          setError("");
-        }
+        before = await latest.current(before);
+        if (done) return;
+        setData(before);
+        setError("");
       } catch (e) {
-        if (!done) {
-          setError(describe(e));
-          setData(undefined);
-        }
+        before = undefined;
+        if (done) return;
+        setError(describe(e));
+        setData(undefined);
       }
-      if (!done) timer = setTimeout(() => void poll(), delay);
-    }
-    void poll();
+    }, delay);
     return () => {
       done = true;
-      clearTimeout(timer);
+      stop();
     };
   }, [delay]);
   return { data, error };
+}
+
+/** What the list shows of the daemon's threads, which can be thousands. */
+function activeIn(threads: readonly Session[], machines: readonly Machine[]) {
+  const online = new Map(machines.filter((m) => m.online).map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  return threads.flatMap((thread) => {
+    const { id, native_id, title, tool, agent, state } = thread;
+    const machine = online.get(thread.machine);
+    if (
+      !machine ||
+      (state !== "working" && state !== "blocked") ||
+      thread.is_subagent ||
+      native_id.startsWith("thread:subagent:")
+    )
+      return [];
+    // Peers withhold provider IDs. Their daemon session ID is still stable.
+    const key = JSON.stringify([machine.id, agent ?? tool, native_id || id]);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const { name, owner } = machine;
+    return [{ id, native_id, title, tool, agent, machine: { id: machine.id, name, owner } }];
+  });
 }
 
 export function Sessions({ query }: { query: string }) {
@@ -76,31 +98,22 @@ export function Sessions({ query }: { query: string }) {
   const { apps } = useApps();
   const native = useQuietThreadShells();
   const [all, expand] = useState(false);
-  const { data, error } = usePoll(
-    async () => Promise.all([ask<Session[]>("threads"), ask<Machine[]>("machines")]),
-    5000,
-  );
-  const [threads, machines] = data ?? [[], []];
+  const { data, error } = usePoll<ReturnType<typeof activeIn>>(async (before) => {
+    const [threads, machines] = await Promise.all([
+      ask<Session[]>("threads"),
+      ask<Machine[]>("machines"),
+    ]);
+    const active = activeIn(threads, machines);
+    return before && JSON.stringify(before) === JSON.stringify(active) ? before : active;
+  }, 5000);
   const ids = new Set<string>(native.map((t) => t.id));
-  const seen = new Set<string>();
   const rows = [];
-  for (const t of threads) {
-    if (
-      (t.state !== "working" && t.state !== "blocked") ||
-      t.is_subagent ||
-      t.native_id.startsWith("thread:subagent:") ||
-      ids.has(t.native_id)
-    )
-      continue;
-    const machine = machines.find((m) => m.id === t.machine);
-    if (!machine?.online) continue;
-    // Peers withhold provider IDs. Their daemon session ID is still stable.
-    const key = JSON.stringify([t.machine, t.agent ?? t.tool, t.native_id || t.id]);
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const t of data ?? []) {
+    if (ids.has(t.native_id)) continue;
+    const { machine } = t;
     const host = apps?.mine.find((app) => app.id === t.tool.replaceAll("_", ""))?.name;
     rows.push({
-      path: `/apps?session=${t.id}&machine=${t.machine}`,
+      path: `/apps?session=${t.id}&machine=${machine.id}`,
       title: t.title || "Untitled session",
       detail: [host ?? tools[t.tool] ?? tools[t.agent ?? ""] ?? "ADE", machine.owner, machine.name]
         .filter(Boolean)
@@ -144,22 +157,16 @@ export function Sessions({ query }: { query: string }) {
 }
 
 export function SessionView({ session, machine }: { session: string; machine: string }) {
-  const last = useRef<Transcript | null>(null);
   const [limit, setLimit] = useState(100);
-  const { data, error } = usePoll(async () => {
-    try {
-      const chat = await ask<Transcript>("chat", {
-        machine,
-        thread: session,
-        limit,
-        known: last.current?.version,
-      });
-      if (chat.items) last.current = chat;
-      return last.current;
-    } catch (e) {
-      last.current = null;
-      throw e;
-    }
+  // A version also says for how many messages it is.
+  const { data, error } = usePoll<Transcript | undefined>(async (before) => {
+    const chat = await ask<Transcript>("chat", {
+      machine,
+      thread: session,
+      limit,
+      known: before?.version,
+    });
+    return chat.items ? chat : before;
   }, 2500);
   const bottom = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -182,7 +189,6 @@ export function SessionView({ session, machine }: { session: string; machine: st
             <button
               className="cursor-pointer text-sm text-muted-foreground"
               onClick={() => {
-                last.current = null;
                 follow.current = false;
                 setLimit(Math.min(limit * 2, 2000));
               }}
@@ -191,24 +197,35 @@ export function SessionView({ session, machine }: { session: string; machine: st
             </button>
           )}
           {data?.items?.length === 0 && "No messages yet"}
-          {data?.items?.map((item, i) =>
-            item.kind === "thought" ? null : (
-              <div
-                key={item.seq + "-" + i}
-                className={
-                  item.kind === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-muted px-4 py-3" : ""
-                }
-              >
-                <div className="mb-1 text-xs text-muted-foreground">
-                  {item.kind === "user" ? "User" : (item.name ?? "Agent")}
-                </div>
-                <p className="whitespace-pre-wrap text-sm wrap-anywhere">{item.text}</p>
-              </div>
+          {data?.items?.map(({ kind, seq, name, text }) =>
+            kind === "thought" ? null : (
+              // Not the index: it shifts as older messages drop out, and would draw all of them anew.
+              <Item key={kind + seq} kind={kind} name={name} text={text} />
             ),
           )}
           <div ref={bottom} />
         </div>
       </div>
     </SidebarInset>
+  );
+}
+
+/** Its props are plain values, so only new messages render when the transcript grows. */
+function Item({
+  kind,
+  name,
+  text,
+}: {
+  kind: string;
+  name: string | undefined;
+  text: string | undefined;
+}) {
+  return (
+    <div className={kind === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-muted px-4 py-3" : ""}>
+      <div className="mb-1 text-xs text-muted-foreground">
+        {kind === "user" ? "User" : (name ?? "Agent")}
+      </div>
+      <p className="whitespace-pre-wrap text-sm wrap-anywhere">{text}</p>
+    </div>
   );
 }

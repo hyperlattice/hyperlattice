@@ -37,20 +37,48 @@ export function RoomMessages({
   return (
     <ol className="flex flex-col">
       {roomEntries(messages, context.room.bots).map(({ message, headed, waiting, held }) => (
-        <li key={message.id}>
-          <Bubble
-            display={display}
-            message={message}
-            name={message.from === null ? you : message.name}
-            headed={headed}
-          >
-            {message.calls.length > 0 || held ? (
-              <Calls message={message} waiting={waiting} held={held} {...context} />
-            ) : null}
-          </Bubble>
-        </li>
+        <Row
+          key={message.id}
+          display={display}
+          message={message}
+          name={message.from === null ? you : message.name}
+          headed={headed}
+          waiting={waiting}
+          held={held}
+          {...context}
+        />
       ))}
     </ol>
+  );
+}
+
+/** A message that stayed the same renders again only while there is something to say of its calls. */
+function Row({
+  display,
+  message,
+  name,
+  headed,
+  waiting,
+  held,
+  room,
+  bots,
+}: {
+  display: ReturnType<typeof useMessageDisplay>;
+  message: RoomMessage;
+  name: string;
+  headed: boolean;
+  waiting: readonly BotId[];
+  held: boolean;
+} & Context) {
+  const pending = message.calls.some(({ state }) => state !== "called");
+  return (
+    <li>
+      <Bubble display={display} message={message} name={name} headed={headed}>
+        {pending || waiting.length > 0 || held ? (
+          <Calls message={message} waiting={waiting} held={held} room={room} bots={bots} />
+        ) : null}
+      </Bubble>
+    </li>
   );
 }
 
