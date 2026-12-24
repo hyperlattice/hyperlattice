@@ -427,6 +427,10 @@ pub struct App {
     pub get: Option<String>,
     /// Its program is started here for it. `QuitApp` ends that, with every agent in it.
     pub serves: bool,
+    /// Its program is open now.
+    pub running: bool,
+    /// It shows its own window, not a web page.
+    pub window: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

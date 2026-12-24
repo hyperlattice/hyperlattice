@@ -2293,6 +2293,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "similar",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -2598,6 +2599,7 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-single-instance",
  "tokio",
+ "windows",
 ]
 
 [[package]]

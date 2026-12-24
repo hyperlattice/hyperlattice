@@ -40,4 +40,7 @@ uuid.workspace = true
 zstd.workspace = true
 
 [target."cfg(windows)".dependencies]
-winsafe.workspace = true
+winsafe = { workspace = true, features = ["advapi"] }
+
+[target."cfg(not(windows))".dependencies]
+sysinfo.workspace = true
