@@ -213,7 +213,7 @@ function checkPlace() {
 }
 
 /** Agents read this before every task. A rule that a check can hold belongs in the check. */
-const LIMIT = 2600;
+const LIMIT = 1000;
 function checkNotes() {
   const problems = [];
   const size = Buffer.byteLength(read("AGENTS.md"));
