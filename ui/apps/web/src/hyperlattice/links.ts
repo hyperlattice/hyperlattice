@@ -99,6 +99,8 @@ type Snapshot = {
 };
 
 const INTERVAL = 3000;
+/** Devices still have to sign in while the window is hidden, only not that soon. */
+const HIDDEN_INTERVAL = 15_000;
 let snapshot: Snapshot = { links: null, problem: null, invitation: null, destination: null };
 let timer: ReturnType<typeof setTimeout> | undefined;
 const listeners = new Set<() => void>();
@@ -128,16 +130,27 @@ async function load() {
 async function poll() {
   await load();
   clearTimeout(timer);
-  if (listeners.size > 0) timer = setTimeout(() => void poll(), INTERVAL);
+  if (listeners.size > 0)
+    timer = setTimeout(() => void poll(), document.hidden ? HIDDEN_INTERVAL : INTERVAL);
 }
+
+/** What is known may be old by then, and a link outside the app may have brought up the window. */
+const shown = () => {
+  if (!document.hidden) void poll();
+};
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
   // Links need the app: a browser can show the interface, but can't reach the daemon.
-  if (listeners.size === 1 && isTauri()) void poll();
+  if (listeners.size === 1 && isTauri()) {
+    document.addEventListener("visibilitychange", shown);
+    void poll();
+  }
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0) clearTimeout(timer);
+    if (listeners.size > 0) return;
+    document.removeEventListener("visibilitychange", shown);
+    clearTimeout(timer);
   };
 }
 

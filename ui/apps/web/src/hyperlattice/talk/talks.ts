@@ -3,6 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import * as v from "valibot";
 
 import { describe } from "../links";
+import { keepUnchanged } from "./order";
 
 const personId = v.pipe(v.string(), v.brand("PersonId"));
 export type PersonId = v.InferOutput<typeof personId>;
@@ -117,7 +118,8 @@ export function useTalk(person: PersonId, thread: MessageId | null, limit: numbe
     ask({ method: "talk", params: { person, thread, limit } })
       .then((reply) => {
         if (!current) return;
-        setTalked(v.parse(talk, reply));
+        const next = v.parse(talk, reply);
+        setTalked((before) => keepUnchanged(before, next));
         setProblem(null);
       })
       .catch((error: unknown) => current && setProblem(describe(error)));

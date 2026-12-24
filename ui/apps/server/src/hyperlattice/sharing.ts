@@ -11,24 +11,21 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Read on every request, so it must not wait for a fiber.
-import * as NodeFS from "node:fs";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- See above.
-import * as NodePath from "node:path";
 
 import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { makeRightsReader } from "./rights.ts";
 
 export const SHARING = "sharing.json";
 
 const decode = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Record(Schema.String, ProjectShare))),
 );
+const read = makeRightsReader(SHARING, (text) => Option.getOrElse(decode(text), () => ({})));
 
 /** What every guest sees, by the ID of their link. Nothing, unless the daemon says otherwise. */
 export const sharing = (baseDir: string): Readonly<Record<string, Shares>> => {
   try {
-    const text = NodeFS.readFileSync(NodePath.join(baseDir, SHARING), "utf8");
-    return Option.getOrElse(decode(text), () => ({}));
+    return read(baseDir);
   } catch {
     return {};
   }

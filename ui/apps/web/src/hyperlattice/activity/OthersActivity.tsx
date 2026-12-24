@@ -6,9 +6,11 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { useProject, useThreadWorkspace } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Initial } from "../Initial";
+import { whileShown } from "../whileShown";
 import { REFRESH_MS, useOthers } from "./ActivityRelay";
 import { finishedFiles, uncommittedFiles } from "./changes";
 import { type OthersThread, repositoryOf } from "./others";
@@ -60,6 +62,7 @@ function useChangedHere(
   enabled: boolean,
 ) {
   const [files, setFiles] = useState(NONE);
+  const doc = useOwnerWindow().document;
   useEffect(() => {
     if (!enabled) return;
     let stopped = false;
@@ -70,13 +73,12 @@ function useChangedHere(
       ]);
       if (!stopped) setFiles(found.flatMap((list) => list ?? []));
     };
-    void read();
-    const timer = setInterval(() => void read(), REFRESH_MS);
+    const stop = whileShown(read, REFRESH_MS, doc);
     return () => {
       stopped = true;
-      clearInterval(timer);
+      stop();
     };
-  }, [environment, thread, folder, enabled]);
+  }, [environment, thread, folder, enabled, doc]);
   return enabled ? files : NONE;
 }
 

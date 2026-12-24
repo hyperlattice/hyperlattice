@@ -36,25 +36,60 @@ export function Messages({
   return (
     <ol className="flex flex-col">
       {entries.map(({ message, replies, heads }) => (
-        <li key={message.id} data-message-id={message.id}>
-          {message.id === newFrom ? <NewLine /> : null}
-          <Bubble
-            display={display}
-            message={message}
-            names={names}
-            heads={heads}
-            open={message.id === openThread}
-            {...(onOpenThread && message.reply_to === null
-              ? { onReply: () => onOpenThread(message.id) }
-              : {})}
-          >
-            {onOpenThread && replies.length > 0 ? (
-              <Replies replies={replies} names={names} onClick={() => onOpenThread(message.id)} />
-            ) : null}
-          </Bubble>
-        </li>
+        <Row
+          key={message.id}
+          display={display}
+          message={message}
+          replies={replies}
+          names={names}
+          heads={heads}
+          isNew={message.id === newFrom}
+          open={message.id === openThread}
+          onOpenThread={onOpenThread}
+        />
       ))}
     </ol>
+  );
+}
+
+/** Its handlers are made in here, so a message that stayed the same does not render again. */
+function Row({
+  display,
+  message,
+  replies,
+  names,
+  heads,
+  isNew,
+  open,
+  onOpenThread,
+}: {
+  display: ReturnType<typeof useMessageDisplay>;
+  message: Message;
+  replies: readonly Message[];
+  names: Names;
+  heads: boolean;
+  isNew: boolean;
+  open: boolean;
+  onOpenThread: ((message: MessageId) => void) | undefined;
+}) {
+  return (
+    <li data-message-id={message.id}>
+      {isNew ? <NewLine /> : null}
+      <Bubble
+        display={display}
+        message={message}
+        names={names}
+        heads={heads}
+        open={open}
+        {...(onOpenThread && message.reply_to === null
+          ? { onReply: () => onOpenThread(message.id) }
+          : {})}
+      >
+        {onOpenThread && replies.length > 0 ? (
+          <Replies replies={replies} names={names} onClick={() => onOpenThread(message.id)} />
+        ) : null}
+      </Bubble>
+    </li>
   );
 }
 
