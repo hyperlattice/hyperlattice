@@ -43,7 +43,7 @@ import { sharedAi } from "./sharedAi.ts";
 import { familyOf, sees as mayRead, shareable, sharesOf } from "./sharing.ts";
 
 /** What a request needs: nothing more, a shared thread, or a folder of a shared project. */
-const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">> = {
+export const ALLOWED: Readonly<Record<string, "always" | "thread" | "folder" | "asset">> = {
   [WS_METHODS.serverProbe]: "always",
   [WS_METHODS.serverGetConfig]: "always",
   [WS_METHODS.serverGetProviderRuntimeModeLimits]: "always",

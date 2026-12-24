@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const LEFT =
-  /(?<![\w$/@.-])(?:T3(?=['’ -]\p{L})(?![ -]Chat| (?:as|in|of|instanceof) )|T3CODE_\w+|t3code(?![\w$])|t3-code(?![\w$])|t3 (?!as |chat|connect)\p{L}+)|(?<![A-Za-z0-9$])t3_[a-z]\w+|[\w.]*t3\.codes[\w/.]*|(?<![\w.-])t3\.json|pingdotgg\/[\w-]+/gu;
+  /(?<![\w$/@.-])(?:T3(?=['’ -]\p{L})(?![ -]Chat| (?:as|in|of|instanceof) )|T3CODE_\w+|t3code(?![\w$])|t3-code(?![\w$])|t3 (?!as |chat|connect)\p{L}+)|(?<![A-Za-z0-9$])t3_[a-z]\w+|[\w.]*t3\.codes[\w/.]*|(?<![\w.-])t3\.json|pingdotgg\/[\w-]+|apps\.apple\.com\/[^"'`\s]*t3-code[\w/-]*|com\.t3tools\.t3code|(?<![\w.-])t3\.tools(?![\w$])/gu;
 const KEPT = new Set([
   // The list of models, and sound tools, that upstream offers to everyone as files.
   "pingdotgg/t3code",
