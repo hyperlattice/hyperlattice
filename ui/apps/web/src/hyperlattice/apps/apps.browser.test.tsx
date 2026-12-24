@@ -103,6 +103,9 @@ it("starts each CLI only once and in the selected local draft", async () => {
 it("opens a shared session without duplicating a native thread", async () => {
   await using _ = await render(<App sessions />, { router: "/" });
   await expect.element(page.getByText("Review the build")).toBeVisible();
+  const active = page.getByRole("region", { name: "Active threads" });
+  expect(active.getByRole("button").elements()).toHaveLength(2);
+  expect(page.getByText("Needs a person").elements()).toHaveLength(1);
   expect(page.getByText("Rewrite the map tiles").elements()).toHaveLength(0);
   await userEvent.click(page.getByText("Review the build"));
   await expect.element(page.getByText("Review the release")).toBeVisible();

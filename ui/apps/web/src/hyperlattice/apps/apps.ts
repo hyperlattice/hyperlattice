@@ -34,7 +34,6 @@ const page = v.object({
   id: appId,
   /** Whose page it is now. You may have followed a link to somewhere else. */
   site: v.nullable(v.string()),
-  title: v.optional(v.nullable(v.string())),
   secure: v.boolean(),
   loading: v.boolean(),
 });

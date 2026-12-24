@@ -3824,11 +3824,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onClearSearch={clearThreadSearch}
               />
             </SidebarGroup>
+            {!showRecentSearches && <Sessions query={threadSearchQuery} />}
           </>
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
-          {!showRecentSearches && <Sessions query={threadSearchQuery} />}
           {showRecentSearches ? (
             <>
               <ul

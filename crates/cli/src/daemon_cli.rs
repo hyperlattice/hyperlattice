@@ -532,6 +532,7 @@ mod tests {
             tool: Tool::Codex,
             agent: None,
             native_id: native_id.into(),
+            is_subagent: false,
             title: title.into(),
             state: ThreadState::Idle,
             cwd: Some("x".into()),

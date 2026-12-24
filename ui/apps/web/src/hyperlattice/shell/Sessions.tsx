@@ -5,7 +5,7 @@ import { useQuietThreadShells } from "../../state/entities";
 import { useSidebarMobile, SidebarInset } from "../../components/ui/sidebar";
 import { WorkspacePageHeader } from "../../components/WorkspacePageHeader";
 import { ownsTitleBar } from "../../env";
-import { appPath, useApps } from "../apps/apps";
+import { useApps } from "../apps/apps";
 import { describe } from "../links";
 
 type Session = {
@@ -15,7 +15,8 @@ type Session = {
   title: string;
   tool: string;
   state: string;
-  updated_at: string;
+  is_subagent?: boolean;
+  agent?: string;
 };
 type Machine = { id: string; name: string; owner: string | null; online: boolean };
 type Transcript = {
@@ -72,7 +73,7 @@ export function Sessions({ query }: { query: string }) {
   const { history } = useRouter();
   const current = useLocation({ select: (l) => l.href });
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const { apps, pages } = useApps();
+  const { apps } = useApps();
   const native = useQuietThreadShells();
   const [all, expand] = useState(false);
   const { data, error } = usePoll(
@@ -81,29 +82,27 @@ export function Sessions({ query }: { query: string }) {
   );
   const [threads, machines] = data ?? [[], []];
   const ids = new Set<string>(native.map((t) => t.id));
-  const rows = pages.flatMap((page) => {
-    const app = apps?.mine.find((a) => a.id === page.id);
-    return app && page.title && page.title !== app.name
-      ? [{ path: appPath(app.id), title: page.title, detail: app.name + " · Open" }]
-      : [];
-  });
-  const rank = (thread: Session) => Number(thread.state === "idle");
-  for (const t of threads.toSorted((a, b) => rank(a) - rank(b))) {
-    if (ids.has(t.native_id)) continue;
+  const seen = new Set<string>();
+  const rows = [];
+  for (const t of threads) {
+    if (
+      (t.state !== "working" && t.state !== "blocked") ||
+      t.is_subagent ||
+      t.native_id.startsWith("thread:subagent:") ||
+      ids.has(t.native_id)
+    )
+      continue;
     const machine = machines.find((m) => m.id === t.machine);
-    const owner = [machine?.owner, machine?.name].filter(Boolean).join(" · ");
+    if (!machine?.online) continue;
+    // Peers withhold provider IDs. Their daemon session ID is still stable.
+    const key = JSON.stringify([t.machine, t.agent ?? t.tool, t.native_id || t.id]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const host = apps?.mine.find((app) => app.id === t.tool.replaceAll("_", ""))?.name;
     rows.push({
       path: `/apps?session=${t.id}&machine=${t.machine}`,
       title: t.title || "Untitled session",
-      detail: [
-        tools[t.tool] ?? "ADE",
-        owner,
-        machine?.online === false
-          ? "Offline"
-          : t.state === "idle"
-            ? new Date(t.updated_at).toLocaleDateString()
-            : t.state,
-      ]
+      detail: [host ?? tools[t.tool] ?? tools[t.agent ?? ""] ?? "ADE", machine.owner, machine.name]
         .filter(Boolean)
         .join(" · "),
     });
@@ -113,8 +112,8 @@ export function Sessions({ query }: { query: string }) {
   );
   if (!match.length && !error) return null;
   return (
-    <section aria-label="App threads" className="mb-2 border-b border-sidebar-border pb-2">
-      <div className="px-2 py-1 text-xs text-sidebar-muted-foreground">App threads</div>
+    <section aria-label="Active threads" className="mb-2 border-b border-sidebar-border pb-2">
+      <div className="px-2 py-1 text-xs text-sidebar-muted-foreground">Active threads</div>
       {error && <p className="px-2 text-xs text-muted-foreground">{error}</p>}
       {(all ? match : match.slice(0, 4)).map((row) => (
         <button

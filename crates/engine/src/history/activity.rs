@@ -55,26 +55,41 @@ pub enum Activity {
     },
 }
 
-/// The program that started a session, when its log says so. T3 Code runs Claude and Codex
-/// sessions that are otherwise identical to ones started from a terminal.
-pub fn origin(source: &Source) -> Option<String> {
-    let (path, marker, find): (_, _, fn(&Value) -> Option<&str>) = match source {
-        Source::Claude(path) => (path, "\"entrypoint\"", |entry| entry["entrypoint"].as_str()),
-        Source::Codex(path) => (path, "\"originator\"", |entry| {
-            entry["payload"]["originator"].as_str()
-        }),
-        Source::Devin { .. } | Source::Cursor { .. } | Source::Pi(_) => return None,
+#[derive(Default)]
+pub struct SessionOrigin {
+    pub program: Option<String>,
+    pub is_subagent: bool,
+}
+
+/// Read both fields in one pass. A fork is not necessarily a child agent.
+pub fn session_origin(source: &Source) -> SessionOrigin {
+    let mut result = SessionOrigin::default();
+    let (path, marker) = match source {
+        Source::Claude(path) => (path, "entrypoint"),
+        Source::Codex(path) => (path, "session_meta"),
+        _ => return result,
     };
-    let mut origin = None;
     scan_header(path, |line| {
-        if line.contains(marker)
+        if (line.contains(marker) || line.contains("isSidechain"))
             && let Ok(entry) = serde_json::from_str::<Value>(line)
         {
-            origin = find(&entry).map(str::to_owned);
+            if matches!(source, Source::Claude(_)) {
+                result.is_subagent |= entry["isSidechain"] == true;
+                result.program = entry["entrypoint"].as_str().map(str::to_owned);
+            } else if entry["type"] == "session_meta" {
+                let meta = &entry["payload"];
+                result.program = meta["originator"].as_str().map(str::to_owned);
+                result.is_subagent = meta["source"].get("subagent").is_some()
+                    || meta["source"] == "subagent"
+                    || meta["agent_path"]
+                        .as_str()
+                        .is_some_and(|path| !path.is_empty() && path != "/root");
+                return false;
+            }
         }
-        origin.is_none()
+        result.program.is_none()
     });
-    origin
+    result
 }
 
 /// Logs written by subagents of a session. Their edits belong to the parent thread.
@@ -834,12 +849,23 @@ mod tests {
                 r#"{"type":"user","entrypoint":"t3-code"}"#,
             ],
         );
-        assert_eq!(origin(&Source::Claude(claude)).as_deref(), Some("t3-code"));
+        assert_eq!(
+            session_origin(&Source::Claude(claude)).program.as_deref(),
+            Some("t3-code")
+        );
         let codex = dir.path().join("rollout.jsonl");
         append(
             &codex,
             &[r#"{"type":"session_meta","payload":{"originator":"T3 Code"}}"#],
         );
-        assert_eq!(origin(&Source::Codex(codex)).as_deref(), Some("T3 Code"));
+        let main = session_origin(&Source::Codex(codex));
+        assert_eq!(main.program.as_deref(), Some("T3 Code"));
+        assert!(!main.is_subagent);
+        let child = dir.path().join("child.jsonl");
+        append(
+            &child,
+            &[r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}}}}"#],
+        );
+        assert!(session_origin(&Source::Codex(child)).is_subagent);
     }
 }

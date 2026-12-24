@@ -33,7 +33,6 @@ pub struct Apps {
     places: Mutex<HashMap<String, Option<Area>>>,
     /// The pages that are loading, by label.
     loading: Mutex<HashSet<String>>,
-    titles: Mutex<HashMap<String, String>>,
 }
 
 /// An app's page that is open, shown or not.
@@ -42,7 +41,6 @@ pub struct Page {
     id: String,
     /// Whose page it is now. Never the whole address, which may sign in.
     site: Option<String>,
-    title: Option<String>,
     secure: bool,
     loading: bool,
 }
@@ -148,19 +146,6 @@ pub async fn open_app(
         .profile_identifier(profile(&id))
         .disable_drag_drop_handler()
         .zoom_hotkeys_enabled(true)
-        .on_document_title_changed(|webview, title| {
-            let apps = webview.state::<Apps>();
-            let mut titles = lock(&apps.titles);
-            let title = title.trim();
-            if title.is_empty() || title.contains("://") {
-                titles.remove(webview.label());
-            } else {
-                titles.insert(
-                    webview.label().to_owned(),
-                    title.chars().take(160).collect(),
-                );
-            }
-        })
         .on_page_load(|webview, load| {
             let apps = webview.state::<Apps>();
             let mut loading = lock(&apps.loading);
@@ -216,7 +201,6 @@ pub fn app_pages(app: AppHandle, apps: State<'_, Apps>) -> Vec<Page> {
                             .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
                     )
                 }),
-                title: lock(&apps.titles).get(&label).cloned(),
                 secure: url.is_some_and(|url| url.scheme() == "https"),
                 loading: loading.contains(&label),
             })
@@ -247,7 +231,6 @@ pub fn app_action(
         }
         Action::Close => {
             lock(&apps.loading).remove(&label);
-            lock(&apps.titles).remove(&label);
             webview.close()
         }
     }
@@ -265,7 +248,6 @@ pub async fn forget_app(
     let label = label(&id)?;
     lock(&apps.places).remove(&id);
     lock(&apps.loading).remove(&label);
-    lock(&apps.titles).remove(&label);
     if let Some(webview) = app.get_webview(&label) {
         // macOS keeps it elsewhere, and the folder below is not there.
         let _ = webview.clear_all_browsing_data();

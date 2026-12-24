@@ -1108,6 +1108,7 @@ mod tests {
             tool: hl_core::Tool::Codex,
             agent: None,
             native_id: "n".into(),
+            is_subagent: false,
             title: "Fix".into(),
             state: hl_core::ThreadState::Idle,
             cwd: Some("/x".into()),

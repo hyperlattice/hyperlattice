@@ -613,7 +613,7 @@ fn route(thread: &Thread, source: &Source, freedom: Option<Freedom>) -> Option<R
     }
 }
 
-fn t3_home() -> Option<PathBuf> {
+pub(crate) fn t3_home() -> Option<PathBuf> {
     std::env::var_os("T3CODE_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)

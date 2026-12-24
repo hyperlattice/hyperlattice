@@ -99,7 +99,7 @@ export function Choose({ apps: { mine, more } }: { apps: Apps }) {
     <>
       <h2 className="font-medium text-sm">Open another app here</h2>
       <Hint>
-        Use your own account in each app. Open pages and supported sessions appear in the sidebar.
+        Use your own account in each app. Active threads from supported tools appear in the sidebar.
       </Hint>
       <form
         className="flex items-center gap-2 pt-4"
