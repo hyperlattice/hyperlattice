@@ -23,6 +23,9 @@ use tokio::sync::oneshot;
 
 /// The app asks for an open chat more often than this.
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an open chat relies on T3 Code still having its thread. Asking opens T3 Code's
+/// database, and sending a message always asks again.
+const HOST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_EVENTS: u32 = 5000;
 pub(crate) const MAX_MESSAGE: usize = 32_000;
 const MAX_WAITING: usize = 20;
@@ -50,12 +53,30 @@ struct Room {
     /// An agent started here is still answering.
     sending: bool,
     problem: Option<String>,
+    /// When T3 Code last had this thread.
+    hosted: Option<Instant>,
     clock: Clock,
 }
 
 impl Chats {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Room>> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// How the owner can write in a thread.
+    fn reach(&self, thread: &Thread, source: &Source) -> Reach {
+        let hosted = self.lock().get(&thread.id).and_then(|room| room.hosted);
+        if hosted.is_some_and(|at| at.elapsed() < HOST_TIMEOUT) {
+            return Reach::T3Code;
+        }
+        match route(thread, source, None) {
+            Some(Route::T3Code(_)) => {
+                self.lock().entry(thread.id).or_default().hosted = Some(Instant::now());
+                Reach::T3Code
+            }
+            Some(Route::Resume { .. }) => Reach::Resume,
+            None => Reach::None,
+        }
     }
 
     fn waiting(&self) -> Vec<GuestMessage> {
@@ -139,9 +160,8 @@ async fn find(shared: &Arc<Shared>, id: SessionId) -> Result<(Thread, Source), S
     let source = source.await.map_err(|_| "the daemon is stopping")?;
     let reader = shared.clone();
     let thread = blocking(move || {
-        let threads = reader.reader()?.threads();
-        let threads = threads.map_err(|error| format!("event log: {error}"))?;
-        Ok(threads.into_iter().find(|thread| thread.id == id))
+        let thread = reader.reader()?.thread(id);
+        thread.map_err(|error| format!("event log: {error}"))
     })
     .await?;
     thread
@@ -175,11 +195,7 @@ async fn read(
         };
         let reach = match guest {
             Some(_) => Reach::Approval,
-            None => match route(&thread, &source, None) {
-                Some(Route::T3Code(_)) => Reach::T3Code,
-                Some(Route::Resume { .. }) => Reach::Resume,
-                None => Reach::None,
-            },
+            None => reader.chats.reach(&thread, &source),
         };
         let version = version(&source, limit);
         if known.as_ref() == Some(&version) {
@@ -912,4 +928,35 @@ async fn admit(shared: &Arc<Shared>, id: &str, approve: bool) -> Result<(), Stri
     }
     shared.push(Message::Waiting(shared.chats.waiting()));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_chat_asks_t3_code_again_only_after_a_while() {
+        let chats = Chats::default();
+        let thread = Thread {
+            id: SessionId::from_u128(1),
+            machine: MachineId::from_u128(1),
+            tool: Tool::T3Code,
+            agent: Some(Tool::Codex),
+            // No tool can be asked about this one.
+            native_id: String::new(),
+            is_subagent: false,
+            title: "Fix".into(),
+            state: ThreadState::Idle,
+            cwd: None,
+            worktrees: Vec::new(),
+            updated_at: chrono::Utc::now(),
+        };
+        let source = Source::Codex("rollout-1.jsonl".into());
+        let hosted = |at| chats.lock().entry(thread.id).or_default().hosted = at;
+        assert_eq!(chats.reach(&thread, &source), Reach::None);
+        hosted(Some(Instant::now()));
+        assert_eq!(chats.reach(&thread, &source), Reach::T3Code);
+        hosted(Instant::now().checked_sub(HOST_TIMEOUT));
+        assert_eq!(chats.reach(&thread, &source), Reach::None);
+    }
 }

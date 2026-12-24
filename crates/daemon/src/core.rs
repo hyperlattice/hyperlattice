@@ -16,10 +16,12 @@ use hl_core::{
 };
 use hl_engine::history::activity::{Access, Activity, Follower, session_origin, subagent_logs};
 use hl_engine::history::{Found, Source, Stores};
+use rusqlite::ErrorCode;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tokio::sync::oneshot;
 
 /// A turn with no log activity for this long is over, whatever its log says. Agents can
@@ -30,6 +32,8 @@ const SETTLE_WINDOW: Duration = Duration::hours(2);
 const MAX_WORKTREES: usize = 32;
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+/// A busy T3 Code changes its database all the time, and opening it takes over 20 ms.
+const HOST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct Notes {
@@ -79,6 +83,8 @@ struct Track {
     active: DateTime<Utc>,
     /// Its terminal shows a question for a person.
     blocked: bool,
+    /// T3 Code runs it, whatever its log says.
+    hosted: bool,
     /// Set when the stored thread is out of date even if its log has nothing new.
     stale: bool,
 }
@@ -95,7 +101,7 @@ impl Track {
 
     fn state(&self, now: DateTime<Utc>) -> ThreadState {
         let open = self.turns.last().is_some_and(|turn| turn.ended.is_none());
-        if open && now - self.active < TURN_TIMEOUT {
+        if self.hosted || (open && now - self.active < TURN_TIMEOUT) {
             if self.blocked {
                 ThreadState::Blocked
             } else {
@@ -137,6 +143,7 @@ pub struct Core {
     scan: Sender<()>,
     latest: tokio::sync::watch::Sender<u64>,
     log_watch: Option<LogWatch>,
+    host: Host,
 }
 
 /// Runs until told to stop. An error means the log can no longer be written, so the process
@@ -178,6 +185,7 @@ pub fn run(
         scan,
         latest,
         log_watch: None,
+        host: Host::new(crate::chat::t3_home().map(|home| home.join("userdata/statev2.sqlite"))),
     };
     core.restore_threads()?;
     core.publish()?;
@@ -381,6 +389,7 @@ impl Core {
                         thread,
                         cwd: found.cwd.clone(),
                         blocked: false,
+                        hosted: false,
                         followers: vec![follower],
                         turns: Vec::new(),
                         active: found.updated_at,
@@ -406,25 +415,18 @@ impl Core {
     /// including when the work continues in another agent. The host's run table is the
     /// live state for those parent threads.
     fn apply_hosted_runs(&mut self) -> Result<(), String> {
-        let live = hosted_runs();
+        self.host.refresh();
         let now = Utc::now();
-        let ids: Vec<SessionId> = self.threads.keys().copied().collect();
-        for id in ids {
-            let Some(track) = self.threads.get_mut(&id) else {
-                continue;
-            };
+        for track in self.threads.values_mut() {
             if track.thread.is_subagent {
                 continue;
             }
-            let next = if live.contains(&track.thread.native_id) {
-                if track.blocked {
-                    ThreadState::Blocked
-                } else {
-                    ThreadState::Working
-                }
-            } else {
-                track.state(now)
-            };
+            track.hosted = self.host.running.contains(&track.thread.native_id);
+            if track.hosted && now - track.active >= TURN_TIMEOUT {
+                // Changes made during a long quiet run still belong to its open turn.
+                track.active = now;
+            }
+            let next = track.state(now);
             if track.thread.state != next {
                 track.thread.state = next;
                 if next != ThreadState::Idle {
@@ -508,6 +510,7 @@ impl Core {
         // Folders the thread touched, and whether it wrote there.
         let mut touched: HashMap<PathBuf, (bool, DateTime<Utc>)> = HashMap::new();
         let mut news = std::mem::take(&mut track.stale);
+        let mut positions = Vec::new();
         for (index, follower) in track.followers.iter_mut().enumerate() {
             let before = follower.position();
             let activity = match follower.poll() {
@@ -516,9 +519,7 @@ impl Core {
                 Err(_) => continue,
             };
             if follower.position() != before {
-                self.store
-                    .save_log_position(&log_key(follower.source()), follower.position())
-                    .map_err(storage)?;
+                positions.push((log_key(follower.source()), follower.position()));
             }
             for entry in activity {
                 news = true;
@@ -597,6 +598,7 @@ impl Core {
             .turns
             .retain(|turn| turn.ended.is_none_or(|ended| ended >= oldest));
 
+        // The positions can wait for news: a restart then reads lines again that say nothing.
         if !news && track.state(Utc::now()) == track.thread.state {
             return Ok(());
         }
@@ -619,7 +621,9 @@ impl Core {
         }
         track.thread.state = track.state(Utc::now());
         track.thread.updated_at = track.thread.updated_at.max(active);
-        self.store.save_thread(&track.thread).map_err(storage)?;
+        self.store
+            .save_progress(&track.thread, &positions)
+            .map_err(storage)?;
         self.settle()
     }
 
@@ -861,15 +865,14 @@ fn log_key(source: &Source) -> String {
 }
 
 fn t3_db() -> Option<rusqlite::Connection> {
-    t3_db_at(&crate::chat::t3_home()?.join("userdata/statev2.sqlite"))
+    t3_db_at(&crate::chat::t3_home()?.join("userdata/statev2.sqlite")).ok()
 }
 
-fn t3_db_at(path: &Path) -> Option<rusqlite::Connection> {
+fn t3_db_at(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    db.busy_timeout(std::time::Duration::from_millis(50)).ok()?;
-    Some(db)
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_millis(50))?;
+    Ok(db)
 }
 
 /// Delegated tasks can have normal provider logs. Read the host's lineage once per
@@ -898,18 +901,95 @@ fn hosted_children() -> HashSet<String> {
     read().unwrap_or_default()
 }
 
-/// Provider session IDs of parent T3 Code threads whose host still has a run in progress.
-fn hosted_runs() -> HashSet<String> {
-    crate::chat::t3_home()
-        .map(|home| hosted_runs_at(&home.join("userdata/statev2.sqlite")))
-        .unwrap_or_default()
+/// Follows which sessions T3 Code is running.
+struct Host {
+    database: Option<PathBuf>,
+    running: HashSet<String>,
+    /// The database just before it was last read. `None` while there is none.
+    stamp: Option<Stamp>,
+    read: Option<Instant>,
 }
 
-fn hosted_runs_at(path: &Path) -> HashSet<String> {
-    let Some(db) = t3_db_at(path) else {
-        return HashSet::new();
-    };
-    let Ok(mut query) = db.prepare(
+impl Host {
+    fn new(database: Option<PathBuf>) -> Self {
+        Self {
+            database,
+            running: HashSet::new(),
+            stamp: None,
+            read: None,
+        }
+    }
+
+    /// Reads the database again if it changed. A change that comes too soon after the last
+    /// read leaves the stamp alone, so that a later call reads it.
+    fn refresh(&mut self) {
+        let Some(database) = &self.database else {
+            return;
+        };
+        if self.read.is_some_and(|at| at.elapsed() < HOST_INTERVAL) {
+            return;
+        }
+        // Taken before reading, so that a commit in between counts as a change.
+        let stamp = Stamp::of(database);
+        if stamp == self.stamp {
+            return;
+        }
+        // Opened for each read: on Windows, an open connection stops T3 Code from replacing
+        // or deleting its database.
+        let found = match &stamp {
+            Some(_) => hosted_runs_at(database),
+            None => Ok(HashSet::new()),
+        };
+        self.read = Some(Instant::now());
+        self.running = match found {
+            Ok(running) => running,
+            // Keeps the old stamp, so that a later call tries again.
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => return,
+            // This version of T3 Code may use other tables.
+            Err(_) => HashSet::new(),
+        };
+        self.stamp = stamp;
+    }
+}
+
+/// Differs after every commit to a database.
+#[derive(PartialEq)]
+struct Stamp {
+    database: (u64, Option<SystemTime>),
+    log: Option<(u64, Option<SystemTime>)>,
+    /// The start of the `-shm` file, where each commit in WAL mode raises a counter.
+    index: Option<[u8; 48]>,
+}
+
+impl Stamp {
+    fn of(database: &Path) -> Option<Self> {
+        let beside = |suffix: &str| {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        let file = |path: &Path| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((meta.len(), meta.modified().ok()))
+        };
+        let index = || {
+            let mut start = [0; 48];
+            let mut file = std::fs::File::open(beside("-shm")).ok()?;
+            file.read_exact(&mut start).ok()?;
+            Some(start)
+        };
+        Some(Self {
+            database: file(database)?,
+            log: file(&beside("-wal")),
+            index: index(),
+        })
+    }
+}
+
+/// Provider session IDs of parent T3 Code threads whose host still has a run in progress.
+fn hosted_runs_at(path: &Path) -> rusqlite::Result<HashSet<String>> {
+    let db = t3_db_at(path)?;
+    let mut query = db.prepare(
         "SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
          FROM orchestration_v2_projection_runs r
          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -918,18 +998,13 @@ fn hosted_runs_at(path: &Path) -> HashSet<String> {
            AND t.thread_id NOT LIKE 'thread:subagent:%'
            AND IFNULL(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
            AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL",
-    ) else {
-        return HashSet::new();
-    };
-    query
-        .query_map([], |row| row.get::<_, Option<String>>(0))
-        .ok()
-        .into_iter()
-        .flatten()
+    )?;
+    let ids = query.query_map([], |row| row.get::<_, Option<String>>(0))?;
+    Ok(ids
         .flatten()
         .flatten()
         .filter(|id| !id.is_empty())
-        .collect()
+        .collect())
 }
 
 /// The tool a session belongs to, and the agent inside it if that is another one.
@@ -1086,8 +1161,10 @@ fn log_folders(stores: &Stores) -> BTreeSet<PathBuf> {
 mod tests {
     use super::*;
 
-    fn write_host(path: &Path) {
+    /// The connection stays open, as T3 Code's does.
+    fn write_host(path: &Path) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
         db.execute_batch(
             "CREATE TABLE orchestration_v2_projection_runs (
                 thread_id TEXT, status TEXT
@@ -1111,14 +1188,171 @@ mod tests {
                ('child', '{\"nativeThreadRef\":{\"nativeId\":\"child-1\"},\"driver\":\"codex\",\"status\":\"active\"}');",
         )
         .unwrap();
+        db
+    }
+
+    fn finish_runs(db: &rusqlite::Connection) {
+        db.execute(
+            "UPDATE orchestration_v2_projection_runs SET status = 'completed'",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]
     fn hosted_runs_keep_parent_provider_sessions_and_drop_subagents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("statev2.sqlite");
-        write_host(&path);
-        let runs = hosted_runs_at(&path);
+        let _db = write_host(&path);
+        let runs = hosted_runs_at(&path).unwrap();
         assert_eq!(runs, HashSet::from(["agent-2".into(), "codex-1".into()]));
+    }
+
+    #[test]
+    fn the_host_is_read_again_only_after_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        let db = write_host(&path);
+        let mut host = Host::new(Some(path));
+        host.refresh();
+        assert_eq!(host.running.len(), 2);
+
+        // Another read would replace this mark.
+        let mark = HashSet::from(["mark".to_owned()]);
+        host.running = mark.clone();
+        host.read = None;
+        host.refresh();
+        assert_eq!(host.running, mark);
+
+        // The end of a run comes right after a read, and nothing changes after it.
+        finish_runs(&db);
+        host.read = Some(Instant::now());
+        host.refresh();
+        assert_eq!(host.running, mark);
+        host.read = None;
+        host.refresh();
+        assert!(host.running.is_empty());
+    }
+
+    #[test]
+    fn a_host_can_lose_or_replace_its_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        let mut host = Host::new(Some(path.clone()));
+        host.refresh();
+        assert!(host.running.is_empty());
+        for _ in 0..2 {
+            let db = write_host(&path);
+            host.read = None;
+            host.refresh();
+            assert_eq!(host.running.len(), 2);
+            drop(db);
+            // Windows refuses this while the daemon has the file open.
+            std::fs::remove_file(&path).unwrap();
+            host.read = None;
+            host.refresh();
+            assert!(host.running.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_locked_host_keeps_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        let db = write_host(&path);
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        let mut host = Host::new(Some(path));
+        host.refresh();
+        assert_eq!(host.running.len(), 2);
+        finish_runs(&db);
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // A coarse clock can give both writes the same time.
+        host.stamp = None;
+        host.read = None;
+        host.refresh();
+        assert_eq!(host.running.len(), 2);
+        db.execute_batch("COMMIT").unwrap();
+        host.read = None;
+        host.refresh();
+        assert!(host.running.is_empty());
+    }
+
+    #[test]
+    fn a_hosted_parent_stays_working_without_new_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        let db = write_host(&path);
+        let log = dir.path().join("rollout-1.jsonl");
+        let now = Utc::now();
+        std::fs::write(
+            &log,
+            format!(
+                "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}}}}\n",
+                now.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let (messages, _incoming) = channel();
+        let (scan, _requests) = channel();
+        let mut core = Core {
+            machine: store.machine_id().unwrap(),
+            store,
+            settings: Settings::default(),
+            threads: HashMap::new(),
+            sources: HashMap::new(),
+            watched: HashMap::new(),
+            evidence: Vec::new(),
+            unsettled: Vec::new(),
+            messages,
+            scan,
+            latest: tokio::sync::watch::channel(0).0,
+            log_watch: None,
+            host: Host::new(Some(path)),
+        };
+        let id = SessionId::from_u128(1);
+        let cwd = dir.path().to_owned();
+        let thread = Thread {
+            id,
+            machine: core.machine,
+            tool: Tool::T3Code,
+            agent: Some(Tool::Codex),
+            native_id: "codex-1".into(),
+            is_subagent: false,
+            title: "Fix".into(),
+            state: ThreadState::Idle,
+            cwd: Some(cwd.clone()),
+            worktrees: Vec::new(),
+            updated_at: now,
+        };
+        core.threads.insert(
+            id,
+            Track {
+                thread,
+                followers: vec![Follower::recent(Source::Codex(log), cwd.clone())],
+                cwd,
+                turns: Vec::new(),
+                active: now,
+                blocked: false,
+                hosted: false,
+                stale: true,
+            },
+        );
+        let state = |core: &Core| core.store.thread(id).unwrap().unwrap().state;
+
+        // The log says the turn is over, but T3 Code still runs the thread.
+        core.tick().unwrap();
+        core.tick().unwrap();
+        assert_eq!(state(&core), ThreadState::Working);
+        let seq = core.store.latest().unwrap();
+        core.tick().unwrap();
+        core.tick().unwrap();
+        assert_eq!(state(&core), ThreadState::Working);
+        assert_eq!(core.store.latest().unwrap(), seq);
+
+        finish_runs(&db);
+        core.host.read = None;
+        core.tick().unwrap();
+        assert_eq!(state(&core), ThreadState::Idle);
     }
 }
