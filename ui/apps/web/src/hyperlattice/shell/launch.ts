@@ -2,15 +2,9 @@ import type { ScopedThreadRef, ProjectScript } from "@t3tools/contracts";
 import { useEffect } from "react";
 import { create } from "zustand";
 
-export const commands = {
-  Terminal: "",
-  Codex: "codex",
-  "Claude Code": "claude",
-  Gemini: "gemini",
-  Pi: "pi",
-  "Cursor Agent": "cursor-agent",
-};
-type Request = ScopedThreadRef & { name: keyof typeof commands };
+/** What a terminal starts with. An empty command is only a terminal. */
+export type Command = { name: string; command: string };
+type Request = ScopedThreadRef & Command;
 const useLaunch = create<{ pending: Request | null }>(() => ({ pending: null }));
 
 export function launch(request: Request) {
@@ -47,7 +41,7 @@ export function useLaunchTerminal(
       {
         id: "launcher",
         name: pending.name,
-        command: commands[pending.name],
+        command: pending.command,
         icon: "play",
         runOnWorktreeCreate: false,
       },

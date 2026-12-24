@@ -19,12 +19,16 @@ const app = v.object({
   get: v.nullable(v.string()),
   /** Its program is started here for it. Quitting ends that, with every agent in it. */
   serves: v.boolean(),
+  /** Its program is open now, here or in its own window. */
+  running: v.optional(v.boolean(), false),
+  /** It is its own desktop window, which is laid into this one. It isn't a page. */
+  window: v.optional(v.boolean(), false),
 });
 export type App = v.InferOutput<typeof app>;
 
 const apps = v.object({
   mine: v.array(app),
-  /** Those that you can add. */
+  /** Those on this computer that you can add. */
   more: v.array(app),
 });
 export type Apps = v.InferOutput<typeof apps>;
@@ -112,6 +116,18 @@ function subscribe(listener: () => void) {
   };
 }
 
+/** The desktop apps, open ones first, and apart from them the web addresses that you added. */
+export function shelves({ mine, more }: Apps) {
+  const programs = [...mine, ...more].filter(({ site }) => site === null);
+  return {
+    programs: [
+      ...programs.filter(({ running }) => running),
+      ...programs.filter(({ running }) => !running),
+    ],
+    sites: [...mine, ...more].filter(({ site }) => site !== null),
+  };
+}
+
 export const useApps = () => useSyncExternalStore(subscribe, () => snapshot);
 
 async function change(call: Call) {
@@ -128,7 +144,7 @@ export const theApp = {
   /** Takes the ID of an app on offer or a web address. */
   add: async (which: string) =>
     v.parse(appId, await change({ method: "add_app", params: { app: which } })),
-  /** Replies with whether its page is in the window. Otherwise it is in the browser. */
+  /** Replies with whether it is in the window. Otherwise it is in its own one, or the browser. */
   open: (id: AppId) => {
     // Some sign-ins work once, so two pages must not ask at the same time.
     const already = opening.get(id);
@@ -137,15 +153,17 @@ export const theApp = {
       .then((inside) => v.parse(v.boolean(), inside))
       .finally(() => {
         opening.delete(id);
-        void follow();
+        void follow(true);
       });
     opening.set(id, opened);
     void follow();
     return opened;
   },
+  /** For a desktop window, "outside" and "close" give it back to the desktop. */
   act: async (id: AppId, action: Action) => {
     await invoke("app_action", { id, action });
     await loadPages();
+    if (action === "outside" || action === "close") await load();
   },
   /** Closes its page, and ends what was started for it. */
   quit: async (id: AppId) => {

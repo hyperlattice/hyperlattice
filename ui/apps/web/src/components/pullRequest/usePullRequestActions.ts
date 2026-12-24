@@ -487,7 +487,7 @@ export function usePullRequestHandoffs({
   ): Promise<{ draftId: DraftId } | null> => {
     const session =
       opened ??
-      (await newThread(projectRef).then(
+      (await newThread(projectRef, {}).then(
         (result) => result,
         () => null,
       ));

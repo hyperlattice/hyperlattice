@@ -330,7 +330,8 @@ function Active({
       handleNewThread,
     });
     if (!projectRef) return null;
-    const created = await handleNewThread(projectRef);
+    // The snapshot needs a draft to go into.
+    const created = await handleNewThread(projectRef, {});
     if (!created) return null;
     settleTarget(routeTarget, created.draftId);
     return created.draftId;

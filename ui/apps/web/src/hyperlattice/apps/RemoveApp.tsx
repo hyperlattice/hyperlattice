@@ -12,7 +12,7 @@ import { useAction } from "../links";
 import { Problem } from "../people/parts";
 import { type App, theApp } from "./apps";
 
-/** Asks before an app goes, because you have to sign in again to have it back. */
+/** Asks before an app goes, because you may have to sign in again to have it back. */
 export function RemoveApp({
   app,
   close,
@@ -31,9 +31,11 @@ export function RemoveApp({
           <AlertDialogHeader>
             <AlertDialogTitle>Remove {app.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Its page closes and you are signed out of it here.{" "}
-              {app.serves ? "Agents that run in it stop. " : ""}
-              Its threads stay where it keeps them.
+              {app.window
+                ? "It leaves this list and goes on in its own window. Nothing in it changes."
+                : `Its page closes and you are signed out of it here. ${
+                    app.serves ? "Agents that run in it stop. " : ""
+                  }Its threads stay where it keeps them.`}
             </AlertDialogDescription>
             <Problem>{problem}</Problem>
           </AlertDialogHeader>

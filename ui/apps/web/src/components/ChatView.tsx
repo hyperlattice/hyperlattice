@@ -1509,6 +1509,10 @@ export default function ChatView(props: ChatViewProps) {
     startNewThreadForProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
+  // Sending goes on with the same agent.
+  const openNextDraft = () => {
+    startNewThreadForProject(activeProjectRef, (project) => handleNewThread(project, {}));
+  };
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
   const activeDraftLogicalProjectKey =
     !isServerThread && activeProject
@@ -3757,7 +3761,7 @@ export default function ChatView(props: ChatViewProps) {
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
-    handleNewThreadInActiveProject,
+    handleNewThreadInActiveProject: openNextDraft,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
   });
