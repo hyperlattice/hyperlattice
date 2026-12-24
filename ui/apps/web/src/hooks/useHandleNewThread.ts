@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type ModelSelection,
   type ScopedProjectRef,
   type T3ProjectFile,
   type ThreadGroup,
@@ -58,6 +59,7 @@ import * as Schema from "effect/Schema";
 import { useAtomValue } from "@effect/atom-react";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { newThreadPlace } from "../hyperlattice/ai/owners";
+import { chooseAgent } from "../hyperlattice/shell/newThread";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
@@ -108,6 +110,7 @@ export function createNewThreadHandler(router: AnyRouter) {
 
   return (
     requestedProjectRef: ScopedProjectRef,
+    /** Without any, someone only asked for a new thread: the home page lets them pick an agent. */
     options?: {
       branch?: string | null;
       worktreePath?: string | null;
@@ -123,9 +126,12 @@ export function createNewThreadHandler(router: AnyRouter) {
       group?: ThreadGroup;
       /** The user named this machine. Otherwise your own copy goes before someone else's. */
       exactProject?: boolean;
+      /** The agent that the user picked for this thread. */
+      agent?: ModelSelection;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projectRef = newThreadPlace(requestedProjectRef, options);
+    if (options === undefined) return chooseAgent(router, projectRef);
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
     // Read at call time; status pushes replace the config map and would recreate every sidebar handler.
@@ -147,6 +153,9 @@ export function createNewThreadHandler(router: AnyRouter) {
       hasPendingKeys(id) || composerDraftHasUserContent(getComposerDraft(id));
     // Never over text the user wrote: a draft can gain some while this awaits.
     const seedPrompt = (draftId: DraftId) => {
+      if (options?.agent) {
+        setModelSelection(draftId, options.agent, { explicit: true, replaceOptions: true });
+      }
       if (options?.prompt === undefined) return;
       if (hasContent(draftId)) return;
       setPrompt(draftId, options.prompt);

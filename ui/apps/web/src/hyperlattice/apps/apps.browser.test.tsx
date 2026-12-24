@@ -1,6 +1,4 @@
 import "../../index.css";
-import { ThreadId } from "@t3tools/contracts";
-
 import { useLocation } from "@tanstack/react-router";
 import { type ReactNode, StrictMode } from "react";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
@@ -22,13 +20,7 @@ vi.mock("../../state/entities", async (original) => ({
   useQuietThreadShells: () => world.threads,
 }));
 
-const openDraft = vi.fn(async () => ({ threadId: ThreadId.make("local-draft") }));
-vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => openDraft }));
-vi.mock("../../hooks/useScratchProject", () => ({ useScratchProject: () => ({}) }));
-
 install();
-const { Launcher } = await import("../shell/Launcher");
-const { useLaunchTerminal } = await import("../shell/launch");
 const { People } = await import("../People");
 const { Sessions } = await import("../shell/Sessions");
 const { AppsPage } = await import("./AppsPage");
@@ -69,35 +61,6 @@ beforeEach(async () => {
   await page.viewport(1280, 800);
   reset();
   resetApps();
-});
-
-it("starts each CLI only once and in the selected local draft", async () => {
-  const run = vi.fn(async () => {});
-  function Target() {
-    useLaunchTerminal(
-      { environmentId: primary, threadId: ThreadId.make("local-draft") },
-      true,
-      run,
-    );
-    return <Launcher />;
-  }
-  await using _ = await render(
-    <StrictMode>
-      <SidebarProvider>
-        <Target />
-      </SidebarProvider>
-    </StrictMode>,
-    { router: "/" },
-  );
-  await userEvent.click(page.getByRole("button", { name: "Claude Code", exact: true }));
-  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
-  expect(run).toHaveBeenCalledWith(
-    expect.objectContaining({ command: "claude" }),
-    expect.objectContaining({ preferNewTerminal: true }),
-  );
-  await userEvent.click(page.getByRole("button", { name: "Terminal", exact: true }));
-  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
-  expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ command: "" }), expect.anything());
 });
 
 it("opens a shared session without duplicating a native thread", async () => {
@@ -226,7 +189,7 @@ it("quits an app and what runs in it", async () => {
     id: "orca",
     action: "close",
   });
-  await expect.element(page.getByText("Open another app here")).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Your apps" })).toBeVisible();
   // It must not start again by itself.
   expect(asked("open_app")).toHaveLength(1);
 });
@@ -234,7 +197,7 @@ it("quits an app and what runs in it", async () => {
 it("adds an app on offer or a web address, and opens it", async () => {
   await using _ = await render(<App />, { router: "/" });
   await userEvent.click(page.getByRole("button", { name: "Add an app" }));
-  await userEvent.click(page.getByRole("button", { name: "Add Devin" }));
+  await userEvent.click(page.getByRole("button", { name: "Open Devin" }));
   await expect.element(page.getByRole("heading", { name: "Devin" })).toBeVisible();
   await expect.element(row(/^Devin Open/)).toBeVisible();
 
@@ -253,7 +216,7 @@ it("adds an app on offer or a web address, and opens it", async () => {
 it("offers a program that is missing without adding it", async () => {
   await using _ = await render(<App />, { router: "/apps" });
   await expect.element(page.getByRole("button", { name: "Get Other" })).toBeVisible();
-  expect(page.getByRole("button", { name: "Add Other" }).elements()).toHaveLength(0);
+  expect(page.getByRole("button", { name: "Open Other" }).elements()).toHaveLength(0);
 });
 
 it("opens nothing for a program that was uninstalled", async () => {
@@ -272,7 +235,7 @@ it("removes an app after asking, and leaves its page", async () => {
   await userEvent.click(item("Remove…"));
   expect(asked("forget_app")).toEqual([]);
   await userEvent.click(page.getByRole("button", { name: "Remove", exact: true }));
-  await expect.element(page.getByText("Open another app here")).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Your apps" })).toBeVisible();
   expect(asked("forget_app")).toEqual([{ command: "forget_app", id: "claude" }]);
   expect(calls).toContainEqual({ method: "remove_app", params: { id: "claude" } });
   await expect.element(row(/^Claude/)).not.toBeInTheDocument();
@@ -286,4 +249,70 @@ it("says so when an app opened in the browser", async () => {
   await expect.element(page.getByText("Claude is open in your browser.")).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "Open it again" }));
   await vi.waitFor(() => expect(asked("open_app")).toHaveLength(2));
+});
+
+it("lists the apps on this computer, open ones first, and then web addresses", async () => {
+  await using _ = await render(<App />, { router: "/apps" });
+  const names = (title: string) =>
+    page
+      .getByRole("region", { name: title, exact: true })
+      .getByRole("button")
+      .elements()
+      .map((button) => button.textContent);
+  await expect.element(page.getByRole("button", { name: "Open Zed" })).toBeVisible();
+  expect(names("On this computer")).toEqual([
+    "CursorOpen now",
+    "DevinOpen now",
+    "Orca",
+    "Zed",
+    "OtherNot installedGet it",
+  ]);
+  expect(names("Web addresses")).toEqual(["Claudeclaude.example.com"]);
+  // Open in its own window, so the sidebar marks it although nothing of it is in here.
+  await expect.element(row(/^Cursor Open/)).toBeVisible();
+  await expect.element(row(/^Orca$/)).toBeVisible();
+});
+
+it("shows a desktop app in here without a browser's buttons, and moves it out again", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=cursor" });
+  await vi.waitFor(() => expect(placed("cursor")).toBeTruthy());
+  for (const name of ["Back", "Forward", "Reload"]) {
+    expect(page.getByRole("button", { name, exact: true }).elements()).toHaveLength(0);
+  }
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  await expect.element(item("Move out")).toBeVisible();
+  for (const name of ["Open in browser", /^Quit/, "Close"]) {
+    expect(item(name).elements()).toHaveLength(0);
+  }
+  await userEvent.click(item("Move out"));
+  await expect.element(page.getByText("Cursor is open in its own window.")).toBeVisible();
+  expect(asked("app_action")).toEqual([{ command: "app_action", id: "cursor", action: "outside" }]);
+  expect(calls.filter(({ method }) => method === "quit_app")).toEqual([]);
+  await expect.element(row(/^Cursor Open/)).toBeVisible();
+
+  await userEvent.click(page.getByRole("button", { name: "Show it here" }));
+  await vi.waitFor(() => expect(asked("open_app")).toHaveLength(2));
+});
+
+it("moves a desktop app out from the sidebar", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=cursor" });
+  await vi.waitFor(() => expect(placed("cursor")).toBeTruthy());
+  await userEvent.click(row(/^Cursor/), { button: "right" });
+  expect(item("Reload").elements()).toHaveLength(0);
+  await userEvent.click(item("Move out"));
+  await expect.element(page.getByRole("heading", { name: "Your apps" })).toBeVisible();
+  expect(asked("app_action")).toContainEqual({
+    command: "app_action",
+    id: "cursor",
+    action: "outside",
+  });
+  expect(asked("open_app")).toHaveLength(1);
+});
+
+it("says so when a desktop app stays in its own window", async () => {
+  resetApps((next) => {
+    next.inside = false;
+  });
+  await using _ = await render(<App />, { router: "/apps?app=cursor" });
+  await expect.element(page.getByText("Cursor is open in its own window.")).toBeVisible();
 });

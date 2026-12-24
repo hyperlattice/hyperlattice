@@ -5,7 +5,6 @@ import {
   EllipsisIcon,
   GlobeIcon,
   LockIcon,
-  PlusIcon,
   RotateCwIcon,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
@@ -30,6 +29,7 @@ import {
   appPath,
   type Page,
   place,
+  shelves,
   theApp,
   useApps,
 } from "./apps";
@@ -89,20 +89,51 @@ const Header = ({ children }: { children: ReactNode }) => (
 
 const get = async (address: string) => readLocalApi()?.shell.openExternal(address);
 
-export function Choose({ apps: { mine, more } }: { apps: Apps }) {
+export function Choose({ apps }: { apps: Apps }) {
   const { history } = useRouter();
   const { busy, problem, run } = useAction();
   const [address, setAddress] = useState("");
+  const { programs, sites } = shelves(apps);
   const add = (which: string) =>
     void run(async () => history.push(appPath(await theApp.add(which))));
+  const row = (app: App) => {
+    const kept = apps.mine.includes(app);
+    const from = kept || app.installed ? null : app.get;
+    return (
+      <Row
+        key={app.id}
+        app={app}
+        label={from === null ? `Open ${app.name}` : `Get ${app.name}`}
+        disabled={busy}
+        onClick={() => {
+          if (from !== null) void run(() => get(from));
+          else if (kept) history.push(appPath(app.id));
+          else add(app.id);
+        }}
+      >
+        {app.running ? (
+          <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground text-xs">
+            <span aria-hidden className="size-1.5 rounded-full bg-success" />
+            Open now
+          </span>
+        ) : from === null ? null : (
+          <span className="shrink-0 text-muted-foreground text-xs">Get it</span>
+        )}
+      </Row>
+    );
+  };
   return (
     <>
-      <h2 className="font-medium text-sm">Open another app here</h2>
+      <h2 className="font-medium text-sm">Your apps</h2>
       <Hint>
-        Use your own account in each app. Active threads from supported tools appear in the sidebar.
+        {programs.length > 0
+          ? "Choose one to use it inside Hyperlattice, with your own account."
+          : "None of the apps that work here is installed on this computer."}
       </Hint>
+      <Rows title="On this computer">{programs.map(row)}</Rows>
+      <Rows title="Web addresses">{sites.map(row)}</Rows>
       <form
-        className="flex items-center gap-2 pt-4"
+        className="flex items-center gap-2 pt-6"
         onSubmit={(event) => {
           event.preventDefault();
           add(address);
@@ -110,49 +141,19 @@ export function Choose({ apps: { mine, more } }: { apps: Apps }) {
       >
         <Input
           aria-label="Web address"
-          placeholder="example.com or localhost:3000"
+          placeholder="Or a web address, such as localhost:3000"
           autoComplete="off"
           spellCheck={false}
           value={address}
           onChange={(event) => setAddress(event.currentTarget.value)}
         />
-        <Button type="submit" disabled={busy || address.trim() === ""}>
+        <Button type="submit" variant="outline" disabled={busy || address.trim() === ""}>
           Add
         </Button>
       </form>
       <div className="pt-2 empty:hidden">
         <Problem>{problem}</Problem>
       </div>
-      <Rows title="Your apps">
-        {mine.map((app) => (
-          <Row
-            key={app.id}
-            app={app}
-            label={`Open ${app.name}`}
-            onClick={() => history.push(appPath(app.id))}
-          />
-        ))}
-      </Rows>
-      <Rows title="Add one">
-        {more.map((app) => {
-          const from = app.installed ? null : app.get;
-          return (
-            <Row
-              key={app.id}
-              app={app}
-              label={from === null ? `Add ${app.name}` : `Get ${app.name}`}
-              disabled={busy}
-              onClick={() => (from === null ? add(app.id) : void run(() => get(from)))}
-            >
-              {from === null ? (
-                <PlusIcon className="size-4 shrink-0 text-muted-foreground" />
-              ) : (
-                <span className="shrink-0 text-muted-foreground text-xs">Get it</span>
-              )}
-            </Row>
-          );
-        })}
-      </Rows>
     </>
   );
 }
@@ -189,9 +190,11 @@ const Row = ({
       <AppIcon app={app} className="size-9 shrink-0 rounded-[28%]" />
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium text-sm">{app.name}</span>
-        <span className="block truncate text-muted-foreground text-xs">
-          {app.site ?? (app.installed ? "On this computer" : "Not installed")}
-        </span>
+        {app.site === null && app.installed ? null : (
+          <span className="block truncate text-muted-foreground text-xs">
+            {app.site ?? "Not installed"}
+          </span>
+        )}
       </span>
       {children}
     </button>
@@ -239,7 +242,7 @@ function Missing({ app }: { app: App }) {
   );
 }
 
-type Opening = { at: "opening" | "window" | "browser" } | { at: "failed"; why: string };
+type Opening = { at: "opening" | "inside" | "outside" } | { at: "failed"; why: string };
 
 function Open({ app, page }: { app: App; page: Page | undefined }) {
   const { history } = useRouter();
@@ -247,12 +250,12 @@ function Open({ app, page }: { app: App; page: Page | undefined }) {
   const [attempt, setAttempt] = useState(0);
   const [asked, setAsked] = useState(false);
   const { problem, run } = useAction();
-  const { id, name, site, serves } = app;
+  const { id, name, site, serves, running, window: isWindow } = app;
   useEffect(() => {
     let current = true;
     setState({ at: "opening" });
     theApp.open(id).then(
-      (inside) => current && setState({ at: inside ? "window" : "browser" }),
+      (inside) => current && setState({ at: inside ? "inside" : "outside" }),
       (error: unknown) => current && setState({ at: "failed", why: describe(error) }),
     );
     return () => {
@@ -265,17 +268,21 @@ function Open({ app, page }: { app: App; page: Page | undefined }) {
   return (
     <Shell>
       <Header>
-        <div className="flex shrink-0 items-center">
-          <Tool label="Back" disabled={!isOpen} onClick={() => act("back")}>
-            <ArrowLeftIcon />
-          </Tool>
-          <Tool label="Forward" disabled={!isOpen} onClick={() => act("forward")}>
-            <ArrowRightIcon />
-          </Tool>
-          <Tool label="Reload" disabled={!isOpen} onClick={() => act("reload")}>
-            <RotateCwIcon />
-          </Tool>
-        </div>
+        {isWindow ? (
+          <AppIcon app={app} className="size-6 shrink-0 rounded-[28%]" />
+        ) : (
+          <div className="flex shrink-0 items-center">
+            <Tool label="Back" disabled={!isOpen} onClick={() => act("back")}>
+              <ArrowLeftIcon />
+            </Tool>
+            <Tool label="Forward" disabled={!isOpen} onClick={() => act("forward")}>
+              <ArrowRightIcon />
+            </Tool>
+            <Tool label="Reload" disabled={!isOpen} onClick={() => act("reload")}>
+              <RotateCwIcon />
+            </Tool>
+          </div>
+        )}
         <h1 className="truncate font-semibold text-sm">{name}</h1>
         {site !== null && page?.site ? <Whose page={page} /> : null}
         {page?.loading ? <Spinner size="sm" tone="muted" className="shrink-0" /> : null}
@@ -285,20 +292,35 @@ function Open({ app, page }: { app: App; page: Page | undefined }) {
             <EllipsisIcon />
           </MenuTrigger>
           <MenuPopup align="end">
-            {site === null ? null : (
-              <MenuItem disabled={!isOpen} onClick={() => act("outside")}>
-                Open in browser
+            {isWindow ? (
+              <MenuItem
+                disabled={!isOpen}
+                onClick={() =>
+                  void run(() => theApp.act(id, "outside")).then(
+                    (done) => done && setState({ at: "outside" }),
+                  )
+                }
+              >
+                Move out
               </MenuItem>
+            ) : (
+              <>
+                {site === null ? null : (
+                  <MenuItem disabled={!isOpen} onClick={() => act("outside")}>
+                    Open in browser
+                  </MenuItem>
+                )}
+                <MenuItem
+                  disabled={!isOpen}
+                  onClick={() => {
+                    history.push("/apps");
+                    void theApp.quit(id).catch((error: unknown) => console.error(error));
+                  }}
+                >
+                  {serves ? "Quit, and stop its agents" : "Close"}
+                </MenuItem>
+              </>
             )}
-            <MenuItem
-              disabled={!isOpen}
-              onClick={() => {
-                history.push("/apps");
-                void theApp.quit(id).catch((error: unknown) => console.error(error));
-              }}
-            >
-              {serves ? "Quit, and stop its agents" : "Close"}
-            </MenuItem>
             <MenuSeparator />
             <MenuItem variant="destructive" onClick={() => setAsked(true)}>
               Remove…
@@ -320,18 +342,35 @@ function Open({ app, page }: { app: App; page: Page | undefined }) {
                 Try again
               </Button>
             </>
-          ) : state.at === "browser" ? (
+          ) : state.at === "outside" ? (
             <>
-              <Hint>{name} is open in your browser.</Hint>
+              <Hint>
+                {isWindow
+                  ? `${name} is open in its own window.`
+                  : `${name} is open in your browser.`}
+              </Hint>
               <Button variant="outline" onClick={again}>
-                Open it again
+                {isWindow ? "Show it here" : "Open it again"}
               </Button>
             </>
           ) : state.at === "opening" ? (
-            <Hint>{serves ? `Starting ${name}. This can take a minute.` : `Opening ${name}…`}</Hint>
+            <Hint>
+              {serves
+                ? `Starting ${name}. This can take a minute.`
+                : isWindow && !running
+                  ? `Starting ${name}…`
+                  : `Opening ${name}…`}
+            </Hint>
           ) : (
             // Seen while a menu or a dialog is on top of the page.
-            <Hint>{name}</Hint>
+            <>
+              <Hint>{name}</Hint>
+              {isWindow && !isOpen ? (
+                <Button variant="outline" onClick={again}>
+                  Show it here
+                </Button>
+              ) : null}
+            </>
           )}
         </Notice>
       </Slot>

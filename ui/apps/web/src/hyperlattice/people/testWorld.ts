@@ -204,9 +204,15 @@ const app = (id: string, name: string, rest: Partial<App> = {}) =>
 
 const everyApp = () => ({
   apps: {
-    mine: [app("claude", "Claude"), app("orca", "Orca", { site: null, serves: true })],
+    mine: [
+      app("claude", "Claude"),
+      // An older daemon says nothing about windows.
+      app("orca", "Orca", { site: null, serves: true }),
+      app("cursor", "Cursor", { site: null, window: true, running: true }),
+    ],
     more: [
-      app("devin", "Devin"),
+      app("zed", "Zed", { site: null, window: true, running: false }),
+      app("devin", "Devin", { site: null, window: true, running: true }),
       app("other", "Other", { site: null, installed: false, get: "https://other.example.com/get" }),
     ],
   } as Apps,
@@ -234,13 +240,18 @@ const commands: Record<string, (args: never) => unknown> = {
   open_app: ({ id }: { id: Page["id"] }) => {
     if (shelf.failure !== null) throw shelf.failure;
     if (shelf.inside && !shelf.pages.some(byId(id))) {
-      const site = shelf.apps.mine.find(byId(id))?.site ?? "127.0.0.1:6768";
+      const opened = shelf.apps.mine.find(byId(id));
+      const site = opened?.window ? null : (opened?.site ?? "127.0.0.1:6768");
       shelf.pages = [...shelf.pages, { id, site, secure: true, loading: false }];
+      if (opened?.window) opened.running = true;
     }
     return shelf.inside;
   },
   app_action: ({ id, action }: { id: string; action: string }) => {
-    if (action === "close") shelf.pages = shelf.pages.filter((page) => page.id !== id);
+    const released = shelf.apps.mine.find(byId(id))?.window && action === "outside";
+    if (action === "close" || released) {
+      shelf.pages = shelf.pages.filter((page) => page.id !== id);
+    }
     return null;
   },
   place_app: () => null,
