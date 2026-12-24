@@ -138,9 +138,20 @@ pub enum LoopAction {
         name: Option<String>,
         brief: Option<String>,
     },
-    SetMember(Member),
+    SetMember {
+        #[serde(flatten)]
+        member: Member,
+        /// As in `RemoveMember`, and only there if the role gets lower.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<Vec<String>>,
+    },
     RemoveMember {
         machine: MachineId,
+        /// The changes this member made to the loop, as far as the remover knows them. Others
+        /// do not count, or the member could still make some with an earlier date. The daemon
+        /// fills this in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<Vec<String>>,
     },
     Claim(Claim),
     Release {

@@ -3,11 +3,13 @@
 //! A footprint says that a thread changed a file; nothing else counts as a write. Warnings are
 //! derived, so machines with the same state show the same ones, with the same IDs.
 
-use crate::claims::covers;
+use crate::claims::{covers, may_cover, starts};
 use crate::state::LoopState;
 use chrono::{DateTime, Duration, Utc};
 use globset::GlobSet;
-use hl_core::{ActivityKind, Claim, Footprint, Hunk, MachineId, SessionId, Warning, WarningKind};
+use hl_core::{
+    ActivityKind, Claim, Footprint, Hunk, MachineId, Presence, SessionId, Warning, WarningKind,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -121,28 +123,40 @@ fn warning(
 }
 
 struct Board<'a> {
-    state: &'a LoopState,
-    claims: Vec<(&'a Claim, GlobSet)>,
+    claims: Vec<(&'a Claim, Vec<&'a str>, GlobSet)>,
     prints: HashMap<&'a str, Vec<&'a Footprint>>,
-    now: DateTime<Utc>,
+    readers: HashMap<&'a str, Vec<&'a Presence>>,
 }
 
 impl<'a> Board<'a> {
-    fn new(state: &'a LoopState, now: DateTime<Utc>) -> Self {
+    /// What concerns `only`, or every path. An agent asks before each write, and most claims
+    /// are about other files, so only the ones that could matter are compiled.
+    fn new(state: &'a LoopState, now: DateTime<Utc>, only: Option<&str>) -> Self {
+        let wanted = |path: &str| only.is_none_or(|only| only == path);
         let mut prints: HashMap<&str, Vec<&Footprint>> = HashMap::new();
         for print in state.footprints.values() {
-            if now - print.at < CHANGE_WINDOW {
+            if wanted(&print.path) && now - print.at < CHANGE_WINDOW {
                 prints.entry(&print.path).or_default().push(print);
             }
         }
+        let mut readers: HashMap<&str, Vec<&Presence>> = HashMap::new();
+        for presence in state.presence.values() {
+            if wanted(&presence.path)
+                && presence.kind == ActivityKind::Reading
+                && now - presence.at < READ_WINDOW
+            {
+                readers.entry(&presence.path).or_default().push(presence);
+            }
+        }
         Self {
-            state,
             claims: state
                 .claims(now)
-                .map(|claim| (claim, covers(&claim.globs)))
+                .map(|claim| (claim, starts(&claim.globs)))
+                .filter(|(_, starts)| only.is_none_or(|path| may_cover(starts, path)))
+                .map(|(claim, starts)| (claim, starts, covers(&claim.globs)))
                 .collect(),
             prints,
-            now,
+            readers,
         }
     }
 
@@ -165,19 +179,14 @@ impl<'a> Board<'a> {
             let at = writer.at.max(other.at);
             found.push(warning(kind, writer, other.thread, None, at));
         }
-        for (claim, globs) in &self.claims {
-            if claim.thread != writer.thread && globs.is_match(path) {
+        for (claim, starts, globs) in &self.claims {
+            if claim.thread != writer.thread && may_cover(starts, path) && globs.is_match(path) {
                 let kind = WarningKind::Claim;
                 found.push(warning(kind, writer, claim.thread, Some(claim), writer.at));
             }
         }
-        for presence in self.state.presence.values() {
-            if presence.path == path
-                && presence.thread != writer.thread
-                && presence.kind == ActivityKind::Reading
-                && self.now - presence.at < READ_WINDOW
-                && writer.at >= presence.at
-            {
+        for presence in self.readers.get(path).into_iter().flatten() {
+            if presence.thread != writer.thread && writer.at >= presence.at {
                 let kind = WarningKind::Read;
                 found.push(warning(kind, writer, presence.thread, None, writer.at));
             }
@@ -214,7 +223,7 @@ fn strongest(found: Vec<Warning>) -> Vec<Warning> {
 }
 
 pub fn warnings(state: &LoopState, now: DateTime<Utc>) -> Vec<Warning> {
-    let board = Board::new(state, now);
+    let board = Board::new(state, now, None);
     let found = board
         .prints
         .values()
@@ -227,7 +236,7 @@ pub fn warnings(state: &LoopState, now: DateTime<Utc>) -> Vec<Warning> {
 /// What `writer` would run into by changing its file now. Its lines may be empty when the
 /// thread has not touched the file yet.
 pub fn before_write(state: &LoopState, writer: &Footprint, now: DateTime<Utc>) -> Vec<Warning> {
-    strongest(Board::new(state, now).against(writer))
+    strongest(Board::new(state, now, Some(&writer.path)).against(writer))
 }
 
 /// Where `machine` and `thread` have changed `path`, whichever worktree that was in.

@@ -567,13 +567,14 @@ impl Ledger {
 }
 
 pub fn thread_role(role: Role, agent: bool, own_claim: bool) -> Role {
-    if !agent {
-        role
-    } else if role == Role::Viewer {
-        Role::Viewer
-    } else if own_claim {
-        Role::Editor
-    } else {
-        Role::Participant
-    }
+    let most = match (agent, own_claim) {
+        (false, _) => Role::Admin,
+        (true, true) => Role::Editor,
+        (true, false) => Role::Participant,
+    };
+    role.min(most)
 }
+
+#[cfg(test)]
+#[path = "roster_tests.rs"]
+mod tests;

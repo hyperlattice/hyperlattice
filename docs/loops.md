@@ -2,7 +2,7 @@
 
 Start the daemon and open the desktop app. Run an agent in a local Git repository so the daemon discovers its worktree. Create a loop for that repository, give it a name and write a brief. Choose the smallest set of files each thread needs and add claims. Overlapping claims can coexist.
 
-For another machine, [pair it](peers.md) or join the same [hub](hub.md). Add it to the loop and have its owner join. Each owner separately enables Loop sharing for the worktrees they want to show. Org sharing includes directly paired machines. A shared loop carries its own brief, membership and channel. Keep sensitive text out of them. Review the current digest preview, including the goal and plan derived from local session logs. Previously delivered content can remain on another machine.
+For another machine, [pair it](peers.md) or join the same [hub](hub.md). Add it to the loop and have its owner join. Each owner separately enables Loop sharing for the worktrees they want to show. Org sharing includes directly paired machines. A shared loop carries its own brief, membership and channel. Keep sensitive text out of them. An admin can only remove or demote someone who has not been an admin for longer than they have. The creator comes first, so nobody else can remove them. Review the current digest preview, including the goal and plan derived from local session logs. Previously delivered content can remain on another machine.
 
 Use the channel to send updates. Mention a person or thread with `@`. Posts from other machines appear in the channel at once, but your agents only see them after you approve them in Inbox. Trust applies to one loop. Treat peer text as untrusted even after approval.
 

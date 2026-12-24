@@ -185,74 +185,12 @@ pub struct PlanProposal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PlanDecision {
-    Approve,
-    ApproveAutoAccept,
-    Revise(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentInfo {
     pub id: String,
     pub title: String,
     pub kind: String,
     pub status: ToolStatus,
     pub summary: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    #[serde(default)]
-    pub reasoning_tokens: Option<u64>,
-    pub context_window: u64,
-    pub cost_usd: Option<f64>,
-}
-
-impl TokenUsage {
-    pub fn other_output_tokens(&self) -> u64 {
-        self.output_tokens
-            .saturating_sub(self.reasoning_tokens.unwrap_or(0).min(self.output_tokens))
-    }
-
-    pub fn context_used(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
-            .saturating_add(self.output_tokens)
-    }
-
-    pub fn context_pct(&self) -> Option<f32> {
-        (self.context_window > 0)
-            .then(|| (self.context_used() as f64 / self.context_window as f64 * 100.0) as f32)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerStatus {
-    pub name: String,
-    pub transport: String,
-    pub state: McpState,
-    pub tools: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum McpState {
-    Connected,
-    Unverified,
-    Disconnected,
-    NeedsAuth,
-    Error(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RevertScope {
-    ConversationAndCode,
-    ConversationOnly,
-    CodeOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,21 +210,6 @@ pub struct ReviewResult {
     pub overall_correctness: String,
     pub overall_explanation: String,
     pub overall_confidence_pct: Option<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ReviewTarget {
-    Uncommitted,
-    BaseBranch(String),
-    Commit(String),
-    Custom(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionGoal {
-    pub objective: String,
-    #[serde(default)]
-    pub paused: bool,
 }
 
 fn push_search_text(out: &mut String, text: &str) {

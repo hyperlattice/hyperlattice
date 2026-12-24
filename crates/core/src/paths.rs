@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn identity_text(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -16,30 +16,6 @@ pub fn identity_text(path: &Path) -> String {
     } else {
         text.to_owned()
     }
-}
-
-pub fn strip_prefix_equivalent(path: &Path, root: &Path) -> Option<PathBuf> {
-    if let Ok(relative) = path.strip_prefix(root) {
-        return Some(relative.to_path_buf());
-    }
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let mut path_components = path.components();
-    for root_component in root.components() {
-        let path_component = path_components.next()?;
-        if !equivalent(
-            Path::new(path_component.as_os_str()),
-            Path::new(root_component.as_os_str()),
-        ) {
-            return None;
-        }
-    }
-    let mut relative = PathBuf::new();
-    for component in path_components {
-        relative.push(identity_text(Path::new(component.as_os_str())));
-    }
-    Some(relative)
 }
 
 pub fn equivalent(left: &Path, right: &Path) -> bool {
@@ -66,17 +42,6 @@ mod tests {
     fn filesystem_root_keeps_its_identity() {
         assert_eq!(identity_text(Path::new("/")), std::path::MAIN_SEPARATOR_STR);
         assert!(!equivalent(Path::new("/"), Path::new("")));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn strip_prefix_equivalent_matches_unicode_components() {
-        let root = Path::new("/tmp/e\u{301}root");
-        let path = Path::new("/tmp/\u{e9}root/target/output.txt");
-        assert_eq!(
-            strip_prefix_equivalent(path, root).as_deref(),
-            Some(Path::new("target/output.txt"))
-        );
     }
 
     #[cfg(target_os = "macos")]
