@@ -973,6 +973,11 @@ impl Stamp {
             Some((meta.len(), meta.modified().ok()))
         };
         let index = || {
+            // Closing this file on Unix would drop SQLite's locks in this process. Times are
+            // exact there.
+            if !cfg!(windows) {
+                return None;
+            }
             let mut start = [0; 48];
             let mut file = std::fs::File::open(beside("-shm")).ok()?;
             file.read_exact(&mut start).ok()?;
