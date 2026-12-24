@@ -6,6 +6,8 @@ import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { isTauri } from "@tauri-apps/api/core";
+import { Launcher } from "../hyperlattice/shell/Launcher";
 import { ownsTitleBar } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { Button } from "../components/ui/button";
@@ -40,7 +42,7 @@ function ChatIndexRouteView() {
     if (environments.length === 0) return <HostedEmptyState />;
   }
 
-  return <IndexDraftLanding />;
+  return isTauri() ? <Launcher /> : <IndexDraftLanding />;
 }
 
 function IndexDraftLanding() {

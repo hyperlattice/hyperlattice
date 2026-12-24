@@ -10,20 +10,26 @@ export const heads = (before: RoomMessage | undefined, { from, at }: RoomMessage
   at - before.at > TOGETHER ||
   new Date(at).toDateString() !== new Date(before.at).toDateString();
 
-/** The bots in the chat that got this message and wrote nothing since. A later call replaces it. */
-export const waitingFor = (
-  { calls }: RoomMessage,
-  later: readonly RoomMessage[],
-  bots: readonly BotId[],
-) =>
-  calls.flatMap(({ bot, state }) =>
-    state === "called" &&
-    bots.includes(bot) &&
-    !later.some(
-      (message) =>
-        message.from === bot ||
-        message.calls.some((call) => call.bot === bot && call.state !== "failed"),
-    )
-      ? [bot]
-      : [],
-  );
+/** A reply or a later non-failed call ends an earlier wait. Walk back once for the whole page. */
+export function roomEntries(messages: readonly RoomMessage[], bots: readonly BotId[]) {
+  const unanswered = new Set(bots);
+  let ownerWrote = false;
+  const entries = [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    const waiting: BotId[] = [];
+    for (const { bot, state } of message.calls) {
+      if (state === "failed") continue;
+      if (unanswered.delete(bot) && state === "called") waiting.push(bot);
+    }
+    entries.push({
+      message,
+      headed: heads(messages[index - 1], message),
+      waiting,
+      held: message.held && !ownerWrote,
+    });
+    if (message.from === null) ownerWrote = true;
+    else unanswered.delete(message.from);
+  }
+  return entries.reverse();
+}

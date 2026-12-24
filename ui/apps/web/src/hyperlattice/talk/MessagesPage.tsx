@@ -1,6 +1,14 @@
 import { useRouter } from "@tanstack/react-router";
 import { EllipsisIcon, PauseIcon, XIcon } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 
 import { WorkspacePageHeader } from "../../components/WorkspacePageHeader";
 import {
@@ -163,8 +171,9 @@ function Conversation({
   const [limit, setLimit] = useState(PAGE);
   const { talk, problem } = useTalk(personId, null, limit);
   const messages = talk?.messages;
-  const entries = entriesOf(messages ?? [], null);
-  const [newFrom, seen] = useNew(messages && entries.map(({ message }) => message));
+  const [newFrom, setNewFrom] = useState<MessageId | null>(null);
+  const entries = entriesOf(messages ?? [], newFrom);
+  useMarkRead(entries.map(({ message }) => message), setNewFrom);
   const list = useRef<HTMLDivElement>(null);
   const resume = useAction();
   const summary = useTalks()?.find((talked) => talked.person.id === id);
@@ -226,7 +235,7 @@ function Conversation({
             </div>
           ) : null}
           <Messages
-            entries={entriesOf(messages ?? [], newFrom)}
+            entries={entries}
             names={names}
             newFrom={newFrom}
             openThread={thread}
@@ -261,7 +270,7 @@ function Conversation({
           placeholder={`Message ${short}`}
           disabled={disabled}
           onSent={() => {
-            seen();
+            setNewFrom(null);
             list.current?.scrollTo({ top: 0 });
           }}
         />
@@ -287,7 +296,8 @@ function Thread({
   const heading = useId();
   const { talk, problem } = useTalk(personId, root, 1);
   const messages = talk?.messages;
-  const [newFrom, seen] = useNew(messages);
+  const [newFrom, setNewFrom] = useState<MessageId | null>(null);
+  useMarkRead(messages ?? [], setNewFrom);
   const list = useRef<HTMLDivElement>(null);
   // Everything in a thread is on one level here.
   const flat = (messages ?? []).map((message) => ({ ...message, reply_to: null }));
@@ -348,7 +358,7 @@ function Thread({
         placeholder="Reply"
         disabled={first ? disabled : "You can't reply to a deleted message"}
         onSent={() => {
-          seen();
+          setNewFrom(null);
           list.current?.scrollTo({ top: 0 });
         }}
       />
@@ -359,9 +369,11 @@ function Thread({
 const isWatched = () => document.visibilityState === "visible" && document.hasFocus();
 
 /** Marks what is on screen as read, and remembers where the unread ones started. */
-function useNew(messages: readonly Message[] | undefined) {
-  const [newFrom, setNewFrom] = useState<MessageId | null>(null);
-  const unread = messages?.filter(({ read }) => !read).map(({ id }) => id) ?? [];
+function useMarkRead(
+  messages: readonly Message[],
+  setNewFrom: Dispatch<SetStateAction<MessageId | null>>,
+) {
+  const unread = messages.filter(({ read }) => !read).map(({ id }) => id);
   const list = unread.join();
   useEffect(() => {
     const ids = list === "" ? [] : (list.split(",") as MessageId[]);
@@ -378,8 +390,7 @@ function useNew(messages: readonly Message[] | undefined) {
       window.removeEventListener("focus", mark);
       document.removeEventListener("visibilitychange", mark);
     };
-  }, [list]);
-  return [newFrom, () => setNewFrom(null)] as const;
+  }, [list, setNewFrom]);
 }
 
 function More({

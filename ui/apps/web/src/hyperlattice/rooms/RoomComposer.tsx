@@ -90,7 +90,7 @@ export function RoomComposer({
         <textarea
           ref={field}
           aria-label={`Message ${name}`}
-          placeholder={empty ? "Choose a bot for this chat first" : `Message ${name}`}
+          placeholder={empty ? "Add an AI to this chat first" : `Message ${name}`}
           disabled={empty}
           rows={1}
           value={draft}
@@ -100,18 +100,20 @@ export function RoomComposer({
         />
         <div className="flex items-end gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap gap-1">
-            {bots.length > 1
-              ? [...bots.map((bot) => bot.name), "everyone"].map((who) => (
-                  <Button
-                    key={who}
-                    size="xs"
-                    variant="ghost"
-                    aria-label={`Mention ${who}`}
-                    onClick={() => mention(who)}
-                  >
-                    <span className="max-w-40 truncate">@{who}</span>
-                  </Button>
-                ))
+            {bots.length > 0
+              ? [...bots.map((bot) => bot.name), ...(bots.length > 1 ? ["everyone"] : [])].map(
+                  (who) => (
+                    <Button
+                      key={who}
+                      size="xs"
+                      variant="ghost"
+                      aria-label={`Mention ${who}`}
+                      onClick={() => mention(who)}
+                    >
+                      <span className="max-w-40 truncate">@{who}</span>
+                    </Button>
+                  ),
+                )
               : null}
           </div>
           {over > 0 ? (
@@ -130,11 +132,11 @@ export function RoomComposer({
           </button>
         </div>
       </div>
-      {bots.length > 1 ? (
+      {bots.length > 0 ? (
         <p role="status" className="px-2 text-muted-foreground text-xs">
           {called.length > 0
             ? `Goes to ${sayList(called.map((bot) => bot.name))}`
-            : "Mention a bot with @ to call it. Bots see this with the next message to them."}
+            : "Mention an AI to ask for a reply. This message stays in the group history."}
         </p>
       ) : null}
     </div>

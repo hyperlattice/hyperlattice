@@ -246,13 +246,14 @@ beforeEach(async () => {
 
 it("makes a chat with a new bot", async () => {
   await using _ = await render(<App />, { router: "/" });
-  await userEvent.click(row("Bring your own bot"));
+  await userEvent.click(row("Start a group chat"));
   await expect.element(field("Name")).toHaveFocus();
   await userEvent.fill(field("Name"), "Release");
   await expect.element(button("Create group chat")).toBeDisabled();
 
-  await userEvent.click(button("Add a bot"));
-  await expect.element(page.getByRole("heading", { name: "Add a bot" })).toBeVisible();
+  await userEvent.click(button("Add an AI"));
+  await userEvent.click(button("Webhook"));
+  await expect.element(page.getByRole("heading", { name: "Add an AI" })).toBeVisible();
   await expect.element(page.getByText(/last 20 messages/)).toBeInTheDocument();
   await expect.element(page.getByText(/temporary Cloudflare address/)).toBeInTheDocument();
   await userEvent.fill(field("Name"), "Grok");
@@ -272,7 +273,7 @@ it("makes a chat with a new bot", async () => {
   // The chat's form is as it was, with the new bot in it.
   await expect.element(page.getByRole("checkbox", { name: "Grok" })).toBeChecked();
   await expect.element(field("Name")).toHaveValue("Release");
-  await userEvent.click(page.getByRole("combobox", { name: "Bots may speak first" }));
+  await userEvent.click(page.getByRole("combobox", { name: "Scheduled check-ins" }));
   await userEvent.click(page.getByRole("option", { name: "Every 4 hours" }));
   await userEvent.click(button("Create group chat"));
   await expect.element(page.getByRole("heading", { name: "Release" })).toBeVisible();
@@ -373,7 +374,7 @@ it("says who a message goes to in a chat with several bots", async () => {
   await using _ = await render(<App />, { router: AT });
   const goes = page.getByText(/^Goes to/);
   await userEvent.fill(field("Message Release"), "Ship it");
-  await expect.element(page.getByText(/^Mention a bot with @ to call it\. Bots/)).toBeVisible();
+  await expect.element(page.getByText(/^Mention an AI to ask for a reply/)).toBeVisible();
   await userEvent.click(button("Mention Grok"));
   await expect.element(field("Message Release")).toHaveValue("Ship it @Grok ");
   await expect.element(field("Message Release")).toHaveFocus();
@@ -465,7 +466,7 @@ it("deletes a bot and a chat after asking", async () => {
   await expect.element(page.getByRole("alertdialog", { name: "Delete Release?" })).toBeVisible();
   expect(did("remove room")).toEqual([]);
   await userEvent.click(button("Delete"));
-  await expect.element(row("Bring your own bot")).toBeVisible();
+  await expect.element(row("Start a group chat")).toBeVisible();
   expect(did("remove room")).toEqual([{ do: "remove room", id: ROOM }]);
   await expect.element(page.getByText("Who do you want to write to?")).toBeVisible();
 });

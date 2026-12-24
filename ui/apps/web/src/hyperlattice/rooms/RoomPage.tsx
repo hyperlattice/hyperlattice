@@ -1,4 +1,4 @@
-import type { Room, RoomBot, RoomId } from "@t3tools/contracts";
+import { roomProvider, type Room, type RoomBot, type RoomId } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 import { EllipsisIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -48,7 +48,7 @@ export function RoomPage({ id, you }: { id: RoomId; you: string }) {
         <Initial name={room.name} className="size-6 shrink-0 rounded-[28%]" />
         <h1 className="truncate font-semibold text-sm">{room.name}</h1>
         <span className="min-w-0 flex-1 truncate text-muted-foreground text-xs">
-          {bots.length === 0 ? "No bots" : sayList(bots.map(({ name }) => name))}
+          {bots.length === 0 ? "No participants" : sayList(bots.map(({ name }) => name))}
         </span>
         <More room={room} />
       </WorkspacePageHeader>
@@ -89,9 +89,11 @@ const Start = ({ room, bots }: { room: Room; bots: readonly RoomBot[] }) => (
     <p className="pt-3 font-semibold">{room.name}</p>
     <Hint>
       This is the start of the chat.{" "}
-      {bots.length > 1
-        ? "Mention a bot with @ to call it."
-        : `Everything you write here goes to ${bots[0]?.name ?? "its bot"}.`}
+      {bots.length === 0
+        ? "Add an AI to start chatting."
+        : bots.length === 1 && bots[0] && !roomProvider(bots[0].url)
+          ? `Everything you write here goes to ${bots[0].name}.`
+          : "Select a name below or type @ to mention an AI."}
     </Hint>
   </div>
 );

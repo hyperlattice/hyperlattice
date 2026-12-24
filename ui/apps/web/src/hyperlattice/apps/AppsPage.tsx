@@ -19,7 +19,7 @@ import { Spinner } from "../../components/ui/spinner";
 import { ownsTitleBar } from "../../env";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { readLocalApi } from "../../localApi";
-import { Initial } from "../Initial";
+import { AppIcon } from "./AppIcon";
 import { describe, useAction } from "../links";
 import { Hint, Problem } from "../people/parts";
 import {
@@ -36,10 +36,23 @@ import {
 import { keepPlaced } from "./place";
 import { RemoveApp } from "./RemoveApp";
 
-export type AppsSearch = { app?: string | undefined };
+import { SessionView } from "../shell/Sessions";
+export type AppsSearch = {
+  session?: string | undefined;
+  machine?: string | undefined;
+  app?: string | undefined;
+};
 
 export function AppsPage({ search }: { search: AppsSearch }) {
   const { apps, pages, problem } = useApps();
+  if (search.session && search.machine)
+    return (
+      <SessionView
+        key={search.machine + search.session}
+        session={search.session}
+        machine={search.machine}
+      />
+    );
   const app = apps?.mine.find(({ id }) => id === search.app);
   if (app) {
     const page = pages.find(({ id }) => id === app.id);
@@ -76,7 +89,7 @@ const Header = ({ children }: { children: ReactNode }) => (
 
 const get = async (address: string) => readLocalApi()?.shell.openExternal(address);
 
-function Choose({ apps: { mine, more } }: { apps: Apps }) {
+export function Choose({ apps: { mine, more } }: { apps: Apps }) {
   const { history } = useRouter();
   const { busy, problem, run } = useAction();
   const [address, setAddress] = useState("");
@@ -86,8 +99,7 @@ function Choose({ apps: { mine, more } }: { apps: Apps }) {
     <>
       <h2 className="font-medium text-sm">Open another app here</h2>
       <Hint>
-        Each app has its own page and its own sign-in. It sees nothing of Hyperlattice, and its
-        threads stay where it keeps them.
+        Use your own account in each app. Open pages and supported sessions appear in the sidebar.
       </Hint>
       <form
         className="flex items-center gap-2 pt-4"
@@ -174,7 +186,7 @@ const Row = ({
       onClick={onClick}
       className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
     >
-      <Initial name={app.name} className="size-9 shrink-0 rounded-[28%]" />
+      <AppIcon app={app} className="size-9 shrink-0 rounded-[28%]" />
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium text-sm">{app.name}</span>
         <span className="block truncate text-muted-foreground text-xs">
@@ -189,7 +201,7 @@ const Row = ({
 /** Fills the page while there is nothing else to see in it. */
 const Notice = ({ app, children }: { app: App; children: ReactNode }) => (
   <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-    <Initial name={app.name} className="size-12 rounded-[28%]" />
+    <AppIcon app={app} className="size-12 rounded-[28%]" />
     {children}
   </div>
 );
@@ -202,7 +214,7 @@ function Missing({ app }: { app: App }) {
   return (
     <Shell>
       <Header>
-        <Initial name={app.name} className="size-6 shrink-0 rounded-[28%]" />
+        <AppIcon app={app} className="size-6 shrink-0 rounded-[28%]" />
         <h1 className="truncate font-semibold text-sm">{app.name}</h1>
       </Header>
       <Notice app={app}>

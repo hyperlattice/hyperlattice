@@ -28,6 +28,8 @@ import {
   SelectValue,
 } from "../../components/ui/select";
 import { cn } from "../../lib/utils";
+import { roomProvider } from "@t3tools/contracts";
+import { AppIcon } from "../apps/AppIcon";
 import { Initial } from "../Initial";
 import { useAction } from "../links";
 import { Hint, Problem } from "../people/parts";
@@ -121,7 +123,7 @@ function Content({
       <DialogHeader>
         <DialogTitle>{room ? "Edit group chat" : "New group chat"}</DialogTitle>
         <DialogDescription>
-          Write with bots that you already have. They keep running where they are.
+          Choose one or more AIs. Mention @Gemini, @ChatGPT or @everyone to ask for a reply.
         </DialogDescription>
       </DialogHeader>
       <form
@@ -133,13 +135,14 @@ function Content({
       >
         <DialogPanel>
           <NameField value={name} placeholder="Release" onChange={setName} />
-          <section className="space-y-2" aria-label="Bots">
-            <h3 className="font-medium text-sm">Bots</h3>
+          <section className="space-y-2" aria-label="Participants">
+            <h3 className="font-medium text-sm">Participants</h3>
             {bots.length === 0 ? (
-              <Hint>Add a bot that you already have, such as Grok Bot.</Hint>
+              <Hint>Connect an AI with your own API key or webhook.</Hint>
             ) : (
               <ul className="max-h-60 divide-y divide-border/65 overflow-y-auto rounded-lg border border-border/65">
                 {bots.map((entry) => {
+                  const provider = roomProvider(entry.url);
                   const on = chosen.includes(entry.id);
                   const fixed = busy || (full && !on);
                   return (
@@ -161,7 +164,14 @@ function Content({
                             )
                           }
                         />
-                        <Initial name={entry.name} className="size-6 shrink-0 rounded-[28%]" />
+                        {provider ? (
+                          <AppIcon
+                            app={{ name: provider.name, site: null }}
+                            className="size-6 shrink-0 rounded-[28%]"
+                          />
+                        ) : (
+                          <Initial name={entry.name} className="size-6 shrink-0 rounded-[28%]" />
+                        )}
                         <span className="min-w-0 flex-1">
                           <span className="block truncate font-medium text-sm">{entry.name}</span>
                           {entry.problem ? (
@@ -184,16 +194,16 @@ function Content({
                 })}
               </ul>
             )}
-            {full ? <Hint>A chat can have up to {ROOM_MAX_BOTS} bots.</Hint> : null}
+            {full ? <Hint>A chat can have up to {ROOM_MAX_BOTS} participants.</Hint> : null}
             <Button size="sm" variant="outline" onClick={() => setBot("new")}>
               <PlusIcon />
-              Add a bot
+              Add an AI
             </Button>
           </section>
           <section className="space-y-1.5">
             <div className="flex items-center gap-3">
               <h3 id={often} className="min-w-0 flex-1 font-medium text-sm">
-                Bots may speak first
+                Scheduled check-ins
               </h3>
               <Select
                 value={checkIn}
@@ -217,7 +227,7 @@ function Content({
               {checkIn === OFF
                 ? "They only answer when they are called."
                 : "They are asked this often whether they have news, while Hyperlattice is open."}{" "}
-              Each check-in is a run on each bot's plan.
+              Each check-in calls every participant and may incur charges.
             </p>
           </section>
         </DialogPanel>

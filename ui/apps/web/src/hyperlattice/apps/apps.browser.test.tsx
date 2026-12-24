@@ -1,4 +1,5 @@
 import "../../index.css";
+import { ThreadId } from "@t3tools/contracts";
 
 import { useLocation } from "@tanstack/react-router";
 import { type ReactNode, StrictMode } from "react";
@@ -21,12 +22,19 @@ vi.mock("../../state/entities", async (original) => ({
   useQuietThreadShells: () => world.threads,
 }));
 
+const openDraft = vi.fn(async () => ({ threadId: ThreadId.make("local-draft") }));
+vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => openDraft }));
+vi.mock("../../hooks/useScratchProject", () => ({ useScratchProject: () => ({}) }));
+
 install();
+const { Launcher } = await import("../shell/Launcher");
+const { useLaunchTerminal } = await import("../shell/launch");
 const { People } = await import("../People");
+const { Sessions } = await import("../shell/Sessions");
 const { AppsPage } = await import("./AppsPage");
 const { SidebarProvider } = await import("../../components/ui/sidebar");
 
-function App(): ReactNode {
+function App({ sessions = false }: { sessions?: boolean } = {}): ReactNode {
   const { pathname, search } = useLocation();
   return (
     <StrictMode>
@@ -40,6 +48,7 @@ function App(): ReactNode {
               onOpenThread={() => {}}
               active={null}
             />
+            {sessions ? <Sessions query="" /> : null}
           </div>
           {pathname === "/apps" ? <AppsPage search={search as object} /> : <p>Elsewhere</p>}
         </div>
@@ -60,6 +69,47 @@ beforeEach(async () => {
   await page.viewport(1280, 800);
   reset();
   resetApps();
+});
+
+it("starts each CLI only once and in the selected local draft", async () => {
+  const run = vi.fn(async () => {});
+  function Target() {
+    useLaunchTerminal(
+      { environmentId: primary, threadId: ThreadId.make("local-draft") },
+      true,
+      run,
+    );
+    return <Launcher />;
+  }
+  await using _ = await render(
+    <StrictMode>
+      <SidebarProvider>
+        <Target />
+      </SidebarProvider>
+    </StrictMode>,
+    { router: "/" },
+  );
+  await userEvent.click(page.getByRole("button", { name: "Claude Code", exact: true }));
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  expect(run).toHaveBeenCalledWith(
+    expect.objectContaining({ command: "claude" }),
+    expect.objectContaining({ preferNewTerminal: true }),
+  );
+  await userEvent.click(page.getByRole("button", { name: "Terminal", exact: true }));
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ command: "" }), expect.anything());
+});
+
+it("opens a shared session without duplicating a native thread", async () => {
+  await using _ = await render(<App sessions />, { router: "/" });
+  await expect.element(page.getByText("Review the build")).toBeVisible();
+  expect(page.getByText("Rewrite the map tiles").elements()).toHaveLength(0);
+  await userEvent.click(page.getByText("Review the build"));
+  await expect.element(page.getByText("Review the release")).toBeVisible();
+  expect(calls).toContainEqual({
+    method: "chat",
+    params: expect.objectContaining({ machine: "mac", thread: "external" }),
+  });
 });
 
 it("opens an app beside the sidebar, once, and says whose page it is", async () => {

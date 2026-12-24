@@ -58,7 +58,16 @@ it("says which day it was", () => {
   const now = new Date(2026, 11, 22, 0, 5);
   expect(dayOf(new Date(2026, 11, 22, 0, 1).toISOString(), now)).toBe("Today");
   expect(dayOf(new Date(2026, 11, 21, 23, 59).toISOString(), now)).toBe("Yesterday");
-  expect(dayOf(new Date(2025, 0, 2).toISOString(), now)).toContain("2025");
+  for (const date of [new Date(2025, 0, 2, 0, 1), new Date(2026, 6, 2, 23, 59)]) {
+    expect(dayOf(date.toISOString(), now)).toBe(
+      date.toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+      }),
+    );
+  }
+  expect(dayOf("invalid", now)).toBe("Invalid Date");
 });
 
 it("leads to a thread", () => {

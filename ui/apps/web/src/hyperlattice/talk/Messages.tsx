@@ -4,16 +4,14 @@ import type { ReactNode } from "react";
 import ChatMarkdown from "../../components/ChatMarkdown";
 import { Button } from "../../components/ui/button";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
-import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { Initial } from "../Initial";
 import { menuHandlers } from "../people/Tile";
 import { dayOf, type Entry } from "./order";
 import type { Message, MessageId } from "./talks";
+import { copyMessage, useMessageDisplay } from "./useMessageDisplay";
 
 export type Names = { you: string; them: string };
 
@@ -34,12 +32,14 @@ export function Messages({
   /** Not in a thread: threads have one level. */
   onOpenThread?: (message: MessageId) => void;
 }) {
+  const display = useMessageDisplay();
   return (
     <ol className="flex flex-col">
       {entries.map(({ message, replies, heads }) => (
         <li key={message.id} data-message-id={message.id}>
           {message.id === newFrom ? <NewLine /> : null}
           <Bubble
+            display={display}
             message={message}
             names={names}
             heads={heads}
@@ -66,6 +66,7 @@ const NewLine = () => (
 );
 
 function Bubble({
+  display,
   message,
   names,
   heads,
@@ -73,6 +74,7 @@ function Bubble({
   onReply,
   children,
 }: {
+  display: ReturnType<typeof useMessageDisplay>;
   message: Message;
   names: Names;
   heads: boolean;
@@ -80,12 +82,10 @@ function Bubble({
   onReply?: () => void;
   children: ReactNode;
 }) {
-  const environment = usePrimaryEnvironmentId();
-  const format = usePrimarySettings((settings) => settings.timestampFormat);
-  const { copyToClipboard } = useCopyToClipboard();
   const name = nameOf(message, names);
-  const time = formatShortTimestamp(message.at, format);
-  const copy = () => copyToClipboard(message.text);
+  const time = formatShortTimestamp(message.at, display.format);
+  const day = dayOf(message.at);
+  const copy = () => copyMessage(message.text);
   const { onContextMenu } = menuHandlers((at, source) => {
     void readLocalApi()
       ?.contextMenu.show(
@@ -104,7 +104,7 @@ function Bubble({
   });
   return (
     <article
-      aria-label={`${name}, ${dayOf(message.at)}, ${time}`}
+      aria-label={`${name}, ${day}, ${time}`}
       onContextMenu={(event) => {
         // Links and selected text keep their own menu.
         const target = event.target as Element;
@@ -134,14 +134,14 @@ function Bubble({
           <p className="flex items-baseline gap-2">
             <span className="truncate font-semibold text-sm">{name}</span>
             <time dateTime={message.at} className="shrink-0 text-muted-foreground text-xs">
-              {dayOf(message.at)}, {time}
+              {day}, {time}
             </time>
           </p>
         ) : null}
         <ChatMarkdown
           text={message.text}
           cwd={undefined}
-          environmentId={environment ?? undefined}
+          environmentId={display.environment}
           lineBreaks
           parseRawHtml={false}
           className="text-sm"

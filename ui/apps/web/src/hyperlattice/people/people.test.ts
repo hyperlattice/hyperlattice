@@ -33,6 +33,23 @@ it("lists you first, then who is online, then the others", () => {
   ]);
 });
 
+it("keeps working threads in order on the first environment for each device", () => {
+  reset((next) => {
+    next.environments.push({
+      ...next.environments[1]!,
+      environmentId: "duplicate" as never,
+      displayUrl: "http://localhost:47431/also-sam",
+    });
+    next.threads.push({ ...next.threads[1]!, environmentId: primary, id: "other" as never });
+  });
+  const sam = find("Sam");
+  expect(sam.devices.map(({ working }) => working.map(({ threadId }) => threadId))).toEqual([
+    ["t2", "t3"],
+    [],
+  ]);
+  expect(find("Roy").devices[0]?.working.map(({ threadId }) => threadId)).toEqual(["other"]);
+});
+
 it("tells in both directions whose AI may be used", () => {
   reset();
   expect(say(find("Sam"))).toEqual(["Claude, Codex", "Claude"]);

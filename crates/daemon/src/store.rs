@@ -53,6 +53,32 @@ pub struct ChangeFilter {
     pub limit: usize,
 }
 
+/// Indexed fields of a change, including the latest attribution. Readers that don't
+/// display hunks can skip decompressing and parsing the event body.
+pub(crate) struct ChangeInfo {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub worktree: WorktreeId,
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub author: Author,
+}
+
+const CHANGE_COLUMNS: &str = "seq, at, worktree, path, before, after, author";
+
+fn read_change(row: &rusqlite::Row<'_>) -> Result<ChangeInfo> {
+    Ok(ChangeInfo {
+        seq: row.get::<_, i64>(0)? as u64,
+        at: DateTime::from_timestamp_millis(row.get(1)?).unwrap_or_default(),
+        worktree: row.get_ref(2)?.as_str()?.parse().map_err(invalid)?,
+        path: row.get(3)?,
+        before: row.get(4)?,
+        after: row.get(5)?,
+        author: serde_json::from_str(row.get_ref(6)?.as_str()?).map_err(invalid)?,
+    })
+}
+
 type Result<T> = rusqlite::Result<T>;
 
 impl Store {
@@ -223,7 +249,11 @@ impl Store {
         moved: Option<&Worktree>,
         files: &[Observed],
     ) -> Result<Vec<Event>> {
+        if moved.is_none() && files.is_empty() {
+            return Ok(Vec::new());
+        }
         let transaction = self.connection.transaction()?;
+        let tree = worktree.to_string();
         let mut events = Vec::new();
         if let Some(moved) = moved {
             transaction.execute(
@@ -250,24 +280,27 @@ impl Store {
             }
             match &file.state {
                 Some(content) => {
-                    if let Some(content) = content {
+                    if let Some(content) = content
+                        && !(file.change.is_some()
+                            && file.contents.iter().any(|c| c.hash == content.hash))
+                    {
                         insert_blob(&transaction, content)?;
                     }
-                    transaction.execute(
-                        "INSERT INTO files (worktree, path, hash) VALUES (?1, ?2, ?3)
+                    transaction
+                        .prepare_cached(
+                            "INSERT INTO files (worktree, path, hash) VALUES (?1, ?2, ?3)
                          ON CONFLICT (worktree, path) DO UPDATE SET hash = excluded.hash",
-                        params![
-                            worktree.to_string(),
+                        )?
+                        .execute(params![
+                            tree,
                             file.path,
                             content.as_ref().map(|content| &content.hash)
-                        ],
-                    )?;
+                        ])?;
                 }
                 None => {
-                    transaction.execute(
-                        "DELETE FROM files WHERE worktree = ?1 AND path = ?2",
-                        params![worktree.to_string(), file.path],
-                    )?;
+                    transaction
+                        .prepare_cached("DELETE FROM files WHERE worktree = ?1 AND path = ?2")?
+                        .execute(params![tree, file.path])?;
                 }
             }
         }
@@ -427,6 +460,15 @@ impl Store {
         self.documents("SELECT body FROM worktrees")
     }
 
+    pub(crate) fn worktree(&self, id: WorktreeId) -> Result<Option<Worktree>> {
+        self.connection
+            .prepare_cached("SELECT body FROM worktrees WHERE id = ?1")?
+            .query_row([id.to_string()], |row| {
+                serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(invalid)
+            })
+            .optional()
+    }
+
     fn documents<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let mut statement = self.connection.prepare_cached(sql)?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -468,45 +510,39 @@ impl Store {
 
     /// The files that differed from `HEAD` when the worktree was last observed.
     pub fn tracked(&self, worktree: WorktreeId) -> Result<HashMap<String, Option<Content>>> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT path, hash FROM files WHERE worktree = ?1")?;
-        let rows = statement.query_map([worktree.to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        rows.map(|row| {
-            let (path, hash) = row?;
-            let content = match hash {
-                Some(hash) => self.content(&hash)?,
-                None => None,
-            };
-            Ok((path, content))
-        })
-        .collect()
+        self.tracked_where(worktree, |_| true)
+    }
+
+    /// Only inflate file contents that will actually be compared.
+    pub(crate) fn tracked_where(
+        &self,
+        worktree: WorktreeId,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<HashMap<String, Option<Content>>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT b.opaque, b.data, f.path, b.hash FROM files AS f
+                LEFT JOIN blobs AS b ON b.hash = f.hash WHERE f.worktree = ?1",
+        )?;
+        let mut rows = statement.query([worktree.to_string()])?;
+        let mut files = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let path = row.get_ref(2)?.as_str()?;
+            if include(path) {
+                let content = row
+                    .get::<_, Option<String>>(3)?
+                    .map(|hash| read_content(row, hash))
+                    .transpose()?;
+                files.insert(path.to_owned(), content);
+            }
+        }
+        Ok(files)
     }
 
     pub fn content(&self, hash: &str) -> Result<Option<Content>> {
         self.connection
             .prepare_cached("SELECT opaque, data FROM blobs WHERE hash = ?1")?
-            .query_row([hash], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .optional()?
-            .map(|(opaque, data)| {
-                let data = match opaque.as_deref() {
-                    Some("too_large") => Data::Opaque(Opaque::TooLarge),
-                    Some(_) => Data::Opaque(Opaque::Binary),
-                    None => {
-                        let text = zstd::decode_all(data.as_slice()).map_err(invalid)?;
-                        Data::Text(String::from_utf8(text).map_err(invalid)?.into())
-                    }
-                };
-                Ok(Content {
-                    hash: hash.to_owned(),
-                    data,
-                })
-            })
-            .transpose()
+            .query_row([hash], |row| read_content(row, hash.to_owned()))
+            .optional()
     }
 
     /// Events in the order they were logged, or `None` if some after `seq` were pruned.
@@ -527,9 +563,60 @@ impl Store {
 
     /// File changes with the best attribution known now.
     pub fn changes(&self, filter: &ChangeFilter) -> Result<Vec<Event>> {
-        let mut sql = "SELECT seq, at, body, author FROM events \
-                       WHERE type = 'change' AND seq > ?"
-            .to_owned();
+        self.select_changes(filter, "seq, at, body, author", read_event)
+    }
+
+    pub(crate) fn change_info(&self, filter: &ChangeFilter) -> Result<Vec<ChangeInfo>> {
+        self.select_changes(filter, CHANGE_COLUMNS, read_change)
+    }
+
+    pub(crate) fn change_at(&self, seq: u64) -> Result<Option<ChangeInfo>> {
+        self.connection
+            .prepare_cached(&format!(
+                "SELECT {CHANGE_COLUMNS} FROM events WHERE seq = ?1 AND type = 'change'"
+            ))?
+            .query_row([seq as i64], read_change)
+            .optional()
+    }
+
+    /// Stream the latest edits through the target, oldest first. Sort only sequence
+    /// numbers so large event bodies need not be held in memory together.
+    pub(crate) fn replay(
+        &self,
+        target: &ChangeInfo,
+        limit: usize,
+        mut visit: impl FnMut(FileChange) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT seq, at, body, author FROM events WHERE seq IN (
+                 SELECT seq FROM events WHERE type = 'change' AND worktree = ?1
+                     AND path = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT ?4
+             ) ORDER BY seq",
+        )?;
+        let rows = statement.query_map(
+            params![
+                target.worktree.to_string(),
+                target.path,
+                target.seq as i64,
+                limit as i64
+            ],
+            read_event,
+        )?;
+        for event in rows {
+            if let EventBody::Change(change) = event?.body {
+                visit(change)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn select_changes<T>(
+        &self,
+        filter: &ChangeFilter,
+        columns: &str,
+        read: impl FnMut(&rusqlite::Row<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut sql = format!("SELECT {columns} FROM events WHERE type = 'change' AND seq > ?");
         let mut values = vec![Sql::Integer(filter.after as i64)];
         if let Some(until) = filter.until {
             sql.push_str(" AND seq <= ?");
@@ -556,7 +643,7 @@ impl Store {
         });
         values.push(Sql::Integer(filter.limit.max(1) as i64));
         let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(values), read_event)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(values), read)?;
         rows.collect()
     }
 
@@ -578,13 +665,13 @@ impl Store {
     }
 
     /// Changes since `since` whose author is not certain.
-    pub fn unsettled(&self, since: DateTime<Utc>) -> Result<Vec<Event>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT seq, at, body, author FROM events
+    pub(crate) fn unsettled(&self, since: DateTime<Utc>) -> Result<Vec<ChangeInfo>> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {CHANGE_COLUMNS} FROM events
              WHERE type = 'change' AND at >= ?1 AND author NOT LIKE '%\"certain\"%'
              ORDER BY seq",
-        )?;
-        let rows = statement.query_map([since.timestamp_millis()], read_event)?;
+        ))?;
+        let rows = statement.query_map([since.timestamp_millis()], read_change)?;
         rows.collect()
     }
 
@@ -724,9 +811,20 @@ fn insert_blob(transaction: &Transaction<'_>, content: &Content) -> Result<()> {
         .map(drop)
 }
 
+fn read_content(row: &rusqlite::Row<'_>, hash: String) -> Result<Content> {
+    let data = match row.get::<_, Option<String>>(0)?.as_deref() {
+        Some("too_large") => Data::Opaque(Opaque::TooLarge),
+        Some(_) => Data::Opaque(Opaque::Binary),
+        None => {
+            let text = zstd::decode_all(row.get_ref(1)?.as_blob()?).map_err(invalid)?;
+            Data::Text(String::from_utf8(text).map_err(invalid)?.into())
+        }
+    };
+    Ok(Content { hash, data })
+}
+
 fn read_event(row: &rusqlite::Row<'_>) -> Result<Event> {
-    let data: Vec<u8> = row.get(2)?;
-    let text = zstd::decode_all(data.as_slice()).map_err(invalid)?;
+    let text = zstd::decode_all(row.get_ref(2)?.as_blob()?).map_err(invalid)?;
     let mut body: EventBody = serde_json::from_slice(&text).map_err(invalid)?;
     if let EventBody::Change(change) = &mut body
         && let Some(author) = row.get::<_, Option<String>>(3)?
@@ -802,6 +900,90 @@ mod tests {
             store.content(change.before.as_ref().unwrap()).unwrap(),
             Some(Content::new(b"1\n"))
         );
+    }
+
+    #[test]
+    fn replay_preserves_attribution_across_checkouts_and_binary_edits() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let first = Author::Thread {
+            thread: SessionId::from_u128(7),
+            certainty: Certainty::Certain,
+        };
+        let files = [
+            observed("a", Some("base\n"), Some("base\nadded\n")),
+            observed("b", None, Some("elsewhere\n")),
+            observed(
+                "a",
+                Some("checkout\nadded\n"),
+                Some("checkout\nadded\nlast\n"),
+            ),
+            observed("a", Some("checkout\nadded\nlast\n"), Some("binary\0")),
+            observed("a", Some("binary\0"), Some("text again\n")),
+        ];
+        store.observe(TREE, None, &files).unwrap();
+        store.attribute(1, first).unwrap();
+        let revision = crate::query::revision(&store, 3).unwrap();
+        assert_eq!(revision.before.as_deref(), Some("checkout\nadded\n"));
+        assert_eq!(revision.after.as_deref(), Some("checkout\nadded\nlast\n"));
+        assert_eq!(revision.authors, [first, Author::Unknown]);
+        assert_eq!(revision.lines, [None, Some(0), Some(1)]);
+        assert!(crate::query::revision(&store, 4).unwrap().lines.is_empty());
+        let revision = crate::query::revision(&store, 5).unwrap();
+        assert_eq!(revision.lines, [Some(0)]);
+        assert_eq!(revision.authors, [Author::Unknown]);
+        assert!(crate::query::revision(&store, 6).is_err());
+
+        let mut visits = Vec::new();
+        let target = store.change_at(5).unwrap().unwrap();
+        store
+            .replay(&target, 2, |change| {
+                visits.push(change.after);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visits, [target.before, target.after]);
+    }
+
+    #[test]
+    fn metadata_queries_do_not_decode_diffs_or_unrelated_files() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        store
+            .observe(
+                TREE,
+                None,
+                &[
+                    observed("a", None, Some("one")),
+                    observed("b", None, Some("two")),
+                    observed("c", Some("three"), None),
+                ],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute("UPDATE events SET body = X'00'", [])
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE blobs SET data = X'00' WHERE hash = ?1",
+                [Content::new(b"two").hash],
+            )
+            .unwrap();
+        let changes = store
+            .change_info(&ChangeFilter {
+                worktrees: vec![TREE],
+                newest: true,
+                until: Some(2),
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changes[0].path, "b");
+        assert_eq!(store.unsettled(DateTime::UNIX_EPOCH).unwrap().len(), 3);
+        let files = store.tracked_where(TREE, |p| p != "b").unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files["a"], Some(Content::new(b"one")));
+        assert_eq!(files["c"], None);
     }
 
     #[test]

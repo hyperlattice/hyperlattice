@@ -1,26 +1,19 @@
 use super::{
-    AccountRef, Builder, CachedHeader, FileFingerprint, Found, HeaderScanCache, Source,
+    Builder, CachedHeader, Found, HeaderScanCache, SessionFile, SessionLogs, Source,
     collect_fingerprint_tree, lines, parallel_filter_map, scan_header, title_from,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(
-    account: &AccountRef,
-    dir: &Path,
-    limit: usize,
-    cache: Option<&HeaderScanCache>,
-) -> Vec<Found> {
-    let mut files = Vec::new();
-    collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| name.ends_with(".jsonl"));
-    let mut candidates: Vec<_> = files
-        .into_iter()
-        .filter_map(|path| Some((FileFingerprint::at(&path)?, path)))
-        .collect();
-    candidates.sort_by_key(|(stamp, _)| std::cmp::Reverse(stamp.modified_key()));
-    candidates.truncate(limit);
-    parallel_filter_map(&candidates, |(stamp, path)| {
+pub(super) fn files(dir: &Path) -> Vec<SessionFile> {
+    let mut paths = Vec::new();
+    collect_fingerprint_tree(dir, 0, 1, &mut paths, &|name| name.ends_with(".jsonl"));
+    super::recently_modified(paths)
+}
+
+pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
+    parallel_filter_map(&logs.files, |(stamp, path)| {
         let key = format!("pi:{}", path.display());
         let (native_id, cwd, title) = match cache.and_then(|cache| cache.get(&key, *stamp)) {
             Some(CachedHeader::Pi { id, cwd, title }) => (id, cwd, title),
@@ -41,7 +34,7 @@ pub(super) fn scan(
             }
         };
         Some(Found {
-            account: account.clone(),
+            account: logs.account.clone(),
             source: Source::Pi(path.clone()),
             native_id,
             title,

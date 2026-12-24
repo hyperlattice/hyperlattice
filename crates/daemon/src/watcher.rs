@@ -33,8 +33,10 @@ pub enum Outcome {
     Gone,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Poke {
-    Path(PathBuf),
+    /// Worktree-relative, with forward slashes, ready for the observer.
+    Path(String),
     /// HEAD or the index moved.
     Git,
     /// The operating system dropped events.
@@ -86,8 +88,9 @@ fn run(
             None
         }
     };
+    let dot_git = root.join(".git");
     let mut look = |scope: &Scope| -> bool {
-        if !root.join(".git").exists() {
+        if !dot_git.exists() {
             report(id, Outcome::Gone);
             return false;
         }
@@ -107,7 +110,7 @@ fn run(
     loop {
         let mut batch = Batch::default();
         match incoming.recv_timeout(next_sweep.saturating_duration_since(Instant::now())) {
-            Ok(poke) => batch.add(&root, poke),
+            Ok(poke) => batch.add(poke),
             Err(RecvTimeoutError::Timeout) => batch.everything = true,
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -117,20 +120,32 @@ fn run(
             let wait = timing
                 .debounce
                 .min(deadline.saturating_duration_since(Instant::now()));
+            // recv_timeout(0) still succeeds while writers keep the queue full.
+            if wait.is_zero() {
+                break;
+            }
             match incoming.recv_timeout(wait) {
-                Ok(poke) => batch.add(&root, poke),
+                Ok(poke) => batch.add(poke),
                 Err(_) => break,
             }
         }
-        if batch.git && last_git.elapsed() < GIT_INTERVAL {
-            std::thread::sleep(GIT_INTERVAL - last_git.elapsed());
+        if batch.stop {
+            return;
+        }
+        if batch.git
+            && let Some(wait) = GIT_INTERVAL.checked_sub(last_git.elapsed())
+        {
+            std::thread::sleep(wait);
         }
         // During a checkout, files change before HEAD does.
-        if !batch.stop && wait_until_free(&root) {
+        if wait_until_free(&root) {
             std::thread::sleep(timing.debounce);
         }
-        while let Ok(poke) = incoming.try_recv() {
-            batch.add(&root, poke);
+        while !batch.stop
+            && Instant::now() < deadline
+            && let Ok(poke) = incoming.try_recv()
+        {
+            batch.add(poke);
         }
         if batch.stop {
             return;
@@ -138,15 +153,11 @@ fn run(
         if let Some(files) = &mut files {
             files.follow(&batch.paths);
         }
-        let scope = if batch.everything || batch.git {
+        let scope = batch.into_scope(next_sweep);
+        if matches!(scope, Scope::Everything) {
             last_git = Instant::now();
-            next_sweep = Instant::now() + timing.sweep;
-            Scope::Everything
-        } else if batch.paths.is_empty() {
-            continue;
-        } else {
-            Scope::Paths(batch.paths)
-        };
+            next_sweep = last_git + timing.sweep;
+        }
         if !look(&scope) {
             return;
         }
@@ -162,17 +173,23 @@ struct Batch {
 }
 
 impl Batch {
-    fn add(&mut self, root: &Path, poke: Poke) {
+    fn add(&mut self, poke: Poke) {
         match poke {
-            Poke::Path(path) => match relative(root, &path) {
-                Some(path) if !path.is_empty() => {
-                    self.paths.insert(path);
-                }
-                _ => self.everything = true,
-            },
+            Poke::Path(path) => {
+                self.paths.insert(path);
+            }
             Poke::Git => self.git = true,
             Poke::Rescan => self.everything = true,
             Poke::Stop => self.stop = true,
+        }
+    }
+
+    fn into_scope(self, next_sweep: Instant) -> Scope {
+        // A queued path can win the receive even when the sweep is overdue.
+        if self.everything || self.git || Instant::now() >= next_sweep {
+            Scope::Everything
+        } else {
+            Scope::Paths(self.paths)
         }
     }
 }
@@ -194,21 +211,24 @@ pub fn relative(root: &Path, path: &Path) -> Option<String> {
     for expected in root.components() {
         let found = rest.next()?;
         let (found, expected) = (found.as_os_str(), expected.as_os_str());
-        let same = if cfg!(any(windows, target_os = "macos")) {
-            hl_core::paths::identity_text(Path::new(found)).to_lowercase()
-                == hl_core::paths::identity_text(Path::new(expected)).to_lowercase()
-        } else {
-            found == expected
-        };
-        if !same {
+        if found == expected {
+            continue;
+        }
+        if !cfg!(any(windows, target_os = "macos"))
+            || hl_core::paths::identity_text(Path::new(found)).to_lowercase()
+                != hl_core::paths::identity_text(Path::new(expected)).to_lowercase()
+        {
             return None;
         }
     }
-    Some(
-        rest.map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
+    let mut result = String::with_capacity(rest.as_path().as_os_str().len());
+    for part in rest {
+        if !result.is_empty() {
+            result.push('/');
+        }
+        result.push_str(&part.as_os_str().to_string_lossy());
+    }
+    Some(result)
 }
 
 struct FileWatch {
@@ -223,31 +243,20 @@ impl FileWatch {
     fn new(root: &Path, pokes: &Sender<Poke>, recursive: bool) -> notify::Result<Self> {
         let pokes = pokes.clone();
         let git_dir = git::git_dir(root);
-        let filter = Filter::new(root);
-        let handler = {
-            let (root, git_dir) = (root.to_owned(), git_dir.clone());
-            move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else {
-                    let _ = pokes.send(Poke::Rescan);
-                    return;
-                };
-                if event.need_rescan() {
-                    let _ = pokes.send(Poke::Rescan);
-                }
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                for path in event.paths {
-                    let inside_git = git_dir
-                        .as_deref()
-                        .and_then(|dir| relative(dir, &path))
-                        .or_else(|| relative(&root.join(".git"), &path));
-                    let poke = match inside_git.as_deref() {
-                        Some("HEAD" | "index") => Poke::Git,
-                        Some(_) => continue,
-                        None if filter.ignores(&root, &path) => continue,
-                        None => Poke::Path(path),
-                    };
+        let filter = Filter::new(root, git_dir.as_deref());
+        let handler = move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else {
+                let _ = pokes.send(Poke::Rescan);
+                return;
+            };
+            if event.need_rescan() {
+                let _ = pokes.send(Poke::Rescan);
+            }
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            for path in event.paths {
+                if let Some(poke) = filter.poke(&path) {
                     let _ = pokes.send(poke);
                 }
             }
@@ -300,26 +309,54 @@ impl FileWatch {
 
 /// A quick check that keeps build output from waking the observer. `git status` still has
 /// the last word on what is ignored.
-struct Filter(Gitignore);
+struct Filter {
+    root: PathBuf,
+    /// A linked worktree's Git files can be outside its root.
+    linked: Option<PathBuf>,
+    ignore: Gitignore,
+}
 
 impl Filter {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, git_dir: Option<&Path>) -> Self {
         let mut builder = GitignoreBuilder::new(root);
         builder.add(root.join(".gitignore"));
-        if let Some(dir) = git::git_dir(root) {
+        if let Some(dir) = git_dir {
             builder.add(dir.join("info").join("exclude"));
         }
-        Self(builder.build().unwrap_or_else(|_| Gitignore::empty()))
+        Self {
+            root: root.to_owned(),
+            linked: git_dir
+                .filter(|dir| *dir != root.join(".git"))
+                .map(Path::to_owned),
+            ignore: builder.build().unwrap_or_else(|_| Gitignore::empty()),
+        }
     }
 
-    fn ignores(&self, root: &Path, path: &Path) -> bool {
-        // The matcher panics on paths outside its root.
-        let Some(path) = relative(root, path).filter(|path| !path.is_empty()) else {
-            return false;
+    fn poke(&self, path: &Path) -> Option<Poke> {
+        let git_event = |name: &str| matches!(name, "HEAD" | "index").then_some(Poke::Git);
+        if let Some(dir) = &self.linked
+            && let Some(name) = relative(dir, path)
+        {
+            return git_event(&name);
+        }
+        // A root event or unknown location needs a sweep. Never pass it to the matcher.
+        let Some(path) = relative(&self.root, path).filter(|path| !path.is_empty()) else {
+            return Some(Poke::Rescan);
         };
-        self.0
+        let (first, rest) = path.split_once('/').unwrap_or((&path, ""));
+        if first == ".git"
+            || (cfg!(any(windows, target_os = "macos")) && first.eq_ignore_ascii_case(".git"))
+        {
+            return git_event(rest);
+        }
+        if self
+            .ignore
             .matched_path_or_any_parents(Path::new(&path), false)
             .is_ignore()
+        {
+            return None;
+        }
+        Some(Poke::Path(path))
     }
 }
 
@@ -444,7 +481,7 @@ mod tests {
         let wait_for = |path: &str, batch: &mut Batch| {
             while !batch.paths.contains(path) {
                 let poke = pokes.recv_timeout(Duration::from_secs(10)).expect(path);
-                batch.add(&root, poke);
+                batch.add(poke);
             }
         };
         write(&root, &[("out/deep/x", "y"), ("src/a.txt", "2\n")]);
@@ -455,6 +492,53 @@ mod tests {
         watch.follow(&batch.paths);
         write(&root, &[("fresh/b.txt", "1\n")]);
         wait_for("fresh/b.txt", &mut batch);
+    }
+
+    #[test]
+    fn paths_cannot_postpone_an_overdue_sweep() {
+        let mut batch = Batch::default();
+        let due = Instant::now();
+        batch.add(Poke::Path("src/a.rs".into()));
+        assert_eq!(batch.into_scope(due), Scope::Everything);
+
+        let mut batch = Batch::default();
+        batch.add(Poke::Path("src/a.rs".into()));
+        batch.add(Poke::Path("src/a.rs".into()));
+        assert_eq!(
+            batch.into_scope(due + TIMING.sweep),
+            Scope::Paths(BTreeSet::from(["src/a.rs".into()]))
+        );
+    }
+
+    #[test]
+    fn events_are_filtered_before_sending_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        let linked = temp.path().join("linked");
+        write(
+            &root,
+            &[(".gitignore", "out/\n"), (".git/info/exclude", "tmp/\n")],
+        );
+        let filter = Filter::new(&root, Some(&root.join(".git")));
+        assert_eq!(
+            filter.poke(&root.join("src/a.rs")),
+            Some(Poke::Path("src/a.rs".into()))
+        );
+        assert_eq!(filter.poke(&root.join("out/debug/a")), None);
+        assert_eq!(filter.poke(&root.join("tmp/a")), None);
+        assert_eq!(filter.poke(&root.join(".git/HEAD")), Some(Poke::Git));
+        assert_eq!(filter.poke(&root.join(".git/index.lock")), None);
+        assert_eq!(filter.poke(&root), Some(Poke::Rescan));
+        assert_eq!(filter.poke(&linked), Some(Poke::Rescan));
+
+        let filter = Filter::new(&root, Some(&linked));
+        assert_eq!(filter.poke(&linked.join("index")), Some(Poke::Git));
+        assert_eq!(filter.poke(&linked.join("logs/HEAD")), None);
+        assert_eq!(filter.poke(&root.join(".git")), None);
+        assert_eq!(
+            filter.poke(&root.join("src/.git/index")),
+            Some(Poke::Path("src/.git/index".into()))
+        );
     }
 
     #[test]

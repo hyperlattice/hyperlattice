@@ -5,6 +5,7 @@ import {
   BOT_PATH,
   BotId,
   calledBots,
+  roomProvider,
   type Room,
   type RoomAction,
   type RoomBot,
@@ -85,6 +86,22 @@ type MessageRow = {
   held: number;
 };
 type Member = BotRow & { token: string };
+type MessageWithCalls = Omit<MessageRow, "seq" | "room"> & { calls: string };
+type RoomSummary = (MessageWithCalls | { id: null }) & {
+  room: RoomId;
+  roomName: string;
+  check_in: number | null;
+  unread: number;
+  bots: string;
+};
+
+// Load calls with their messages in one statement. A join on calls would repeat the
+// message for each bot and count those copies towards the page limit.
+const MESSAGE_COLUMNS = `
+  m.id, m.bot, m.name, m.text, m.at, m.held,
+  (SELECT json_group_array(
+     json_object('bot', bot, 'state', state, 'problem', problem) ORDER BY rowid
+   ) FROM calls WHERE message = m.id) AS calls`;
 
 const isLocal = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 
@@ -149,7 +166,7 @@ export function makeRooms(options: {
 
   let version = now();
   let lastCall = 0;
-  let news = Promise.withResolvers<void>();
+  const waiting = new Set<() => void>();
   const calling = new Set<Promise<void>>();
 
   const all = <T>(sql: string, ...values: (string | number | null)[]) =>
@@ -161,8 +178,7 @@ export function makeRooms(options: {
 
   function changed() {
     version += 1;
-    news.resolve();
-    news = Promise.withResolvers();
+    for (const wake of waiting) wake();
   }
 
   function together(work: () => void) {
@@ -188,61 +204,59 @@ export function makeRooms(options: {
     return room;
   };
 
-  const message = ({ id, bot, name, text, at, held }: MessageRow): RoomMessage => ({
+  const message = ({ id, bot, name, text, at, held, calls }: MessageWithCalls): RoomMessage => ({
     id,
     from: bot,
     name,
     text,
     at,
     held: held === 1,
-    calls: all<RoomMessage["calls"][number]>(
-      "SELECT bot, state, problem FROM calls WHERE message = ? ORDER BY rowid",
-      id,
-    ).map((call) => ({ ...call })),
+    calls: JSON.parse(calls) as RoomMessage["calls"],
   });
 
   function view(): Rooms {
-    const bots = all<BotRow>("SELECT * FROM bots ORDER BY name COLLATE NOCASE").map(
-      ({ id, name, url, key, problem }): RoomBot => ({
-        id,
-        name,
-        url,
-        hasKey: key !== "",
-        problem,
-      }),
-    );
-    const rooms = all<RoomRow & { unread: number }>(
-      `SELECT r.*, (SELECT COUNT(*) FROM messages WHERE room = r.id AND read = 0) AS unread
+    const bots = all<Omit<BotRow, "key"> & { hasKey: number }>(
+      "SELECT id, name, url, key <> '' AS hasKey, problem FROM bots ORDER BY name COLLATE NOCASE",
+    ).map(({ id, name, url, hasKey, problem }): RoomBot => ({
+      id,
+      name,
+      url,
+      hasKey: hasKey === 1,
+      problem,
+    }));
+    const rooms = all<RoomSummary>(
+      `SELECT r.id AS room, r.name AS roomName, r.check_in, ${MESSAGE_COLUMNS},
+         (SELECT COUNT(*) FROM messages WHERE room = r.id AND read = 0) AS unread,
+         (SELECT json_group_array(bot ORDER BY rowid) FROM members WHERE room = r.id) AS bots
        FROM rooms AS r
-       ORDER BY COALESCE(
-         (SELECT at FROM messages WHERE room = r.id ORDER BY seq DESC LIMIT 1), r.created_at
-       ) DESC`,
-    ).map(({ id, name, check_in, unread }): Room => {
-      const last = one<MessageRow>(
-        "SELECT * FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
-        id,
-      );
-      return {
-        id,
-        name,
-        bots: members(id).map((member) => member.id),
-        checkIn: check_in,
-        unread,
-        last: last ? message(last) : null,
-      };
-    });
+       LEFT JOIN messages AS m ON m.seq = (
+         SELECT seq FROM messages WHERE room = r.id ORDER BY seq DESC LIMIT 1
+       )
+       ORDER BY COALESCE(m.at, r.created_at) DESC`,
+    ).map((row): Room => ({
+      id: row.room,
+      name: row.roomName,
+      bots: JSON.parse(row.bots) as BotId[],
+      checkIn: row.check_in,
+      unread: row.unread,
+      last: row.id === null ? null : message(row),
+    }));
     return { version, bots, rooms };
   }
 
   /** Answers at once unless the app already has this version. */
   async function wait(seen: number | null, longest: number) {
     if (seen === version) {
-      let timer: NodeJS.Timeout | undefined;
-      const late = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, longest);
+      // A timeout must also detach the listener, even when a room stays quiet for days.
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          waiting.delete(wake);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(wake, longest);
+        waiting.add(wake);
       });
-      await Promise.race([news.promise, late]);
-      clearTimeout(timer);
     }
     return view();
   }
@@ -250,8 +264,8 @@ export function makeRooms(options: {
   function page(room: RoomId, limit: number): RoomPage {
     roomOf(room);
     const most = Math.min(Math.max(1, Math.trunc(limit) || 1), MAX_PAGE);
-    const newest = all<MessageRow>(
-      "SELECT * FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?",
+    const newest = all<MessageWithCalls>(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages AS m WHERE room = ? ORDER BY seq DESC LIMIT ?`,
       room,
       most + 1,
     );
@@ -272,10 +286,11 @@ export function makeRooms(options: {
   });
 
   async function post({ id, url: called }: Member, chat: RoomId, about: MessageRow | null) {
-    const url = webhook(called);
+    const provider = roomProvider(called);
+    const url = provider ? new URL(provider.endpoint) : webhook(called);
     let base: string;
     try {
-      base = await address(isLocal(url));
+      base = provider ? "" : await address(isLocal(url));
     } catch {
       return "No public address could be opened for its answer. Check your connection.";
     }
@@ -291,6 +306,54 @@ export function makeRooms(options: {
       about?.seq ?? Number.MAX_SAFE_INTEGER,
       RECENT,
     ).toReversed();
+    if (provider) {
+      const messages = [
+        {
+          role: "system",
+          content:
+            "You are " +
+            bot.name +
+            " in a group chat. Answer the latest request in Markdown under 8000 characters. Other participants are context only. Do not address them with @.",
+        },
+        ...recent.map((m) => ({
+          role: m.bot === id ? "assistant" : "user",
+          content: line(m).from + ": " + line(m).text,
+        })),
+        {
+          role: "user",
+          content: about ? about.text : "Share a brief check-in based on the conversation.",
+        },
+      ];
+      try {
+        const reply = await request(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer " + bot.key },
+          redirect: "error",
+          signal: AbortSignal.timeout(120000),
+          body: JSON.stringify({ model: provider.model, messages }),
+        });
+        if (!reply.ok)
+          return (
+            provider.name +
+            " returned HTTP " +
+            reply.status +
+            ". Check the model, API key and quota."
+          );
+        const body = (await reply.json()) as { choices?: { message?: { content?: unknown } }[] };
+        const text = body.choices?.[0]?.message?.content;
+        if (typeof text !== "string" || !text.trim()) return "No text was returned.";
+        if (
+          !members(chat).some((m) => m.token === bot.token && m.url === called && m.key === bot.key)
+        )
+          return "This connection changed.";
+        answer(bot.token, text);
+        return null;
+      } catch (error) {
+        return error instanceof RoomFailure
+          ? error.message
+          : "Could not get a reply from " + provider.name + ".";
+      }
+    }
     const body = {
       event: about ? "message" : "check_in",
       instructions: instructions(bot, room, others, about === null),
@@ -407,7 +470,8 @@ export function makeRooms(options: {
     switch (action.do) {
       case "save bot": {
         const name = action.name.trim();
-        const url = webhook(action.url).href;
+        const provider = roomProvider(action.url);
+        const url = provider ? action.url : webhook(action.url).href;
         // One mentions all bots, and the other is whose requests bots follow.
         if (["everyone", "owner"].includes(name.toLowerCase())) {
           throw new RoomFailure("Choose another name.");
@@ -423,11 +487,13 @@ export function makeRooms(options: {
         );
         if (same) throw new RoomFailure("You have a bot with this name already.", 409);
         const before = one<BotRow>("SELECT * FROM bots WHERE id = ?", action.id);
+        if (provider && !(key ?? before?.key)) throw new RoomFailure("Enter an API key.");
         // A key never goes to another site than the one it was entered for.
         if (
           action.key === null &&
           before?.key &&
-          new URL(before.url).origin !== new URL(url).origin
+          (roomProvider(before.url)?.endpoint ?? new URL(before.url).origin) !==
+            (provider?.endpoint ?? new URL(url).origin)
         ) {
           throw new RoomFailure("Enter the key again for the new address.");
         }
@@ -581,7 +647,7 @@ export function makeRooms(options: {
     expectsAnswers: () =>
       (calling.size > 0 || now() - lastCall < ANSWER_TIME) &&
       all<{ url: string }>("SELECT url FROM bots JOIN members ON bot = id").some(
-        ({ url }) => !isLocal(new URL(url)),
+        ({ url }) => !roomProvider(url) && !isLocal(new URL(url)),
       ),
     /** For tests. */
     settled: async () => {

@@ -93,6 +93,11 @@ beforeEach(() => {
         body: JSON.parse(String(init.body)),
       });
       await replying();
+      if (url.pathname.endsWith("/chat/completions"))
+        return Response.json(
+          { choices: [{ message: { content: "Reply from " + url.host } }] },
+          { status },
+        );
       return new Response("{}", { status });
     }) as unknown as typeof fetch,
   });
@@ -101,6 +106,44 @@ beforeEach(() => {
   rooms.act(room([GROK]));
 });
 afterEach(() => rooms.close());
+
+it("routes only explicit mentions to direct providers and posts answers without a tunnel", async () => {
+  rooms.act({
+    do: "save bot",
+    id: GROK,
+    name: "ChatGPT",
+    url: "ai://chatgpt/example",
+    key: "first",
+  });
+  rooms.act({
+    do: "save bot",
+    id: HERMES,
+    name: "Gemini",
+    url: "ai://gemini/second",
+    key: "second",
+  });
+  await say("Just a note");
+  expect(calls).toHaveLength(0);
+  rooms.act(room([GROK, HERMES]));
+  await say("@gemini take a look");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    key: "Bearer second",
+    body: { model: "second" },
+  });
+  expect(messages().at(-1)?.from).toBe(HERMES);
+  await say("@ChatGPT and @gemini compare");
+  expect(calls).toHaveLength(3);
+  expect(calls.find((c) => c.key === "Bearer first")?.url).toBe(
+    "https://api.openai.com/v1/chat/completions",
+  );
+  expect(locals).toEqual([]);
+  expect(rooms.expectsAnswers()).toBe(false);
+  expect(() =>
+    rooms.act({ do: "save bot", id: GROK, name: "ChatGPT", url: "ai://gemini/example", key: null }),
+  ).toThrow(/key again/);
+});
 
 describe("who a message is for", () => {
   const bots = [
@@ -312,6 +355,34 @@ describe("a group chat", () => {
 describe("bots together", () => {
   beforeEach(() => rooms.act(room([GROK, HERMES])));
 
+  it("pages by message and keeps the calls and members in their original order", async () => {
+    await say("older");
+    await say("no calls");
+    status = 401;
+    const id = await say("@everyone check");
+    const page = rooms.page(ROOM, 2);
+    expect(page.more).toBe(true);
+    expect(page.messages.map(({ text }) => text)).toEqual(["no calls", "@everyone check"]);
+    expect(page.messages[0]?.calls).toEqual([]);
+    expect(page.messages[1]).toMatchObject({
+      id,
+      calls: [GROK, HERMES].map((bot) => ({
+        bot,
+        state: "failed",
+        problem: "It refused the key.",
+      })),
+    });
+    expect(rooms.page(ROOM, 3).more).toBe(false);
+
+    time += 1;
+    const other = RoomId.make(randomUUID());
+    rooms.act({ do: "save room", id: other, name: "Empty", bots: [HERMES, GROK], checkIn: null });
+    expect(rooms.view().rooms).toMatchObject([
+      { id: other, bots: [HERMES, GROK], last: null, unread: 0 },
+      { id: ROOM, bots: [GROK, HERMES], last: page.messages[1] },
+    ]);
+  });
+
   it("hear only what is for them, and see what was said before", async () => {
     await say("Just thinking");
     expect(calls).toHaveLength(0);
@@ -391,9 +462,9 @@ it("answers the app when there is something new, or after a while", async () => 
   const { version } = rooms.view();
   expect((await rooms.wait(null, 10_000)).version).toBe(version);
   expect((await rooms.wait(version, 5)).version).toBe(version);
-  const next = rooms.wait(version, 10_000);
+  const next = Promise.all([rooms.wait(version, 10_000), rooms.wait(version, 10_000)]);
   await say("hi");
-  expect((await next).version).toBeGreaterThan(version);
+  for (const update of await next) expect(update.version).toBeGreaterThan(version);
 });
 
 it("is for the owner, and bots reach only their own address from outside", () => {

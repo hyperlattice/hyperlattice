@@ -50,19 +50,29 @@ export const preview = (text: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
+// Cache the two formats. The calendar day comes from the current local zone on every render.
+const monthDay = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+const yearMonthDay = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+const localDay = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+
 /** "Today", "Yesterday" or a date. */
 export function dayOf(at: string, now = new Date()) {
   const date = new Date(at);
-  const days = (value: Date) =>
-    Math.round(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / 86_400_000);
-  const ago = days(now) - days(date);
+  const day = localDay(date);
+  if (!Number.isFinite(day)) return date.toString();
+  const ago = (localDay(now) - day) / 86_400_000;
   if (ago <= 0) return "Today";
   if (ago === 1) return "Yesterday";
-  return date.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
-  });
+  return (date.getFullYear() === now.getFullYear() ? monthDay : yearMonthDay).format(day);
 }
 
 export const talkPath = (person: string, thread?: MessageId | null) =>

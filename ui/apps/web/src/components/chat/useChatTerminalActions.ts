@@ -1,3 +1,4 @@
+import { useLaunchTerminal } from "../../hyperlattice/shell/launch";
 import { useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -321,6 +322,11 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   };
   const runProjectScriptStable = useStableCallback(runProjectScript);
 
+  useLaunchTerminal(
+    activeThreadRef,
+    Boolean(activeProject && activeThread && hasTerminalWriteAccess()),
+    runProjectScriptStable,
+  );
   const runShellCommand = (command: string) => {
     void runProjectScript(
       {

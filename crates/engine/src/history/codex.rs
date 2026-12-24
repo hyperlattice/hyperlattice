@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
+    Builder, Found, HeaderScanCache, OutputText, SessionFile, SessionLogs, Source, ToolDetail,
     lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -8,19 +8,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(
-    account: &AccountRef,
-    home: &Path,
-    limit: usize,
-    cache: Option<&HeaderScanCache>,
-) -> Vec<Found> {
-    let names = thread_names(home);
-    let mut files = Vec::new();
-    collect(&home.join("sessions"), 0, &mut files);
-    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    files.truncate(limit);
-    parallel_filter_map(&files, |path| {
-        let fingerprint = FileFingerprint::at(path)?;
+pub(super) fn files(home: &Path) -> Vec<SessionFile> {
+    let mut paths = Vec::new();
+    super::collect_fingerprint_tree(&home.join("sessions"), 0, 4, &mut paths, &|name| {
+        name.starts_with("rollout-") && name.ends_with(".jsonl")
+    });
+    // Rollout names include the start time. Only the selected ones need a stat.
+    super::keep_recent(&mut paths, |a, b| {
+        b.file_name().cmp(&a.file_name()).then_with(|| a.cmp(b))
+    });
+    super::fingerprint_logs(paths)
+}
+
+pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
+    let names = thread_names(logs.home);
+    parallel_filter_map(&logs.files, |(fingerprint, path)| {
+        let fingerprint = *fingerprint;
         let (id, cwd, first) = cache
             .and_then(|cache| cache.codex(path, fingerprint))
             .or_else(|| {
@@ -37,7 +40,7 @@ pub(super) fn scan(
                 Some(parsed)
             })?;
         Some(Found {
-            account: account.clone(),
+            account: logs.account.clone(),
             title: names
                 .get(&id)
                 .cloned()
@@ -49,28 +52,6 @@ pub(super) fn scan(
             source: Source::Codex(path.clone()),
         })
     })
-}
-
-fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_dir = entry.file_type().map_or_else(
-            |_| path.is_dir(),
-            |kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()),
-        );
-        if is_dir && depth < 4 {
-            collect(&path, depth + 1, files);
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-        {
-            files.push(path);
-        }
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -924,12 +905,11 @@ mod tests {
         )
         .unwrap();
 
-        let found = scan(
-            &AccountRef::from_slot(hl_core::AccountSlot::CodexMain),
-            home.path(),
-            10,
-            None,
+        let store = (
+            super::super::AccountRef::from_slot(hl_core::AccountSlot::CodexMain),
+            home.path().to_owned(),
         );
+        let found = scan(&SessionLogs::new(&store, files), None);
         let titles: HashMap<_, _> = found
             .iter()
             .map(|session| (session.native_id.as_str(), session.title.as_str()))
@@ -965,12 +945,11 @@ mod tests {
             r#"{"id":"abc","thread_name":"Add retry"}"#,
         )
         .unwrap();
-        let found = scan(
-            &AccountRef::from_slot(hl_core::AccountSlot::CodexAlt),
-            home.path(),
-            10,
-            None,
+        let store = (
+            super::super::AccountRef::from_slot(hl_core::AccountSlot::CodexAlt),
+            home.path().to_owned(),
         );
+        let found = scan(&SessionLogs::new(&store, files), None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));

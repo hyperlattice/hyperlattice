@@ -2,7 +2,7 @@ import type { BotId, Room, RoomMessage } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { roomArrivals } from "../talk/notify";
-import { heads, waitingFor } from "./messages";
+import { heads, roomEntries } from "./messages";
 
 const grok = "grok" as BotId;
 const claude = "claude" as BotId;
@@ -41,19 +41,44 @@ it("names the writer again after someone else or a pause", () => {
   ]);
 });
 
-describe("waitingFor", () => {
+describe("roomEntries", () => {
   const asked = message("a", 0, { calls: [call(grok, "called"), call(claude, "called")] });
+  const bots = [grok, claude];
 
   it("names the bots that wrote nothing since", () => {
-    expect(waitingFor(asked, [], [grok, claude])).toEqual([grok, claude]);
-    expect(waitingFor(asked, [message("b", 1, { from: grok })], [grok, claude])).toEqual([claude]);
+    expect(roomEntries([asked], bots)[0]?.waiting).toEqual([grok, claude]);
+    const reply = message("b", 1, { from: grok });
+    expect(roomEntries([asked, reply], bots)[0]?.waiting).toEqual([claude]);
   });
 
   it("does not wait for one that left, was not reached, or was called again", () => {
-    expect(waitingFor(asked, [], [claude])).toEqual([claude]);
-    expect(waitingFor(message("a", 0, { calls: [call(grok, "failed")] }), [], [grok])).toEqual([]);
+    expect(roomEntries([asked], [claude])[0]?.waiting).toEqual([claude]);
     const again = message("b", 1, { calls: [call(grok, "called"), call(claude, "failed")] });
-    expect(waitingFor(asked, [again], [grok, claude])).toEqual([claude]);
+    expect(roomEntries([asked, again], bots).map(({ waiting }) => waiting)).toEqual([
+      [claude],
+      [grok],
+    ]);
+    const calling = message("c", 2, { calls: [call(grok, "calling")] });
+    expect(roomEntries([asked, again, calling], bots).map(({ waiting }) => waiting)).toEqual([
+      [claude],
+      [],
+      [],
+    ]);
+  });
+
+  it("shows the relay limit only until the owner writes again", () => {
+    const list = [
+      message("a", 0, { from: claude, held: true }),
+      message("b", 1),
+      message("c", 2, { from: grok, held: true }),
+      message("d", 3, { from: claude }),
+    ];
+    expect(roomEntries(list, bots).map(({ message, held }) => [message.id, held])).toEqual([
+      ["a", false],
+      ["b", false],
+      ["c", true],
+      ["d", false],
+    ]);
   });
 });
 

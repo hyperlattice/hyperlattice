@@ -71,6 +71,9 @@ async fn open_workspace(
 async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
     match call {
         Call::Links
+        | Call::Machines
+        | Call::Threads
+        | Call::Chat { .. }
         | Call::InviteDevice { .. }
         | Call::WithdrawInvite { .. }
         | Call::ReadInvite { .. }

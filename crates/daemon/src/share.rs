@@ -12,7 +12,7 @@ use crate::protocol::{Base, Call, ChangeQuery, ChatItem, Diff, Message, Revision
 use crate::query;
 use crate::server::{Shared, cursor, json};
 use crate::settings::{Settings, Sharing};
-use crate::store::{ChangeFilter, Store};
+use crate::store::Store;
 use hl_core::{
     Author, Body, Event, EventBody, FileChange, Hunk, LoopAction, LoopOp, MachineId, RepoId,
     SessionId, Thread, ToolKind, Worktree, WorktreeId,
@@ -415,7 +415,11 @@ impl<'a> Sight<'a> {
     }
 
     fn revision(&self, seq: u64) -> Result<Revision, String> {
-        let change = self.find_change(seq)?.ok_or(NO_CHANGE)?;
+        let change = self
+            .store
+            .change_at(seq)
+            .map_err(storage)?
+            .ok_or(NO_CHANGE)?;
         let file = (change.worktree, change.path);
         if !self.allowed([(file.0, &*file.1)]).contains(&file) {
             return Err(NO_CHANGE.into());
@@ -435,23 +439,6 @@ impl<'a> Sight<'a> {
             *author = self.author(*author);
         }
         Ok(revision)
-    }
-
-    fn find_change(&self, seq: u64) -> Result<Option<FileChange>, String> {
-        let found = self
-            .store
-            .changes(&ChangeFilter {
-                after: seq.saturating_sub(1),
-                until: Some(seq),
-                limit: 1,
-                ..Default::default()
-            })
-            .map_err(storage)?
-            .pop();
-        Ok(found.and_then(|event| match event.body {
-            EventBody::Change(change) => Some(change),
-            _ => None,
-        }))
     }
 
     fn messages(
@@ -485,7 +472,7 @@ impl<'a> Sight<'a> {
         let mut targets = HashMap::new();
         for event in &events {
             if let EventBody::Attribution { change, .. } = &event.body
-                && let Some(found) = self.find_change(*change)?
+                && let Some(found) = self.store.change_at(*change).map_err(storage)?
             {
                 targets.insert(*change, (found.worktree, found.path));
             }

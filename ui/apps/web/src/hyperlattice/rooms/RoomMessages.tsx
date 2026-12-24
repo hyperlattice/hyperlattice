@@ -1,21 +1,25 @@
-import { type Room, type RoomBot, type RoomMessage, ROOM_MAX_RELAYS } from "@t3tools/contracts";
+import {
+  type BotId,
+  type Room,
+  type RoomBot,
+  type RoomMessage,
+  ROOM_MAX_RELAYS,
+} from "@t3tools/contracts";
 import { CopyIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import ChatMarkdown from "../../components/ChatMarkdown";
 import { Button } from "../../components/ui/button";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { usePrimaryEnvironmentId } from "../../state/environments";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { Initial } from "../Initial";
 import { useAction } from "../links";
 import { TextButton } from "../people/parts";
 import { sayList } from "../people/sharing";
 import { dayOf } from "../talk/order";
-import { heads, waitingFor } from "./messages";
+import { copyMessage, useMessageDisplay } from "../talk/useMessageDisplay";
+import { roomEntries } from "./messages";
 import { theRoom } from "./rooms";
 
 type Context = {
@@ -29,16 +33,20 @@ export function RoomMessages({
   you,
   ...context
 }: { messages: readonly RoomMessage[]; you: string } & Context) {
+  const display = useMessageDisplay();
   return (
     <ol className="flex flex-col">
-      {messages.map((message, index) => (
+      {roomEntries(messages, context.room.bots).map(({ message, headed, waiting, held }) => (
         <li key={message.id}>
           <Bubble
+            display={display}
             message={message}
             name={message.from === null ? you : message.name}
-            headed={heads(messages[index - 1], message)}
+            headed={headed}
           >
-            <Calls message={message} later={messages.slice(index + 1)} {...context} />
+            {message.calls.length > 0 || held ? (
+              <Calls message={message} waiting={waiting} held={held} {...context} />
+            ) : null}
           </Bubble>
         </li>
       ))}
@@ -48,24 +56,24 @@ export function RoomMessages({
 
 /** Looks like a message between people, in talk/Messages.tsx. */
 function Bubble({
+  display,
   message,
   name,
   headed,
   children,
 }: {
+  display: ReturnType<typeof useMessageDisplay>;
   message: RoomMessage;
   name: string;
   headed: boolean;
   children: ReactNode;
 }) {
-  const environment = usePrimaryEnvironmentId();
-  const format = usePrimarySettings((settings) => settings.timestampFormat);
-  const { copyToClipboard } = useCopyToClipboard();
   const at = new Date(message.at).toISOString();
-  const time = formatShortTimestamp(at, format);
+  const time = formatShortTimestamp(at, display.format);
+  const day = dayOf(at);
   return (
     <article
-      aria-label={`${name}, ${dayOf(at)}, ${time}`}
+      aria-label={`${name}, ${day}, ${time}`}
       className={cn(
         "group/message relative flex gap-3 px-4 py-1 hover:bg-accent/50",
         headed && "mt-3",
@@ -88,14 +96,14 @@ function Bubble({
           <p className="flex items-baseline gap-2">
             <span className="truncate font-semibold text-sm">{name}</span>
             <time dateTime={at} className="shrink-0 text-muted-foreground text-xs">
-              {dayOf(at)}, {time}
+              {day}, {time}
             </time>
           </p>
         ) : null}
         <ChatMarkdown
           text={message.text}
           cwd={undefined}
-          environmentId={environment ?? undefined}
+          environmentId={display.environment}
           lineBreaks
           parseRawHtml={false}
           className="text-sm"
@@ -110,7 +118,7 @@ function Bubble({
               size="icon-xs"
               variant="ghost"
               aria-label="Copy message"
-              onClick={() => copyToClipboard(message.text)}
+              onClick={() => copyMessage(message.text)}
             />
           }
         >
@@ -124,15 +132,15 @@ function Bubble({
 /** What became of a message to bots. */
 function Calls({
   message,
-  later,
+  waiting,
+  held,
   room,
   bots,
-}: { message: RoomMessage; later: readonly RoomMessage[] } & Context) {
+}: { message: RoomMessage; waiting: readonly BotId[]; held: boolean } & Context) {
   const { busy, problem, run } = useAction();
   const nameOf = (id: string) => bots.find((bot) => bot.id === id)?.name ?? "Bot";
   const calling = message.calls.filter(({ state }) => state === "calling");
   const failed = message.calls.filter(({ state }) => state === "failed");
-  const waiting = waitingFor(message, later, room.bots);
   return (
     <div className="text-muted-foreground text-xs empty:hidden">
       {calling.length > 0 ? (
@@ -155,7 +163,7 @@ function Calls({
           Try again
         </TextButton>
       ) : null}
-      {message.held && !later.some(({ from }) => from === null) ? (
+      {held ? (
         <p>
           The bots have answered each other {ROOM_MAX_RELAYS} times, so this one was not passed on.
           Write something to let them go on.

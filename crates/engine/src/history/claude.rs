@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, ToolDetail,
+    Builder, Found, HeaderScanCache, OutputText, SessionFile, SessionLogs, Source, ToolDetail,
     contains_any_marker, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -7,13 +7,8 @@ use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(
-    account: &AccountRef,
-    home: &Path,
-    limit: usize,
-    cache: Option<&HeaderScanCache>,
-) -> Vec<Found> {
-    let mut files: Vec<(FileFingerprint, PathBuf)> = std::fs::read_dir(home.join("projects"))
+pub(super) fn files(home: &Path) -> Vec<SessionFile> {
+    let paths = std::fs::read_dir(home.join("projects"))
         .into_iter()
         .flatten()
         .flatten()
@@ -31,11 +26,12 @@ pub(super) fn scan(
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("agent-"))
         })
-        .filter_map(|path| Some((FileFingerprint::at(&path)?, path)))
         .collect();
-    files.sort_by_key(|file| std::cmp::Reverse(file.0.modified_key()));
-    files.truncate(limit);
-    parallel_filter_map(&files, |(fingerprint, path)| {
+    super::recently_modified(paths)
+}
+
+pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
+    parallel_filter_map(&logs.files, |(fingerprint, path)| {
         let (cwd, title) = cache
             .and_then(|cache| cache.claude(path, *fingerprint))
             .or_else(|| {
@@ -46,7 +42,7 @@ pub(super) fn scan(
                 Some(parsed)
             })?;
         Some(Found {
-            account: account.clone(),
+            account: logs.account.clone(),
             native_id: path.file_stem()?.to_string_lossy().into_owned(),
             title: title?,
             cwd,
@@ -755,12 +751,11 @@ mod tests {
             .join("\n"),
         )
         .unwrap();
-        let found = scan(
-            &AccountRef::from_slot(hl_core::AccountSlot::ClaudeMain),
-            home.path(),
-            10,
-            None,
+        let store = (
+            super::super::AccountRef::from_slot(hl_core::AccountSlot::ClaudeMain),
+            home.path().to_owned(),
         );
+        let found = scan(&SessionLogs::new(&store, files), None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Fix the red build");
         assert_eq!(found[0].native_id, "5f0c");

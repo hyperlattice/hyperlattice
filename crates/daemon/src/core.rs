@@ -157,15 +157,12 @@ pub fn run(
         .unsettled(Utc::now() - SETTLE_WINDOW)
         .map_err(storage)?
         .into_iter()
-        .filter_map(|event| match event.body {
-            EventBody::Change(change) => Some(Unsettled {
-                seq: event.seq,
-                worktree: change.worktree,
-                path: change.path,
-                at: event.at,
-                author: change.author,
-            }),
-            _ => None,
+        .map(|change| Unsettled {
+            seq: change.seq,
+            worktree: change.worktree,
+            path: change.path,
+            at: change.at,
+            author: change.author,
         })
         .collect();
     let mut core = Core {

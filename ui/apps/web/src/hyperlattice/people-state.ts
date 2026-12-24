@@ -60,11 +60,12 @@ function originOf(environment: EnvironmentPresentation) {
     : null;
 }
 
-export const isLinked = (environment: EnvironmentPresentation) => {
-  const origin = originOf(environment);
+const linkedOrigin = (origin: URL | null) => {
   const port = Number(origin?.port);
   return origin?.hostname === "localhost" && port >= FIRST_PORT && port < FIRST_PORT + PORTS;
 };
+
+export const isLinked = (environment: EnvironmentPresentation) => linkedOrigin(originOf(environment));
 
 export const servedBy = (link: LinkedDevice) => (environment: EnvironmentPresentation) =>
   originOf(environment)?.origin === link.origin;
@@ -82,6 +83,14 @@ type World = {
 /** Everyone, with you first and then whoever is online. */
 export function peopleIn(world: World): Person[] {
   const { links, environments, providers, primary, threads, problems } = world;
+  const working = new Map<EnvironmentId, Device["working"]>();
+  for (const thread of threads) {
+    if (!isThreadWorking(thread)) continue;
+    const { environmentId, id, title } = thread;
+    const list = working.get(environmentId) ?? [];
+    list.push({ environmentId, threadId: id, title });
+    working.set(environmentId, list);
+  }
   const deviceFor = (
     environment: EnvironmentPresentation | undefined,
     rest: Pick<Device, "key" | "name" | "link">,
@@ -95,17 +104,16 @@ export function peopleIn(world: World): Person[] {
     environment: environment?.environmentId ?? null,
     agents: (environment && providers.get(environment.environmentId)?.filter(isOffered)) ?? null,
     problem: (rest.link && problems.get(rest.link.id)) ?? environment?.connection.error ?? null,
-    working: threads
-      .filter(
-        (thread) => thread.environmentId === environment?.environmentId && isThreadWorking(thread),
-      )
-      .map(({ environmentId, id, title }) => ({ environmentId, threadId: id, title })),
+    working: (environment && working.get(environment.environmentId)) ?? [],
   });
 
   const you: Person = { key: "you", name: links.person.name, you: true, devices: [] };
   const people = new Map<string, Person>([[you.key, you]]);
+  const byOrigin = new Map<string, EnvironmentPresentation>();
   for (const environment of environments) {
-    if (isLinked(environment)) continue;
+    const origin = originOf(environment);
+    if (origin && !byOrigin.has(origin.origin)) byOrigin.set(origin.origin, environment);
+    if (linkedOrigin(origin)) continue;
     const here = environment.environmentId === primary;
     const entry = deviceFor(environment, {
       key: environment.environmentId,
@@ -120,7 +128,7 @@ export function peopleIn(world: World): Person[] {
     const yours = link.gives === "owner" && link.person.id === links.person.id;
     const key = yours ? you.key : link.person.id;
     const person = people.get(key) ?? { key, name: link.person.name, you: false, devices: [] };
-    const environment = environments.find(servedBy(link));
+    const environment = byOrigin.get(link.origin);
     person.devices.push(
       deviceFor(environment, { key: link.id, name: environment?.label ?? link.name, link }),
     );

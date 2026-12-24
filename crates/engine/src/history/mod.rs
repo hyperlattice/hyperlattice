@@ -23,7 +23,6 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread;
 
 const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 300;
@@ -191,26 +190,11 @@ where
     if items.len() < 8 {
         return items.iter().filter_map(filter).collect();
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(8)
-        .min(items.len());
-    if threads == 1 {
-        return items.iter().filter_map(filter).collect();
-    }
-    let chunk_size = items.len().div_ceil(threads);
-    thread::scope(|scope| {
-        let jobs: Vec<_> = items
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let filter = &filter;
-                scope.spawn(move || chunk.iter().filter_map(filter).collect::<Vec<_>>())
-            })
-            .collect();
-        jobs.into_iter()
-            .flat_map(|job| job.join().unwrap())
-            .collect()
-    })
+    // Keep at most eight concurrent header reads, reusing the workers across scans.
+    items
+        .par_chunks(items.len().div_ceil(8))
+        .flat_map_iter(|chunk| chunk.iter().filter_map(&filter))
+        .collect()
 }
 
 fn scan_cache_read(cache: &Path) -> Option<Vec<Found>> {
@@ -219,27 +203,15 @@ fn scan_cache_read(cache: &Path) -> Option<Vec<Found>> {
         .and_then(|text| serde_json::from_str::<Vec<Found>>(&text).ok())
 }
 
-pub(crate) fn scan_cache_lookup(
-    stores: &Stores,
-    cache_dir: &Path,
-) -> (PathBuf, Option<Vec<Found>>) {
-    let key = scan_key(stores);
-    let cache = cache_dir.join(format!("{key}.json"));
-    let found = scan_cache_read(&cache);
-    (cache, found)
-}
-
-pub(crate) fn scan_cached_with_path(
-    stores: &Stores,
-    cache_dir: &Path,
-    cache: PathBuf,
-) -> Vec<Found> {
+pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
+    let plan = ScanPlan::new(stores);
+    let cache = cache_dir.join(format!("{}.json", plan.key()));
     if let Some(found) = scan_cache_read(&cache) {
         return found;
     }
 
     let headers = HeaderScanCache::load(cache_dir);
-    let found = scan_with_cache(stores, Some(&headers));
+    let found = plan.read(Some(&headers));
     if std::fs::create_dir_all(cache_dir).is_ok() {
         headers.save(cache_dir);
         if !found.is_empty()
@@ -256,14 +228,6 @@ pub(crate) fn scan_cached_with_path(
     }
     prune_scan_cache(cache_dir);
     found
-}
-
-pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
-    let (cache, found) = scan_cache_lookup(stores, cache_dir);
-    if let Some(found) = found {
-        return found;
-    }
-    scan_cached_with_path(stores, cache_dir, cache)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -483,56 +447,160 @@ fn prune_scan_cache(cache_dir: &Path) {
     }
 }
 
-fn scan_key(stores: &Stores) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"scan-v3\0");
-    let mut files = Vec::new();
-    for (account, home) in &stores.codex {
-        hash.update(format!("codex:{}:{}\n", account.id, home.display()));
-        files.push(home.join("session_index.jsonl"));
-        collect_fingerprint_tree(&home.join("sessions"), 0, 4, &mut files, &|name| {
-            name.starts_with("rollout-") && name.ends_with(".jsonl")
-        });
+type SessionFile = (FileFingerprint, PathBuf);
+
+/// Codex orders sessions by rollout name. Claude and Pi order them by modification time.
+/// Select before parsing and keep the same candidates for the cache key and header reads.
+fn keep_recent<T>(files: &mut Vec<T>, compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if files.len() > PER_STORE {
+        files.select_nth_unstable_by(PER_STORE, &compare);
+        files.truncate(PER_STORE);
     }
-    for (account, home) in &stores.claude {
-        hash.update(format!("claude:{}:{}\n", account.id, home.display()));
-        collect_fingerprint_tree(&home.join("projects"), 0, 2, &mut files, &|name| {
-            name.ends_with(".jsonl") && !name.starts_with("agent-")
-        });
-    }
-    if let Some((account, db)) = &stores.devin {
-        hash.update(format!("devin:{}:{}\n", account.id, db.display()));
-        files.push(db.clone());
-        let mut wal = db.as_os_str().to_os_string();
-        wal.push("-wal");
-        files.push(PathBuf::from(wal));
-    }
-    if let Some((account, dir)) = &stores.cursor {
-        hash.update(format!("cursor:{}:{}\n", account.id, dir.display()));
-        collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| {
-            matches!(name, "meta.json" | "store.db" | "store.db-wal")
-        });
-    }
-    if let Some((account, dir)) = &stores.pi {
-        hash.update(format!("pi:{}:{}\n", account.id, dir.display()));
-        collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| name.ends_with(".jsonl"));
-    }
-    let chunks: Vec<String> = if files.len() < 512 {
-        vec![fingerprint_chunk(&files)]
+    files.sort_unstable_by(compare);
+}
+
+fn fingerprint_logs(paths: Vec<PathBuf>) -> Vec<SessionFile> {
+    let stamp = |path: PathBuf| Some((FileFingerprint::at(&path)?, path));
+    if paths.len() < 512 {
+        paths.into_iter().filter_map(stamp).collect()
     } else {
-        files.par_chunks(256).map(fingerprint_chunk).collect()
-    };
-    for chunk in chunks {
-        hash.update(chunk);
+        paths.into_par_iter().filter_map(stamp).collect()
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = hash.finalize();
-    let mut key = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        key.push(HEX[usize::from(byte >> 4)] as char);
-        key.push(HEX[usize::from(byte & 0x0f)] as char);
+}
+
+fn recently_modified(paths: Vec<PathBuf>) -> Vec<SessionFile> {
+    let mut files = fingerprint_logs(paths);
+    keep_recent(&mut files, |(a, left), (b, right)| {
+        b.modified_key()
+            .cmp(&a.modified_key())
+            .then_with(|| left.cmp(right))
+    });
+    files
+}
+
+struct SessionLogs<'a> {
+    account: &'a AccountRef,
+    home: &'a Path,
+    files: Vec<SessionFile>,
+}
+
+impl<'a> SessionLogs<'a> {
+    fn new(
+        (account, home): &'a (AccountRef, PathBuf),
+        list: fn(&Path) -> Vec<SessionFile>,
+    ) -> Self {
+        Self {
+            account,
+            home,
+            files: list(home),
+        }
     }
-    key
+
+    fn write_key(&self, key: &mut String, provider: &str) {
+        writeln!(
+            key,
+            "{provider}:{}:{}",
+            self.account.id,
+            self.home.display()
+        )
+        .unwrap();
+        for (stamp, path) in &self.files {
+            write_fingerprint(key, path, Some(*stamp));
+        }
+    }
+}
+
+struct ScanPlan<'a> {
+    codex: Vec<SessionLogs<'a>>,
+    claude: Vec<SessionLogs<'a>>,
+    devin: Option<&'a (AccountRef, PathBuf)>,
+    cursor: Option<&'a (AccountRef, PathBuf)>,
+    pi: Option<SessionLogs<'a>>,
+}
+
+impl<'a> ScanPlan<'a> {
+    fn new(stores: &'a Stores) -> Self {
+        Self {
+            codex: stores
+                .codex
+                .iter()
+                .map(|store| SessionLogs::new(store, codex::files))
+                .collect(),
+            claude: stores
+                .claude
+                .iter()
+                .map(|store| SessionLogs::new(store, claude::files))
+                .collect(),
+            devin: stores.devin.as_ref(),
+            cursor: stores.cursor.as_ref(),
+            pi: stores
+                .pi
+                .as_ref()
+                .map(|store| SessionLogs::new(store, pi::files)),
+        }
+    }
+
+    fn key(&self) -> String {
+        let mut key = String::from("scan-v4\0");
+        for logs in &self.codex {
+            logs.write_key(&mut key, "codex");
+            let index = logs.home.join("session_index.jsonl");
+            write_fingerprint(&mut key, &index, FileFingerprint::at(&index));
+        }
+        for logs in &self.claude {
+            logs.write_key(&mut key, "claude");
+        }
+        if let Some((account, db)) = self.devin {
+            writeln!(key, "devin:{}:{}", account.id, db.display()).unwrap();
+            write_fingerprint(&mut key, db, FileFingerprint::at(db));
+            let mut wal = db.as_os_str().to_os_string();
+            wal.push("-wal");
+            let wal = PathBuf::from(wal);
+            write_fingerprint(&mut key, &wal, FileFingerprint::at(&wal));
+        }
+        if let Some(logs) = &self.pi {
+            logs.write_key(&mut key, "pi");
+        }
+        let mut hash = Sha256::new();
+        hash.update(key);
+        if let Some((account, dir)) = self.cursor {
+            hash.update(format!("cursor:{}:{}\n", account.id, dir.display()));
+            let mut files = Vec::new();
+            collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| {
+                matches!(name, "meta.json" | "store.db" | "store.db-wal")
+            });
+            files.sort_unstable();
+            if files.len() < 512 {
+                hash.update(fingerprint_chunk(&files));
+            } else {
+                let chunks: Vec<_> = files.par_chunks(256).map(fingerprint_chunk).collect();
+                for chunk in chunks {
+                    hash.update(chunk);
+                }
+            }
+        }
+        hex_bytes(&hash.finalize())
+    }
+
+    fn read(&self, cache: Option<&HeaderScanCache>) -> Vec<Found> {
+        let mut found = Vec::new();
+        for logs in &self.codex {
+            found.extend(codex::scan(logs, cache));
+        }
+        for logs in &self.claude {
+            found.extend(claude::scan(logs, cache));
+        }
+        if let Some((account, db)) = self.devin {
+            found.extend(devin::scan(account, db, PER_STORE));
+        }
+        if let Some((account, dir)) = self.cursor {
+            found.extend(cursor::scan(account, dir, PER_STORE));
+        }
+        if let Some(logs) = &self.pi {
+            found.extend(pi::scan(logs, cache));
+        }
+        found
+    }
 }
 
 fn collect_fingerprint_tree(
@@ -545,9 +613,7 @@ fn collect_fingerprint_tree(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
+    for entry in entries.flatten() {
         let path = entry.path();
         let is_dir = entry.file_type().map_or_else(
             |_| path.is_dir(),
@@ -569,14 +635,13 @@ fn collect_fingerprint_tree(
 fn fingerprint_chunk(paths: &[PathBuf]) -> String {
     let mut out = String::with_capacity(paths.len() * 96);
     for path in paths {
-        write_fingerprint(&mut out, path);
+        write_fingerprint(&mut out, path, FileFingerprint::at(path));
     }
     out
 }
 
-fn write_fingerprint(out: &mut String, path: &Path) {
-    use std::fmt::Write as _;
-    let Some(fingerprint) = FileFingerprint::at(path) else {
+fn write_fingerprint(out: &mut String, path: &Path, stamp: Option<FileFingerprint>) {
+    let Some(fingerprint) = stamp else {
         writeln!(out, "missing:{}", path.display()).unwrap();
         return;
     };
@@ -592,27 +657,7 @@ fn write_fingerprint(out: &mut String, path: &Path) {
 }
 
 pub fn scan(stores: &Stores) -> Vec<Found> {
-    scan_with_cache(stores, None)
-}
-
-fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Found> {
-    let mut found = Vec::new();
-    for (account, home) in &stores.codex {
-        found.extend(codex::scan(account, home, PER_STORE, cache));
-    }
-    for (account, home) in &stores.claude {
-        found.extend(claude::scan(account, home, PER_STORE, cache));
-    }
-    if let Some((account, db)) = &stores.devin {
-        found.extend(devin::scan(account, db, PER_STORE));
-    }
-    if let Some((account, dir)) = &stores.cursor {
-        found.extend(cursor::scan(account, dir, PER_STORE));
-    }
-    if let Some((account, dir)) = &stores.pi {
-        found.extend(pi::scan(account, dir, PER_STORE, cache));
-    }
-    found
+    ScanPlan::new(stores).read(None)
 }
 
 pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
@@ -4147,6 +4192,8 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     #[test]
     fn light_stripping_handles_output_only_claude_tool_results() {
         let line = br#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"output"}]}}"#;
@@ -4271,6 +4318,81 @@ mod tests {
     }
 
     #[test]
+    fn codex_cache_tracks_only_the_selected_rollouts_and_refills_after_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = |i| day.join(format!("rollout-{i:04}.jsonl"));
+        let log = r#"{"type":"session_meta","payload":{"id":"old","cwd":"/code"}}"#;
+        for i in 0..=PER_STORE {
+            std::fs::write(rollout(i), "").unwrap();
+        }
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_owned(),
+            )],
+            ..Stores::default()
+        };
+        let plan = ScanPlan::new(&stores);
+        assert_eq!(plan.codex[0].files.len(), PER_STORE);
+        assert_eq!(plan.codex[0].files[0].1, rollout(PER_STORE));
+        assert_eq!(plan.codex[0].files[PER_STORE - 1].1, rollout(1));
+        let before = plan.key();
+        std::fs::write(rollout(0), log).unwrap();
+        assert_eq!(ScanPlan::new(&stores).key(), before);
+        std::fs::remove_file(rollout(PER_STORE)).unwrap();
+        let updated = ScanPlan::new(&stores);
+        assert_ne!(updated.key(), before);
+        assert_eq!(updated.read(None)[0].native_id, "old");
+    }
+
+    #[test]
+    fn cached_claude_and_pi_scans_follow_changed_logs_and_skip_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/code");
+        let pi = dir.path().join("pi");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&pi).unwrap();
+        let stores = Stores {
+            claude: vec![(
+                AccountRef::from_slot(AccountSlot::ClaudeMain),
+                dir.path().to_owned(),
+            )],
+            pi: Some((AccountRef::from_slot(AccountSlot::PiMain), pi.clone())),
+            ..Stores::default()
+        };
+        let cache = dir.path().join("cache");
+        let claude = project.join("main.jsonl");
+        let session = pi.join("thread.jsonl");
+        let claude_log = r#"{"type":"user","cwd":"/code","message":{"content":"hello"}}"#;
+        let pi_log = r#"{"type":"session","id":"pi","cwd":"/code"}"#;
+        std::fs::write(&claude, claude_log).unwrap();
+        std::fs::write(&session, pi_log).unwrap();
+        let first = scan_cached(&stores, &cache);
+        assert_eq!(first.len(), 2);
+        let before = ScanPlan::new(&stores).key();
+        std::fs::write(project.join("agent-child.jsonl"), claude_log).unwrap();
+        assert_eq!(ScanPlan::new(&stores).key(), before);
+        std::fs::write(
+            &claude,
+            format!("{claude_log}\n{{\"type\":\"custom-title\",\"customTitle\":\"Renamed\"}}"),
+        )
+        .unwrap();
+        let second = scan_cached(&stores, &cache);
+        assert_eq!(second[0].title, "Renamed");
+        assert_eq!(second[1], first[1]);
+        std::fs::write(
+            session,
+            format!("{pi_log}\n{{\"type\":\"session_info\",\"name\":\"New name\"}}"),
+        )
+        .unwrap();
+        let third = scan_cached(&stores, &cache);
+        assert_eq!(third[1].title, "New name");
+        assert_eq!(third, scan(&stores));
+    }
+
+    #[test]
     fn cached_scans_invalidate_when_a_log_is_appended() {
         let dir = tempfile::tempdir().unwrap();
         let day = dir.path().join("sessions/2026/01/01");
@@ -4391,9 +4513,9 @@ mod tests {
             cursor: None,
             pi: None,
         };
-        let before = scan_key(&stores);
+        let before = ScanPlan::new(&stores).key();
         std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();
-        assert_ne!(scan_key(&stores), before);
+        assert_ne!(ScanPlan::new(&stores).key(), before);
     }
 
     fn codex_turn(index: usize) -> String {

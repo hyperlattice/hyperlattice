@@ -5,7 +5,9 @@ import { AppsPage, type AppsSearch } from "../hyperlattice/apps/AppsPage";
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 
 export const Route = createFileRoute("/_chat/apps")({
-  validateSearch: ({ app }: Record<string, unknown>): AppsSearch => ({
+  validateSearch: ({ app, session, machine }: Record<string, unknown>): AppsSearch => ({
+    session: typeof session === "string" && ID.test(session) ? session : undefined,
+    machine: typeof machine === "string" && ID.test(machine) ? machine : undefined,
     app: typeof app === "string" && ID.test(app) ? app : undefined,
   }),
   component: function AppsRoute() {

@@ -2729,6 +2729,16 @@ mod checkout_option_tests {
 
     impl Drop for GitDaemon {
         fn drop(&mut self) {
+            // Git for Windows starts the server through a launcher. Killing just the
+            // launcher leaves git-daemon listening and holding the test runner's pipes.
+            #[cfg(windows)]
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = Command::new("taskkill.exe")
+                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

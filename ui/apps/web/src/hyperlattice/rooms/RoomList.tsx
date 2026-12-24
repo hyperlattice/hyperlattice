@@ -113,7 +113,7 @@ export function RoomList() {
           onClick={() => setOpened("new")}
           className="w-full cursor-pointer rounded-lg px-2 py-1 text-left text-sidebar-muted-foreground text-xs outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
-          Bring your own bot
+          Start a group chat
         </button>
       ) : rooms.length > SHOWN ? (
         <button

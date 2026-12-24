@@ -10,6 +10,26 @@ export const ROOMS_PATH = "/api/hyperlattice/rooms";
 /** Where a bot sends what it says, followed by its token. All that others can reach. */
 export const BOT_PATH = "/api/hyperlattice/bot";
 
+export const roomProviders = {
+  chatgpt: {
+    name: "ChatGPT",
+    endpoint: "https://api.openai.com/v1/chat/completions",
+    model: "gpt-4.1-mini",
+  },
+  gemini: {
+    name: "Gemini",
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    model: "gemini-2.5-flash",
+  },
+} as const;
+
+export function roomProvider(url: string) {
+  const match = /^ai:\/\/(chatgpt|gemini)\/([a-zA-Z0-9._-]{1,120})$/.exec(url);
+  if (!match) return null;
+  const id = match[1] as keyof typeof roomProviders;
+  return { id, ...roomProviders[id], model: match[2]! };
+}
+
 export const ROOM_MAX_CHARACTERS = 8000;
 export const ROOM_MAX_BOTS = 10;
 /** How many answers in a row bots pass to each other before someone has to write. */
@@ -124,15 +144,17 @@ const mentions = (text: string, name: string) => {
 
 /**
  * The bots that a message is for: those it mentions. The owner can also write `@everyone`, and
- * needs no mention for the only bot in a chat.
+ * needs no mention for a legacy single webhook. Only the owner can call a direct provider.
  */
-export function calledBots<Bot extends { readonly id: string; readonly name: string }>(
-  text: string,
-  bots: readonly Bot[],
-  from: string | null,
-): Bot[] {
-  const others = bots.filter(({ id }) => id !== from);
-  if (from === null && (others.length === 1 || mentions(text, "everyone"))) return others;
+export function calledBots<
+  Bot extends { readonly id: string; readonly name: string; readonly url?: string },
+>(text: string, bots: readonly Bot[], from: string | null): Bot[] {
+  const others = bots.filter(
+    ({ id, url }) => id !== from && (from === null || !roomProvider(url ?? "")),
+  );
+  const direct = bots.some((bot) => roomProvider(bot.url ?? ""));
+  if (from === null && ((others.length === 1 && !direct) || mentions(text, "everyone")))
+    return others;
   // "@Grok Work" is not for "Grok".
   let rest = text;
   const called = new Set<string>();

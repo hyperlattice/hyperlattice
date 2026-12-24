@@ -4,7 +4,7 @@ use crate::diff::{Content, carry_labels, compare};
 use crate::git;
 use crate::protocol::{Base, ChangeQuery, Diff, FileDiff, Revision};
 use crate::store::{ChangeFilter, Store};
-use hl_core::{Author, Body, Event, EventBody, FileChange, Opaque, WorktreeId};
+use hl_core::{Author, Body, Event, EventBody, Hunk, Opaque, WorktreeId};
 use std::collections::{BTreeMap, HashMap};
 
 /// Changes to one file that are replayed to find out who wrote each line.
@@ -17,13 +17,6 @@ type Result<T> = std::result::Result<T, String>;
 
 fn storage(error: rusqlite::Error) -> String {
     format!("event log: {error}")
-}
-
-fn change(event: Event) -> Option<FileChange> {
-    match event.body {
-        EventBody::Change(change) => Some(change),
-        _ => None,
-    }
 }
 
 pub fn changes(store: &Store, query: ChangeQuery) -> Result<Vec<Event>> {
@@ -79,12 +72,9 @@ fn select(store: &Store, query: ChangeQuery, only: Option<&[WorktreeId]>) -> Res
 
 pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
     let tree = store
-        .worktrees()
+        .worktree(worktree)
         .map_err(storage)?
-        .into_iter()
-        .find(|tree| tree.id == worktree)
         .ok_or("this worktree is not known")?;
-    let tracked = store.tracked(worktree).map_err(storage)?;
     let at_head = |paths: &[String]| match (&tree.path, &tree.head) {
         (Some(path), Some(head)) => git::files_at(path, head, paths),
         _ => Ok(HashMap::new()),
@@ -92,6 +82,7 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
     let mut files: BTreeMap<String, (Option<Content>, Option<Content>)> = BTreeMap::new();
     let start = match base {
         Base::Head => {
+            let tracked = store.tracked(worktree).map_err(storage)?;
             let mut head = at_head(&tracked.keys().cloned().collect::<Vec<_>>())?;
             for (path, now) in tracked {
                 let before = head.remove(&path).flatten();
@@ -105,7 +96,12 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
             };
             // A repository without a remote has no main line to compare with.
             let from = git::merge_base(path, head).unwrap_or_else(|| head.clone());
-            let committed = git::changed(path, &from, head)?;
+            let tracked = store.tracked(worktree).map_err(storage)?;
+            let committed = if from == *head {
+                Vec::new()
+            } else {
+                git::changed(path, &from, head)?
+            };
             let clean: Vec<String> = committed
                 .into_iter()
                 .filter(|path| !tracked.contains_key(path))
@@ -129,6 +125,9 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
                 .map_err(storage)?
                 .ok_or("this thread is not known")?;
             let first = store.first_changes(worktree, start).map_err(storage)?;
+            let tracked = store
+                .tracked_where(worktree, |path| first.contains_key(path))
+                .map_err(storage)?;
             let clean: Vec<String> = first
                 .keys()
                 .filter(|path| !tracked.contains_key(*path))
@@ -186,8 +185,17 @@ fn authors(
     origin: Option<&str>,
 ) -> Result<Vec<Author>> {
     let mut authors: Vec<Author> = Vec::new();
-    let changes = history(store, worktree, path, after, None)?;
-    for change in changes.iter().rev() {
+    let changes = store
+        .change_info(&ChangeFilter {
+            worktrees: vec![worktree],
+            path: Some(path.to_owned()),
+            after,
+            newest: true,
+            limit: MAX_REPLAY,
+            ..Default::default()
+        })
+        .map_err(storage)?;
+    for change in changes {
         let known = authors
             .iter_mut()
             .find(|author| author.thread() == change.author.thread());
@@ -206,62 +214,59 @@ fn authors(
     Ok(authors)
 }
 
-/// The latest changes to one file up to `until`, oldest first.
-fn history(
-    store: &Store,
-    worktree: WorktreeId,
-    path: &str,
-    after: u64,
-    until: Option<u64>,
-) -> Result<Vec<FileChange>> {
-    let mut events = store
-        .changes(&ChangeFilter {
-            worktrees: vec![worktree],
-            path: Some(path.to_owned()),
-            after,
-            until,
-            newest: true,
-            limit: MAX_REPLAY,
-            ..Default::default()
-        })
-        .map_err(storage)?;
-    events.reverse();
-    Ok(events.into_iter().filter_map(change).collect())
+/// Apply the line moves already recorded by the watcher. Unchanged spans keep their
+/// labels. If the saved base doesn't match, fall back to comparing the two texts.
+fn apply_hunks<T: Copy>(labels: &[T], hunks: &[Hunk], label: T) -> Option<Vec<T>> {
+    let mut next = Vec::with_capacity(labels.len());
+    let mut old = 0;
+    for run in hl_loop::runs(hunks) {
+        let start = run.replaced.0.checked_sub(1)? as usize;
+        next.extend_from_slice(labels.get(old..start)?);
+        if next.len() + 1 != run.now.start as usize {
+            return None;
+        }
+        next.extend(std::iter::repeat_n(label, run.now.len()));
+        old = run.replaced.1 as usize;
+    }
+    next.extend_from_slice(labels.get(old..)?);
+    Some(next)
 }
 
 pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
     let target = store
-        .changes(&ChangeFilter {
-            after: seq.saturating_sub(1),
-            until: Some(seq),
-            limit: 1,
-            ..Default::default()
-        })
+        .change_at(seq)
         .map_err(storage)?
-        .pop()
-        .and_then(change)
         .ok_or("this change is not in the log")?;
-    let text = |hash: &Option<String>| -> Result<Option<String>> {
+    let text = |hash: &Option<String>| -> rusqlite::Result<Option<String>> {
         let Some(hash) = hash else { return Ok(None) };
-        let content = store.content(hash).map_err(storage)?;
+        let content = store.content(hash)?;
         Ok(content.and_then(|content| content.text().map(str::to_owned)))
     };
 
-    let mut current = String::new();
     let mut hash = None;
     let mut labels: Vec<Option<Author>> = Vec::new();
-    for change in history(store, target.worktree, &target.path, 0, Some(seq))? {
-        if change.before != hash {
-            // Something that was not recorded as an edit, such as a checkout, came between.
-            let before = text(&change.before)?.unwrap_or_default();
-            labels = carry_labels(&current, &before, &labels, None);
-            current = before;
-        }
-        let after = text(&change.after)?.unwrap_or_default();
-        labels = carry_labels(&current, &after, &labels, Some(change.author));
-        current = after;
-        hash = change.after;
-    }
+    store
+        .replay(&target, MAX_REPLAY, |change| {
+            if change.before != hash {
+                // Something that was not recorded as an edit, such as a checkout, came between.
+                let current = text(&hash)?.unwrap_or_default();
+                let before = text(&change.before)?.unwrap_or_default();
+                labels = carry_labels(&current, &before, &labels, None);
+            }
+            let label = Some(change.author);
+            labels = if let Body::Hunks(hunks) = &change.body
+                && let Some(next) = apply_hunks(&labels, hunks, label)
+            {
+                next
+            } else {
+                let before = text(&change.before)?.unwrap_or_default();
+                let after = text(&change.after)?.unwrap_or_default();
+                carry_labels(&before, &after, &labels, label)
+            };
+            hash = change.after;
+            Ok(())
+        })
+        .map_err(storage)?;
 
     let mut authors = Vec::new();
     let lines = labels
@@ -279,9 +284,41 @@ pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
         })
         .collect();
     Ok(Revision {
-        before: text(&target.before)?,
-        after: text(&target.after)?,
+        before: text(&target.before).map_err(storage)?,
+        after: text(&target.after).map_err(storage)?,
         authors,
         lines,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::hunks;
+
+    #[test]
+    fn replaying_hunks_keeps_the_same_labels_as_comparing_texts() {
+        let texts = [
+            "",
+            "one",
+            "one\n",
+            "two\none\n",
+            "two\n\ntwo\n",
+            "one\ntwo\nthree\n4\n5\n6\n7\n8\n9\n10\n",
+            "added\ntwo\nthree\n4\n5\n6\n7\n8\n9\nten",
+            "one\rtwo\rthree",
+        ];
+        for before in texts {
+            let count = carry_labels("", before, &[], 0).len();
+            let labels: Vec<_> = (0..count).collect();
+            for after in texts {
+                let next = apply_hunks(&labels, &hunks(before, after), count);
+                assert_eq!(
+                    next,
+                    Some(carry_labels(before, after, &labels, count)),
+                    "{before:?} to {after:?}"
+                );
+            }
+        }
+    }
 }

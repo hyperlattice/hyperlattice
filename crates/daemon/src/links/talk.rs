@@ -40,13 +40,15 @@ const SCHEMA: &str = "
         delivered INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS messages_of ON messages (person, seq);
+    CREATE INDEX IF NOT EXISTS unread_of ON messages (person, seq) WHERE read = 0;
     CREATE INDEX IF NOT EXISTS replies_to ON messages (reply_to) WHERE reply_to IS NOT NULL;
     CREATE TABLE IF NOT EXISTS outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         device TEXT NOT NULL,
         message TEXT NOT NULL,
         UNIQUE (device, message)
-    );";
+    );
+    CREATE INDEX IF NOT EXISTS outbox_for ON outbox (device, seq);";
 
 /// A message on its way to another device.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,10 +138,14 @@ fn list(
 }
 
 fn queue(store: &Connection, id: Uuid, devices: &[EndpointId]) -> Stored<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let id = id.to_string();
     let mut insert =
         store.prepare_cached("INSERT OR REPLACE INTO outbox (device, message) VALUES (?1, ?2)")?;
     for device in devices {
-        insert.execute(params![device.to_string(), id.to_string()])?;
+        insert.execute(params![device.to_string(), id])?;
     }
     Ok(())
 }
@@ -174,16 +180,27 @@ impl Talks {
         })
     }
 
-    fn write<T>(&self, work: impl FnOnce(&Connection) -> Stored<T>) -> Result<T, String> {
+    fn transaction<T>(&self, work: impl FnOnce(&Connection) -> Stored<T>) -> Result<T, String> {
         let mut store = lock(&self.store);
-        let result = store.transaction().and_then(|transaction| {
-            let result = work(&transaction)?;
-            transaction.commit()?;
-            Ok(result)
-        });
-        drop(store);
+        let transaction = store.transaction().map_err(say)?;
+        let result = work(&transaction).map_err(say)?;
+        transaction.commit().map_err(say)?;
+        Ok(result)
+    }
+
+    fn write<T>(&self, work: impl FnOnce(&Connection) -> Stored<T>) -> Result<T, String> {
+        let result = self.transaction(work);
         self.version.send_modify(|version| *version += 1);
-        result.map_err(say)
+        result
+    }
+
+    /// Copies to our own devices and repeated receipts leave the conversation unchanged.
+    fn receipt(&self, work: impl FnOnce(&Connection) -> Stored<bool>) -> Result<bool, String> {
+        let changed = self.transaction(work)?;
+        if changed {
+            self.version.send_modify(|version| *version += 1);
+        }
+        Ok(changed)
     }
 
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Stored<T>) -> Result<T, String> {
@@ -192,45 +209,59 @@ impl Talks {
 
     fn summaries(&self) -> Result<Vec<TalkSummary>, String> {
         self.read(|store| {
-            let people = store
-                .prepare_cached(
-                    "SELECT id, name FROM people AS p
-                     JOIN (SELECT person, MAX(seq) AS last FROM messages GROUP BY person) AS m
-                     ON m.person = p.id ORDER BY m.last DESC",
-                )?
+            // Seek to the last message for each person and count only the unread index entries.
+            let mut latest = store.prepare_cached(&format!(
+                "SELECT {COLUMNS}, p.id, p.name,
+                        (SELECT COUNT(*) FROM messages WHERE person = p.id AND read = 0)
+                 FROM people AS p JOIN messages AS m
+                 ON m.seq = (SELECT MAX(seq) FROM messages WHERE person = p.id)
+                 ORDER BY m.seq DESC"
+            ))?;
+            let mut fresh = store.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM messages AS m
+                 WHERE m.person = ?1 AND m.read = 0 ORDER BY m.seq DESC LIMIT ?2"
+            ))?;
+            latest
                 .query_map([], |row| {
-                    Ok(Person {
-                        id: uuid(row, 0)?,
-                        name: row.get(1)?,
+                    let person = Person {
+                        id: uuid(row, 7)?,
+                        name: row.get(8)?,
+                    };
+                    let unread = row.get(9)?;
+                    let fresh = if unread == 0 {
+                        Vec::new()
+                    } else {
+                        fresh
+                            .query_map(params![person.id.to_string(), FRESH], message)?
+                            .collect::<Stored<_>>()?
+                    };
+                    Ok(TalkSummary {
+                        person,
+                        connected: false,
+                        last: Some(message(row)?),
+                        unread,
+                        fresh,
                     })
                 })?
-                .collect::<Stored<Vec<_>>>()?;
-            let mut summaries = Vec::new();
-            for person in people {
-                let id = person.id.to_string();
-                let unread = "WHERE m.person = ?1 AND m.read = 0";
-                let last = list(
-                    store,
-                    "WHERE m.person = ?1 ORDER BY m.seq DESC LIMIT 1",
-                    [&id],
-                )?;
-                summaries.push(TalkSummary {
-                    unread: store.query_row(
-                        &format!("SELECT COUNT(*) FROM messages AS m {unread}"),
-                        [&id],
-                        |row| row.get(0),
-                    )?,
-                    fresh: list(
-                        store,
-                        &format!("{unread} ORDER BY m.seq DESC LIMIT {FRESH}"),
-                        [&id],
-                    )?,
-                    last: last.into_iter().next(),
-                    connected: false,
-                    person,
-                });
-            }
-            Ok(summaries)
+                .collect()
+        })
+    }
+
+    fn known(&self, id: Uuid) -> Result<Option<Person>, String> {
+        self.read(|store| {
+            store
+                .query_row(
+                    "SELECT name FROM people WHERE id = ?1
+                     AND EXISTS (SELECT 1 FROM messages WHERE person = ?1)",
+                    [id.to_string()],
+                    |row| {
+                        Ok(Person {
+                            id,
+                            name: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()
         })
     }
 
@@ -239,9 +270,12 @@ impl Talks {
         let person = person.to_string();
         self.read(|store| {
             if let Some(thread) = thread {
+                // Look up the thread by both indexes before filtering it to this person.
                 let messages = list(
                     store,
-                    "WHERE m.person = ?1 AND (m.id = ?2 OR m.reply_to = ?2) ORDER BY m.seq",
+                    "WHERE m.person = ?1 AND m.seq IN (
+                        SELECT seq FROM messages WHERE id = ?2 OR reply_to = ?2
+                     ) ORDER BY m.seq",
                     params![person, thread.to_string()],
                 )?;
                 return Ok(Talk {
@@ -257,18 +291,18 @@ impl Talks {
             )?;
             let more = first.len() > limit as usize;
             first.truncate(limit as usize);
-            first.reverse();
-            let mut messages = Vec::new();
-            for root in first {
-                let id = root.id.to_string();
-                let replies = root.reply_to.is_none();
+            let mut replies = store.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM messages AS m
+                 WHERE m.reply_to = ?1 AND m.person = ?2 ORDER BY m.seq"
+            ))?;
+            let mut messages = Vec::with_capacity(first.len());
+            for root in first.into_iter().rev() {
+                let thread = root.reply_to.is_none().then_some(root.id);
                 messages.push(root);
-                if replies {
-                    messages.extend(list(
-                        store,
-                        "WHERE m.reply_to = ?1 AND m.person = ?2 ORDER BY m.seq",
-                        params![id, person],
-                    )?);
+                if let Some(id) = thread {
+                    for reply in replies.query_map(params![id.to_string(), person], message)? {
+                        messages.push(reply?);
+                    }
                 }
             }
             Ok(Talk { messages, more })
@@ -382,60 +416,58 @@ impl Talks {
     }
 
     fn mark_read(&self, messages: &[Uuid], own: &[EndpointId]) -> Result<(), String> {
-        self.write(|store| {
+        self.receipt(|store| {
+            let mut mark =
+                store.prepare_cached("UPDATE messages SET read = 1 WHERE id = ?1 AND read = 0")?;
+            let mut changed = false;
             for id in messages {
-                let changed = store.execute(
-                    "UPDATE messages SET read = 1 WHERE id = ?1 AND read = 0",
-                    [id.to_string()],
-                )?;
-                if changed > 0 {
+                if mark.execute([id.to_string()])? > 0 {
+                    changed = true;
                     queue(store, *id, own)?;
                 }
             }
-            Ok(())
+            Ok(changed)
         })
+        .map(|_| ())
     }
 
     /// The next letter for a device, and its place in the outbox.
     fn next(&self, device: EndpointId, own: bool) -> Result<Option<(i64, Letter)>, String> {
         self.read(|store| {
             store
-                .query_row(
-                    &format!(
-                        "SELECT {COLUMNS}, p.id, p.name, o.seq FROM outbox AS o
-                         JOIN messages AS m ON m.id = o.message
-                         JOIN people AS p ON p.id = m.person
-                         WHERE o.device = ?1 ORDER BY o.seq LIMIT 1"
-                    ),
-                    [device.to_string()],
-                    |row| {
-                        let message = message(row)?;
-                        let with = Person {
-                            id: uuid(row, 7)?,
-                            name: row.get(8)?,
-                        };
-                        let letter = Letter {
-                            id: message.id,
-                            text: message.text,
-                            at: message.at.timestamp_millis(),
-                            reply_to: message.reply_to,
-                            copy: own.then_some(Copy {
-                                with,
-                                mine: message.mine,
-                                read: message.read,
-                                delivered: message.delivered,
-                            }),
-                        };
-                        Ok((row.get(9)?, letter))
-                    },
-                )
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS}, p.id, p.name, o.seq FROM outbox AS o
+                     JOIN messages AS m ON m.id = o.message
+                     JOIN people AS p ON p.id = m.person
+                     WHERE o.device = ?1 ORDER BY o.seq LIMIT 1"
+                ))?
+                .query_row([device.to_string()], |row| {
+                    let message = message(row)?;
+                    let with = Person {
+                        id: uuid(row, 7)?,
+                        name: row.get(8)?,
+                    };
+                    let letter = Letter {
+                        id: message.id,
+                        text: message.text,
+                        at: message.at.timestamp_millis(),
+                        reply_to: message.reply_to,
+                        copy: own.then_some(Copy {
+                            with,
+                            mine: message.mine,
+                            read: message.read,
+                            delivered: message.delivered,
+                        }),
+                    };
+                    Ok((row.get(9)?, letter))
+                })
                 .optional()
         })
     }
 
     /// A device has a message now. If its reader does, this person's own devices hear of it.
     fn arrived(&self, place: i64, id: Uuid, own: Option<&[EndpointId]>) -> Result<bool, String> {
-        self.write(|store| {
+        self.receipt(|store| {
             // A message that changed on the way has a new place.
             store.execute("DELETE FROM outbox WHERE seq = ?1", [place])?;
             let Some(own) = own else { return Ok(false) };
@@ -598,11 +630,7 @@ pub(crate) fn tell(
         .map(|link| link.person);
     let known = match known {
         Some(person) => Some(person),
-        None => talks
-            .summaries()?
-            .into_iter()
-            .map(|talk| talk.person)
-            .find(|known| known.id == person),
+        None => talks.known(person)?,
     };
     let mut to = devices_of(shared, person);
     to.extend(own_devices(shared));
@@ -800,6 +828,68 @@ mod tests {
     }
 
     #[test]
+    fn summaries_keep_the_latest_message_and_only_the_newest_unread_previews() {
+        let (sam, ana) = (person("Sam"), person("Ana"));
+        let here = device();
+        let mut ids = Vec::new();
+        for i in 0..FRESH + 2 {
+            let letter = Letter {
+                id: Uuid::new_v4(),
+                text: i.to_string(),
+                at: 0,
+                reply_to: None,
+                copy: None,
+            };
+            here.talks
+                .take(Sender::Friend(sam.clone()), &letter, &[], |_| vec![])
+                .unwrap();
+            ids.push(letter.id);
+        }
+        let last = here.write(&ana, "hi", None, &[]);
+        let newest = ids.pop().unwrap();
+        here.talks.mark_read(&[newest], &[]).unwrap();
+
+        let summaries = here.talks.summaries().unwrap();
+        let [first, second] = summaries.as_slice() else {
+            panic!("two conversations");
+        };
+        assert_eq!(first.person.id, ana.id);
+        assert_eq!(first.last.as_ref().unwrap().id, last);
+        assert_eq!(first.unread, 0);
+        assert!(first.fresh.is_empty());
+        assert_eq!(second.person.id, sam.id);
+        assert_eq!(second.last.as_ref().unwrap().id, newest);
+        assert_eq!(second.unread, FRESH + 1);
+        assert!(
+            second
+                .fresh
+                .iter()
+                .map(|m| m.id)
+                .eq(ids.into_iter().rev().take(FRESH as usize))
+        );
+    }
+
+    #[test]
+    fn copying_the_outbox_does_not_refresh_the_sender_until_delivery_changes() {
+        let (here, other, friend) = (device(), device(), device());
+        let sam = person("Sam");
+        let first = here.write(&sam, "one", None, &[&friend]);
+        here.write(&sam, "two", None, &[&friend]);
+        here.talks.copy_all(other.id).unwrap();
+        let changes = here.talks.version.subscribe();
+        assert_eq!(here.copy(&other, &[]), 2);
+        assert_eq!(other.texts(&sam), ["one", "two"]);
+        assert!(!changes.has_changed().unwrap());
+
+        let (place, letter) = here.talks.next(friend.id, false).unwrap().unwrap();
+        assert_eq!(letter.id, first);
+        assert!(here.talks.arrived(place, first, Some(&[other.id])).unwrap());
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(here.copy(&other, &[]), 1);
+        assert!(other.all(&sam)[0].delivered);
+    }
+
+    #[test]
     fn replies_stay_with_their_message() {
         let sam = person("Sam");
         let here = device();
@@ -896,10 +986,17 @@ mod tests {
         take(&letter(mine, "changed"));
         assert_eq!(here.texts(&sam), ["secret plan"]);
         assert!(!here.all(&sam)[0].delivered);
+        assert!(here.talks.known(eve.id).unwrap().is_none());
+        assert_eq!(here.talks.known(sam.id).unwrap().unwrap().name, sam.name);
         take(&letter(Uuid::new_v4(), "I am Sam"));
         take(&letter(Uuid::new_v4(), "  "));
         take(&letter(Uuid::new_v4(), &"x".repeat(MAX_CHARACTERS + 1)));
         assert_eq!(here.texts(&sam), ["secret plan"]);
+        for (person, expected) in [(&sam, "secret plan"), (&eve, "I am Sam")] {
+            let thread = here.talks.page(person.id, Some(mine), 1).unwrap();
+            assert_eq!(thread.messages.len(), 1);
+            assert_eq!(thread.messages[0].text, expected);
+        }
         let [message] = &here.all(&eve)[..] else {
             panic!("one message");
         };

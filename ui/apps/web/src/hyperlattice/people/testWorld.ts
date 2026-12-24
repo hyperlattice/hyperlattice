@@ -251,6 +251,26 @@ const commands: Record<string, (args: never) => unknown> = {
 };
 
 const answers: Record<string, (params: never) => unknown> = {
+  machines: () => [{ id: "mac", owner: "Sam", name: "Studio", online: true }],
+  threads: () => [
+    {
+      id: "external",
+      machine: "mac",
+      native_id: "outside",
+      title: "Review the build",
+      state: "working",
+      tool: "codex",
+    },
+    {
+      id: "native",
+      machine: "mac",
+      native_id: "t2",
+      title: "Rewrite the map tiles",
+      state: "working",
+      tool: "codex",
+    },
+  ],
+  chat: () => ({ version: "1", items: [{ kind: "user", text: "Review the release", seq: 1 }] }),
   apps: () => shelf.apps,
   add_app: ({ app: which }: { app: string }) => {
     const offered = shelf.apps.more.find(byId(which));

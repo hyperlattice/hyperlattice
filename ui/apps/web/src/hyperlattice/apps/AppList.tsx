@@ -6,7 +6,7 @@ import { SidebarHeaderIconButton } from "../../components/sidebar/SidebarThreadH
 import { useSidebarMobile } from "../../components/ui/sidebar";
 import { cn } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
-import { Initial } from "../Initial";
+import { AppIcon } from "./AppIcon";
 import { useAction } from "../links";
 import { menuHandlers, type ShowMenu } from "../people/Tile";
 import { type App, type AppId, appPath, theApp, useApps } from "./apps";
@@ -75,7 +75,13 @@ export function AppList() {
           id={heading}
           className="flex-1 select-none font-medium text-sidebar-muted-foreground text-xs"
         >
-          Apps
+          <button
+            type="button"
+            onClick={() => history.push("/")}
+            className="cursor-pointer hover:text-sidebar-foreground"
+          >
+            Apps
+          </button>
         </h2>
         <SidebarHeaderIconButton label="Add an app" onClick={() => go()}>
           <PlusIcon />
@@ -97,7 +103,7 @@ export function AppList() {
                   current === app.id && "bg-sidebar-row-active",
                 )}
               >
-                <Initial name={app.name} className="size-5 shrink-0 rounded-[28%]" />
+                <AppIcon app={app} className="size-5 shrink-0 rounded-[28%]" />
                 <span
                   className={cn(
                     "min-w-0 flex-1 truncate",

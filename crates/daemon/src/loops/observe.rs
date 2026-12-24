@@ -195,8 +195,9 @@ fn footprints(
 ) -> Result<(), String> {
     let mut recent = HashMap::new();
     let mut latest = HashMap::new();
-    for event in store
-        .changes(&ChangeFilter {
+    let since = Utc::now() - chrono::Duration::days(3);
+    for c in store
+        .change_info(&ChangeFilter {
             worktrees: vec![tree.id],
             newest: true,
             limit: 1500,
@@ -204,13 +205,10 @@ fn footprints(
         })
         .map_err(err)?
     {
-        if event.at < Utc::now() - chrono::Duration::days(3) {
+        if c.at < since {
             break;
         }
-        let EventBody::Change(c) = event.body else {
-            continue;
-        };
-        latest.entry(c.path.clone()).or_insert((event.seq, c.after));
+        latest.entry(c.path.clone()).or_insert((c.seq, c.after));
         let Some(id) = c.author.thread() else {
             continue;
         };
@@ -220,16 +218,8 @@ fn footprints(
         changed.entry(id).or_default().insert(c.path.clone());
         if let std::collections::hash_map::Entry::Vacant(slot) = recent.entry((id, c.path.clone()))
         {
-            slot.insert(event.at);
-            presence(
-                s,
-                tree,
-                id,
-                c.path,
-                ActivityKind::Writing,
-                event.at,
-                actions,
-            );
+            slot.insert(c.at);
+            presence(s, tree, id, c.path, ActivityKind::Writing, c.at, actions);
         }
     }
     let mut seen = BTreeSet::new();
@@ -242,13 +232,17 @@ fn footprints(
             .as_ref()
             .and_then(|head| crate::git::merge_base(root, head))
             .or_else(|| tree.head.clone());
-        let tracked = store.tracked(tree.id).map_err(err)?;
         let paths = recent
             .keys()
             .map(|(_, path)| path.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let tracked = store
+            .tracked_where(tree.id, |path| {
+                paths.binary_search_by(|p| p.as_str().cmp(path)).is_ok()
+            })
+            .map_err(err)?;
         let before = match &anchor {
             Some(base) => crate::git::files_at(root, base, &paths)?,
             None => HashMap::new(),

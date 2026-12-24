@@ -1,4 +1,4 @@
-import type { BotId, RoomBot } from "@t3tools/contracts";
+import { roomProvider, roomProviders, type BotId, type RoomBot } from "@t3tools/contracts";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
@@ -35,7 +35,12 @@ export function BotForm({
   onDeleted: (id: BotId) => void;
 }) {
   const [id] = useState(() => bot?.id ?? newBotId());
-  const [name, setName] = useState(bot?.name ?? "");
+  const saved = roomProvider(bot?.url ?? "");
+  const [kind, setKind] = useState<keyof typeof roomProviders | "webhook">(
+    saved?.id ?? (bot ? "webhook" : "chatgpt"),
+  );
+  const [model, setModel] = useState<string>(saved?.model ?? roomProviders.chatgpt.model);
+  const [name, setName] = useState(bot?.name ?? roomProviders.chatgpt.name);
   const [url, setUrl] = useState(bot?.url ?? "");
   const [key, setKey] = useState("");
   const [deleted, setDeleted] = useState<RoomBot | null>(null);
@@ -48,16 +53,16 @@ export function BotForm({
       theRoom.saveBot({
         id,
         name: name.trim(),
-        url: url.trim(),
+        url: kind === "webhook" ? url.trim() : "ai://" + kind + "/" + model.trim(),
         key: key.trim() === "" ? null : key.trim(),
       }),
     );
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
-        <DialogTitle>{bot ? `Edit ${bot.name}` : "Add a bot"}</DialogTitle>
+        <DialogTitle>{bot ? `Edit ${bot.name}` : "Add an AI"}</DialogTitle>
         <DialogDescription>
-          Hyperlattice calls your bot's webhook when there is a message for it.
+          Choose how to connect this participant. Use its name after @ in the chat.
         </DialogDescription>
       </DialogHeader>
       <form
@@ -68,37 +73,76 @@ export function BotForm({
         }}
       >
         <DialogPanel>
-          <NameField value={name} placeholder="Grok" onChange={setName} />
-          <section
-            aria-label="With Grok Bot"
-            className="space-y-2 rounded-lg border border-border/65 p-3"
-          >
-            <h3 className="font-medium text-sm">With Grok Bot</h3>
-            <p className="text-muted-foreground text-xs">Send it this:</p>
-            <CopyText text={ASK_GROK} />
-            <p className="text-muted-foreground text-xs">
-              Then open that routine's Webhook section in Grok, and copy its address and key here.
-              Any other bot that takes a webhook works the same way.
-            </p>
-          </section>
-          <div className="space-y-1.5">
-            <label htmlFor={urlField} className="font-medium text-sm">
-              Webhook address
-            </label>
-            <Input
-              id={urlField}
-              value={url}
-              inputMode="url"
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={2000}
-              placeholder="https://"
-              onChange={(event) => setUrl(event.currentTarget.value)}
-            />
+          <div className="flex gap-1">
+            {(["chatgpt", "gemini", "webhook"] as const).map((id) => (
+              <Button
+                key={id}
+                type="button"
+                size="sm"
+                variant={kind === id ? "default" : "outline"}
+                aria-pressed={kind === id}
+                onClick={() => {
+                  if (id === kind) return;
+                  setKind(id);
+                  setKey("");
+                  setUrl("");
+                  setName(id === "webhook" ? "" : roomProviders[id].name);
+                  setModel(id === "webhook" ? "" : roomProviders[id].model);
+                }}
+              >
+                {id === "webhook" ? "Webhook" : roomProviders[id].name}
+              </Button>
+            ))}
           </div>
+          <NameField value={name} placeholder="Grok" onChange={setName} />
+          {kind !== "webhook" ? (
+            <label className="block space-y-1 text-sm">
+              Model ID
+              <Input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                maxLength={120}
+                pattern="[a-zA-Z0-9._\-]+"
+              />
+              <span className="text-xs text-muted-foreground">
+                Uses the {kind === "chatgpt" ? "OpenAI" : "Gemini"} API. API usage is billed
+                separately from app subscriptions.
+              </span>
+            </label>
+          ) : (
+            <>
+              <section
+                aria-label="With Grok Bot"
+                className="space-y-2 rounded-lg border border-border/65 p-3"
+              >
+                <h3 className="font-medium text-sm">With Grok Bot</h3>
+                <p className="text-muted-foreground text-xs">Send it this:</p>
+                <CopyText text={ASK_GROK} />
+                <p className="text-muted-foreground text-xs">
+                  Then open that routine's Webhook section in Grok, and copy its address and key
+                  here. Any other bot that takes a webhook works the same way.
+                </p>
+              </section>
+              <div className="space-y-1.5">
+                <label htmlFor={urlField} className="font-medium text-sm">
+                  Webhook address
+                </label>
+                <Input
+                  id={urlField}
+                  value={url}
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={2000}
+                  placeholder="https://"
+                  onChange={(event) => setUrl(event.currentTarget.value)}
+                />
+              </div>
+            </>
+          )}
           <div className="space-y-1.5">
             <label htmlFor={keyField} className="font-medium text-sm">
-              Key
+              {kind === "webhook" ? "Key" : "API key"}
             </label>
             <Input
               id={keyField}
@@ -110,17 +154,24 @@ export function BotForm({
               onChange={(event) => setKey(event.currentTarget.value)}
             />
             <p className="text-muted-foreground text-xs">
-              It is kept on this computer and only sent to the address above.
+              Stored on this computer and sent only to the selected service.
             </p>
           </div>
-          <ul className="list-disc space-y-1 rounded-lg bg-warning/10 py-2 ps-6 pe-3 text-xs">
-            <li>A bot sees the last 20 messages of the chats it is in.</li>
-            <li>Each message to a bot is a run on its plan.</li>
-            <li>
-              A bot on the internet answers through a temporary Cloudflare address. It is open for a
-              day after the last call.
-            </li>
-          </ul>
+          {kind !== "webhook" ? (
+            <p className="text-xs text-muted-foreground">
+              When called, this AI receives your message and up to 20 recent messages from the
+              group.
+            </p>
+          ) : (
+            <ul className="list-disc space-y-1 rounded-lg bg-warning/10 py-2 ps-6 pe-3 text-xs">
+              <li>A bot sees the last 20 messages of the chats it is in.</li>
+              <li>Each message to a bot is a run on its plan.</li>
+              <li>
+                A bot on the internet answers through a temporary Cloudflare address. It is open for
+                a day after the last call.
+              </li>
+            </ul>
+          )}
         </DialogPanel>
         <DialogFooter>
           <div className="w-full space-y-2">
@@ -139,7 +190,16 @@ export function BotForm({
               <Button variant="outline" disabled={busy} onClick={back}>
                 Back
               </Button>
-              <Button type="submit" disabled={busy || name.trim() === "" || url.trim() === ""}>
+              <Button
+                type="submit"
+                disabled={
+                  busy ||
+                  name.trim() === "" ||
+                  (kind === "webhook"
+                    ? url.trim() === ""
+                    : !model.trim() || (!key.trim() && (!bot?.hasKey || saved?.id !== kind)))
+                }
+              >
                 {busy ? "Saving…" : bot ? "Save" : "Add"}
               </Button>
             </div>
