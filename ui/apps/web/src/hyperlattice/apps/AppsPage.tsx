@@ -6,6 +6,7 @@ import {
   GlobeIcon,
   LockIcon,
   RotateCwIcon,
+  SquarePenIcon,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -26,6 +27,7 @@ import {
   type App,
   type AppId,
   type Apps,
+  type Ask,
   appPath,
   type Page,
   place,
@@ -41,7 +43,7 @@ export type AppsSearch = {
   session?: string | undefined;
   machine?: string | undefined;
   app?: string | undefined;
-};
+} & Ask;
 
 export function AppsPage({ search }: { search: AppsSearch }) {
   const { apps, pages, problem } = useApps();
@@ -56,7 +58,11 @@ export function AppsPage({ search }: { search: AppsSearch }) {
   const app = apps?.mine.find(({ id }) => id === search.app);
   if (app) {
     const page = pages.find(({ id }) => id === app.id);
-    return app.installed ? <Open key={app.id} app={app} page={page} /> : <Missing app={app} />;
+    return app.installed ? (
+      <Open key={app.id} app={app} page={page} start={search.start} thread={search.thread} />
+    ) : (
+      <Missing app={app} />
+    );
   }
   return (
     <Shell>
@@ -89,13 +95,18 @@ const Header = ({ children }: { children: ReactNode }) => (
 
 const get = async (address: string) => readLocalApi()?.shell.openExternal(address);
 
-export function Choose({ apps }: { apps: Apps }) {
+/** With `start`, the apps that can are asked for a new thread, in that folder unless it is empty. */
+export function Choose({ apps, start }: { apps: Apps; start?: string }) {
   const { history } = useRouter();
   const { busy, problem, run } = useAction();
   const [address, setAddress] = useState("");
   const { programs, sites } = shelves(apps);
   const add = (which: string) =>
     void run(async () => history.push(appPath(await theApp.add(which))));
+  const open = (app: App) =>
+    void run(async () =>
+      history.push(appPath(await theApp.keep(app), app.starts ? { start } : {})),
+    );
   const row = (app: App) => {
     const kept = apps.mine.includes(app);
     const from = kept || app.installed ? null : app.get;
@@ -103,12 +114,17 @@ export function Choose({ apps }: { apps: Apps }) {
       <Row
         key={app.id}
         app={app}
-        label={from === null ? `Open ${app.name}` : `Get ${app.name}`}
+        label={
+          from !== null
+            ? `Get ${app.name}`
+            : start !== undefined && app.starts
+              ? `New thread in ${app.name}`
+              : `Open ${app.name}`
+        }
         disabled={busy}
         onClick={() => {
           if (from !== null) void run(() => get(from));
-          else if (kept) history.push(appPath(app.id));
-          else add(app.id);
+          else open(app);
         }}
       >
         {app.running ? (
@@ -244,24 +260,41 @@ function Missing({ app }: { app: App }) {
 
 type Opening = { at: "opening" | "inside" | "outside" } | { at: "failed"; why: string };
 
-function Open({ app, page }: { app: App; page: Page | undefined }) {
+function Open({ app, page, start, thread }: { app: App; page: Page | undefined } & Ask) {
   const { history } = useRouter();
   const [state, setState] = useState<Opening>({ at: "opening" });
   const [attempt, setAttempt] = useState(0);
   const [asked, setAsked] = useState(false);
   const { problem, run } = useAction();
   const { id, name, site, serves, running, window: isWindow } = app;
+  const cleared = useRef(false);
+  /** What it was asked for and has not done yet, for another try. */
+  const wanted = useRef<Ask>({});
+  const turn = useRef(0);
   useEffect(() => {
-    let current = true;
+    const asks = start !== undefined || thread !== undefined;
+    // The address only lost what it asked for, below. The answer is still to come.
+    if (!asks && cleared.current) {
+      cleared.current = false;
+      return;
+    }
+    if (asks) wanted.current = { start, thread };
+    const mine = ++turn.current;
     setState({ at: "opening" });
-    theApp.open(id).then(
-      (inside) => current && setState({ at: inside ? "inside" : "outside" }),
-      (error: unknown) => current && setState({ at: "failed", why: describe(error) }),
+    // Twice the same at once is one request, see `theApp.open`.
+    theApp.open(id, wanted.current).then(
+      (inside) => {
+        if (mine !== turn.current) return;
+        wanted.current = {};
+        setState({ at: inside ? "inside" : "outside" });
+      },
+      (error: unknown) => mine === turn.current && setState({ at: "failed", why: describe(error) }),
     );
-    return () => {
-      current = false;
-    };
-  }, [id, attempt]);
+    if (!asks) return;
+    // It can take long to open. Leaving and coming back must not ask for one more.
+    cleared.current = true;
+    history.replace(appPath(id));
+  }, [id, attempt, start, thread, history]);
   const again = () => setAttempt((before) => before + 1);
   const act = (action: Action) => void run(() => theApp.act(id, action));
   const isOpen = page !== undefined;
@@ -287,6 +320,15 @@ function Open({ app, page }: { app: App; page: Page | undefined }) {
         {site !== null && page?.site ? <Whose page={page} /> : null}
         {page?.loading ? <Spinner size="sm" tone="muted" className="shrink-0" /> : null}
         <span className="flex-1" />
+        {app.starts ? (
+          <Tool
+            label={`New thread in ${name}`}
+            disabled={state.at === "opening"}
+            onClick={() => history.push(appPath(id, { start: "" }))}
+          >
+            <SquarePenIcon />
+          </Tool>
+        ) : null}
         <Menu>
           <MenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App options" />}>
             <EllipsisIcon />

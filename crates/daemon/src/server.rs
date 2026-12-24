@@ -27,7 +27,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -751,6 +751,14 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
             hub::answer(shared, call).await
         }
         Call::OpenWorkspace => links::open(&shared.workspace).await.map(|url| json(&url)),
+        Call::ResumeWorkspace { cookies } => {
+            let address = shared.workspace.resume(&cookies).await?;
+            Ok(json(&address))
+        }
+        Call::OwnSessions => {
+            let folder = crate::workspace::folder(&shared.home);
+            chat::blocking(move || Ok(json(&crate::workspace::sessions(&folder)))).await
+        }
         Call::Links => {
             // The interface asks regularly, so this also brings back its server.
             let revived = shared.clone();
@@ -797,7 +805,11 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
         Call::Pause { paused } => shared
             .change_settings(|settings| settings.paused = paused)
             .map(|()| Value::Null),
-        Call::Apps => Ok(json(&shared.apps.view())),
+        Call::Apps => {
+            // Looks through the registry and at every process.
+            let shared = shared.clone();
+            chat::blocking(move || Ok(json(&shared.apps.view()))).await
+        }
         Call::AddApp { app } => shared.apps.add(&app).map(|id| json(&id)),
         Call::RemoveApp { id } => shared.apps.remove(&id).await.map(|()| Value::Null),
         Call::OpenApp { id } => shared.apps.open(&id).await.map(|url| json(&url)),
@@ -824,18 +836,23 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
 }
 
 fn host_name() -> String {
-    ["COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok())
-        .or_else(|| {
-            let output = hl_engine::process::blocking_command("hostname")
-                .output()
-                .ok()?;
-            String::from_utf8(output.stdout).ok()
-        })
-        .map(|name| name.trim().trim_end_matches(".local").to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "this machine".into())
+    /// Asked for with every reply that names this machine, and may take a process.
+    static NAME: OnceLock<String> = OnceLock::new();
+    let find = || {
+        ["COMPUTERNAME", "HOSTNAME"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())
+            .or_else(|| {
+                let output = hl_engine::process::blocking_command("hostname")
+                    .output()
+                    .ok()?;
+                String::from_utf8(output.stdout).ok()
+            })
+            .map(|name| name.trim().trim_end_matches(".local").to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "this machine".into())
+    };
+    NAME.get_or_init(find).clone()
 }
 
 pub(crate) fn create_private_folder(path: &Path) -> std::io::Result<()> {

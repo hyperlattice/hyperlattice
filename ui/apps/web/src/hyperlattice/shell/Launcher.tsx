@@ -169,6 +169,13 @@ export function Launcher({ search = {} }: { search?: StartSearch }) {
         </option>
       ));
   const every = [...agents.ready, ...agents.signedOut];
+  // The apps are on this computer, whatever else the project is on.
+  const folder =
+    project &&
+    project.environmentId === primary &&
+    !isScratchProject(project, scratchWorkspaceRootFor(project.environmentId))
+      ? project.workspaceRoot
+      : "";
 
   return (
     <SidebarInset {...workspaceAreaProps("home", 1)} className="h-dvh min-h-0 overflow-hidden">
@@ -296,7 +303,7 @@ export function Launcher({ search = {} }: { search?: StartSearch }) {
           </section>
           {apps ? (
             <section className="border-border border-t pt-6">
-              <Choose apps={apps} />
+              <Choose apps={apps} start={folder} />
             </section>
           ) : null}
         </div>

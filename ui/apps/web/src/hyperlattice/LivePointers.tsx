@@ -62,6 +62,7 @@ function install(
   let moved = false;
   let active = false;
   let scrolled = true;
+  const sent = { move: { text: "", at: 0 }, scroll: { text: "", at: 0 } };
   let following: LivePeerId | null = null;
   let target: LivePoint | null = null;
   let jumping = false;
@@ -88,17 +89,27 @@ function install(
     if (position && Number.isFinite(position.y)) pulse(layer, position, color, point);
   };
 
+  // A chat that grows while it follows its end reports the same place in every frame. A socket that
+  // is busy drops messages, so the same place is still sent once in a while.
+  const report = (type: "move" | "scroll", message: LiveClientMessage, now: number) => {
+    const text = JSON.stringify(message);
+    const last = sent[type];
+    if (text === last.text && now - last.at < 1000) return;
+    sent[type] = { text, at: now };
+    latest().send(message);
+  };
+
   // Capture just the last move in a frame. Even on high refresh rate screens, leave room
   // for clicks and typing when the screen and pointer are both moving.
   const publish = (now: number) => {
     if (!visible || (!moved && !scrolled)) return;
     if (now - previousSend < 10) return requestFrame();
     previousSend = now;
-    const { send } = latest();
-    if (scrolled && scroll && !following) send({ type: "scroll", at: scrollAt(scroll) });
+    if (scrolled && scroll && !following)
+      report("scroll", { type: "scroll", at: scrollAt(scroll) }, now);
     if (mouse) {
       const at = pointerAt(column, scroll, mouse.x, mouse.y);
-      if (active || at) send({ type: "move", at });
+      if (active || at) report("move", { type: "move", at }, now);
       active = !!at;
     }
     moved = scrolled = false;
@@ -141,20 +152,24 @@ function install(
     // Transform only the pointer nodes. Moves never trigger a React or timeline render.
     let above = 0;
     let below = 0;
-    for (const [i, peer] of latest().peers.entries()) {
+    // Measure everyone before anyone moves, or each of them makes the browser lay out again.
+    const points = latest().peers.map(({ id }) => {
+      const at = positions.get(id);
+      const point = at && locatePoint(at);
+      return point && { ...point, anchor: at.anchor };
+    });
+    for (const [i, point] of points.entries()) {
       const node = layer.children.item(i + 1) as HTMLElement | null;
       if (!node) continue;
-      const at = positions.get(peer.id);
-      const point = at && locatePoint(at);
       node.hidden = !point;
       if (!point) continue;
       const x = point.x - bounds.left;
       let y = point.y - bounds.top;
       let edge = "";
-      if (at.anchor !== "composer" && point.y < top) {
+      if (point.anchor !== "composer" && point.y < top) {
         y = top - bounds.top + 6 + above++ * 22;
         edge = "up";
-      } else if (at.anchor !== "composer" && point.y >= bottom) {
+      } else if (point.anchor !== "composer" && point.y >= bottom) {
         y = bottom - bounds.top - 26 - below++ * 22;
         edge = "down";
       }
@@ -194,6 +209,7 @@ function install(
     if (at) {
       mouse = { x: event.clientX, y: event.clientY };
       active = true;
+      sent.move.text = "";
       latest().send({ type: "press", at });
     }
   };
@@ -226,13 +242,16 @@ function install(
     mouse = null;
     if (active) latest().send({ type: "move", at: null });
     active = false;
+    sent.move.text = "";
   };
   const onUp = (event: PointerEvent) => {
     if (event.pointerType === "touch") leave();
   };
   const onScroll = () => {
     scrolled = true;
-    schedule();
+    // Alone, there is no pointer to put back in its place.
+    if (positions.size) schedule();
+    else requestFrame();
   };
   const stopNavigation = timeline?.viewport.subscribe((event) => {
     if (navigating || (event.source === "pointer" && !event.onScrollbar)) return;
@@ -255,17 +274,20 @@ function install(
   const stack = composer();
   if (stack) resize.observe(stack);
   if (scroll) resize.observe(scroll);
-  const mutations = new view.MutationObserver(() => {
-    if (positions.size) schedule();
-  });
-  if (scroll) mutations.observe(scroll, { childList: true, subtree: true, characterData: true });
+  const mutations = new view.MutationObserver(schedule);
 
   return {
     update() {
       const props = latest();
       const peers = props.peers;
       if (peers !== roster) {
-        if (peers.some((peer) => !positions.has(peer.id))) scrolled = true;
+        if (peers.some((peer) => !positions.has(peer.id))) {
+          scrolled = true;
+          sent.scroll.text = "";
+        }
+        mutations.disconnect();
+        if (scroll && peers.length)
+          mutations.observe(scroll, { childList: true, subtree: true, characterData: true });
         roster = peers;
         positions.clear();
         scrolls.clear();

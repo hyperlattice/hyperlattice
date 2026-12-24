@@ -112,16 +112,21 @@ function publish(next: Partial<Snapshot>) {
   for (const listener of listeners) listener();
 }
 
+/** The desktop side gives each link once, so it is kept even if the daemon does not answer. */
+async function takeLink() {
+  const link = v.parse(v.nullable(v.string()), await invoke<unknown>("take_link"));
+  if (link === null) return;
+  const destination = promptLinkAppPath(link);
+  publish({
+    ...(link.startsWith("hyperlattice://join/") ? { invitation: link } : {}),
+    ...(destination === null ? {} : { destination }),
+  });
+}
+
 async function load() {
   try {
-    const link = v.parse(v.nullable(v.string()), await invoke<unknown>("take_link"));
-    const destination = link === null ? null : promptLinkAppPath(link);
-    publish({
-      links: v.parse(links, await ask({ method: "links" })),
-      problem: null,
-      ...(link?.startsWith("hyperlattice://join/") ? { invitation: link } : {}),
-      ...(destination === null ? {} : { destination }),
-    });
+    const [known] = await Promise.all([ask({ method: "links" }), takeLink()]);
+    publish({ links: v.parse(links, known), problem: null });
   } catch (error) {
     publish({ problem: describe(error) });
   }

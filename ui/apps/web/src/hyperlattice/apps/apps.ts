@@ -23,6 +23,10 @@ const app = v.object({
   running: v.optional(v.boolean(), false),
   /** It is its own desktop window, which is laid into this one. It isn't a page. */
   window: v.optional(v.boolean(), false),
+  /** It can be asked for a new thread, and not only be opened. */
+  starts: v.optional(v.boolean(), false),
+  /** It can be asked for one of its threads. */
+  threads: v.optional(v.boolean(), false),
 });
 export type App = v.InferOutput<typeof app>;
 
@@ -66,7 +70,7 @@ const RETRY = 5000;
 let snapshot: Snapshot = { apps: null, pages: [], problem: null };
 let timer: ReturnType<typeof setTimeout> | undefined;
 const listeners = new Set<() => void>();
-const opening = new Map<AppId, Promise<boolean>>();
+const opening = new Map<AppId, { asked: string; done: Promise<boolean> }>();
 
 function publish(next: Partial<Snapshot>) {
   const merged = { ...snapshot, ...next };
@@ -88,10 +92,12 @@ const loadPages = async () => publish({ pages: v.parse(pages, await invoke("app_
 /** Only asks again while there is something to follow. */
 async function follow(again = false) {
   clearTimeout(timer);
-  if (again || snapshot.apps === null) await load();
-  await loadPages().catch(() => undefined);
+  await Promise.all([
+    again || snapshot.apps === null ? load() : undefined,
+    loadPages().catch(() => undefined),
+  ]);
   clearTimeout(timer);
-  if (listeners.size === 0) return;
+  if (listeners.size === 0 || document.hidden) return;
   if (snapshot.apps === null) timer = setTimeout(() => void follow(), RETRY);
   else if (snapshot.pages.length > 0 || opening.size > 0)
     timer = setTimeout(() => void follow(), INTERVAL);
@@ -99,12 +105,17 @@ async function follow(again = false) {
 
 /** You may have installed something in the meantime. */
 const refresh = () => void load();
+/** Nobody sees the pages change while the window is hidden. */
+const shown = () => {
+  if (!document.hidden) void follow();
+};
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
   // Apps need the window: a browser can show the interface, but not other apps in it.
   if (listeners.size === 1 && isTauri()) {
     window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", shown);
     // What is known may be from long ago.
     void follow(true);
   }
@@ -112,6 +123,7 @@ function subscribe(listener: () => void) {
     listeners.delete(listener);
     if (listeners.size > 0) return;
     window.removeEventListener("focus", refresh);
+    document.removeEventListener("visibilitychange", shown);
     clearTimeout(timer);
   };
 }
@@ -138,24 +150,53 @@ async function change(call: Call) {
 
 export type Action = "back" | "forward" | "reload" | "outside" | "close";
 
-export const appPath = (id?: AppId) => (id === undefined ? "/apps" : `/apps?app=${id}`);
+/** What an app should show once it is open. Nothing leaves it as it was. */
+export type Ask = {
+  /** A new thread, in this folder if the app can be told one. Empty for none. */
+  start?: string | undefined;
+  /** One of its threads, by the ID that its agent gave it. */
+  thread?: string | undefined;
+};
+
+export const appPath = (id?: AppId, ask: Ask = {}) =>
+  id === undefined
+    ? "/apps"
+    : `/apps?${new URLSearchParams({
+        app: id,
+        ...(ask.start === undefined ? {} : { start: ask.start }),
+        ...(ask.thread === undefined ? {} : { thread: ask.thread }),
+      }).toString()}`;
 
 export const theApp = {
   /** Takes the ID of an app on offer or a web address. */
   add: async (which: string) =>
     v.parse(appId, await change({ method: "add_app", params: { app: which } })),
+  /** Keeps one of the apps on offer in the sidebar, if it isn't there yet. */
+  keep: async ({ id }: Pick<App, "id">) =>
+    snapshot.apps?.mine.some((app) => app.id === id) ? id : theApp.add(id),
   /** Replies with whether it is in the window. Otherwise it is in its own one, or the browser. */
-  open: (id: AppId) => {
-    // Some sign-ins work once, so two pages must not ask at the same time.
+  open: (id: AppId, { start, thread }: Ask = {}): Promise<boolean> => {
+    const ask =
+      thread !== undefined
+        ? { thread: { id: thread } }
+        : start !== undefined
+          ? { new: { folder: start || null } }
+          : null;
+    const asked = JSON.stringify(ask);
+    // Some sign-ins work once, so two pages must not ask at the same time. Nor may one thread
+    // that is asked for become two.
     const already = opening.get(id);
-    if (already) return already;
-    const opened = invoke<unknown>("open_app", { id })
+    if (already) {
+      if (ask === null || already.asked === asked) return already.done;
+      return already.done.catch(() => undefined).then(() => theApp.open(id, { start, thread }));
+    }
+    const opened = invoke<unknown>("open_app", { id, ask })
       .then((inside) => v.parse(v.boolean(), inside))
       .finally(() => {
         opening.delete(id);
         void follow(true);
       });
-    opening.set(id, opened);
+    opening.set(id, { asked, done: opened });
     void follow();
     return opened;
   },

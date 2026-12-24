@@ -1,6 +1,12 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { Sessions } from "../hyperlattice/shell/Sessions";
+import {
+  AppResults,
+  Recent,
+  RecentSlot,
+  useRecent,
+  useShowsEvery,
+} from "../hyperlattice/shell/Recent";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
@@ -1007,6 +1013,8 @@ const scrollRecentSearchIntoView = (node: HTMLElement | null) => {
   node?.scrollIntoView({ block: "nearest" });
 };
 
+const isPinnedDivider = (item: SidebarListItem) =>
+  item.kind === "marker" && item.marker === "pinned-divider";
 const threadSearchResultId = (index: number) => `sidebar-thread-search-result-${index}`;
 
 // Continuations that outlive a render read the open thread from the router.
@@ -1243,6 +1251,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
+  const showsEvery = useShowsEvery();
   const allThreads = useQuietThreadShells(isSearchingThreads);
   const threads =
     excludedEnvironmentIds.size === 0
@@ -1533,6 +1542,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       settledThreads,
       loadedThreads: threads,
     });
+  const recentThreads = [...activeThreads, ...workingThreads];
+  const recent = useRecent(threadSearchQuery, recentThreads, routeRowThreadKey);
+  // While the whole list is closed, the shortcuts follow the pinned threads and what Recent shows.
+  const pinnedThreadKeys = orderedThreadKeys.filter(
+    (key) => sectionByThreadKey.get(key) === "pinned",
+  );
+  const reachableKeys = showsEvery
+    ? orderedThreadKeys
+    : [...pinnedThreadKeys, ...recent.rows.map(({ key }) => key)];
+  const reachableByKey = showsEvery
+    ? threadByKey
+    : new Map([
+        ...threadByKey,
+        ...recentThreads.map((thread) => [threadShellKey(thread), thread] as const),
+      ]);
+  const reachableThreadKeys = reachableKeys.filter((key) => reachableByKey.has(key));
+  // Recent does not show a selection, so nothing there may be selected.
+  const selectableThreadKeys = showsEvery ? orderedThreadKeys : pinnedThreadKeys;
   const pinnedByGroup = pinnedThreadsByGroup(threads);
   const groupPinTargets = (outline: Parameters<typeof SidebarThreadGroup>[0]["outline"]) =>
     threadGroupPinTargets(
@@ -1619,9 +1646,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const searchResultKeys = showRecentSearches
     ? recentSearches
-    : threadSearchResults.map((thread) =>
-        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-      );
+    : [...threadSearchResults.map(threadShellKey), ...recent.found.map(({ key }) => key)];
 
   // The highlight follows its thread, so rows that arrive late do not move
   // it under Enter; a new query starts at the top.
@@ -1639,9 +1664,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setSearchHighlightKey(searchResultKeys[index] ?? null);
   };
 
-  const orderedThreadKeysRef = useRef(orderedThreadKeys);
+  const orderedThreadKeysRef = useRef(reachableThreadKeys);
   // Read changing maps/sets through refs so streamed events preserve row callbacks.
-  const threadByKeyRef = useRef(threadByKey);
+  const threadByKeyRef = useRef(reachableByKey);
   const settledThreadKeysRef = useRef(settledThreadKeys);
   const snoozedThreadKeysRef = useRef(snoozedThreadKeys);
 
@@ -1655,9 +1680,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Search hides them, so they drop out while it is open.
   const listedDraftIds = showThreadList ? draftIds : EMPTY_DRAFT_IDS;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
-  const orderedRowKeys = [...draftIdByRowKey.keys(), ...orderedThreadKeys];
+  const orderedRowKeys = [...draftIdByRowKey.keys(), ...reachableKeys];
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
-  const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
+  const routeRowKey = draftIdByRowKey.has(routeDraftRowKey)
+    ? routeDraftRowKey
+    : (recent.current ?? routeRowThreadKey);
 
   const jumpLabelByKey = (() => {
     const mapping = new Map<string, string>();
@@ -1682,6 +1709,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       params: buildThreadRouteParams(threadRef),
       ...(state ? { state } : {}),
     });
+  };
+
+  const navigateToAppThread = (path: string) => {
+    if (isMobile) setOpenMobile(false);
+    router.history.push(path);
   };
 
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
@@ -1754,6 +1786,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     navigateToThread(ref);
     if (match) openThreadFindOnQuery(scopedThreadKey(ref), findForMessageMatch(match, query));
   };
+  const selectAppResult = (path: string) => {
+    useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
+    navigateToAppThread(path);
+  };
   const handleThreadSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape" && !showThreadList) {
@@ -1784,6 +1820,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       const result = threadSearchResults[activeSearchResultIndex];
       if (result) selectThreadSearchResult(result);
+      const row = recent.found[activeSearchResultIndex - threadSearchResults.length];
+      if (row?.path !== undefined) selectAppResult(row.path);
     }
   };
 
@@ -1830,7 +1868,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const isModClick = isMac ? event.metaKey : event.ctrlKey;
     const threadKey = scopedThreadKey(threadRef);
     const openThreadKey =
-      routeRowThreadKey !== null && orderedThreadKeysRef.current.includes(routeRowThreadKey)
+      routeRowThreadKey !== null && selectableThreadKeys.includes(routeRowThreadKey)
         ? routeRowThreadKey
         : null;
     if (isModClick) {
@@ -1840,7 +1878,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     if (event.shiftKey) {
       event.preventDefault();
-      rangeSelectTo(threadKey, orderedThreadKeysRef.current, openThreadKey);
+      rangeSelectTo(threadKey, selectableThreadKeys, openThreadKey);
       return;
     }
     // macOS keeps counting quick clicks across rows, so only the open row's trailing click is a double-click.
@@ -2219,8 +2257,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed list data to refs read by stable drag and sweep callbacks
   useLayoutEffect(() => {
     projectGroupsRef.current = projectGroups;
-    orderedThreadKeysRef.current = orderedThreadKeys;
-    threadByKeyRef.current = threadByKey;
+    orderedThreadKeysRef.current = reachableThreadKeys;
+    threadByKeyRef.current = reachableByKey;
     settledThreadKeysRef.current = settledThreadKeys;
     snoozedThreadKeysRef.current = snoozedThreadKeys;
     sectionByThreadKeyRef.current = sectionByThreadKey;
@@ -2524,6 +2562,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const items: SidebarListItem[] = [{ kind: "marker", marker: "pinned-header" }];
     const pinnedRows = rowsOf(pinnedThreads, "pinned");
     items.push(...pinnedRows);
+    if (!showsEvery) return pinnedRows.length > 0 ? items : [];
     items.push({ kind: "marker", marker: "pinned-divider" });
     const activeRows = rowsOf(activeThreads, "active");
     items.push({ kind: "marker", marker: "active-placeholder" });
@@ -3646,13 +3685,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const navigateToRowKey = (targetRowKey: string | null) => {
         if (!targetRowKey) return false;
         const targetDraftId = draftIdByRowKey.get(targetRowKey);
-        const targetThread = threadByKey.get(targetRowKey);
-        if (targetDraftId === undefined && !targetThread) return false;
+        const targetThread = reachableByKey.get(targetRowKey);
+        const appPath = showsEvery
+          ? undefined
+          : recent.rows.find(({ key }) => key === targetRowKey)?.path;
+        if (targetDraftId === undefined && !targetThread && appPath === undefined) return false;
         event.preventDefault();
         event.stopPropagation();
         if (targetDraftId !== undefined) navigateToDraft(targetDraftId);
         else if (targetThread)
           navigateToThread(scopeThreadRef(targetThread.environmentId, targetThread.id));
+        else if (appPath !== undefined) navigateToAppThread(appPath);
         return true;
       };
       // Traversal runs before a focused editor can consume the key. Jumps wait for the
@@ -3685,12 +3728,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }, [
     draftIdByRowKey,
     keybindings,
+    navigateToAppThread,
     navigateToDraft,
     navigateToThread,
     orderedRowKeys,
+    reachableByKey,
+    recent.rows,
     routeRowKey,
     routeThreadRef,
-    threadByKey,
+    showsEvery,
   ]);
 
   const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
@@ -3813,7 +3859,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onClearSearch={clearThreadSearch}
               />
             </SidebarGroup>
-            {!showRecentSearches && <Sessions query={threadSearchQuery} />}
           </>
         }
       >
@@ -3894,7 +3939,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             </>
           ) : null}
           {isSearchingThreads ? (
-            threadSearchResults.length > 0 ? (
+            searchResultKeys.length > 0 ? (
               <DndContext
                 sensors={dndSensors}
                 autoScroll={false}
@@ -3963,6 +4008,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       />
                     );
                   })}
+                  <AppResults
+                    rows={recent.found}
+                    active={activeSearchResultIndex - threadSearchResults.length}
+                    scrolls={scrollActiveSearchResult}
+                    current={recent.current}
+                    idOf={(index) => threadSearchResultId(threadSearchResults.length + index)}
+                    onHighlight={(index) =>
+                      highlightSearchResult(threadSearchResults.length + index, false)
+                    }
+                    onOpen={selectAppResult}
+                  />
                 </ul>
               </DndContext>
             ) : (
@@ -3979,7 +4035,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             )
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
-          {showEmptyState ? (
+          {showEmptyState &&
+          (showsEvery ||
+            projects.length === 0 ||
+            scopedProjectGroups.length > 0 ||
+            hasEnvironmentFilter) ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
               {projects.length === 0 ? (
                 <>
@@ -4208,6 +4268,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         />
                       );
                     };
+                    const recentSlot = (visible: boolean) => (
+                      <RecentSlot
+                        key="pinned-divider"
+                        label={gt({ context: "sidebar section" })`Active`}
+                        visible={visible}
+                        isDropTarget={dragTargetSection === "active"}
+                      >
+                        <Recent
+                          recent={recent}
+                          projects={projectByKey}
+                          projectNames={projectDisplayNameByKey}
+                          agents={providerEntriesByEnvironment}
+                          jumpLabels={showJumpHints && !showsEvery ? jumpLabelByKey : null}
+                          onOpen={navigateToThread}
+                          onOpenApp={navigateToAppThread}
+                          onMenu={handleThreadContextMenu}
+                          rename={
+                            renamingThreadKey !== null &&
+                            (!showsEvery || !threadByKey.has(renamingThreadKey))
+                              ? {
+                                  key: renamingThreadKey,
+                                  title: renamingTitle,
+                                  onChange: setRenamingTitle,
+                                  onCommit: commitThreadRename,
+                                  onCancel: cancelThreadRename,
+                                }
+                              : null
+                          }
+                        />
+                      </RecentSlot>
+                    );
                     const from =
                       isContextDrag || draggedOutline ? null : (dragState?.activeSection ?? null);
                     const items: ReactNode[] = [
@@ -4388,15 +4479,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           );
                           break;
                         case "pinned-divider":
-                          items.push(
-                            <SidebarDragBoundary
-                              key="pinned-divider"
-                              marker="pinned-divider"
-                              label={gt({ context: "sidebar section" })`Active`}
-                              visible={from !== null}
-                              isDropTarget={dragTargetSection === "active"}
-                            />,
-                          );
+                          items.push(recentSlot(from !== null));
                           break;
                         case "active-placeholder":
                           items.push(
@@ -4485,6 +4568,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           break;
                       }
                     }
+                    if (!sidebarListItems.some(isPinnedDivider)) items.push(recentSlot(false));
                     return items;
                   })()}
                   {settledShelfExpanded && hiddenSettledCount > 0 ? (

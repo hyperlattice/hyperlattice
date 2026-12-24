@@ -276,6 +276,7 @@ export function createBackdrop(
       },
     );
     shown.glyphs!.tint = colors ? sample : null;
+    shown.glyphs!.byPixels = media.moves !== false;
     return {
       ...shown,
       go: (rate) => (rate > 0 ? media.play(rate) : media.pause()),

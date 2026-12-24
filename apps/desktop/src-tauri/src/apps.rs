@@ -22,6 +22,8 @@ const PREFIX: &str = "app-";
 const TRIES: u32 = 40;
 /// How long a program may take to open its window.
 const START: Duration = Duration::from_secs(45);
+/// How long the interface may take to make room for a window.
+const ROOM: Duration = Duration::from_secs(1);
 
 /// Where the interface leaves room for an app, in pixels of the screen.
 #[derive(Clone, Copy, Deserialize)]
@@ -60,6 +62,23 @@ pub enum Action {
     Outside,
     /// Ends the page. The app itself keeps its threads, and a program stays open.
     Close,
+}
+
+/// What an app should show, other than what it showed last.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    New { folder: Option<String> },
+    Thread { id: String },
+}
+
+impl Ask {
+    fn tell(&self, program: &Found) -> Result<(), String> {
+        match self {
+            Self::New { folder } => program.new_thread(folder.as_deref()),
+            Self::Thread { id } => program.open_thread(id),
+        }
+    }
 }
 
 fn label(id: &str) -> Result<String, String> {
@@ -135,9 +154,14 @@ async fn on_main<T: Send + 'static>(
 }
 
 /// Takes in the window of a program, and starts that first if it isn't open.
-async fn open_window(app: &AppHandle, program: Found) -> Result<bool, String> {
+async fn open_window(app: &AppHandle, program: Found, ask: Option<Ask>) -> Result<bool, String> {
+    // A link starts the program too.
+    let start = || {
+        ask.as_ref()
+            .map_or_else(|| program.start(), |ask| ask.tell(&program))
+    };
     if !windows::AVAILABLE {
-        return program.start().map(|()| false);
+        return start().map(|()| false);
     }
     let id = program.id;
     if on_main(app, move |_| {
@@ -145,29 +169,51 @@ async fn open_window(app: &AppHandle, program: Found) -> Result<bool, String> {
     })
     .await?
     {
+        if let Some(ask) = &ask {
+            has_room(app, id).await;
+            ask.tell(&program)?;
+        }
         return Ok(true);
     }
     let mut window = windows::find(&program);
-    if window.is_none() {
-        program.start()?;
+    let running = window.is_some();
+    if !running {
+        start()?;
         let start = Instant::now();
         while window.is_none() {
             if start.elapsed() > START {
                 return Err(format!("{} didn't open its window.", program.name));
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             window = windows::find(&program);
         }
     }
     let Some(window) = window else {
         return Ok(false);
     };
+    let found = program.clone();
     on_main(app, move |app| {
-        let area = lock(&app.state::<Apps>().places).get(id).copied().flatten();
-        windows::dock(&program, window, area)
+        windows::dock(&found, window, area(&app.state::<Apps>(), id))
     })
     .await??;
+    if let Some(ask) = ask.filter(|_| running) {
+        has_room(app, id).await;
+        ask.tell(&program)?;
+    }
     Ok(true)
+}
+
+fn area(apps: &Apps, id: &str) -> Option<Area> {
+    lock(&apps.places).get(id).copied().flatten()
+}
+
+/// Waits until a window is shown here. A program that is asked for something comes up, and one
+/// that comes up while it is hidden goes back to the desktop.
+async fn has_room(app: &AppHandle, id: &str) {
+    let start = Instant::now();
+    while area(&app.state::<Apps>(), id).is_none() && start.elapsed() < ROOM {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Opens an app's page or window, unless it is open. It shows up where `place_app` last said.
@@ -178,12 +224,21 @@ pub async fn open_app(
     paths: State<'_, Paths>,
     apps: State<'_, Apps>,
     id: String,
+    ask: Option<Ask>,
 ) -> Result<bool, String> {
     let label = label(&id)?;
     if let Some(program) = programs::find(&id) {
-        return open_window(&app, program).await;
+        return open_window(&app, program, ask).await;
     }
-    if app.get_webview(&label).is_some() {
+    if let Some(webview) = app.get_webview(&label) {
+        // The front page of T3 Code is a new thread. A page that just opened is there already.
+        if id == "t3code" && matches!(ask, Some(Ask::New { .. })) {
+            let mut front = webview.url().map_err(|error| error.to_string())?;
+            front.set_path("/");
+            front.set_query(None);
+            front.set_fragment(None);
+            webview.navigate(front).map_err(|error| error.to_string())?;
+        }
         return Ok(true);
     }
     let url: Url = daemon(&paths)
@@ -230,8 +285,7 @@ pub async fn open_app(
             let _ = open_outside(&url);
             NewWindowResponse::Deny
         });
-    let area = lock(&apps.places).get(&id).copied().flatten();
-    let first = area.map(Area::rect).unwrap_or_default();
+    let first = area(&apps, &id).map(Area::rect).unwrap_or_default();
     let webview = match window.add_child(page, first.position, first.size) {
         Ok(webview) => webview,
         // The interface was loaded again while this ran, and asked for it twice.
@@ -239,8 +293,7 @@ pub async fn open_app(
         Err(error) => return Err(error.to_string()),
     };
     // The place may have changed since.
-    let area = lock(&apps.places).get(&id).copied().flatten();
-    settle(&webview, area).map_err(|error| error.to_string())?;
+    settle(&webview, area(&apps, &id)).map_err(|error| error.to_string())?;
     Ok(true)
 }
 

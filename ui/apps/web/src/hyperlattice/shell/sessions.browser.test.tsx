@@ -1,23 +1,12 @@
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 
-vi.mock("../../state/entities", async (original) => ({
-  ...(await original<object>()),
-  useQuietThreadShells: () => [{ id: "native" }],
-}));
-
 type Call = { method: string; params?: { limit: number; known?: string } };
 let asked: string[] = [];
-let threads: object[] = [];
 let lines: { kind: string; seq: number; text: string }[] = [];
 const answers: Record<string, (params: Call["params"]) => unknown> = {
-  threads: () => threads,
-  machines: () => [
-    { id: "here", name: "Studio PC", owner: null, online: true },
-    { id: "away", name: "Laptop", owner: "Sam", online: false },
-  ],
   chat: (params) => {
     const { limit = 0, known } = params ?? {};
     const version = `${limit} ${lines.length}`;
@@ -39,18 +28,8 @@ Object.assign(window, {
     },
   },
 });
-const { Sessions, SessionView } = await import("./Sessions");
+const { SessionView } = await import("./Sessions");
 const { SidebarProvider } = await import("../../components/ui/sidebar");
-
-const thread = (id: string, rest: object = {}) => ({
-  id,
-  machine: "here",
-  native_id: `n-${id}`,
-  title: `Thread ${id}`,
-  tool: "codex",
-  state: "working",
-  ...rest,
-});
 
 let hidden = false;
 Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -67,28 +46,6 @@ const again = () => {
 afterEach(() => {
   hidden = false;
   asked = [];
-});
-
-it("lists the threads at work that are not in the list below", async () => {
-  threads = [
-    thread("a"),
-    thread("b", { state: "idle" }),
-    thread("c", { native_id: "native" }),
-    thread("d", { is_subagent: true }),
-    thread("e", { machine: "away" }),
-    thread("f", { native_id: "n-a" }),
-  ];
-  await using _ = await render(
-    <SidebarProvider>
-      <Sessions query="" />
-    </SidebarProvider>,
-    { router: "/" },
-  );
-  await expect.element(page.getByRole("button", { name: /Thread a/ })).toBeVisible();
-  expect(page.getByRole("button", { name: /Thread/ }).elements()).toHaveLength(1);
-  threads = [thread("a", { title: "Renamed" })];
-  again();
-  await expect.element(page.getByRole("button", { name: /Renamed/ })).toBeVisible();
 });
 
 it("rests while the window is hidden, and asks at once when it shows", async () => {
@@ -126,6 +83,5 @@ it("keeps the messages on the page when older ones drop out", async () => {
   expect(page.getByText("Line 50.").elements()).toHaveLength(0);
   expect(line.element()).toBe(before);
   await page.getByRole("button", { name: "Load earlier messages" }).click();
-  again();
   await expect.element(page.getByText("Line 0.")).toBeInTheDocument();
 });

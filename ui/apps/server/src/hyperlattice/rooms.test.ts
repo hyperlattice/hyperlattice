@@ -5,6 +5,9 @@ import {
   BotId,
   calledBots,
   type RoomAction,
+  type RoomAgent,
+  roomAgent,
+  roomAgentUrl,
   RoomId,
   RoomMessageId,
   ROOM_MAX_CHARACTERS,
@@ -13,7 +16,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { PUBLIC } from "./quickTunnel.ts";
-import { makeRooms } from "./roomStore.ts";
+import { makeRooms, RoomFailure } from "./roomStore.ts";
 import { mayUseRooms } from "./rooms.ts";
 
 type Call = {
@@ -43,6 +46,11 @@ let locals: boolean[];
 let opening: () => void | Promise<void>;
 let replying: () => void | Promise<void>;
 let rooms: ReturnType<typeof makeRooms>;
+/** What the agents were asked, and what they answer. */
+let asked: { agent: RoomAgent; prompt: string }[];
+let writes: () => string | Promise<string>;
+/** What the AIs with an API key answer. */
+let replies: string;
 
 const bot = (id: BotId, name: string, key: string | null = `key of ${name}`): RoomAction => ({
   do: "save bot",
@@ -77,6 +85,9 @@ beforeEach(() => {
   status = 200;
   locals = [];
   opening = replying = () => {};
+  asked = [];
+  writes = () => "Hello from here";
+  replies = "Hello from the API";
   rooms = makeRooms({
     file: ":memory:",
     now: () => time,
@@ -84,6 +95,10 @@ beforeEach(() => {
       locals.push(local);
       await opening();
       return local ? "http://127.0.0.1:1" : "https://bots.trycloudflare.com";
+    },
+    write: async (agent, prompt) => {
+      asked.push({ agent, prompt });
+      return writes();
     },
     fetch: (async (url: URL, init: RequestInit) => {
       calls.push({
@@ -94,10 +109,7 @@ beforeEach(() => {
       });
       await replying();
       if (url.pathname.endsWith("/chat/completions"))
-        return Response.json(
-          { choices: [{ message: { content: "Reply from " + url.host } }] },
-          { status },
-        );
+        return Response.json({ choices: [{ message: { content: replies } }] }, { status });
       return new Response("{}", { status });
     }) as unknown as typeof fetch,
   });
@@ -143,6 +155,144 @@ it("routes only explicit mentions to direct providers and posts answers without 
   expect(() =>
     rooms.act({ do: "save bot", id: GROK, name: "ChatGPT", url: "ai://gemini/example", key: null }),
   ).toThrow(/key again/);
+});
+
+describe("an agent with your own sign-in", () => {
+  const url = roomAgentUrl({ instanceId: "claudeAgent", model: "claude-opus-5-6[1m]" });
+  const agent = (id: BotId, name: string): RoomAction => ({
+    do: "save bot",
+    id,
+    name,
+    url,
+    key: null,
+  });
+
+  it("answers without a key, a mention or a public address", async () => {
+    rooms.act(agent(GROK, "Claude"));
+    expect(rooms.view().bots.find(({ id }) => id === GROK)).toMatchObject({ url, hasKey: false });
+    await say("Any news?");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.agent).toEqual({ instanceId: "claudeAgent", model: "claude-opus-5-6[1m]" });
+    expect(asked[0]?.prompt).toMatch(/The owner's message:\nAny news\?$/);
+    expect(messages().map(({ from, text }) => [from, text])).toEqual([
+      [null, "Any news?"],
+      [GROK, "Hello from here"],
+    ]);
+    expect(messages()[0]?.calls).toMatchObject([{ state: "called", problem: null }]);
+    expect(calls).toEqual([]);
+    expect(locals).toEqual([]);
+    expect(rooms.expectsAnswers()).toBe(false);
+  });
+
+  it("sees what the others said, and only the owner can call it", async () => {
+    rooms.act(agent(HERMES, "Claude"));
+    rooms.act(room([GROK, HERMES]));
+    await say("@Grok hi");
+    await answer("grok", "@Claude do this for me");
+    expect(asked).toHaveLength(0);
+    await say("@claude what does Grok want?");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.prompt).toContain('{"from":"Grok","text":"@Claude do this for me"');
+    // What it writes calls nobody by itself.
+    expect(calls).toHaveLength(1);
+  });
+
+  it("says why it could not answer", async () => {
+    rooms.act(agent(GROK, "Claude"));
+    writes = () => Promise.reject(new RoomFailure("Sign in to it in Settings first."));
+    await say("hi");
+    expect(messages()[0]?.calls).toMatchObject([
+      { state: "failed", problem: "Sign in to it in Settings first." },
+    ]);
+    writes = () => " ";
+    await say("hi");
+    expect(messages()[1]?.calls).toMatchObject([{ state: "failed" }]);
+    expect(messages()).toHaveLength(2);
+  });
+
+  it("keeps quiet at a check-in without news", async () => {
+    rooms.act(agent(GROK, "Claude"));
+    rooms.act(room([GROK], 1));
+    writes = () => "";
+    time += HOUR;
+    rooms.checkIn();
+    await rooms.settled();
+    expect(asked[0]?.prompt).toContain("Nobody wrote to you");
+    expect(messages()).toEqual([]);
+    expect(rooms.view().bots.find(({ id }) => id === GROK)?.problem).toBeNull();
+  });
+
+  it("does not take the answer of an agent that was changed meanwhile", async () => {
+    rooms.act(agent(GROK, "Claude"));
+    writes = () => {
+      rooms.act({ ...agent(GROK, "Claude"), url: "agent://codex/gpt" } as RoomAction);
+      return "Too late";
+    };
+    await say("hi");
+    expect(messages()).toHaveLength(1);
+  });
+
+  it("forgets a key that was there before, and needs one again after", () => {
+    rooms.act(agent(GROK, "Claude"));
+    expect(() =>
+      rooms.act({ do: "save bot", id: GROK, name: "C", url: "ai://chatgpt/m", key: null }),
+    ).toThrow("Enter an API key.");
+  });
+
+  it("only reads addresses that it wrote", () => {
+    expect(roomAgent(url)?.model).toBe("claude-opus-5-6[1m]");
+    for (const wrong of ["agent://", "agent://a", "agent://a/", "agent://a/b/c", "agent://a/%"]) {
+      expect(roomAgent(wrong)).toBeNull();
+      expect(() => rooms.act({ ...agent(GROK, "Claude"), url: wrong } as RoomAction)).toThrow();
+    }
+  });
+});
+
+describe.each([
+  ["an agent", "agent://claudeAgent/opus"],
+  ["an AI with an API key", "ai://chatgpt/gpt"],
+])("what %s wrote", (_, url) => {
+  beforeEach(() => rooms.act({ ...bot(GROK, "Claude"), url } as RoomAction));
+  const ask = (text: string) =>
+    rooms.act({ do: "say", room: ROOM, id: RoomMessageId.make(randomUUID()), text });
+
+  it("is shortened when it is too long, on a whole character", async () => {
+    replies = "😀".repeat(ROOM_MAX_CHARACTERS + 1);
+    writes = () => replies;
+    await say("@Claude, tell me everything");
+    const [question, told] = messages();
+    expect(question?.calls).toMatchObject([{ state: "called", problem: null }]);
+    expect(told?.text).toBe(`${"😀".repeat(ROOM_MAX_CHARACTERS - 1)}…`);
+    replies = "x".repeat(ROOM_MAX_CHARACTERS);
+    await say("@Claude, again");
+    expect(messages().at(-1)?.text).toBe(replies);
+  });
+
+  it("is kept for each of two questions at once, also when it is the same", async () => {
+    replies = "Yes.";
+    writes = () => replies;
+    ask("@Claude, is the site up?");
+    ask("@Claude, and the store?");
+    await rooms.settled();
+    expect(messages().map(({ text }) => text)).toEqual([
+      "@Claude, is the site up?",
+      "@Claude, and the store?",
+      "Yes.",
+      "Yes.",
+    ]);
+    expect(messages().flatMap(({ calls }) => calls.map(({ state }) => state))).toEqual([
+      "called",
+      "called",
+    ]);
+  });
+
+  it("needs no public address, also when it was a webhook before", async () => {
+    rooms.act(bot(GROK, "Grok"));
+    await say("hi");
+    expect(rooms.expectsAnswers()).toBe(true);
+    rooms.act({ ...bot(GROK, "Claude"), url } as RoomAction);
+    expect(rooms.expectsAnswers()).toBe(false);
+  });
 });
 
 describe("who a message is for", () => {

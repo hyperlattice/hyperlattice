@@ -29,6 +29,10 @@ use tokio::sync::oneshot;
 const TURN_TIMEOUT: Duration = Duration::minutes(30);
 /// How long a change waits for evidence that names its author with more certainty.
 const SETTLE_WINDOW: Duration = Duration::hours(2);
+/// The interface lists sessions this old, though only those in the watched hours are followed.
+const LISTED: Duration = Duration::days(7);
+/// How many of them are stored in each tick. Every one waits for the disk.
+const LISTED_AT_ONCE: usize = 20;
 const MAX_WORKTREES: usize = 32;
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -136,6 +140,10 @@ pub struct Core {
     threads: HashMap<SessionId, Track>,
     /// The session logs of all threads, including those too old to watch.
     sources: HashMap<SessionId, Source>,
+    /// Sessions too old to watch that still have to be stored, newest last.
+    older: Vec<Found>,
+    /// When the ones that were stored had last changed.
+    listed: HashMap<SessionId, DateTime<Utc>>,
     watched: HashMap<WorktreeId, Watched>,
     evidence: Vec<Evidence>,
     unsettled: Vec<Unsettled>,
@@ -178,6 +186,8 @@ pub fn run(
         settings: options.settings,
         threads: HashMap::new(),
         sources: HashMap::new(),
+        older: Vec::new(),
+        listed: HashMap::new(),
         watched: HashMap::new(),
         evidence: Vec::new(),
         unsettled,
@@ -302,6 +312,7 @@ impl Core {
             self.poll(id)?;
         }
         self.apply_hosted_runs()?;
+        self.list_older()?;
         let oldest = now - SETTLE_WINDOW;
         self.unsettled.retain(|change| change.at >= oldest);
         self.evidence
@@ -316,6 +327,36 @@ impl Core {
                 thread.state = ThreadState::Idle;
                 self.store.save_thread(&thread).map_err(storage)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Stores a few of the sessions that are too old to watch, so that they can be listed.
+    fn list_older(&mut self) -> Result<(), String> {
+        if self.older.is_empty() {
+            return Ok(());
+        }
+        let stored = self.store.threads().map_err(storage)?;
+        let mut stored: HashMap<_, _> = stored.into_iter().map(|old| (old.id, old)).collect();
+        let mut children = None;
+        for _ in 0..LISTED_AT_ONCE {
+            let Some(found) = self.older.pop() else { break };
+            let id = found.session_id();
+            // Someone may have gone on with it since.
+            if self.threads.contains_key(&id) {
+                continue;
+            }
+            self.listed.insert(id, found.updated_at);
+            let thread = match stored.remove(&id) {
+                Some(old) if old.updated_at >= found.updated_at => continue,
+                Some(old) => Thread {
+                    title: found.title,
+                    updated_at: found.updated_at,
+                    ..old
+                },
+                None => thread(self.machine, &found, &mut children),
+            };
+            self.store.save_thread(&thread).map_err(storage)?;
         }
         Ok(())
     }
@@ -350,6 +391,14 @@ impl Core {
             .iter()
             .map(|found| (found.session_id(), found.source.clone()))
             .collect();
+        let listed = Utc::now() - LISTED;
+        self.older = found
+            .iter()
+            .filter(|found| (listed..window).contains(&found.updated_at))
+            .filter(|found| self.listed.get(&found.session_id()) != Some(&found.updated_at))
+            .cloned()
+            .collect();
+        self.older.sort_by_key(|found| found.updated_at);
         let mut children = None;
         for found in found {
             if found.updated_at < window {
@@ -362,26 +411,7 @@ impl Core {
                 track.thread.title = found.title;
                 track.thread.updated_at = track.thread.updated_at.max(found.updated_at);
             } else {
-                let origin = session_origin(&found.source);
-                let (tool, agent) = tool(&found, origin.program);
-                let is_subagent = origin.is_subagent
-                    || (tool == Tool::T3Code
-                        && children
-                            .get_or_insert_with(hosted_children)
-                            .contains(&found.native_id));
-                let thread = Thread {
-                    id,
-                    machine: self.machine,
-                    tool,
-                    agent,
-                    native_id: found.native_id,
-                    is_subagent,
-                    title: found.title,
-                    state: ThreadState::Idle,
-                    cwd: Some(found.cwd.clone()),
-                    worktrees: Vec::new(),
-                    updated_at: found.updated_at,
-                };
+                let thread = thread(self.machine, &found, &mut children);
                 let follower = self.follower(found.source, found.cwd.clone())?;
                 self.threads.insert(
                     id,
@@ -1012,6 +1042,30 @@ fn hosted_runs_at(path: &Path) -> rusqlite::Result<HashSet<String>> {
         .collect())
 }
 
+/// A session as a thread that rests. `children` are read when they are first needed.
+fn thread(machine: MachineId, found: &Found, children: &mut Option<HashSet<String>>) -> Thread {
+    let origin = session_origin(&found.source);
+    let (tool, agent) = tool(found, origin.program);
+    let is_subagent = origin.is_subagent
+        || (tool == Tool::T3Code
+            && children
+                .get_or_insert_with(hosted_children)
+                .contains(&found.native_id));
+    Thread {
+        id: found.session_id(),
+        machine,
+        tool,
+        agent,
+        native_id: found.native_id.clone(),
+        is_subagent,
+        title: found.title.clone(),
+        state: ThreadState::Idle,
+        cwd: Some(found.cwd.clone()),
+        worktrees: Vec::new(),
+        updated_at: found.updated_at,
+    }
+}
+
 /// The tool a session belongs to, and the agent inside it if that is another one.
 fn tool(found: &Found, program: Option<String>) -> (Tool, Option<Tool>) {
     let agent = match found.account.provider {
@@ -1306,6 +1360,8 @@ mod tests {
             settings: Settings::default(),
             threads: HashMap::new(),
             sources: HashMap::new(),
+            older: Vec::new(),
+            listed: HashMap::new(),
             watched: HashMap::new(),
             evidence: Vec::new(),
             unsettled: Vec::new(),

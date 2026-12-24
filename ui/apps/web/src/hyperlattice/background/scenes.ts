@@ -16,16 +16,25 @@ function random(seed: number): number {
 const fade = (value: number) => value * value * (3 - 2 * value);
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
-/** Smooth hills, from 0 to 1. */
-function noise(x: number, y: number, seed: number): number {
-  const left = Math.floor(x);
+/** Smooth hills along the line at `y`, from 0 to 1. Ask from left to right: it keeps the last hill. */
+function hills(y: number, seed: number): (x: number) => number {
   const top = Math.floor(y);
-  const u = fade(x - left);
   const v = fade(y - top);
   const at = (i: number, j: number) => random(i * 374_761 + j * 668_265 + seed * 69_069);
-  const above = at(left, top) * (1 - u) + at(left + 1, top) * u;
-  const below = at(left, top + 1) * (1 - u) + at(left + 1, top + 1) * u;
-  return above * (1 - v) + below * v;
+  const height = (i: number) => at(i, top) * (1 - v) + at(i, top + 1) * v;
+  let left = Number.NaN;
+  let from = 0;
+  let to = 0;
+  return (x) => {
+    const now = Math.floor(x);
+    if (now !== left) {
+      left = now;
+      from = height(left);
+      to = height(left + 1);
+    }
+    const u = fade(x - left);
+    return from * (1 - u) + to * u;
+  };
 }
 
 const FLAT = codes("\u00af-_");
@@ -243,10 +252,11 @@ const waves: Scene = (seconds, grid) => {
     const row = n - Math.floor(roll);
     const tall = (rows * 0.34) / distance;
     const spread = (distance * 6.5) / cols;
+    const large = hills(row * 0.33, 3);
+    const small = hills(row * 0.5, 8);
     for (let x = 0; x <= cols; x++) {
       const across = (x - cols / 2) * spread;
-      const hill =
-        noise(across * 0.6 + 40, row * 0.33, 3) * 0.75 + noise(across * 1.7, row * 0.5, 8) * 0.25;
+      const hill = large(across * 0.6 + 40) * 0.75 + small(across * 1.7) * 0.25;
       heights[x] = base - fade(clamp(hill * 1.5 - 0.35)) * 1.25 * tall;
     }
     const near = clamp(1.25 - place) * clamp(place * count * 0.5 + 0.2);
@@ -275,23 +285,41 @@ const contours: Scene = (seconds, grid) => {
   const scale = 7.2 / Math.max(rows * aspect, cols * 0.62);
   const t = seconds * 0.05;
   const steps = 1.55;
-  const height = (x: number, y: number) => {
+  // The height is the sum of three waves. Each one's angle is a part for the column plus a part for
+  // the row, and sin(a + b) = sin a cos b + cos a sin b, so no cell needs a sine of its own.
+  const across = new Float64Array((cols + 1) * 6);
+  for (let x = 0; x <= cols; x++) {
     const u = x * scale;
-    const v = y * aspect * scale;
-    const bend = Math.sin(v * 0.62 + t * 1.3) * 0.9 + Math.sin(u * 0.41 - t) * 0.6;
-    return (
-      (Math.sin(u * 0.9 + bend + t) +
-        Math.sin(v * 1.15 - bend * 0.8 - t * 0.7) +
-        Math.sin((u * 0.55 + v * 0.75) * 1.1 + bend * 0.5 + t * 0.9) * 0.8) *
-      steps
+    const bend = Math.sin(u * 0.41 - t) * 0.6;
+    const [a, b, c] = [u * 0.9 + bend + t, -bend * 0.8 - t * 0.7, u * 0.605 + bend * 0.5 + t * 0.9];
+    across.set(
+      [Math.sin(a), Math.cos(a), Math.sin(b), Math.cos(b), Math.sin(c), Math.cos(c)],
+      x * 6,
     );
+  }
+  const fill = (heights: Float32Array, y: number) => {
+    const v = y * aspect * scale;
+    const bend = Math.sin(v * 0.62 + t * 1.3) * 0.9;
+    const [b, c] = [v * 1.15 - bend * 0.8, v * 0.825 + bend * 0.5];
+    const [sinA, cosA] = [Math.sin(bend), Math.cos(bend)];
+    const [sinB, cosB] = [Math.sin(b), Math.cos(b)];
+    const [sinC, cosC] = [Math.sin(c), Math.cos(c)];
+    for (let x = 0, at = 0; x <= cols; x++, at += 6) {
+      heights[x] =
+        (across[at]! * cosA +
+          across[at + 1]! * sinA +
+          across[at + 2]! * cosB +
+          across[at + 3]! * sinB +
+          (across[at + 4]! * cosC + across[at + 5]! * sinC) * 0.8) *
+        steps;
+    }
   };
   let above = new Float32Array(cols + 1);
   let below = new Float32Array(cols + 1);
-  for (let x = 0; x <= cols; x++) below[x] = height(x, 0);
+  fill(below, 0);
   for (let y = 0; y < rows; y++) {
     [above, below] = [below, above];
-    for (let x = 0; x <= cols; x++) below[x] = height(x, y + 1);
+    fill(below, y + 1);
     for (let x = 0; x < cols; x++) {
       const [a, b, c, d] = [above[x]!, above[x + 1]!, below[x]!, below[x + 1]!];
       const middle = (a + b + c + d) / 4;

@@ -208,6 +208,14 @@ pub enum Call {
     /// Starts the server behind the app if needed. Replies with an address that signs this
     /// user in to it once.
     OpenWorkspace,
+    /// The same for a window that was signed in before, given its cookies. Replies with `None`
+    /// if the server doesn't know them anymore.
+    ResumeWorkspace {
+        cookies: String,
+    },
+    /// The IDs that agents gave their sessions which the server behind the app runs. `Threads`
+    /// has these too, and the interface has them as threads of its own. Replies with `Vec<String>`.
+    OwnSessions,
     /// Replies with `Links`.
     Links,
     /// Makes a link that connects another device to this one. Replies with `DeviceInvite`.
@@ -431,6 +439,12 @@ pub struct App {
     pub running: bool,
     /// It shows its own window, not a web page.
     pub window: bool,
+    /// It can be asked for a new thread, and not only be opened.
+    #[serde(default)]
+    pub starts: bool,
+    /// It can be asked for one of its threads, by the ID that `Threads` gives as `native_id`.
+    #[serde(default)]
+    pub threads: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

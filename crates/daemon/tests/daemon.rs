@@ -358,6 +358,43 @@ async fn two_agents_in_two_folders_are_followed_and_told_apart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn threads_of_the_last_days_are_listed_but_not_watched() {
+    let lab = Lab::new();
+    let repo = lab.repo("repo");
+    for (name, days) in [("two", 2), ("six", 6), ("eight", 8)] {
+        let agent = lab.claude(&repo, name);
+        agent.prompt(name);
+        let changed = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let log = std::fs::File::options()
+            .append(true)
+            .open(&agent.log)
+            .unwrap();
+        log.set_modified(changed).unwrap();
+    }
+    let running = lab.start();
+    let mut client = lab.connect().await;
+    let listed = settle(&mut client, 2, &[]).await;
+    for title in ["two", "six"] {
+        let thread = thread_of(&listed, title);
+        assert_eq!(thread.tool, Tool::ClaudeCode);
+        assert_eq!(thread.state, ThreadState::Idle);
+        assert!(thread.worktrees.is_empty());
+        assert!(hl_core::paths::equivalent(
+            thread.cwd.as_ref().unwrap(),
+            &repo
+        ));
+    }
+    let trees: Vec<Worktree> = client.call(Call::Worktrees).await.unwrap();
+    assert!(trees.is_empty());
+
+    // One that goes on is followed like any other.
+    lab.claude(&repo, "six").prompt("go on");
+    let threads = settle(&mut client, 2, &[&repo]).await;
+    assert_eq!(thread_of(&threads, "six").state, ThreadState::Working);
+    lab.stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agents_sharing_a_worktree_are_told_apart_and_a_person_is_not_blamed_on_them() {
     let lab = Lab::new();
     let repo = lab.repo("shared");

@@ -27,6 +27,12 @@ export class Glyphs {
   #cellHeight = 1;
   /** Something else has to be drawn on top of every cell, such as a picture's colors. */
   tint: CanvasImageSource | null = null;
+  /**
+   * Copy pixels instead of asking the canvas for each cell. Faster when thousands of cells change
+   * in a frame, as in a moving picture, but it keeps the whole picture in memory.
+   */
+  byPixels = false;
+  #pixels: { picture: ImageData; from: Uint32Array; to: Uint32Array } | null = null;
 
   /** `restored` is called when the graphics card forgot the canvas; it has to be set up again. */
   constructor(canvas: HTMLCanvasElement, restored: () => void) {
@@ -73,9 +79,13 @@ export class Glyphs {
     if (cols !== this.grid.cols || rows !== this.grid.rows || fresh) {
       this.grid = createGrid(cols, rows, this.#cellHeight / this.#cellWidth);
       this.#shown = new Uint16Array(cols * rows);
+      this.#pixels = null;
       return true;
     }
-    if (resized) this.#shown.fill(0);
+    if (resized) {
+      this.#shown.fill(0);
+      this.#pixels = null;
+    }
     return resized;
   }
 
@@ -129,6 +139,57 @@ export class Glyphs {
 
   /** Draws the cells that changed and says how many there were. */
   paint(): number {
+    const count = this.byPixels ? this.#copyCells() : this.#drawCells();
+    if (this.tint) {
+      const context = this.#context;
+      context.globalCompositeOperation = "source-atop";
+      context.imageSmoothingEnabled = true;
+      const { cols, rows } = this.grid;
+      context.drawImage(this.tint, 0, 0, cols * this.#cellWidth, rows * this.#cellHeight);
+      context.globalCompositeOperation = "source-over";
+    }
+    return count;
+  }
+
+  #copyCells(): number {
+    const { cols, rows, cells } = this.grid;
+    const shown = this.#shown;
+    const atlas = this.#atlas;
+    const [width, height] = [this.#cellWidth, this.#cellHeight];
+    if (this.#pixels === null) {
+      const picture = new ImageData(cols * width, rows * height);
+      const all = atlas.getContext("2d")!.getImageData(0, 0, atlas.width, atlas.height);
+      this.#pixels = {
+        picture,
+        from: new Uint32Array(all.data.buffer),
+        to: new Uint32Array(picture.data.buffer),
+      };
+    }
+    const { picture, from, to } = this.#pixels;
+    // Reading a canvas' width in the loop below would take longer than the copying.
+    const wide = atlas.width;
+    const line = cols * width;
+    let count = 0;
+    for (let at = 0; at < cells.length; at++) {
+      const value = cells[at]!;
+      if (value === shown[at]) continue;
+      count++;
+      shown[at] = value;
+      const look = value - 1;
+      let source = Math.floor(look / (LEVELS * 2)) * width + (look % (LEVELS * 2)) * height * wide;
+      let target = (at % cols) * width + Math.floor(at / cols) * height * line;
+      for (let y = 0; y < height; y++) {
+        if (value === 0) to.fill(0, target, target + width);
+        else for (let x = 0; x < width; x++) to[target + x] = from[source + x]!;
+        source += wide;
+        target += line;
+      }
+    }
+    if (count > 0) this.#context.putImageData(picture, 0, 0);
+    return count;
+  }
+
+  #drawCells(): number {
     const { cols, cells } = this.grid;
     const context = this.#context;
     const shown = this.#shown;
@@ -156,12 +217,6 @@ export class Glyphs {
         width,
         height,
       );
-    }
-    if (this.tint) {
-      context.globalCompositeOperation = "source-atop";
-      context.imageSmoothingEnabled = true;
-      context.drawImage(this.tint, 0, 0, cols * width, this.grid.rows * height);
-      context.globalCompositeOperation = "source-over";
     }
     return count;
   }

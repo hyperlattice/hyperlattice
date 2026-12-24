@@ -27,6 +27,7 @@ import { afterEach, beforeEach, expect, it } from "vite-plus/test";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { QuickTunnel } from "./quickTunnel.ts";
 import { roomRouteLayer } from "./rooms.ts";
 
@@ -45,6 +46,8 @@ let records: string[];
 /** Who asked for a public address. */
 let opened: Effect.Effect<boolean>[];
 let stop: () => Promise<void>;
+/** Stands in for Claude on this computer. */
+let agent: { driverKind: string; auth: string; asked: { cwd: string; modelSelection: unknown }[] };
 
 const listen = (server: Http.Server) =>
   new Promise<number>((resolve) =>
@@ -79,6 +82,25 @@ async function start() {
           return "stand-in.trycloudflare.com";
         }),
     }),
+    Layer.succeed(ProviderInstanceRegistry, {
+      getInstance: (id: string) =>
+        Effect.succeed(
+          id === "claudeAgent"
+            ? {
+                enabled: true,
+                driverKind: agent.driverKind,
+                snapshot: { getSnapshot: Effect.sync(() => ({ auth: { status: agent.auth } })) },
+                textGeneration: {
+                  generateTranscriptionPostProcessing: (input: (typeof agent.asked)[number]) =>
+                    Effect.sync(() => {
+                      agent.asked.push(input);
+                      return { transcription: "On my own plan" };
+                    }),
+                },
+              }
+            : undefined,
+        ),
+    } as unknown as ProviderInstanceRegistry["Service"]),
     Layer.succeed(ServerConfig.ServerConfig, {
       port,
       stateDir: folder,
@@ -140,6 +162,7 @@ beforeEach(async () => {
   received = [];
   records = [];
   opened = [];
+  agent = { driverKind: "claudeAgent", auth: "authenticated", asked: [] };
   webhook = Http.createServer((request, response) => {
     let text = "";
     request.on("data", (chunk) => (text += String(chunk)));
@@ -191,6 +214,37 @@ it("carries a message to a bot and its answer back, and survives a restart", asy
   const late = await answer(`http://127.0.0.1:${port}${pathname}`, { body: '{"text":"late"}' });
   expect(late.status).toBe(200);
   expect((await messages()).map(({ text }) => text)).toEqual(["ping", "**pong**", "late"]);
+});
+
+it("lets an agent answer with your own sign-in, and says when it can't", async () => {
+  await setUp();
+  const save = (url: string) => act({ do: "save bot", id: BOT, name: "Claude", url, key: null });
+  const last = async () => (await messages()).at(-1);
+  await save("agent://claudeAgent/opus");
+  await say("hi");
+  await expect.poll(last).toMatchObject({ from: BOT, text: "On my own plan" });
+  // Not in a project, whose files and instructions are not for the chat.
+  expect(agent.asked).toMatchObject([
+    {
+      cwd: path.join(folder, "group-chats"),
+      modelSelection: { instanceId: "claudeAgent", model: "opus" },
+    },
+  ]);
+  expect(opened).toEqual([]);
+
+  const refuses = async (problem: string) => {
+    await say("again");
+    await expect.poll(last).toMatchObject({ from: null, calls: [{ state: "failed", problem }] });
+  };
+  agent.auth = "unauthenticated";
+  await refuses("Sign in to it in Settings first.");
+  agent.auth = "authenticated";
+  // This one can use tools while it writes.
+  agent.driverKind = "opencode";
+  await refuses("This agent was removed or turned off.");
+  await save("agent://gone/opus");
+  await refuses("This agent was removed or turned off.");
+  expect(agent.asked).toHaveLength(1);
 });
 
 it("refuses everything else at a bot's address", async () => {

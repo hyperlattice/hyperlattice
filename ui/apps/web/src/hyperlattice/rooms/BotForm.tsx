@@ -1,4 +1,11 @@
-import { roomProvider, roomProviders, type BotId, type RoomBot } from "@t3tools/contracts";
+import {
+  type BotId,
+  roomAgent,
+  roomAgentUrl,
+  type RoomBot,
+  roomProvider,
+  roomProviders,
+} from "@t3tools/contracts";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
@@ -12,16 +19,31 @@ import {
   DialogTitle,
 } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "../../components/ui/select";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useAction } from "../links";
-import { Problem } from "../people/parts";
+import { Hint, Problem } from "../people/parts";
+import { freeName, participantOf, useParticipants } from "./agents";
 import { Delete } from "./Delete";
 import { newBotId, theRoom, useRooms } from "./rooms";
 
 const ASK_GROK =
   "Make a routine with a webhook trigger. Each time it runs, do what `instructions` in the request's JSON body says.";
 
-/** Where a bot takes messages. It is shown in place of the group chat's form. */
+type Provider = keyof typeof roomProviders;
+const WAYS = [
+  ["agent", "Your subscriptions"],
+  ["key", "API key"],
+  ["webhook", "Webhook"],
+] as const;
+
+/** How an AI takes part. It is shown in place of the group chat's form. */
 export function BotForm({
   bot,
   back,
@@ -36,25 +58,49 @@ export function BotForm({
 }) {
   const [id] = useState(() => bot?.id ?? newBotId());
   const saved = roomProvider(bot?.url ?? "");
-  const [kind, setKind] = useState<keyof typeof roomProviders | "webhook">(
-    saved?.id ?? (bot ? "webhook" : "chatgpt"),
+  const savedAgent = roomAgent(bot?.url ?? "");
+  const all = useRooms();
+  const others = all?.bots.filter((other) => other.id !== id) ?? [];
+  const participants = useParticipants();
+  const [way, setWay] = useState<(typeof WAYS)[number][0]>(
+    saved ? "key" : bot && !savedAgent ? "webhook" : "agent",
   );
+  const [provider, setProvider] = useState<Provider>(saved?.id ?? "chatgpt");
+  // Agents can still be on their way when this opens.
+  const [picked, setPicked] = useState(savedAgent);
+  const usual = participants[0];
+  const agent =
+    picked ?? (usual ? { instanceId: usual.agent.instanceId, model: usual.model } : null);
+  const participant = agent ? participantOf({ url: roomAgentUrl(agent) }, participants) : null;
   const [model, setModel] = useState<string>(saved?.model ?? roomProviders.chatgpt.model);
-  const [name, setName] = useState(bot?.name ?? roomProviders.chatgpt.name);
+  const [typed, setTyped] = useState<string | null>(bot?.name ?? null);
+  const proposed =
+    way === "webhook"
+      ? ""
+      : way === "key"
+        ? roomProviders[provider].name
+        : participant?.agent.displayName;
+  const name = typed ?? (proposed ? freeName(proposed, others) : "");
   const [url, setUrl] = useState(bot?.url ?? "");
   const [key, setKey] = useState("");
   const [deleted, setDeleted] = useState<RoomBot | null>(null);
   const { busy, problem, run } = useAction();
   const urlField = useId();
   const keyField = useId();
-  const chats = useRooms()?.rooms.filter(({ bots }) => bots.includes(id)).length ?? 0;
+  const modelField = useId();
+  const chats = all?.rooms.filter(({ bots }) => bots.includes(id)).length ?? 0;
   const save = () =>
     run(() =>
       theRoom.saveBot({
         id,
         name: name.trim(),
-        url: kind === "webhook" ? url.trim() : "ai://" + kind + "/" + model.trim(),
-        key: key.trim() === "" ? null : key.trim(),
+        url:
+          way === "webhook"
+            ? url.trim()
+            : way === "key"
+              ? `ai://${provider}/${model.trim()}`
+              : roomAgentUrl(agent!),
+        key: way === "agent" || key.trim() === "" ? null : key.trim(),
       }),
     );
   return (
@@ -73,29 +119,86 @@ export function BotForm({
         }}
       >
         <DialogPanel>
-          <div className="flex gap-1">
-            {(["chatgpt", "gemini", "webhook"] as const).map((id) => (
-              <Button
-                key={id}
-                type="button"
-                size="sm"
-                variant={kind === id ? "default" : "outline"}
-                aria-pressed={kind === id}
-                onClick={() => {
-                  if (id === kind) return;
-                  setKind(id);
-                  setKey("");
-                  setUrl("");
-                  setName(id === "webhook" ? "" : roomProviders[id].name);
-                  setModel(id === "webhook" ? "" : roomProviders[id].model);
+          <Choice
+            label="How to connect"
+            options={WAYS}
+            value={way}
+            onChange={(next) => {
+              setWay(next);
+              setKey("");
+              setUrl("");
+              setTyped(null);
+            }}
+          />
+          {way === "agent" ? (
+            participants.length === 0 ? (
+              <Hint>
+                No AI is signed in here. Sign in to Claude, Codex, Cursor or Antigravity in
+                Settings, or use an API key.
+              </Hint>
+            ) : (
+              <Choice
+                label="AI"
+                options={participants.map(
+                  ({ agent }) => [agent.instanceId as string, agent.displayName] as const,
+                )}
+                value={agent?.instanceId ?? null}
+                onChange={(next) => {
+                  const chosen = participants.find(({ agent }) => agent.instanceId === next);
+                  if (!chosen) return;
+                  setPicked({ instanceId: next, model: chosen.model });
+                  setTyped(null);
                 }}
-              >
-                {id === "webhook" ? "Webhook" : roomProviders[id].name}
-              </Button>
-            ))}
-          </div>
-          <NameField value={name} placeholder="Grok" onChange={setName} />
-          {kind !== "webhook" ? (
+              />
+            )
+          ) : way === "key" ? (
+            <Choice
+              label="Service"
+              options={(["chatgpt", "gemini"] as const).map(
+                (id) => [id, roomProviders[id].name] as const,
+              )}
+              value={provider}
+              onChange={(next) => {
+                setProvider(next);
+                setKey("");
+                setModel(roomProviders[next].model);
+                setTyped(null);
+              }}
+            />
+          ) : null}
+          <NameField value={name} placeholder="Grok" onChange={setTyped} />
+          {way === "agent" ? (
+            agent && participant ? (
+              <div className="space-y-1.5">
+                <span id={modelField} className="font-medium text-sm">
+                  Model
+                </span>
+                <Select
+                  value={agent.model}
+                  items={participant.models.map(({ slug, name }) => ({ value: slug, label: name }))}
+                  onValueChange={(next) =>
+                    next !== null && setPicked({ instanceId: agent.instanceId, model: next })
+                  }
+                >
+                  <SelectTrigger aria-labelledby={modelField}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {participant.models.map(({ slug, name }) => (
+                      <SelectItem key={slug} value={slug}>
+                        {name}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+                <p className="text-muted-foreground text-xs">
+                  {participant.billed
+                    ? `Runs on ${participant.plan}, on this computer. That is not a subscription: each answer is billed. Sign in with your plan in Settings to use that instead.`
+                    : `Runs on ${participant.plan}, on this computer. It needs no key, and its answers count towards that plan's limits.`}
+                </p>
+              </div>
+            ) : null
+          ) : way === "key" ? (
             <label className="block space-y-1 text-sm">
               Model ID
               <Input
@@ -105,7 +208,7 @@ export function BotForm({
                 pattern="[a-zA-Z0-9._\-]+"
               />
               <span className="text-xs text-muted-foreground">
-                Uses the {kind === "chatgpt" ? "OpenAI" : "Gemini"} API. API usage is billed
+                Uses the {provider === "chatgpt" ? "OpenAI" : "Gemini"} API. API usage is billed
                 separately from app subscriptions.
               </span>
             </label>
@@ -140,24 +243,26 @@ export function BotForm({
               </div>
             </>
           )}
-          <div className="space-y-1.5">
-            <label htmlFor={keyField} className="font-medium text-sm">
-              {kind === "webhook" ? "Key" : "API key"}
-            </label>
-            <Input
-              id={keyField}
-              type="password"
-              value={key}
-              autoComplete="off"
-              maxLength={4000}
-              placeholder={bot?.hasKey ? "Leave empty to keep the saved key" : ""}
-              onChange={(event) => setKey(event.currentTarget.value)}
-            />
-            <p className="text-muted-foreground text-xs">
-              Stored on this computer and sent only to the selected service.
-            </p>
-          </div>
-          {kind !== "webhook" ? (
+          {way === "agent" ? null : (
+            <div className="space-y-1.5">
+              <label htmlFor={keyField} className="font-medium text-sm">
+                {way === "webhook" ? "Key" : "API key"}
+              </label>
+              <Input
+                id={keyField}
+                type="password"
+                value={key}
+                autoComplete="off"
+                maxLength={4000}
+                placeholder={bot?.hasKey ? "Leave empty to keep the saved key" : ""}
+                onChange={(event) => setKey(event.currentTarget.value)}
+              />
+              <p className="text-muted-foreground text-xs">
+                Stored on this computer and sent only to the selected service.
+              </p>
+            </div>
+          )}
+          {way !== "webhook" ? (
             <p className="text-xs text-muted-foreground">
               When called, this AI receives your message and up to 20 recent messages from the
               group.
@@ -195,9 +300,11 @@ export function BotForm({
                 disabled={
                   busy ||
                   name.trim() === "" ||
-                  (kind === "webhook"
+                  (way === "webhook"
                     ? url.trim() === ""
-                    : !model.trim() || (!key.trim() && (!bot?.hasKey || saved?.id !== kind)))
+                    : way === "agent"
+                      ? agent === null
+                      : !model.trim() || (!key.trim() && (!bot?.hasKey || saved?.id !== provider)))
                 }
               >
                 {busy ? "Saving…" : bot ? "Save" : "Add"}
@@ -213,9 +320,38 @@ export function BotForm({
         onDeleted={() => onDeleted(id)}
       >
         {chats === 0 ? "" : `It leaves ${chats === 1 ? "1 group chat" : `${chats} group chats`}. `}
-        Its key is deleted here. What it wrote stays, and the bot itself is not changed.
+        What it wrote stays. {savedAgent ? "You stay signed in to it." : "Its key is deleted here."}
       </Delete>
     </DialogPopup>
+  );
+}
+
+function Choice<Value extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly (readonly [Value, string])[];
+  value: Value | null;
+  onChange: (value: Value) => void;
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap gap-1">
+      {options.map(([id, name]) => (
+        <Button
+          key={id}
+          type="button"
+          size="sm"
+          variant={value === id ? "default" : "outline"}
+          aria-pressed={value === id}
+          onClick={() => id !== value && onChange(id)}
+        >
+          {name}
+        </Button>
+      ))}
+    </div>
   );
 }
 

@@ -1,16 +1,22 @@
 /** Group chats with the owner's bots: requests of the owner's app, and what bots send back. */
 import { chmodSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AuthAccessWriteScope,
   AuthSettingsWriteScope,
   BOT_PATH,
+  isProviderAvailable,
+  ProviderInstanceId,
   RoomAction,
+  type RoomAgent,
+  roomAgentDrivers,
   RoomId,
   ROOMS_PATH,
 } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -19,6 +25,7 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
 import { type AuthenticatedSession, EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { QuickTunnel } from "./quickTunnel.ts";
 import { makeRooms, RoomFailure } from "./roomStore.ts";
 import { isGuest } from "./subjects.ts";
@@ -71,6 +78,37 @@ export const roomRouteLayer = Layer.unwrap(
     const auth = yield* EnvironmentAuth;
     const tunnel = yield* QuickTunnel;
     const { port, stateDir } = yield* ServerConfig;
+    const agents = yield* ProviderInstanceRegistry;
+    // Ends the agents that still write when the server closes.
+    const running = yield* FiberSet.makeRuntimePromise();
+
+    /**
+     * One answer of an agent, on its own sign-in. It never goes to another agent, unlike other
+     * short texts, since this one takes part under its name.
+     */
+    const write = Effect.fn("rooms.write")(function* ({ instanceId, model }: RoomAgent, prompt) {
+      const id = ProviderInstanceId.make(instanceId);
+      const agent = yield* agents.getInstance(id);
+      if (!agent || !agent.enabled || !roomAgentDrivers.includes(agent.driverKind)) {
+        return yield* Effect.fail(new RoomFailure("This agent was removed or turned off."));
+      }
+      const { auth, installed, status, ...snapshot } = yield* agent.snapshot.getSnapshot;
+      if (!isProviderAvailable({ auth, installed, status, ...snapshot })) {
+        return yield* Effect.fail(new RoomFailure("This agent can't run on this computer."));
+      }
+      if (auth.status === "unauthenticated") {
+        return yield* Effect.fail(new RoomFailure("Sign in to it in Settings first."));
+      }
+      // Without a project's files and instructions.
+      const cwd = join(stateDir, "group-chats");
+      yield* Effect.promise(() => mkdir(cwd, { recursive: true }));
+      const { transcription } = yield* agent.textGeneration.generateTranscriptionPostProcessing({
+        cwd,
+        prompt,
+        modelSelection: { instanceId: id, model },
+      });
+      return transcription;
+    });
 
     const file = join(stateDir, "rooms.db");
     let opened: ReturnType<typeof makeRooms> | null = null;
@@ -84,6 +122,14 @@ export const roomRouteLayer = Layer.unwrap(
           local
             ? `http://127.0.0.1:${port}`
             : `https://${await Effect.runPromise(tunnel.open(needed))}`,
+        write: (agent, prompt) =>
+          running(
+            write(agent, prompt).pipe(
+              Effect.catchTag("TextGenerationError", ({ detail }) =>
+                Effect.fail(new RoomFailure(`It could not answer. ${detail.slice(0, 300)}`)),
+              ),
+            ),
+          ),
       });
       // It holds the bots' keys.
       chmodSync(file, 0o600);

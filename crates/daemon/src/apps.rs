@@ -4,6 +4,7 @@
 //! added. Orca and T3 Code serve their interface on this computer and say how to sign in, so
 //! nothing reads or copies their data.
 
+use crate::client::reach;
 use crate::log::note;
 use crate::programs::{self, Found, PROGRAMS};
 use crate::protocol::{App, Apps as View};
@@ -200,6 +201,8 @@ impl Apps {
             serves: false,
             running: false,
             window: false,
+            starts: false,
+            threads: false,
         };
         if app.id == "orca" {
             let installed = orca().is_some();
@@ -216,6 +219,7 @@ impl Apps {
             return App {
                 installed: t3().is_some(),
                 running: t3_app().is_some_and(|program| runs_beside(&program, running)),
+                starts: true,
                 ..view
             };
         }
@@ -223,6 +227,8 @@ impl Apps {
             return App {
                 running: running.iter().any(|file| found.owns(file)),
                 window: true,
+                starts: found.starts(),
+                threads: found.has_threads(),
                 ..view
             };
         }
@@ -448,7 +454,7 @@ async fn is_orca(address: &str) -> bool {
         return false;
     };
     let ask = async {
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let mut stream = reach(([127, 0, 0, 1], port).into()).await?;
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
             url.path()
