@@ -14,7 +14,7 @@ use hl_core::{
     Author, Event, EventBody, LoopOp, MachineId, ProviderId, SessionId, Thread, ThreadState, Tool,
     Worktree, WorktreeId,
 };
-use hl_engine::history::activity::{Access, Activity, Follower, origin, subagent_logs};
+use hl_engine::history::activity::{Access, Activity, Follower, session_origin, subagent_logs};
 use hl_engine::history::{Found, Source, Stores};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -293,6 +293,7 @@ impl Core {
         for id in live {
             self.poll(id)?;
         }
+        self.apply_hosted_runs()?;
         let oldest = now - SETTLE_WINDOW;
         self.unsettled.retain(|change| change.at >= oldest);
         self.evidence
@@ -341,6 +342,7 @@ impl Core {
             .iter()
             .map(|found| (found.session_id(), found.source.clone()))
             .collect();
+        let mut children = None;
         for found in found {
             if found.updated_at < window {
                 continue;
@@ -352,13 +354,20 @@ impl Core {
                 track.thread.title = found.title;
                 track.thread.updated_at = track.thread.updated_at.max(found.updated_at);
             } else {
-                let (tool, agent) = tool(&found);
+                let origin = session_origin(&found.source);
+                let (tool, agent) = tool(&found, origin.program);
+                let is_subagent = origin.is_subagent
+                    || (tool == Tool::T3Code
+                        && children
+                            .get_or_insert_with(hosted_children)
+                            .contains(&found.native_id));
                 let thread = Thread {
                     id,
                     machine: self.machine,
                     tool,
                     agent,
                     native_id: found.native_id,
+                    is_subagent,
                     title: found.title,
                     state: ThreadState::Idle,
                     cwd: Some(found.cwd.clone()),
@@ -382,6 +391,7 @@ impl Core {
             self.poll(id)?;
         }
         self.threads.retain(|id, _| seen.contains(id));
+        self.apply_hosted_runs()?;
         let used: HashSet<WorktreeId> = self
             .threads
             .values()
@@ -389,6 +399,41 @@ impl Core {
             .collect();
         self.watched
             .retain(|id, watched| used.contains(id) || watched.used >= window);
+        Ok(())
+    }
+
+    /// T3 Code can keep a parent thread running after the first provider log goes idle,
+    /// including when the work continues in another agent. The host's run table is the
+    /// live state for those parent threads.
+    fn apply_hosted_runs(&mut self) -> Result<(), String> {
+        let live = hosted_runs();
+        let now = Utc::now();
+        let ids: Vec<SessionId> = self.threads.keys().copied().collect();
+        for id in ids {
+            let Some(track) = self.threads.get_mut(&id) else {
+                continue;
+            };
+            if track.thread.is_subagent {
+                continue;
+            }
+            let next = if live.contains(&track.thread.native_id) {
+                if track.blocked {
+                    ThreadState::Blocked
+                } else {
+                    ThreadState::Working
+                }
+            } else {
+                track.state(now)
+            };
+            if track.thread.state != next {
+                track.thread.state = next;
+                if next != ThreadState::Idle {
+                    track.thread.updated_at = now;
+                    track.active = now;
+                }
+                self.store.save_thread(&track.thread).map_err(storage)?;
+            }
+        }
         Ok(())
     }
 
@@ -815,8 +860,80 @@ fn log_key(source: &Source) -> String {
     }
 }
 
+fn t3_db() -> Option<rusqlite::Connection> {
+    t3_db_at(&crate::chat::t3_home()?.join("userdata/statev2.sqlite"))
+}
+
+fn t3_db_at(path: &Path) -> Option<rusqlite::Connection> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    db.busy_timeout(std::time::Duration::from_millis(50)).ok()?;
+    Some(db)
+}
+
+/// Delegated tasks can have normal provider logs. Read the host's lineage once per
+/// discovery batch, only when a new hosted session appears.
+fn hosted_children() -> HashSet<String> {
+    fn read() -> Option<HashSet<String>> {
+        let db = t3_db()?;
+        let mut query = db
+            .prepare(
+                "SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+             FROM orchestration_v2_projection_provider_threads p
+             JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE t.thread_id LIKE 'thread:subagent:%'
+                OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL",
+            )
+            .ok()?;
+        Some(
+            query
+                .query_map([], |row| row.get(0))
+                .ok()?
+                .flatten()
+                .collect(),
+        )
+    }
+    read().unwrap_or_default()
+}
+
+/// Provider session IDs of parent T3 Code threads whose host still has a run in progress.
+fn hosted_runs() -> HashSet<String> {
+    crate::chat::t3_home()
+        .map(|home| hosted_runs_at(&home.join("userdata/statev2.sqlite")))
+        .unwrap_or_default()
+}
+
+fn hosted_runs_at(path: &Path) -> HashSet<String> {
+    let Some(db) = t3_db_at(path) else {
+        return HashSet::new();
+    };
+    let Ok(mut query) = db.prepare(
+        "SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+         FROM orchestration_v2_projection_runs r
+         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+         JOIN orchestration_v2_projection_provider_threads p ON p.thread_id = r.thread_id
+         WHERE r.status = 'running'
+           AND t.thread_id NOT LIKE 'thread:subagent:%'
+           AND IFNULL(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+           AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL",
+    ) else {
+        return HashSet::new();
+    };
+    query
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 /// The tool a session belongs to, and the agent inside it if that is another one.
-fn tool(found: &Found) -> (Tool, Option<Tool>) {
+fn tool(found: &Found, program: Option<String>) -> (Tool, Option<Tool>) {
     let agent = match found.account.provider {
         ProviderId::Claude => Tool::ClaudeCode,
         ProviderId::Codex => Tool::Codex,
@@ -824,7 +941,7 @@ fn tool(found: &Found) -> (Tool, Option<Tool>) {
         ProviderId::Devin => Tool::Devin,
         ProviderId::Pi => Tool::Pi,
     };
-    let hosted = origin(&found.source).is_some_and(|origin| {
+    let hosted = program.is_some_and(|origin| {
         origin
             .to_ascii_lowercase()
             .replace(['-', '_', ' '], "")
@@ -963,4 +1080,45 @@ fn log_folders(stores: &Stores) -> BTreeSet<PathBuf> {
         .chain(stores.pi.iter().map(|(_, folder)| folder.clone()))
         .filter(|folder| folder.is_dir())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_host(path: &Path) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                thread_id TEXT, status TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT, payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, payload_json TEXT
+             );
+             INSERT INTO orchestration_v2_projection_threads VALUES
+               ('parent', '{\"title\":\"Live parent\",\"worktreePath\":\"C:/work\",\"lineage\":{\"relationshipToParent\":null}}'),
+               ('child', '{\"title\":\"Delegated\",\"lineage\":{\"relationshipToParent\":\"subagent\"}}');
+             INSERT INTO orchestration_v2_projection_runs VALUES
+               ('parent', 'running'),
+               ('child', 'running'),
+               ('idle', 'completed');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('parent', '{\"nativeThreadRef\":{\"nativeId\":\"codex-1\"},\"driver\":\"codex\",\"status\":\"idle\"}'),
+               ('parent', '{\"nativeThreadRef\":{\"nativeId\":\"agent-2\"},\"driver\":\"cursor\",\"status\":\"active\"}'),
+               ('child', '{\"nativeThreadRef\":{\"nativeId\":\"child-1\"},\"driver\":\"codex\",\"status\":\"active\"}');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hosted_runs_keep_parent_provider_sessions_and_drop_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        write_host(&path);
+        let runs = hosted_runs_at(&path);
+        assert_eq!(runs, HashSet::from(["agent-2".into(), "codex-1".into()]));
+    }
 }

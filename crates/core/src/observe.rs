@@ -90,6 +90,9 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Tool>,
     pub native_id: String,
+    /// Child sessions still contribute edits, but do not appear as independent work.
+    #[serde(default)]
+    pub is_subagent: bool,
     pub title: String,
     pub state: ThreadState,
     /// Where the thread was started. `None` on another person's machine.

@@ -251,13 +251,57 @@ const commands: Record<string, (args: never) => unknown> = {
 };
 
 const answers: Record<string, (params: never) => unknown> = {
-  machines: () => [{ id: "mac", owner: "Sam", name: "Studio", online: true }],
+  machines: () => [
+    { id: "mac", owner: "Sam", name: "Studio", online: true },
+    { id: "away", name: "Laptop", online: false },
+  ],
   threads: () => [
+    {
+      id: "idle",
+      machine: "mac",
+      native_id: "outside",
+      title: "Old run",
+      state: "idle",
+      tool: "codex",
+    },
+    {
+      id: "child",
+      machine: "mac",
+      native_id: "child",
+      title: "Delegated work",
+      state: "working",
+      tool: "codex",
+      is_subagent: true,
+    },
+    {
+      id: "offline",
+      machine: "away",
+      native_id: "other",
+      title: "Offline run",
+      state: "working",
+      tool: "codex",
+    },
+    {
+      id: "blocked",
+      machine: "mac",
+      native_id: "wait",
+      title: "Needs a person",
+      state: "blocked",
+      tool: "codex",
+    },
     {
       id: "external",
       machine: "mac",
       native_id: "outside",
       title: "Review the build",
+      state: "working",
+      tool: "codex",
+    },
+    {
+      id: "duplicate",
+      machine: "mac",
+      native_id: "outside",
+      title: "Duplicate session",
       state: "working",
       tool: "codex",
     },
