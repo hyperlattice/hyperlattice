@@ -85,7 +85,7 @@ flowchart LR
 | `crates/loop` | Claims, overlap detection, digests, channel. Pure logic over the context store, no I/O of its own |
 | `crates/mcp` | MCP server exposing the loop tools. A thin client of the daemon |
 | `apps/desktop` | Tauri shell |
-| `ui` | T3 Code's web app and server. Our parts are in `apps/web/src/hyperlattice/` and `apps/server/src/hyperlattice/` |
+| `ui` | T3 Code's web app and server. Our parts are in `ui/apps/web/src/hyperlattice/` and `ui/apps/server/src/hyperlattice/` |
 | `crates/hub` | Phase 7 only |
 
 The daemon is separate from the mux server. A crash in diffing must not kill anyone's terminals.

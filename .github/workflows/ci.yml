@@ -18,6 +18,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -25,6 +27,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check the rules that no compiler sees
+        run: node --test scripts/check.test.mjs && node scripts/check.mjs
+      - name: Test the interface's own parts
+        shell: bash
+        working-directory: ui
+        run: |
+          npx --yes pnpm@12.26.0 install
+          npx pnpm@12.26.0 --filter t3 exec vp test run src/hyperlattice
+          npx pnpm@12.26.0 --filter @t3tools/web exec vp test run --project unit src/hyperlattice
       - name: Build the interface
         shell: bash
         working-directory: ui
