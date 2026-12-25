@@ -3376,3 +3376,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "search_properties.rs"]
+mod properties;

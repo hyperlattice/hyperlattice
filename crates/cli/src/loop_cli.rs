@@ -106,18 +106,27 @@ pub async fn run(paths: &Paths, command: LoopCommand) -> Result<()> {
             role,
         } => act(
             id,
-            LoopAction::SetMember(hl_core::Member {
-                machine,
-                name,
-                role: match role {
-                    Access::Viewer => Role::Viewer,
-                    Access::Participant => Role::Participant,
-                    Access::Editor => Role::Editor,
-                    Access::Admin => Role::Admin,
+            LoopAction::SetMember {
+                member: hl_core::Member {
+                    machine,
+                    name,
+                    role: match role {
+                        Access::Viewer => Role::Viewer,
+                        Access::Participant => Role::Participant,
+                        Access::Editor => Role::Editor,
+                        Access::Admin => Role::Admin,
+                    },
                 },
-            }),
+                seen: None,
+            },
         ),
-        Remove { id, machine } => act(id, LoopAction::RemoveMember { machine }),
+        Remove { id, machine } => act(
+            id,
+            LoopAction::RemoveMember {
+                machine,
+                seen: None,
+            },
+        ),
         Claim {
             id,
             thread,

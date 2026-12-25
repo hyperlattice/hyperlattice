@@ -1,9 +1,11 @@
 //! Other apps that open inside this one, with their own threads, sign-ins and subscriptions.
 //!
-//! Most are web pages. Orca and T3 Code run on this computer: their own programs serve their
-//! interface here and say how to sign in, so nothing reads or copies their data.
+//! Most are programs whose own window is shown (see `programs`), or web pages that the user
+//! added. Orca and T3 Code serve their interface on this computer and say how to sign in, so
+//! nothing reads or copies their data.
 
 use crate::log::note;
+use crate::programs::{self, Found, PROGRAMS};
 use crate::protocol::{App, Apps as View};
 use crate::server::{Home, create_private_folder, write_private};
 use crate::workspace::answers;
@@ -36,35 +38,17 @@ const FOREIGN: &[&str] = &[
     "CLAUDE_CODE_",
 ];
 
-enum Source {
-    Page(&'static str),
-    Orca,
-    T3,
-}
-
-/// The apps on offer: ID, name and where they are.
-const KNOWN: &[(&str, &str, Source)] = &[
-    ("orca", "Orca", Source::Orca),
-    ("t3code", "T3 Code", Source::T3),
-    ("claude", "Claude", Source::Page("https://claude.ai/")),
-    ("chatgpt", "ChatGPT", Source::Page("https://chatgpt.com/")),
-    ("codex", "Codex", Source::Page("https://chatgpt.com/codex")),
-    (
-        "cursor",
-        "Cursor",
-        Source::Page("https://cursor.com/agents"),
-    ),
-    ("devin", "Devin", Source::Page("https://app.devin.ai/")),
-    (
-        "copilot",
-        "Copilot",
-        Source::Page("https://github.com/copilot"),
-    ),
-    (
-        "gemini",
-        "Gemini",
-        Source::Page("https://gemini.google.com/"),
-    ),
+/// Programs that serve their interface: ID and name.
+const SERVED: &[(&str, &str)] = &[("orca", "Orca"), ("t3code", "T3 Code")];
+/// These apps were web pages once. Whoever kept one and has no such program still opens the page.
+const PAGES: &[(&str, &str)] = &[
+    ("claude", "https://claude.ai/"),
+    ("chatgpt", "https://chatgpt.com/"),
+    ("codex", "https://chatgpt.com/codex"),
+    ("cursor", "https://cursor.com/agents"),
+    ("devin", "https://app.devin.ai/"),
+    ("copilot", "https://github.com/copilot"),
+    ("gemini", "https://gemini.google.com/"),
 ];
 
 /// One that this user keeps in the sidebar.
@@ -91,6 +75,8 @@ pub(crate) struct Apps {
     served: PathBuf,
     changing: std::sync::Mutex<()>,
     orca: Mutex<Option<Child>>,
+    find: fn(&str) -> Option<Found>,
+    running: fn() -> Vec<PathBuf>,
 }
 
 fn read<T: serde::de::DeserializeOwned + Default>(file: &Path) -> T {
@@ -107,8 +93,19 @@ fn write(file: &Path, content: &impl Serialize) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", file.display()))
 }
 
-fn known(id: &str) -> Option<&'static (&'static str, &'static str, Source)> {
-    KNOWN.iter().find(|(known, ..)| *known == id)
+/// The name of an app that isn't a page.
+fn known(id: &str) -> Option<&'static str> {
+    SERVED
+        .iter()
+        .find(|(served, _)| *served == id)
+        .map(|(_, name)| *name)
+        .or_else(|| programs::known(id).map(|program| program.name))
+}
+
+/// The address of an app that is a page.
+fn page(app: &Saved) -> Option<&str> {
+    let old = || PAGES.iter().find(|(id, _)| *id == app.id);
+    app.url.as_deref().or_else(|| old().map(|(_, url)| *url))
 }
 
 /// The part of an address that says whose page it is.
@@ -122,36 +119,20 @@ fn site(address: &str) -> Option<String> {
     )
 }
 
-fn shown(app: &Saved) -> App {
-    let source = known(&app.id).map(|(.., source)| source);
-    let installed = match source {
-        Some(Source::Orca) => orca().is_some(),
-        Some(Source::T3) => t3().is_some(),
-        Some(Source::Page(_)) | None => true,
-    };
-    App {
-        id: app.id.clone(),
-        name: app.name.clone(),
-        site: match source {
-            Some(Source::Page(url)) => site(url),
-            Some(Source::Orca | Source::T3) => None,
-            None => app.url.as_deref().and_then(site),
-        },
-        installed,
-        // T3 Code has none: this app sends nobody to its makers.
-        get: match source {
-            Some(Source::Orca) if !installed => Some("https://orca.dev/download".into()),
-            _ => None,
-        },
-        serves: matches!(source, Some(Source::Orca)),
-    }
+/// Whether a program runs that is kept in the same folder.
+fn runs_beside(program: &Path, running: &[PathBuf]) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let folder = program.parent().map(lower);
+    running
+        .iter()
+        .any(|file| file.parent().map(lower) == folder && folder.is_some())
 }
 
-/// One of the apps on offer, as it is kept.
-fn offered((id, name, _): &(&str, &str, Source)) -> Saved {
+/// One of the apps that aren't pages, as it is kept.
+fn offered(id: &str, name: &str) -> Saved {
     Saved {
-        id: (*id).into(),
-        name: (*name).into(),
+        id: id.into(),
+        name: name.into(),
         url: None,
     }
 }
@@ -186,20 +167,72 @@ impl Apps {
             served: home.folder().join("orca.json"),
             changing: std::sync::Mutex::default(),
             orca: Mutex::default(),
+            find: programs::find,
+            running: programs::running,
         }
     }
 
     pub fn view(&self) -> View {
         let saved: Vec<Saved> = read(&self.list);
+        let running = (self.running)();
+        let mut more: Vec<App> = SERVED
+            .iter()
+            .copied()
+            .chain(PROGRAMS.iter().map(|program| (program.id, program.name)))
+            .filter(|(id, _)| saved.iter().all(|app| app.id != *id))
+            .map(|(id, name)| self.shown(&offered(id, name), &running))
+            .filter(|app| app.installed && app.site.is_none())
+            .collect();
+        more.sort_by_key(|app| !app.running);
         View {
-            more: KNOWN
-                .iter()
-                .filter(|(id, ..)| saved.iter().all(|app| app.id != *id))
-                .map(|known| shown(&offered(known)))
-                // The user could do nothing with the others.
-                .filter(|app| app.installed || app.get.is_some())
-                .collect(),
-            mine: saved.iter().map(shown).collect(),
+            more,
+            mine: saved.iter().map(|app| self.shown(app, &running)).collect(),
+        }
+    }
+
+    fn shown(&self, app: &Saved, running: &[PathBuf]) -> App {
+        let view = App {
+            id: app.id.clone(),
+            name: app.name.clone(),
+            site: None,
+            installed: true,
+            get: None,
+            serves: false,
+            running: false,
+            window: false,
+        };
+        if app.id == "orca" {
+            let installed = orca().is_some();
+            return App {
+                installed,
+                get: (!installed).then(|| "https://orca.dev/download".into()),
+                serves: true,
+                running: orca_app().is_some_and(|program| runs_beside(&program, running)),
+                ..view
+            };
+        }
+        if app.id == "t3code" {
+            // It has no `get`: this app sends nobody to its makers.
+            return App {
+                installed: t3().is_some(),
+                running: t3_app().is_some_and(|program| runs_beside(&program, running)),
+                ..view
+            };
+        }
+        if let Some(found) = (self.find)(&app.id) {
+            return App {
+                running: running.iter().any(|file| found.owns(file)),
+                window: true,
+                ..view
+            };
+        }
+        let site = page(app).and_then(site);
+        App {
+            // Without a page, it is a program that was here once.
+            installed: site.is_some(),
+            window: site.is_none(),
+            site,
+            ..view
         }
     }
 
@@ -219,23 +252,29 @@ impl Apps {
 
     /// Keeps an app, given its ID or a web address. Returns its ID.
     pub fn add(&self, app: &str) -> Result<String, String> {
-        let new = if let Some(known) = known(app) {
-            offered(known)
+        let new = if let Some(name) = known(app) {
+            let served = SERVED.iter().any(|(id, _)| *id == app);
+            if !served && (self.find)(app).is_none() {
+                return Err(format!("{name} isn't installed."));
+            }
+            offered(app, name)
         } else {
             let url: String = address(app)?.into();
-            let same = |(.., source): &&(_, _, Source)| matches!(source, Source::Page(page) if *page == url);
-            // With an entry of its own, it would ask for a second sign-in.
-            KNOWN.iter().find(same).map_or_else(
-                || Saved {
-                    id: format!("web-{}", uuid::Uuid::new_v4().simple()),
-                    name: site(&url).unwrap_or_default(),
-                    url: Some(url.clone()),
-                },
-                offered,
-            )
+            Saved {
+                id: format!("web-{}", uuid::Uuid::new_v4().simple()),
+                name: site(&url).unwrap_or_default(),
+                url: Some(url),
+            }
         };
         self.change(|saved| {
-            let same = |old: &&Saved| old.id == new.id || (new.url.is_some() && old.url == new.url);
+            // With an entry of its own, a page that was kept long ago would ask for a second
+            // sign-in.
+            let same = |old: &&Saved| {
+                old.id == new.id
+                    || (new.url.is_some()
+                        && page(old) == new.url.as_deref()
+                        && (self.find)(&old.id).is_none())
+            };
             if let Some(old) = saved.iter().find(same) {
                 return Ok(old.id.clone());
             }
@@ -257,15 +296,20 @@ impl Apps {
 
     /// The address that opens an app. It may sign in, so it must not be shown or kept.
     pub async fn open(&self, id: &str) -> Result<String, String> {
-        match known(id).map(|(.., source)| source) {
-            Some(Source::Page(url)) => Ok((*url).to_owned()),
-            Some(Source::Orca) => self.open_orca().await,
-            Some(Source::T3) => open_t3().await,
-            None => read::<Vec<Saved>>(&self.list)
-                .into_iter()
-                .find(|app| app.id == id)
-                .and_then(|app| app.url)
-                .ok_or_else(|| "This app is gone.".into()),
+        match id {
+            "orca" => return self.open_orca().await,
+            "t3code" => return open_t3().await,
+            _ => {}
+        }
+        if let Some(found) = (self.find)(id) {
+            return Err(format!("{} opens in a window of its own.", found.name));
+        }
+        let saved: Vec<Saved> = read(&self.list);
+        let app = saved.iter().find(|app| app.id == id);
+        match (app, app.and_then(page)) {
+            (_, Some(url)) => Ok(url.to_owned()),
+            (Some(app), None) => Err(format!("{} isn't installed.", app.name)),
+            (None, None) => Err("This app is gone.".into()),
         }
     }
 
@@ -473,13 +517,13 @@ fn installed(folders: Vec<PathBuf>, names: &[&str]) -> Option<PathBuf> {
         .find(|program| program.is_file())
 }
 
-fn programs() -> Option<PathBuf> {
+fn program_folder() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|folder| PathBuf::from(folder).join("Programs"))
 }
 
 fn orca() -> Option<PathBuf> {
     if cfg!(windows) {
-        let folder = programs().map(|folder| folder.join("Orca/resources/bin"));
+        let folder = program_folder().map(|folder| folder.join("Orca/resources/bin"));
         installed(folder.into_iter().collect(), &["orca.exe", "orca.cmd"])
     } else if cfg!(target_os = "macos") {
         let folder = "/Applications/Orca.app/Contents/Resources/bin";
@@ -488,6 +532,18 @@ fn orca() -> Option<PathBuf> {
         // There, `orca` is the screen reader.
         installed(Vec::new(), &["orca-ide"])
     }
+}
+
+/// The program with Orca's window. The one above only serves.
+fn orca_app() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some("/Applications/Orca.app/Contents/MacOS/Orca".into());
+    }
+    program_folder().map(|folder| folder.join("Orca/Orca.exe"))
+}
+
+fn t3_app() -> Option<PathBuf> {
+    program_folder().map(|folder| folder.join("t3code/T3 Code.exe"))
 }
 
 fn t3_home() -> Option<PathBuf> {
@@ -544,7 +600,17 @@ mod tests {
             config: dir.path().join("config"),
             data: dir.path().join("data"),
         };
-        (dir, Apps::new(&home))
+        let apps = Apps {
+            // Not what happens to be on the computer that runs this.
+            find: |id| match id {
+                "claude" => Some(Found::fake(id, "/apps/Claude/claude.exe")),
+                "zed" => Some(Found::fake(id, "/apps/Zed/Zed.exe")),
+                _ => None,
+            },
+            running: || vec!["/apps/Zed/Zed.exe".into()],
+            ..Apps::new(&home)
+        };
+        (dir, apps)
     }
 
     fn ids(apps: &[App]) -> Vec<&str> {
@@ -580,16 +646,16 @@ mod tests {
         let (_dir, apps) = apps();
         assert!(apps.view().mine.is_empty());
         assert_eq!(apps.add("claude").unwrap(), "claude");
-        // The same page, typed as an address.
-        assert_eq!(apps.add("claude.ai").unwrap(), "claude");
+        assert_eq!(apps.add("claude").unwrap(), "claude");
         let own = apps.add("www.example.com:8443/board").unwrap();
         assert_eq!(apps.add("https://www.example.com:8443/board").unwrap(), own);
 
         let view = apps.view();
         assert_eq!(ids(&view.mine), ["claude", own.as_str()]);
         assert!(!ids(&view.more).contains(&"claude"));
-        assert_eq!(view.mine[0].site.as_deref(), Some("claude.ai"));
         assert_eq!(view.mine[1].name, "example.com:8443");
+        assert_eq!(view.mine[1].site.as_deref(), Some("example.com:8443"));
+        assert!(!view.mine[1].window);
         assert_eq!(
             apps.open(&own).await.unwrap(),
             "https://www.example.com:8443/board"
@@ -600,6 +666,49 @@ mod tests {
         assert!(apps.open(&own).await.is_err());
         apps.remove("claude").await.unwrap();
         assert!(ids(&apps.view().more).contains(&"claude"));
+    }
+
+    #[test]
+    fn offers_the_programs_of_this_computer_with_open_ones_first() {
+        let (_dir, apps) = apps();
+        let View { more, .. } = apps.view();
+        let programs: Vec<_> = more.iter().filter(|app| app.window).collect();
+        assert_eq!(
+            programs
+                .iter()
+                .map(|app| (app.id.as_str(), app.running))
+                .collect::<Vec<_>>(),
+            [("zed", true), ("claude", false)]
+        );
+        assert!(more.iter().all(|app| app.installed && app.site.is_none()));
+        assert!(more.is_sorted_by_key(|app| !app.running));
+        assert_eq!(apps.add("cursor").unwrap_err(), "Cursor isn't installed.");
+    }
+
+    #[tokio::test]
+    async fn keeps_pages_that_were_saved_before_programs() {
+        let (_dir, apps) = apps();
+        let saved = ["claude", "cursor", "chatgpt", "vscode"].map(|id| offered(id, id));
+        write(&apps.list, &saved).unwrap();
+        let View { mine, .. } = apps.view();
+        assert_eq!(ids(&mine), ["claude", "cursor", "chatgpt", "vscode"]);
+
+        assert!(mine[0].window && mine[0].site.is_none());
+        assert!(apps.open("claude").await.is_err());
+        for (app, page) in [
+            (&mine[1], "https://cursor.com/agents"),
+            (&mine[2], "https://chatgpt.com/"),
+        ] {
+            assert!(app.installed && !app.window, "{}", app.id);
+            assert_eq!(app.site, site(page));
+            assert_eq!(apps.open(&app.id).await.unwrap(), page);
+        }
+        // It was never a page, and is no longer installed.
+        assert!(mine[3].window && !mine[3].installed);
+        assert!(apps.open("vscode").await.is_err());
+
+        assert_eq!(apps.add("cursor.com/agents").unwrap(), "cursor");
+        assert_ne!(apps.add("claude.ai").unwrap(), "claude");
     }
 
     #[test]
@@ -625,8 +734,24 @@ mod tests {
                 app.id
             );
         }
-        // On offer only if there is something to do with it.
-        assert!(more.iter().all(|app| app.installed || app.get.is_some()));
+    }
+
+    /// Prints what the real check says, with `--nocapture`.
+    #[test]
+    fn looks_at_this_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let apps = Apps::new(&home);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let view = apps.view();
+            println!("{:?}", start.elapsed());
+            assert!(view.more.iter().all(|app| app.installed));
+            println!("{}", serde_json::to_string(&view.more).unwrap());
+        }
     }
 
     #[test]

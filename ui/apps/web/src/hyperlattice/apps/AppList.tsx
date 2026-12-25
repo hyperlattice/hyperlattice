@@ -14,7 +14,7 @@ import { RemoveApp } from "./RemoveApp";
 
 const SHOWN = 5;
 
-/** The apps that you keep here. A dot says that one is open. */
+/** The apps that you keep here. A dot says that one is open, here or in its own window. */
 export function AppList() {
   const { apps, pages } = useApps();
   const { history } = useRouter();
@@ -43,13 +43,17 @@ export function AppList() {
         ?.contextMenu.show(
           [
             { id: "open", label: open ? "Show" : "Open" },
-            { id: "reload", label: "Reload", disabled: !open },
-            {
-              id: "quit",
-              label: app.serves ? "Quit" : "Close",
-              ...(app.serves && open ? { detail: "Stops its agents" } : {}),
-              disabled: !open,
-            },
+            ...(app.window
+              ? [{ id: "outside", label: "Move out", disabled: !open } as const]
+              : [
+                  { id: "reload", label: "Reload", disabled: !open } as const,
+                  {
+                    id: "quit",
+                    label: app.serves ? "Quit" : "Close",
+                    ...(app.serves && open ? { detail: "Stops its agents" } : {}),
+                    disabled: !open,
+                  } as const,
+                ]),
             { id: "remove", label: "Remove…", destructive: true, separatorBefore: true },
           ],
           at,
@@ -59,6 +63,10 @@ export function AppList() {
         .then((choice) => {
           if (choice === "open") go(app.id);
           if (choice === "reload") void run(() => theApp.act(app.id, "reload"));
+          if (choice === "outside") {
+            leave(app.id);
+            void run(() => theApp.act(app.id, "outside"));
+          }
           if (choice === "quit") {
             // First, or the page on screen would open it again.
             leave(app.id);
@@ -112,7 +120,7 @@ export function AppList() {
                 >
                   {app.name}
                 </span>
-                {page ? (
+                {page || app.running ? (
                   <span className="size-1.5 shrink-0 rounded-full bg-success">
                     <span className="sr-only">Open</span>
                   </span>
@@ -132,7 +140,7 @@ export function AppList() {
           onClick={() => go()}
           className="w-full cursor-pointer rounded-lg px-2 py-1 text-left text-sidebar-muted-foreground text-xs outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
-          Open Claude, Cursor or any site here
+          Use Claude, Cursor and your other apps here
         </button>
       ) : mine.length > SHOWN ? (
         <button

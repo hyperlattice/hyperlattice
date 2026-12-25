@@ -19,6 +19,7 @@ pub mod observer;
 mod panes;
 mod peers;
 pub mod policy;
+pub mod programs;
 pub mod protocol;
 mod query;
 mod route;

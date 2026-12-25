@@ -4,6 +4,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+#[cfg_attr(not(windows), path = "no_windows.rs")]
+mod windows;
 
 use hl_daemon::client::Client;
 use hl_daemon::launch;
@@ -17,7 +19,9 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
-use tauri::{Manager, State, Theme, Url, Webview, WebviewUrl, WebviewWindowBuilder, Window};
+use tauri::{
+    Manager, RunEvent, State, Theme, Url, Webview, WebviewUrl, WebviewWindowBuilder, Window,
+};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 /// The app starts itself with this flag to run the daemon, so an installer has one program.
@@ -292,6 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = window.set_background_color(Some(Color::from(background))) {
                 eprintln!("cannot set the window's background: {error}");
             }
+            windows::attach(&window)?;
             window.show()?;
             Ok(())
         })
@@ -307,6 +312,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             apps::app_pages,
             apps::forget_app
         ])
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(|_, event| {
+            if let RunEvent::Exit = event {
+                windows::release_all();
+            }
+        });
     Ok(())
 }

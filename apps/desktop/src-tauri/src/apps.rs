@@ -1,14 +1,17 @@
-//! Shows other apps inside the window. Each is a page of its own on top of the interface: it has
-//! its own cookies, and may ask nothing of this program (see `capabilities`).
+//! Shows other apps inside the window. Some are programs with a window of their own (see
+//! `windows`). Each of the others is a page of its own on top of the interface: it has its own
+//! cookies, and may ask nothing of this program (see `capabilities`).
 
+use crate::windows::{self, Release};
 use crate::{Opened, daemon, lock, open_outside};
+use hl_daemon::programs::{self, Found};
 use hl_daemon::protocol::Call;
 use hyperlattice::paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Rect, State, Url, Webview, WebviewUrl,
@@ -17,14 +20,16 @@ use tauri::{
 const PREFIX: &str = "app-";
 /// How often to try to delete what a page kept, while its programs let go of it.
 const TRIES: u32 = 40;
+/// How long a program may take to open its window.
+const START: Duration = Duration::from_secs(45);
 
 /// Where the interface leaves room for an app, in pixels of the screen.
 #[derive(Clone, Copy, Deserialize)]
 pub struct Area {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Default)]
@@ -35,7 +40,7 @@ pub struct Apps {
     loading: Mutex<HashSet<String>>,
 }
 
-/// An app's page that is open, shown or not.
+/// An app's page or window that is open here, shown or not.
 #[derive(Serialize)]
 pub struct Page {
     id: String,
@@ -51,9 +56,9 @@ pub enum Action {
     Back,
     Forward,
     Reload,
-    /// Opens the page in the default browser too.
+    /// Opens the page in the default browser too. A window goes back to where it was.
     Outside,
-    /// Ends the page. The app itself keeps its threads.
+    /// Ends the page. The app itself keeps its threads, and a program stays open.
     Close,
 }
 
@@ -87,6 +92,7 @@ fn settle(webview: &Webview, area: Option<Area>) -> tauri::Result<()> {
 /// Hides every app. The interface asks again for the one that it has room for.
 pub fn hide_all(app: &AppHandle) {
     lock(&app.state::<Apps>().places).clear();
+    windows::hide_all();
     for (label, webview) in app.webviews() {
         if label.starts_with(PREFIX)
             && let Err(error) = webview.hide()
@@ -96,7 +102,7 @@ pub fn hide_all(app: &AppHandle) {
     }
 }
 
-/// Moves or hides an app's page. Also takes effect on one that is still opening.
+/// Moves or hides an app. Also takes effect on one that is still opening.
 #[tauri::command]
 pub fn place_app(
     app: AppHandle,
@@ -105,13 +111,66 @@ pub fn place_app(
     area: Option<Area>,
 ) -> Result<(), String> {
     let label = label(&id)?;
-    lock(&apps.places).insert(id, area);
+    lock(&apps.places).insert(id.clone(), area);
+    if windows::place(&id, area)? {
+        return Ok(());
+    }
     app.get_webview(&label)
         .map_or(Ok(()), |webview| settle(&webview, area))
         .map_err(|error| error.to_string())
 }
 
-/// Opens an app's page, unless it is open. It shows up where `place_app` last said.
+/// Runs what must happen on the main thread.
+async fn on_main<T: Send + 'static>(
+    app: &AppHandle,
+    act: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    let (reply, done) = tokio::sync::oneshot::channel();
+    let here = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = reply.send(act(&here));
+    })
+    .map_err(|error| error.to_string())?;
+    done.await.map_err(|_| "The window is gone.".into())
+}
+
+/// Takes in the window of a program, and starts that first if it isn't open.
+async fn open_window(app: &AppHandle, program: Found) -> Result<bool, String> {
+    if !windows::AVAILABLE {
+        return program.start().map(|()| false);
+    }
+    let id = program.id;
+    if on_main(app, move |_| {
+        windows::docked().iter().any(|here| here == id)
+    })
+    .await?
+    {
+        return Ok(true);
+    }
+    let mut window = windows::find(&program);
+    if window.is_none() {
+        program.start()?;
+        let start = Instant::now();
+        while window.is_none() {
+            if start.elapsed() > START {
+                return Err(format!("{} didn't open its window.", program.name));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            window = windows::find(&program);
+        }
+    }
+    let Some(window) = window else {
+        return Ok(false);
+    };
+    on_main(app, move |app| {
+        let area = lock(&app.state::<Apps>().places).get(id).copied().flatten();
+        windows::dock(&program, window, area)
+    })
+    .await??;
+    Ok(true)
+}
+
+/// Opens an app's page or window, unless it is open. It shows up where `place_app` last said.
 /// Replies with whether it is inside the window.
 #[tauri::command]
 pub async fn open_app(
@@ -121,6 +180,9 @@ pub async fn open_app(
     id: String,
 ) -> Result<bool, String> {
     let label = label(&id)?;
+    if let Some(program) = programs::find(&id) {
+        return open_window(&app, program).await;
+    }
     if app.get_webview(&label).is_some() {
         return Ok(true);
     }
@@ -182,7 +244,7 @@ pub async fn open_app(
     Ok(true)
 }
 
-/// The apps whose pages are open.
+/// The apps that are open here.
 #[tauri::command]
 pub fn app_pages(app: AppHandle, apps: State<'_, Apps>) -> Vec<Page> {
     let loading = lock(&apps.loading).clone();
@@ -206,6 +268,12 @@ pub fn app_pages(app: AppHandle, apps: State<'_, Apps>) -> Vec<Page> {
             })
         })
         .collect();
+    pages.extend(windows::docked().into_iter().map(|id| Page {
+        id,
+        site: None,
+        secure: false,
+        loading: false,
+    }));
     pages.sort_by(|a, b| a.id.cmp(&b.id));
     pages
 }
@@ -218,6 +286,14 @@ pub fn app_action(
     action: Action,
 ) -> Result<(), String> {
     let label = label(&id)?;
+    let released = match action {
+        Action::Outside => windows::release(&id, Release::Front),
+        Action::Close => windows::release(&id, Release::Behind),
+        Action::Back | Action::Forward | Action::Reload => false,
+    };
+    if released {
+        return Ok(());
+    }
     let Some(webview) = app.get_webview(&label) else {
         return Ok(());
     };
@@ -247,6 +323,8 @@ pub async fn forget_app(
 ) -> Result<(), String> {
     let label = label(&id)?;
     lock(&apps.places).remove(&id);
+    let window = id.clone();
+    on_main(&app, move |_| windows::release(&window, Release::Behind)).await?;
     lock(&apps.loading).remove(&label);
     if let Some(webview) = app.get_webview(&label) {
         // macOS keeps it elsewhere, and the folder below is not there.

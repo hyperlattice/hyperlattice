@@ -1,6 +1,16 @@
 import { GlobeIcon, PanelsTopLeftIcon } from "lucide-react";
 import { useState } from "react";
-import { CursorIcon, DevinIcon, OpenAI, type Icon } from "../../components/Icons";
+import {
+  AntigravityIcon,
+  CursorIcon,
+  DevinIcon,
+  type Icon,
+  KiroIcon,
+  OpenAI,
+  TraeIcon,
+  VisualStudioCode,
+  Zed,
+} from "../../components/Icons";
 import gemini from "../../components/mcp/logos/gemini.png";
 import chatgpt from "../../components/mcp/logos/chatgpt.png";
 import claude from "../../components/mcp/logos/claude.png";
@@ -10,13 +20,18 @@ const icons: Record<string, Icon> = {
   cursor: CursorIcon,
   devin: DevinIcon,
   codex: OpenAI,
+  vscode: VisualStudioCode,
+  zed: Zed,
+  antigravity: AntigravityIcon,
+  kiro: KiroIcon,
+  trae: TraeIcon,
 };
 
 export function AppIcon({
   app,
   className,
 }: {
-  app: Pick<App, "name" | "site">;
+  app: Pick<App, "name" | "site"> & { id?: string };
   className: string;
 }) {
   const [failed, setFailed] = useState(false);
@@ -29,9 +44,11 @@ export function AppIcon({
           ? claude
           : null;
   if (logo) return <img alt="" src={logo} className={className} />;
-  const Mark = icons[app.name.toLowerCase()];
-  if (Mark && Object.hasOwn(icons, app.name.toLowerCase()))
-    return <Mark aria-hidden className={className} />;
+  const key = [app.id, app.name.toLowerCase()].find(
+    (name) => name !== undefined && Object.hasOwn(icons, name),
+  );
+  const Mark = key === undefined ? undefined : icons[key];
+  if (Mark) return <Mark aria-hidden className={className} />;
   if (!app.site) return <PanelsTopLeftIcon aria-hidden className={className} />;
   if (failed) return <GlobeIcon aria-hidden className={className} />;
   return (
