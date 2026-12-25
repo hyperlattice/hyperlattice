@@ -36,5 +36,6 @@ filedescriptor = "0.8"
 nix = { version = "0.32", default-features = false, features = ["process"] }
 
 [dev-dependencies]
+proptest.workspace = true
 stats_alloc = "0.1"
 tempfile.workspace = true

@@ -1,7 +1,7 @@
 //! What a set of operations adds up to.
 //!
 //! Operations are applied in the order `(at, request, machine)`, so the order in which they
-//! arrive never matters. Four rules keep that true with real clocks and unreliable peers:
+//! arrive never matters. Six rules keep that true with real clocks and unreliable peers:
 //!
 //! - **Slots.** A thread's digest, its footprint of a file, and its presence in a file each
 //!   have a slot, and only the last operation in a slot counts, even if a role then forbids
@@ -11,6 +11,13 @@
 //!   a year ahead decides nothing for a year instead of winning for good. Operations are not
 //!   moved to an earlier time, because no two machines would pick the same one.
 //! - **Expiry.** Operations in slots stop counting after a while, so they can be deleted.
+//! - **Seniority.** An admin cannot remove or lower someone who has been an admin for longer.
+//!   Two admins who remove each other would otherwise both win, depending on the dates that
+//!   they choose. The creator comes first.
+//! - **Removal is final.** Whoever removes or lowers a member names the changes to the loop
+//!   that it has seen from that member. The others are left out of the fold, whatever their
+//!   date, so nobody can undo a removal, or let someone else in, by dating a change before it.
+//!   This holds even if one of those others already made the member leave.
 //! - **Late operations** may change what later ones were allowed to do. Each fold starts from
 //!   nothing, so every machine reaches that same revised state.
 
@@ -20,7 +27,8 @@ use hl_core::{
     Claim, ClaimId, Digest, Footprint, Loop, LoopAction, LoopId, LoopOp, MachineId, Member, Post,
     Presence, RequestId, Role, SessionId, WorktreeId,
 };
-use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 /// How far ahead of this machine's clock an operation may be dated and still count now.
@@ -50,6 +58,8 @@ pub enum Refused {
     NotAMember,
     Needs(Role),
     LastAdmin,
+    /// The other admin has been one for longer.
+    Senior,
     UnknownMember,
     /// It speaks for another machine, or changes what another machine made.
     NotYours,
@@ -67,6 +77,7 @@ impl fmt::Display for Refused {
             Self::Needs(Role::Editor) => "only an editor or admin of the loop can do this",
             Self::Needs(_) => "viewers of the loop cannot do this; ask an admin for another role",
             Self::LastAdmin => "a loop needs an admin; make someone else an admin first",
+            Self::Senior => "only someone who has been an admin for longer can do this",
             Self::UnknownMember => "that machine is not in the loop",
             Self::NotYours => "only the machine that made this can change it",
             Self::UnknownClaim => "this claim has ended or never existed",
@@ -79,9 +90,9 @@ impl fmt::Display for Refused {
 /// machine, so an operation made for one may not need more than that.
 pub fn needs(action: &LoopAction) -> Role {
     match action {
-        LoopAction::Create { .. } | LoopAction::SetMember(_) | LoopAction::RemoveMember { .. } => {
-            Role::Admin
-        }
+        LoopAction::Create { .. }
+        | LoopAction::SetMember { .. }
+        | LoopAction::RemoveMember { .. } => Role::Admin,
         LoopAction::Edit { .. } => Role::Editor,
         LoopAction::Claim(_)
         | LoopAction::Release { .. }
@@ -90,6 +101,21 @@ pub fn needs(action: &LoopAction) -> Role {
         | LoopAction::Footprint(_)
         | LoopAction::Presence(_) => Role::Participant,
     }
+}
+
+/// Names a change to the loop itself, by its content, so that it cannot be swapped for another
+/// one with the same request. `None` for what a participant may do.
+fn change_id(op: &LoopOp) -> Option<String> {
+    if needs(&op.action) <= Role::Participant {
+        return None;
+    }
+    let digest = Sha256::digest(serde_json::to_vec(op).unwrap_or_default());
+    Some(
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 /// The order every machine applies operations in.
@@ -139,6 +165,12 @@ pub struct LoopState {
     pub posts: Vec<Post>,
     /// Includes claims that have expired since the last fold. Use `claims`.
     all_claims: Vec<Claim>,
+    /// The place of everyone who was ever an admin, in the order they last became one.
+    since: BTreeMap<MachineId, usize>,
+    /// The `change_id` of what each machine changed about the loop.
+    changes: BTreeMap<MachineId, BTreeSet<String>>,
+    /// The same, for changes that a removal leaves out.
+    left_out: BTreeMap<MachineId, BTreeSet<String>>,
     /// When the last operation was made. New ones must be dated later to count after it.
     pub latest: DateTime<Utc>,
 }
@@ -170,18 +202,62 @@ impl LoopState {
             .max_by_key(|digest| digest.updated_at)
     }
 
-    fn admins(&self) -> usize {
-        self.info
-            .members
-            .iter()
-            .filter(|member| member.role == Role::Admin)
-            .count()
+    /// The changes to the loop that `machine` made, for whoever removes it or lowers its role.
+    pub fn changes_by(&self, machine: MachineId) -> Vec<String> {
+        let changes = self.changes.get(&machine).into_iter().flatten();
+        changes.cloned().collect()
     }
 
-    fn apply(&mut self, op: &LoopOp) -> Result<(), Refused> {
+    /// Whether `by` became an admin before `machine` did, or `machine` never was one.
+    fn is_senior(&self, by: MachineId, machine: MachineId) -> bool {
+        match (self.since.get(&by), self.since.get(&machine)) {
+            (Some(by), Some(machine)) => by < machine,
+            (by, None) => by.is_some(),
+            (None, Some(_)) => false,
+        }
+    }
+
+    /// Whether `by` may take the role of admin away from `machine`.
+    fn may_lower(&self, by: MachineId, machine: MachineId) -> Result<(), Refused> {
+        if self.role(machine) != Some(Role::Admin) {
+            return Ok(());
+        }
+        let is_admin = |member: &&Member| member.role == Role::Admin;
+        if self.info.members.iter().filter(is_admin).count() == 1 {
+            return Err(Refused::LastAdmin);
+        }
+        if by != machine && !self.is_senior(by, machine) {
+            return Err(Refused::Senior);
+        }
+        Ok(())
+    }
+
+    /// Adds the changes by `machine` that `by` had not seen when removing or lowering it.
+    /// `machine` may have left already, because that can be one of those changes.
+    fn add_unseen(
+        &self,
+        by: MachineId,
+        machine: MachineId,
+        seen: Option<&Vec<String>>,
+        unseen: &mut HashSet<String>,
+    ) {
+        let Some(seen) = seen else { return };
+        if by == machine || !self.is_senior(by, machine) {
+            return;
+        }
+        let seen: HashSet<&String> = seen.iter().collect();
+        for all in [&self.changes, &self.left_out] {
+            let changes = all.get(&machine).into_iter().flatten();
+            unseen.extend(changes.filter(|id| !seen.contains(id)).cloned());
+        }
+    }
+
+    /// Adds to `unseen` the changes that this one shows should never have counted, even if it
+    /// is refused for now.
+    fn apply(&mut self, op: &LoopOp, unseen: &mut HashSet<String>) -> Result<(), Refused> {
         let role = self.role(op.machine).ok_or(Refused::NotAMember)?;
         let leaving =
-            matches!(op.action, LoopAction::RemoveMember { machine } if machine == op.machine);
+            matches!(op.action, LoopAction::RemoveMember { machine, .. } if machine == op.machine);
         let needed = needs(&op.action);
         if role < needed && !leaving {
             return Err(Refused::Needs(needed));
@@ -196,7 +272,9 @@ impl LoopState {
                     self.info.brief.clone_from(brief);
                 }
             }
-            LoopAction::SetMember(member) => {
+            LoopAction::SetMember { member, seen } => {
+                self.add_unseen(op.machine, member.machine, seen.as_ref(), unseen);
+                let was_admin = self.role(member.machine) == Some(Role::Admin);
                 let known = self
                     .info
                     .members
@@ -204,22 +282,22 @@ impl LoopState {
                     .position(|known| known.machine == member.machine);
                 match known {
                     Some(index) => {
-                        if self.info.members[index].role == Role::Admin
-                            && member.role != Role::Admin
-                            && self.admins() == 1
-                        {
-                            return Err(Refused::LastAdmin);
+                        if member.role != Role::Admin {
+                            self.may_lower(op.machine, member.machine)?;
                         }
                         self.info.members[index] = member.clone();
                     }
                     None => self.info.members.push(member.clone()),
                 }
-            }
-            LoopAction::RemoveMember { machine } => {
-                let role = self.role(*machine).ok_or(Refused::UnknownMember)?;
-                if role == Role::Admin && self.admins() == 1 {
-                    return Err(Refused::LastAdmin);
+                if member.role == Role::Admin && !was_admin {
+                    let next = self.since.values().max().map_or(0, |last| last + 1);
+                    self.since.insert(member.machine, next);
                 }
+            }
+            LoopAction::RemoveMember { machine, seen } => {
+                self.add_unseen(op.machine, *machine, seen.as_ref(), unseen);
+                self.role(*machine).ok_or(Refused::UnknownMember)?;
+                self.may_lower(op.machine, *machine)?;
                 self.info
                     .members
                     .retain(|member| member.machine != *machine);
@@ -306,6 +384,9 @@ impl LoopState {
                 );
             }
         }
+        if let Some(id) = change_id(op) {
+            self.changes.entry(op.machine).or_default().insert(id);
+        }
         Ok(())
     }
 
@@ -330,24 +411,58 @@ impl State {
             .enumerate()
             .filter_map(|(index, slot)| Some((slot.as_deref()?, index)))
             .collect();
-        let mut state = Self::default();
-        for (index, op) in ops.into_iter().enumerate() {
-            let replaced = slots[index]
-                .as_deref()
-                .is_some_and(|slot| last[slot] != index);
-            if !replaced {
+        let ids: Vec<Option<String>> = ops.iter().map(|op| change_id(op)).collect();
+        let authors: HashSet<MachineId> = ops
+            .iter()
+            .zip(&ids)
+            .filter_map(|(op, id)| id.as_ref().map(|_| op.machine))
+            .collect();
+        // A removal can leave out another removal, and so bring back what that one left out.
+        // Repeat until nothing changes. Only a more senior admin can leave out changes, so each
+        // round settles those of at least one more admin. The limit makes sure that this ends:
+        // after it, nothing is brought back.
+        let limit = 2 * authors.len() + 2;
+        let mut void: HashSet<String> = HashSet::new();
+        for round in 0.. {
+            let mut state = Self::default();
+            let mut unseen = HashSet::new();
+            for (index, op) in ops.iter().enumerate() {
+                let replaced = slots[index]
+                    .as_deref()
+                    .is_some_and(|slot| last[slot] != index);
+                if replaced {
+                    continue;
+                }
+                if let Some(id) = ids[index].as_ref().filter(|id| void.contains(*id)) {
+                    if let Some(known) = state.loops.get_mut(&op.loop_id) {
+                        let left_out = known.left_out.entry(op.machine).or_default();
+                        left_out.insert(id.clone());
+                    }
+                    continue;
+                }
                 // An operation that is not allowed is skipped on every machine alike.
-                let _ = state.apply(op);
+                let _ = state.step(op, &mut unseen);
             }
+            if round >= limit {
+                unseen.extend(void.iter().cloned());
+            }
+            if unseen == void {
+                return state;
+            }
+            void = unseen;
         }
-        state
+        unreachable!("the rounds end only by returning")
     }
 
     /// Applies one operation that comes after all the others. Changes nothing if refused.
     pub fn apply(&mut self, op: &LoopOp) -> Result<(), Refused> {
+        self.step(op, &mut HashSet::new())
+    }
+
+    fn step(&mut self, op: &LoopOp, unseen: &mut HashSet<String>) -> Result<(), Refused> {
         check(&op.action)?;
         let result = match (&op.action, self.loops.get_mut(&op.loop_id)) {
-            (_, Some(known)) => known.apply(op),
+            (_, Some(known)) => known.apply(op, unseen),
             (LoopAction::Create { repo, name, brief }, None) => {
                 self.loops.insert(
                     op.loop_id,
@@ -370,6 +485,9 @@ impl State {
                         presence: BTreeMap::new(),
                         posts: Vec::new(),
                         all_claims: Vec::new(),
+                        since: BTreeMap::from([(op.machine, 0)]),
+                        changes: BTreeMap::new(),
+                        left_out: BTreeMap::new(),
                         latest: op.at,
                     },
                 );
@@ -431,6 +549,15 @@ pub fn check(action: &LoopAction) -> Result<(), Refused> {
             ))
         }
     };
+    // How many there are has no limit. Whoever is to be removed decides that.
+    let listed = |seen: Option<&Vec<String>>| {
+        let valid = |id: &String| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if seen.is_none_or(|seen| seen.iter().all(valid)) {
+            Ok(())
+        } else {
+            Err(Refused::Malformed("this list of changes is not valid"))
+        }
+    };
     match action {
         LoopAction::Create {
             name: text, brief, ..
@@ -444,8 +571,12 @@ pub fn check(action: &LoopAction) -> Result<(), Refused> {
                 limit(brief, MAX_BRIEF, "this brief is too long")
             })
         }
-        LoopAction::SetMember(member) => name(&member.name),
-        LoopAction::RemoveMember { .. } | LoopAction::Release { .. } => Ok(()),
+        LoopAction::SetMember { member, seen } => {
+            name(&member.name)?;
+            listed(seen.as_ref())
+        }
+        LoopAction::RemoveMember { seen, .. } => listed(seen.as_ref()),
+        LoopAction::Release { .. } => Ok(()),
         LoopAction::Claim(claim) => {
             if claim.globs.is_empty() {
                 return Err(Refused::Malformed("a claim needs at least one path"));
@@ -520,11 +651,21 @@ pub(crate) mod testing {
     }
 
     pub fn member(machine: MachineId, name: &str, role: Role) -> LoopAction {
-        LoopAction::SetMember(Member {
+        LoopAction::SetMember {
+            member: Member {
+                machine,
+                name: name.into(),
+                role,
+            },
+            seen: None,
+        }
+    }
+
+    pub fn remove(machine: MachineId) -> LoopAction {
+        LoopAction::RemoveMember {
             machine,
-            name: name.into(),
-            role,
-        })
+            seen: None,
+        }
     }
 
     pub fn claim(machine: MachineId, thread: u128, glob: &str, until: i64) -> LoopAction {
@@ -690,7 +831,7 @@ mod tests {
             state.apply(&op(ANA, 5, member(ANA, "Ana", Role::Viewer))),
             Err(Refused::LastAdmin)
         );
-        let leave = |machine| LoopAction::RemoveMember { machine };
+        let leave = remove;
         assert_eq!(
             state.apply(&op(ANA, 6, leave(ANA))),
             Err(Refused::LastAdmin)
@@ -718,7 +859,7 @@ mod tests {
         let mut ops = pair();
         ops.push(op(SAM, 20, post(SAM, 1, "hi")));
         assert_eq!(only(&State::fold(&ops, time(60))).posts.len(), 1);
-        ops.push(op(ANA, 10, LoopAction::RemoveMember { machine: SAM }));
+        ops.push(op(ANA, 10, remove(SAM)));
         assert_eq!(only(&State::fold(&ops, time(60))).posts.len(), 0);
     }
 

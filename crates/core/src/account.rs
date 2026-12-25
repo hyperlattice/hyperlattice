@@ -50,16 +50,6 @@ impl ProviderId {
         }
     }
 
-    pub fn cli_binaries(self) -> &'static [&'static str] {
-        match self {
-            ProviderId::Codex => &["codex"],
-            ProviderId::Claude => &["claude"],
-            ProviderId::Devin => &["devin"],
-            ProviderId::Cursor => &["cursor-agent", "agent"],
-            ProviderId::Pi => &["pi"],
-        }
-    }
-
     pub fn parse(text: &str) -> Option<Self> {
         let trimmed = text.trim();
         Self::ALL
@@ -132,24 +122,6 @@ impl LoginMethod {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Browser => "Browser",
-            Self::Acp => "ACP",
-            Self::Terminal => "CLI",
-            Self::Token => "API key",
-            Self::Folder => "Folder",
-        }
-    }
-
-    pub fn needs_input(self) -> bool {
-        matches!(self, Self::Token | Self::Folder)
-    }
-
-    pub fn is_secret(self) -> bool {
-        matches!(self, Self::Token)
-    }
-
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.id() == text)
     }
@@ -175,13 +147,6 @@ impl AccountSlot {
         Self::ClaudeMain,
         Self::CursorMain,
         Self::PiMain,
-    ];
-
-    pub const USAGE: [Self; 4] = [
-        Self::CodexMain,
-        Self::CodexAlt,
-        Self::DevinMain,
-        Self::DevinAlt,
     ];
 
     pub const fn id(self) -> AccountId {
@@ -254,10 +219,6 @@ impl Account {
         badge
     }
 
-    pub fn display_name(&self) -> String {
-        format!("{} {}", self.provider.name(), self.label)
-    }
-
     pub fn slug(&self) -> String {
         let mut out = String::from(self.provider.slug());
         out.push('-');
@@ -294,7 +255,6 @@ mod tests {
             removable: false,
         };
         assert_eq!(account.badge(), "Xw");
-        assert_eq!(account.display_name(), "Codex Work");
         assert_eq!(account.slug(), "codex-work");
     }
 
@@ -305,10 +265,6 @@ mod tests {
         assert_eq!(ProviderId::Cursor.name(), "Cursor");
         assert_eq!(ProviderId::Cursor.slug(), "cursor");
         assert_eq!(ProviderId::Cursor.letter(), 'R');
-        assert_eq!(
-            ProviderId::Cursor.cli_binaries(),
-            &["cursor-agent", "agent"]
-        );
         assert_eq!(AccountSlot::CursorMain.provider(), ProviderId::Cursor);
         assert_eq!(AccountSlot::CursorMain.slug(), "cursor-main");
         assert_eq!(

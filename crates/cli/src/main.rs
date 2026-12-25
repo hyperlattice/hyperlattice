@@ -2,7 +2,7 @@
 //!
 //! What remains after the December 2026 pivot is the machine layer: saved machines, mux
 //! nodes, terminal panes, handoff packages, and the shared context store. The loop daemon
-//! described in docs/implementation-plan.md builds on these.
+//! builds on these.
 
 use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use eyre::{Result, bail};

@@ -1264,7 +1264,7 @@ pub fn encode_event_batch_zstd_with(
     compressor: &mut zstd::bulk::Compressor<'static>,
     frames: &[Frame],
 ) -> std::io::Result<Frame> {
-    if frames.len() > u32::MAX as usize {
+    if frames.len() > MAX_EVENT_BATCH_FRAMES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "event batch too large",
@@ -1290,6 +1290,12 @@ pub fn encode_event_batch_zstd_with(
         })?;
         batch.extend_from_slice(&len.to_le_bytes());
         batch.extend_from_slice(&frame.payload);
+    }
+    if batch.len() > MAX_EVENT_BATCH_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "event batch too large",
+        ));
     }
     let mut payload = compressor
         .compress(&batch)

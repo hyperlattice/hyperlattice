@@ -609,7 +609,7 @@ impl<'a> Sight<'a> {
                     *text = prose(text);
                 }
             }
-            LoopAction::SetMember(_)
+            LoopAction::SetMember { .. }
             | LoopAction::RemoveMember { .. }
             | LoopAction::Release { .. } => {}
         }

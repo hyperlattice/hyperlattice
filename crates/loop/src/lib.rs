@@ -4,6 +4,8 @@
 //! and is asked about the same moment gets the same answer.
 
 mod claims;
+#[cfg(test)]
+mod properties;
 mod state;
 mod text;
 mod warnings;

@@ -1018,3 +1018,7 @@ mod tests {
         assert_eq!(ledger.files.len(), 12);
     }
 }
+
+#[cfg(test)]
+#[path = "spend_properties.rs"]
+mod properties;

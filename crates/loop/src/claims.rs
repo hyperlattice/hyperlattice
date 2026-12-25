@@ -43,6 +43,21 @@ pub fn covers(globs: &[String]) -> GlobSet {
     set.build().unwrap_or_default()
 }
 
+/// The text before the first wildcard of each glob. A path that starts with none of them is
+/// not covered, which is much cheaper to find out than with `covers`.
+pub(crate) fn starts(globs: &[String]) -> Vec<&str> {
+    let start = |glob: &'_ str| glob.find(WILD).unwrap_or(glob.len());
+    globs
+        .iter()
+        .map(|glob| glob.trim_end_matches('/'))
+        .map(|glob| &glob[..start(glob)])
+        .collect()
+}
+
+pub(crate) fn may_cover(starts: &[&str], path: &str) -> bool {
+    starts.iter().any(|start| path.starts_with(start))
+}
+
 /// Whether some path could be covered by both. This compares one folder name at a time and
 /// calls it a match when it cannot tell, so it may report an overlap that no real file has.
 /// It never misses one.
@@ -55,9 +70,15 @@ fn meet_any(a: &str, b: &str) -> bool {
     expand(b).iter().any(|b| meet(a, b))
 }
 
+/// Whether every `/` is a folder boundary. Inside braces, or in a class such as `[!/]`, it is
+/// not, and splitting there leaves a class that is never closed.
+fn splits_into_names(glob: &str) -> bool {
+    !glob.contains(['{', '\\'])
+        && (!glob.contains('[') || glob.split('/').all(|part| build(part).is_ok()))
+}
+
 fn meet(a: &str, b: &str) -> bool {
-    // A `/` inside braces is not a folder boundary, so splitting there would be wrong.
-    if [a, b].iter().any(|glob| glob.contains(['{', '\\'])) {
+    if !splits_into_names(a) || !splits_into_names(b) {
         let literal = |glob: &str| glob.split(WILD).next().unwrap_or_default().to_owned();
         let (a, b) = (literal(a), literal(b));
         return a.starts_with(&b) || b.starts_with(&a);
@@ -151,6 +172,8 @@ mod tests {
             ("**", "a"),
             ("src/{auth,user}/**", "src/user/a.rs"),
             ("a*c", "ab*"),
+            ("[!/]", "a"),
+            ("src/[a/]b/**", "src/ab/c.rs"),
         ] {
             assert!(meets(a, b), "{a} and {b}");
         }

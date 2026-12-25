@@ -1,0 +1,632 @@
+{
+ "version": 9,
+ "types": {
+  "Endpoint": {
+   "fields": {
+    "address": "SocketAddr",
+    "token": "String",
+    "pid": "u32"
+   }
+  },
+  "Request": {
+   "fields": {
+    "id": "u64",
+    "call": "Call"
+   }
+  },
+  "Call": {
+   "variants": {
+    "hello": {
+     "token": "String"
+    },
+    "reverse": {
+     "token": "String"
+    },
+    "pair": {
+     "code": "String",
+     "machine": "Machine",
+     "token": "String",
+     "addresses": "Vec<SocketAddr>"
+    },
+    "status": null,
+    "threads": null,
+    "worktrees": null,
+    "changes": "ChangeQuery",
+    "diff": {
+     "machine?": "Option<MachineId>",
+     "worktree": "WorktreeId",
+     "base": "Base"
+    },
+    "file": {
+     "machine?": "Option<MachineId>",
+     "change": "u64"
+    },
+    "chat": {
+     "machine?": "Option<MachineId>",
+     "thread": "SessionId",
+     "known?": "Option<String>",
+     "limit": "u32"
+    },
+    "say": {
+     "machine?": "Option<MachineId>",
+     "thread": "SessionId",
+     "text": "String"
+    },
+    "begin": {
+     "machine?": "Option<MachineId>",
+     "thread": "NewThread"
+    },
+    "begun": {
+     "machine?": "Option<MachineId>",
+     "id": "String"
+    },
+    "loop_ops": null,
+    "subscribe": {
+     "after?": "Option<Cursor>"
+    },
+    "settings": null,
+    "save_settings": "Settings",
+    "stop": null,
+    "waiting": null,
+    "admit": {
+     "message": "String",
+     "approve": "bool"
+    },
+    "requests": null,
+    "answer_request": {
+     "id": "String",
+     "approve": "bool"
+    },
+    "machines": null,
+    "invite": null,
+    "join": {
+     "address": "String",
+     "code": "String"
+    },
+    "unpair": {
+     "machine": "MachineId"
+    },
+    "fork": {
+     "thread": "SessionId"
+    },
+    "loops": null,
+    "sent_digests": {
+     "loop_id": "LoopId"
+    },
+    "act": {
+     "request": "RequestId",
+     "loop_id": "LoopId",
+     "action": "LoopAction"
+    },
+    "join_loop": {
+     "loop_id": "LoopId"
+    },
+    "inbox": null,
+    "decide": {
+     "post": "PostId",
+     "approve": "bool"
+    },
+    "trust": {
+     "loop_id": "LoopId",
+     "trusted": "bool"
+    },
+    "set_search_key": {
+     "key": "String"
+    },
+    "agent": {
+     "caller": "Caller",
+     "call": "AgentCall"
+    },
+    "hub": null,
+    "join_hub": {
+     "link": "String"
+    },
+    "leave_hub": null,
+    "manage_hub": {
+     "request": "hl_hub::client::Management"
+    },
+    "open_workspace": null,
+    "resume_workspace": {
+     "cookies": "String"
+    },
+    "own_sessions": null,
+    "links": null,
+    "invite_device": {
+     "access": "Access",
+     "ai?": "Vec<String>",
+     "projects?": "Vec<String>",
+     "past?": "bool"
+    },
+    "withdraw_invite": {
+     "id": "Uuid"
+    },
+    "read_invite": {
+     "link": "String"
+    },
+    "accept_invite": {
+     "link": "String",
+     "gives": "Access",
+     "ai?": "Vec<String>"
+    },
+    "sign_in": {
+     "device": "String"
+    },
+    "unlink": {
+     "device": "String"
+    },
+    "share_project": {
+     "devices": "Vec<String>",
+     "project": "String",
+     "sees": "Sees"
+    },
+    "share_thread": {
+     "devices": "Vec<String>",
+     "project": "String",
+     "thread": "String",
+     "on": "bool"
+    },
+    "share_ai": {
+     "devices": "Vec<String>",
+     "ai": "Vec<String>"
+    },
+    "introduce": {
+     "name": "String"
+    },
+    "pause": {
+     "paused": "bool"
+    },
+    "apps": null,
+    "add_app": {
+     "app": "String"
+    },
+    "remove_app": {
+     "id": "String"
+    },
+    "open_app": {
+     "id": "String"
+    },
+    "quit_app": {
+     "id": "String"
+    },
+    "talks": {
+     "seen?": "Option<u64>"
+    },
+    "talk": {
+     "person": "Uuid",
+     "thread?": "Option<Uuid>",
+     "limit": "u32"
+    },
+    "tell": {
+     "person": "Uuid",
+     "id": "Uuid",
+     "text": "String",
+     "reply_to?": "Option<Uuid>"
+    },
+    "heard": {
+     "messages": "Vec<Uuid>"
+    },
+    "end_talk": {
+     "person": "Uuid"
+    }
+   }
+  },
+  "Access": {
+   "variants": {
+    "none": null,
+    "guest": null,
+    "owner": null
+   }
+  },
+  "Person": {
+   "fields": {
+    "id": "Uuid",
+    "name": "String"
+   }
+  },
+  "Links": {
+   "fields": {
+    "person": "Person",
+    "name": "String",
+    "paused": "bool",
+    "devices": "Vec<LinkedDevice>",
+    "invites": "Vec<DeviceInvite>"
+   }
+  },
+  "Sees": {
+   "variants": {
+    "nothing": null,
+    "new": null,
+    "all": null
+   }
+  },
+  "Share": {
+   "fields": {
+    "since": "DateTime<Utc>",
+    "past": "bool",
+    "show?": "BTreeSet<String>",
+    "hide?": "BTreeSet<String>"
+   }
+  },
+  "LinkedDevice": {
+   "fields": {
+    "id": "String",
+    "person": "Person",
+    "name": "String",
+    "gives": "Access",
+    "gets": "Access",
+    "ai?": "Vec<String>",
+    "shares?": "BTreeMap<String,Share>",
+    "online": "bool",
+    "origin": "String"
+   }
+  },
+  "DeviceInvite": {
+   "fields": {
+    "id": "Uuid",
+    "access": "Access",
+    "expires_at": "DateTime<Utc>",
+    "link?": "Option<String>"
+   }
+  },
+  "Offer": {
+   "fields": {
+    "person": "String",
+    "device": "String",
+    "access": "Access"
+   }
+  },
+  "Apps": {
+   "fields": {
+    "mine": "Vec<App>",
+    "more": "Vec<App>"
+   }
+  },
+  "App": {
+   "fields": {
+    "id": "String",
+    "name": "String",
+    "site?": "Option<String>",
+    "installed": "bool",
+    "get?": "Option<String>",
+    "serves": "bool",
+    "running": "bool",
+    "window": "bool",
+    "starts?": "bool",
+    "threads?": "bool"
+   }
+  },
+  "TalkMessage": {
+   "fields": {
+    "id": "Uuid",
+    "mine": "bool",
+    "text": "String",
+    "at": "DateTime<Utc>",
+    "reply_to?": "Option<Uuid>",
+    "read": "bool",
+    "delivered": "bool"
+   }
+  },
+  "TalkSummary": {
+   "fields": {
+    "person": "Person",
+    "connected": "bool",
+    "last?": "Option<TalkMessage>",
+    "unread": "u32",
+    "fresh": "Vec<TalkMessage>"
+   }
+  },
+  "Talks": {
+   "fields": {
+    "version": "u64",
+    "talks": "Vec<TalkSummary>"
+   }
+  },
+  "Talk": {
+   "fields": {
+    "messages": "Vec<TalkMessage>",
+    "more": "bool"
+   }
+  },
+  "Caller": {
+   "fields": {
+    "native_id?": "Option<String>",
+    "cwd": "PathBuf"
+   }
+  },
+  "AgentCall": {
+   "variants": {
+    "context": {
+     "path?": "Option<String>"
+    },
+    "claim": {
+     "request": "RequestId",
+     "globs": "Vec<String>",
+     "note": "String"
+    },
+    "post": {
+     "request": "RequestId",
+     "text": "String",
+     "to": "Vec<String>"
+    },
+    "search": {
+     "query": "String"
+    },
+    "check_write": {
+     "paths": "Vec<PathBuf>",
+     "can_pass_text?": "bool"
+    },
+    "summarize": {
+     "request": "RequestId",
+     "summary": "String"
+    }
+   }
+  },
+  "AgentReply": {
+   "fields": {
+    "text": "String",
+    "warn": "bool"
+   }
+  },
+  "Paired": {
+   "fields": {
+    "machine": "Machine",
+    "token": "String",
+    "addresses": "Vec<SocketAddr>"
+   }
+  },
+  "Invitation": {
+   "fields": {
+    "code": "String",
+    "addresses": "Vec<String>",
+    "expires_at": "DateTime<Utc>"
+   }
+  },
+  "Forked": {
+   "fields": {
+    "package": "PathBuf",
+    "missing": "Vec<String>",
+    "command": "String"
+   }
+  },
+  "LoopView": {
+   "fields": {
+    "info": "Loop",
+    "role?": "Option<Role>",
+    "joined": "bool",
+    "trusted": "bool",
+    "claims": "Vec<Claim>",
+    "digests": "Vec<Digest>",
+    "posts": "Vec<Post>",
+    "presence": "Vec<Presence>",
+    "warnings": "Vec<Warning>"
+   }
+  },
+  "Pending": {
+   "fields": {
+    "loop_id": "LoopId",
+    "post": "Post"
+   }
+  },
+  "HubStatus": {
+   "fields": {
+    "address": "String",
+    "organization": "String",
+    "connected": "bool"
+   }
+  },
+  "Message": {
+   "variants": {
+    "reply": {
+     "id": "u64",
+     "result": "serde_json::Value"
+    },
+    "error": {
+     "id": "u64",
+     "message": "String"
+    },
+    "event": "Event",
+    "reset": "Cursor",
+    "peer_event": {
+     "machine": "MachineId",
+     "event": "Event"
+    },
+    "machine": "Machine",
+    "forgotten": "MachineId",
+    "loop_changed": "LoopId",
+    "waiting": "Vec<GuestMessage>",
+    "requests": "Vec<ThreadRequest>"
+   }
+  },
+  "Greeting": {
+   "fields": {
+    "protocol": "u32"
+   }
+  },
+  "Cursor": {
+   "fields": {
+    "log": "String",
+    "seq": "u64"
+   }
+  },
+  "Status": {
+   "fields": {
+    "machine": "Machine",
+    "version": "String",
+    "pid": "u32",
+    "paused": "bool",
+    "built_in_deny": "Vec<String>",
+    "cursor": "Cursor"
+   }
+  },
+  "Subscribed": {
+   "fields": {
+    "cursor": "Cursor",
+    "reset": "bool"
+   }
+  },
+  "ChangeQuery": {
+   "fields": {
+    "machine?": "Option<MachineId>",
+    "around?": "Option<SessionId>",
+    "after": "u64",
+    "newest": "bool",
+    "limit": "usize",
+    "brief": "bool"
+   }
+  },
+  "Base": {
+   "variants": {
+    "head": null,
+    "branch": null,
+    "thread": "SessionId"
+   }
+  },
+  "Diff": {
+   "fields": {
+    "files": "Vec<FileDiff>"
+   }
+  },
+  "FileDiff": {
+   "fields": {
+    "path": "String",
+    "kind": "ChangeKind",
+    "body": "Body",
+    "authors": "Vec<Author>"
+   }
+  },
+  "Chat": {
+   "fields": {
+    "version": "String",
+    "turns?": "Vec<Turn>",
+    "items?": "Option<Vec<ChatItem>>",
+    "earlier": "bool",
+    "open": "bool",
+    "viewers": "Vec<String>",
+    "waiting": "Vec<GuestMessage>",
+    "reach": "Reach",
+    "sending": "bool",
+    "problem?": "Option<String>"
+   }
+  },
+  "Turn": {
+   "fields": {
+    "seq": "u64",
+    "at": "String",
+    "until": "String",
+    "model?": "Option<String>"
+   }
+  },
+  "Reach": {
+   "variants": {
+    "t3_code": null,
+    "resume": null,
+    "approval": null,
+    "none": null
+   }
+  },
+  "ChatItem": {
+   "variants": {
+    "user": {
+     "seq": "u64",
+     "text": "String"
+    },
+    "text": {
+     "seq": "u64",
+     "text": "String"
+    },
+    "thought": {
+     "seq": "u64",
+     "text": "String"
+    },
+    "tool": {
+     "seq": "u64",
+     "kind": "ToolKind",
+     "status": "ToolStatus",
+     "name": "String",
+     "about": "String",
+     "output": "String",
+     "files": "Vec<ToolFile>"
+    },
+    "plan": {
+     "seq": "u64",
+     "steps": "Vec<PlanItem>"
+    },
+    "question": {
+     "seq": "u64",
+     "text": "String",
+     "detail": "String"
+    },
+    "note": {
+     "seq": "u64",
+     "text": "String",
+     "failed": "bool"
+    }
+   }
+  },
+  "ToolFile": {
+   "fields": {
+    "path": "String",
+    "added": "usize",
+    "removed": "usize",
+    "hunks": "Vec<Hunk>"
+   }
+  },
+  "NewThread": {
+   "fields": {
+    "id": "String",
+    "worktree": "WorktreeId",
+    "agent": "Tool",
+    "model?": "Option<String>",
+    "freedom": "Freedom",
+    "open": "bool",
+    "text": "String"
+   }
+  },
+  "Freedom": {
+   "variants": {
+    "read": null,
+    "edit": null,
+    "full": null
+   }
+  },
+  "ThreadRequest": {
+   "fields": {
+    "machine": "MachineId",
+    "name": "String",
+    "at": "DateTime<Utc>",
+    "thread": "NewThread"
+   }
+  },
+  "Beginning": {
+   "variants": {
+    "waiting": null,
+    "starting": null,
+    "started": {
+     "thread": "SessionId"
+    },
+    "declined": null,
+    "failed": {
+     "problem": "String"
+    }
+   }
+  },
+  "GuestMessage": {
+   "fields": {
+    "id": "String",
+    "thread": "SessionId",
+    "machine": "MachineId",
+    "name": "String",
+    "text": "String",
+    "at": "DateTime<Utc>"
+   }
+  },
+  "Revision": {
+   "fields": {
+    "before?": "Option<String>",
+    "after?": "Option<String>",
+    "authors": "Vec<Author>",
+    "lines": "Vec<Option<u32>>"
+   }
+  }
+ }
+}

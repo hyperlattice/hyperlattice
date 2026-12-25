@@ -1,4 +1,4 @@
-use crate::ids::{AccountId, ProjectId, SessionId};
+use crate::ids::{ProjectId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,43 +8,6 @@ pub struct Project {
     pub id: ProjectId,
     pub root: PathBuf,
     pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionMeta {
-    pub id: SessionId,
-    pub account: AccountId,
-    pub project: ProjectId,
-    pub title: String,
-    pub cwd: PathBuf,
-    pub branch: Option<String>,
-    pub updated_at: DateTime<Utc>,
-    pub archived: bool,
-    #[serde(default)]
-    pub worktree: bool,
-    #[serde(default)]
-    pub parent: Option<SessionId>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SessionStatus {
-    #[default]
-    Idle,
-    Running,
-    WaitingPermission,
-    Failed,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionConfig {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub mode: Option<String>,
-    pub permission: Option<String>,
-    #[serde(default)]
-    pub fast: bool,
-    #[serde(default)]
-    pub usage_resume_reset: Option<DateTime<Utc>>,
 }
 
 const MAX_SESSION_TITLE_CHARS: usize = 80;
@@ -405,10 +368,6 @@ pub fn clean_session_title(raw: &str) -> Option<String> {
     None
 }
 
-pub fn display_session_title(title: &str, fallback: &str) -> String {
-    clean_session_title(title).unwrap_or_else(|| fallback.to_owned())
-}
-
 /// A position in a session's immutable history event chain.
 ///
 /// `seq` counts durable events. Presentation-only terminal events inferred at
@@ -432,7 +391,7 @@ pub struct HistorySearchHit {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_session_title, display_session_title, is_opaque_session_id};
+    use super::{clean_session_title, is_opaque_session_id};
 
     #[test]
     fn clean_session_title_strips_xml_ansi_markdown_and_boilerplate() {
@@ -474,8 +433,8 @@ mod tests {
         assert!(!is_opaque_session_id("tui-plan"));
         assert!(!is_opaque_session_id("ΚΟΣΜΟΣ"));
         assert_eq!(
-            display_session_title("550e8400-e29b-41d4-a716-446655440000", "Untitled chat"),
-            "Untitled chat"
+            clean_session_title("550e8400-e29b-41d4-a716-446655440000"),
+            None
         );
     }
 }

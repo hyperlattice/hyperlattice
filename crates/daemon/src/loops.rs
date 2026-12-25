@@ -202,7 +202,7 @@ pub fn is_member(shared: &Shared, peer: MachineId, id: LoopId) -> bool {
 }
 pub fn may_see(shared: &Shared, peer: MachineId, op: &LoopOp) -> bool {
     is_member(shared, peer, op.loop_id)
-        || matches!(&op.action,LoopAction::RemoveMember{machine} if *machine==peer)
+        || matches!(&op.action,LoopAction::RemoveMember{machine, ..} if *machine==peer)
 }
 pub(crate) fn digest(shared: &Shared, thread: SessionId) -> Option<Digest> {
     let d = shared.loops.get();
@@ -242,6 +242,19 @@ async fn apply(
                 && p.to.is_empty()
             {
                 p.to = hl_loop::mentions(s, &p.text)
+            }
+            match &mut action {
+                LoopAction::RemoveMember { machine, seen } => {
+                    *seen = Some(s.changes_by(*machine));
+                }
+                LoopAction::SetMember { member, seen } => {
+                    // Only a lower role ends what someone may do.
+                    let lower = s
+                        .role(member.machine)
+                        .is_some_and(|role| member.role < role);
+                    *seen = lower.then(|| s.changes_by(member.machine));
+                }
+                _ => {}
             }
         }
         let at = state.next_time(id, Utc::now());
@@ -327,11 +340,14 @@ pub async fn answer(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
                 actions.push((
                     id,
                     RequestId::new(format!("creator:{req}")),
-                    LoopAction::SetMember(Member {
-                        machine: me,
-                        name: m.owner.unwrap_or(m.name),
-                        role: Role::Admin,
-                    }),
+                    LoopAction::SetMember {
+                        member: Member {
+                            machine: me,
+                            name: m.owner.unwrap_or(m.name),
+                            role: Role::Admin,
+                        },
+                        seen: None,
+                    },
                 ));
             }
             apply(shared, actions).await?;

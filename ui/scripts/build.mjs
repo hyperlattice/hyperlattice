@@ -24,3 +24,4 @@ await rm(client, { recursive: true, force: true });
 await cp(new URL("../apps/web/dist/", import.meta.url), client, { recursive: true });
 
 await import("./names.mjs");
+console.log("Built. Restart the daemon to load it.");

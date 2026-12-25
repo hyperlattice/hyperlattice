@@ -16,8 +16,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-/// Raised to 8 for sharing with one person at a time, and for other apps.
-pub const VERSION: u32 = 8;
+/// Raised to 9 for removals from a loop that name what was seen. Machines that fold a loop by
+/// different rules would disagree about who is in it.
+pub const VERSION: u32 = 9;
 
 /// Written to a file only the current user can read. Knowing the token proves that a client
 /// runs as that user; other users, and web pages, can also reach a loopback port.
