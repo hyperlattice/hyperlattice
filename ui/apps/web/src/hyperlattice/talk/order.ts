@@ -42,6 +42,26 @@ export const headed = (
   Date.parse(at) - Date.parse(before.at) > TOGETHER ||
   new Date(at).toDateString() !== new Date(before.at).toDateString();
 
+/**
+ * Every change to any conversation loads the open one again. What stayed the same in it keeps its
+ * identity, so that only new and changed messages render.
+ */
+export function keepUnchanged<
+  Page extends { readonly messages: readonly { readonly id: string }[]; readonly more: boolean },
+>(before: Page | null, after: Page): Page {
+  if (before === null) return after;
+  const known = new Map(before.messages.map((message) => [message.id, message]));
+  const messages = after.messages.map((message) => {
+    const old = known.get(message.id);
+    return old && JSON.stringify(old) === JSON.stringify(message) ? old : message;
+  });
+  const same =
+    before.more === after.more &&
+    before.messages.length === messages.length &&
+    messages.every((message, index) => message === before.messages[index]);
+  return same ? before : { ...after, messages };
+}
+
 /** A message as one line of plain text, for lists and notifications. */
 export const preview = (text: string) =>
   text

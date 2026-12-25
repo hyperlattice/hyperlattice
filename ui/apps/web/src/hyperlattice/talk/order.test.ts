@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { arrivals } from "./notify";
-import { dayOf, entriesOf, preview, talkPath } from "./order";
+import { dayOf, entriesOf, keepUnchanged, preview, talkPath } from "./order";
 import type { Message, MessageId, Summary } from "./talks";
 
 const message = (id: string, minute: number, rest: Partial<Message> = {}) =>
@@ -84,4 +84,22 @@ it("tells of each person's new messages once", () => {
   expect(arrivals(new Set(["known", "old"]), talks)).toEqual([
     { person: talks[0]?.person, latest: fresh[0], count: 1 },
   ]);
+});
+
+it("keeps what did not change when a conversation is loaded again", () => {
+  const load = (...list: Message[]) => ({ messages: list, more: false });
+  const before = load(message("a", 0), message("b", 1, { read: false }));
+  expect(keepUnchanged(null, before)).toBe(before);
+  expect(keepUnchanged(before, load(message("a", 0), message("b", 1, { read: false })))).toBe(
+    before,
+  );
+  const after = keepUnchanged(before, load(message("a", 0), message("b", 1), message("c", 2)));
+  expect(after.messages[0]).toBe(before.messages[0]);
+  expect(after.messages.map(({ id, read }) => [id, read])).toEqual([
+    ["a", true],
+    ["b", true],
+    ["c", true],
+  ]);
+  expect(keepUnchanged(before, { ...before, more: true }).more).toBe(true);
+  expect(keepUnchanged(before, load(message("b", 1, { read: false }))).messages).toHaveLength(1);
 });

@@ -1,5 +1,5 @@
 {
- "version": 8,
+ "version": 9,
  "types": {
   "Endpoint": {
    "fields": {
@@ -126,6 +126,10 @@
      "request": "hl_hub::client::Management"
     },
     "open_workspace": null,
+    "resume_workspace": {
+     "cookies": "String"
+    },
+    "own_sessions": null,
     "links": null,
     "invite_device": {
      "access": "Access",
@@ -284,7 +288,11 @@
     "site?": "Option<String>",
     "installed": "bool",
     "get?": "Option<String>",
-    "serves": "bool"
+    "serves": "bool",
+    "running": "bool",
+    "window": "bool",
+    "starts?": "bool",
+    "threads?": "bool"
    }
   },
   "TalkMessage": {

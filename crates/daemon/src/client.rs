@@ -11,6 +11,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a program on this computer has to take a connection. The system does that for it, at
+/// once, however busy it is. When nobody listens, Windows would keep trying for two seconds.
+const REACH_TIMEOUT: Duration = Duration::from_millis(250);
 /// The daemon is trusted and bounds its replies; this only stops a runaway one.
 const MAX_REPLY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -51,6 +54,28 @@ pub struct Client {
     waiting: VecDeque<Message>,
 }
 
+/// Connects to a program on this computer.
+pub(crate) async fn reach(address: std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(REACH_TIMEOUT, TcpStream::connect(address))
+        .await
+        .map_err(|_| std::io::ErrorKind::ConnectionRefused)?
+}
+
+/// Whether a process is certainly gone, so that nobody has to wait for its port.
+#[cfg(windows)]
+pub(crate) fn has_ended(process: u32) -> bool {
+    use winsafe::{HPROCESS, co};
+    // Another user's process gives another error.
+    HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, process)
+        .is_err_and(|error| error == co::ERROR::INVALID_PARAMETER)
+}
+
+/// Elsewhere, a port that nobody listens on says so at once.
+#[cfg(not(windows))]
+pub(crate) fn has_ended(_: u32) -> bool {
+    false
+}
+
 impl Client {
     pub async fn connect(home: &Home) -> Result<Self, Error> {
         match Self::connect_any_version(home).await? {
@@ -68,9 +93,12 @@ impl Client {
     }
 
     async fn open(endpoint: Endpoint) -> Result<(Self, u32), Error> {
-        // A crash leaves the endpoint file behind, and another program may own the port now.
-        // It fails the handshake below.
-        let stream = TcpStream::connect(endpoint.address)
+        // A crash, or turning the computer off, leaves the endpoint file behind.
+        if has_ended(endpoint.pid) {
+            return Err(Error::NotRunning);
+        }
+        // Another program may own the port now. It fails the handshake below.
+        let stream = reach(endpoint.address)
             .await
             .map_err(|_| Error::NotRunning)?;
         let _ = stream.set_nodelay(true);
@@ -149,5 +177,43 @@ impl Client {
         let text = self.wire.incoming.recv().await.ok_or(Error::Closed)?;
         serde_json::from_str(&text)
             .map_err(|error| Error::Refused(format!("unexpected message: {error}")))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn knows_at_once_that_a_daemon_is_gone() {
+        assert!(!has_ended(std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        let mut git = std::process::Command::new("git")
+            .arg("version")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = git.id();
+        git.wait().unwrap();
+        drop(git);
+        // It listens, but is another program by now.
+        let other = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = Endpoint {
+            address: other.local_addr().unwrap(),
+            token: String::new(),
+            pid,
+        };
+        std::fs::create_dir_all(home.folder()).unwrap();
+        std::fs::write(home.endpoint(), serde_json::to_vec(&endpoint).unwrap()).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(REACH_TIMEOUT, Client::connect(&home)).await,
+            Ok(Err(Error::NotRunning))
+        ));
     }
 }

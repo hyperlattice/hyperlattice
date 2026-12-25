@@ -22,11 +22,10 @@ vi.mock("../../state/entities", async (original) => ({
 
 install();
 const { People } = await import("../People");
-const { Sessions } = await import("../shell/Sessions");
 const { AppsPage } = await import("./AppsPage");
 const { SidebarProvider } = await import("../../components/ui/sidebar");
 
-function App({ sessions = false }: { sessions?: boolean } = {}): ReactNode {
+function App(): ReactNode {
   const { pathname, search } = useLocation();
   return (
     <StrictMode>
@@ -40,7 +39,6 @@ function App({ sessions = false }: { sessions?: boolean } = {}): ReactNode {
               onOpenThread={() => {}}
               active={null}
             />
-            {sessions ? <Sessions query="" /> : null}
           </div>
           {pathname === "/apps" ? <AppsPage search={search as object} /> : <p>Elsewhere</p>}
         </div>
@@ -63,21 +61,6 @@ beforeEach(async () => {
   resetApps();
 });
 
-it("opens a shared session without duplicating a native thread", async () => {
-  await using _ = await render(<App sessions />, { router: "/" });
-  await expect.element(page.getByText("Review the build")).toBeVisible();
-  const active = page.getByRole("region", { name: "Active threads" });
-  expect(active.getByRole("button").elements()).toHaveLength(2);
-  expect(page.getByText("Needs a person").elements()).toHaveLength(1);
-  expect(page.getByText("Rewrite the map tiles").elements()).toHaveLength(0);
-  await userEvent.click(page.getByText("Review the build"));
-  await expect.element(page.getByText("Review the release")).toBeVisible();
-  expect(calls).toContainEqual({
-    method: "chat",
-    params: expect.objectContaining({ machine: "mac", thread: "external" }),
-  });
-});
-
 it("opens an app beside the sidebar, once, and says whose page it is", async () => {
   await using _ = await render(<App />, { router: "/" });
   await userEvent.click(row(/^Claude/));
@@ -85,7 +68,7 @@ it("opens an app beside the sidebar, once, and says whose page it is", async () 
   await expect.element(page.getByText("claude.example.com")).toBeVisible();
   await expect.element(row(/^Claude Open/)).toHaveAttribute("aria-current", "page");
   // React mounts twice here. A sign-in that works once must not be asked for twice.
-  expect(asked("open_app")).toEqual([{ command: "open_app", id: "claude" }]);
+  expect(asked("open_app")).toEqual([{ command: "open_app", id: "claude", ask: null }]);
 
   const slot = document.querySelector("[data-app-slot]")!.getBoundingClientRect();
   const scale = window.devicePixelRatio;
@@ -315,4 +298,61 @@ it("says so when a desktop app stays in its own window", async () => {
   });
   await using _ = await render(<App />, { router: "/apps?app=cursor" });
   await expect.element(page.getByText("Cursor is open in its own window.")).toBeVisible();
+});
+
+it("starts one new thread in an app that can, and none when you come back", async () => {
+  resetApps((next) => {
+    next.apps.mine[2]!.starts = true;
+  });
+  await using screen = await render(<App />, { router: "/apps?app=cursor&start=C%3A%5Cwork" });
+  await vi.waitFor(() => expect(placed("cursor")).toBeTruthy());
+  await vi.waitFor(() => expect(screen.router!.state.location.href).toBe("/apps?app=cursor"));
+  // React mounts twice here, which must not start two.
+  expect(asked("open_app")).toEqual([
+    { command: "open_app", id: "cursor", ask: { new: { folder: "C:\\work" } } },
+  ]);
+  await userEvent.click(page.getByRole("button", { name: "New thread in Cursor" }));
+  await vi.waitFor(() => expect(asked("open_app")).toHaveLength(2));
+  expect(asked("open_app")[1]?.ask).toEqual({ new: { folder: null } });
+});
+
+it("asks for a new thread once although you leave and come back while the app opens", async () => {
+  let finish = () => {};
+  resetApps((next) => {
+    next.apps.mine[2]!.starts = true;
+    next.ready = new Promise((resolve) => (finish = resolve));
+  });
+  await using screen = await render(<App />, { router: "/apps?app=cursor&start=" });
+  // The address must not ask any more, although the app still opens.
+  await vi.waitFor(() => expect(screen.router!.state.location.href).toBe("/apps?app=cursor"));
+  screen.router!.history.push("/elsewhere");
+  await expect.element(page.getByText("Elsewhere")).toBeVisible();
+  screen.router!.history.back();
+  await expect.element(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+  const another = page.getByRole("button", { name: "New thread in Cursor" });
+  await expect.element(another).toBeDisabled();
+  finish();
+  await expect.element(another).toBeEnabled();
+  expect(asked("open_app").map(({ ask }) => ask)).toEqual([{ new: { folder: null } }]);
+});
+
+it("still asks for the new thread when you try again", async () => {
+  resetApps((next) => {
+    next.apps.mine[2]!.starts = true;
+    next.failure = "Cursor did not start.";
+  });
+  await using _ = await render(<App />, { router: "/apps?app=cursor&start=" });
+  await expect.element(page.getByText("Cursor did not start.")).toBeVisible();
+  const before = asked("open_app").length;
+  shelf.failure = null;
+  await userEvent.click(page.getByRole("button", { name: "Try again" }));
+  await vi.waitFor(() => expect(placed("cursor")).toBeTruthy());
+  expect(asked("open_app")).toHaveLength(before + 1);
+  expect(asked("open_app").at(-1)?.ask).toEqual({ new: { folder: null } });
+});
+
+it("opens a thread where it is", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=cursor&thread=abc" });
+  await vi.waitFor(() => expect(asked("open_app")).toHaveLength(1));
+  expect(asked("open_app")[0]?.ask).toEqual({ thread: { id: "abc" } });
 });

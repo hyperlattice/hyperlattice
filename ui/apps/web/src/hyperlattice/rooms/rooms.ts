@@ -14,8 +14,10 @@ import * as Schema from "effect/Schema";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { readPrimaryEnvironmentId } from "../../state/environments";
+import { readPreparedConnection } from "../../state/session";
 import { roomsRequest } from "../access";
 import { describe } from "../links";
+import { keepUnchanged } from "../talk/order";
 
 /** The group chats of this computer. Its server keeps them and talks to the bots. */
 async function ask(path: string, body?: RoomAction) {
@@ -67,6 +69,12 @@ export const botsOf = (room: Room, bots: readonly RoomBot[]) =>
 const RETRY = 5000;
 /** The server starts together with the app. */
 const STARTING = 1000;
+/** Without a connection nothing is sent, so this only looks whether there is one. */
+const CONNECTING = 100;
+const isConnected = () => {
+  const here = readPrimaryEnvironmentId();
+  return here !== null && readPreparedConnection(here) !== null;
+};
 let snapshot: Rooms | null = null;
 let started = false;
 const listeners = new Set<() => void>();
@@ -86,7 +94,8 @@ async function follow() {
       const seen = snapshot === null ? "" : `?seen=${snapshot.version}`;
       publish(await ask(seen));
     } catch {
-      await new Promise((resolve) => setTimeout(resolve, snapshot === null ? STARTING : RETRY));
+      const wait = snapshot !== null ? RETRY : isConnected() ? STARTING : CONNECTING;
+      await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
   started = false;
@@ -114,7 +123,8 @@ export function useRoomPage(room: RoomId, limit: number) {
     ask(`/messages?${new URLSearchParams({ room, limit: String(limit) }).toString()}`)
       .then((reply) => {
         if (!current) return;
-        setPage(Schema.decodeUnknownSync(RoomPage)(reply));
+        const next = Schema.decodeUnknownSync(RoomPage)(reply);
+        setPage((before) => keepUnchanged(before, next));
         setProblem(null);
       })
       .catch((error: unknown) => current && setProblem(describe(error)));

@@ -310,9 +310,26 @@ impl Store {
 
     /// Records a thread, and logs it if anything a reader sees has changed.
     pub fn save_thread(&mut self, thread: &Thread) -> Result<Option<Event>> {
+        self.save_progress(thread, &[])
+    }
+
+    /// Records a thread together with how far its logs were read. Each commit waits for the
+    /// disk, so they share one.
+    pub fn save_progress(
+        &mut self,
+        thread: &Thread,
+        logs: &[(String, u64)],
+    ) -> Result<Option<Event>> {
         let id = thread.id.to_string();
         let start = self.latest()?;
         let transaction = self.connection.transaction()?;
+        for (log, position) in logs {
+            transaction.execute(
+                "INSERT INTO logs (path, position) VALUES (?1, ?2)
+                 ON CONFLICT (path) DO UPDATE SET position = excluded.position",
+                params![log, *position as i64],
+            )?;
+        }
         let stored: Option<String> = transaction
             .query_row("SELECT body FROM threads WHERE id = ?1", [&id], |row| {
                 row.get(0)
@@ -496,16 +513,6 @@ impl Store {
             })
             .optional()
             .map(|position| position.map(|position| position as u64))
-    }
-
-    pub fn save_log_position(&self, log: &str, position: u64) -> Result<()> {
-        self.connection
-            .execute(
-                "INSERT INTO logs (path, position) VALUES (?1, ?2)
-                 ON CONFLICT (path) DO UPDATE SET position = excluded.position",
-                params![log, position as i64],
-            )
-            .map(drop)
     }
 
     /// The files that differed from `HEAD` when the worktree was last observed.
@@ -1121,6 +1128,10 @@ mod tests {
         thread.state = hl_core::ThreadState::Working;
         assert!(store.save_thread(&thread).unwrap().is_some());
         assert_eq!(store.thread_start(thread.id).unwrap(), Some(0));
+        let read = [("a.jsonl".to_owned(), 7), ("b.jsonl".to_owned(), 9)];
+        assert!(store.save_progress(&thread, &read).unwrap().is_none());
+        assert_eq!(store.log_position("a.jsonl").unwrap(), Some(7));
+        assert_eq!(store.log_position("b.jsonl").unwrap(), Some(9));
         assert_eq!(store.threads().unwrap(), [thread]);
     }
 }

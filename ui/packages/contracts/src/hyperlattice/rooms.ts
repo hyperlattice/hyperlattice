@@ -1,7 +1,7 @@
 /**
- * Group chats with bots that people already have, such as Grok Bot. Hyperlattice runs no bot. It
- * calls a bot's webhook when there is something for it, and the bot sends its answer to an
- * address that came with the call.
+ * Group chats with the owner's AIs. Each is an agent that they are signed in to on this computer,
+ * and so runs on their subscription, or one that is called with an API key, or a bot with a
+ * webhook, such as Grok Bot. A bot sends its answer to an address that comes with the call.
  */
 import * as Schema from "effect/Schema";
 
@@ -28,6 +28,32 @@ export function roomProvider(url: string) {
   if (!match) return null;
   const id = match[1] as keyof typeof roomProviders;
   return { id, ...roomProviders[id], model: match[2]! };
+}
+
+/**
+ * The agents that can take part with their own sign-in. Others may use tools while they write, and
+ * a chat also holds what bots from the internet say.
+ */
+export const roomAgentDrivers: readonly string[] = [
+  "claudeAgent",
+  "codex",
+  "cursor",
+  "antigravity",
+];
+
+export type RoomAgent = { readonly instanceId: string; readonly model: string };
+
+export const roomAgentUrl = ({ instanceId, model }: RoomAgent) =>
+  `agent://${instanceId}/${encodeURIComponent(model)}`;
+
+export function roomAgent(url: string): RoomAgent | null {
+  const match = /^agent:\/\/([a-zA-Z][a-zA-Z0-9_-]{0,63})\/([^/\s]{1,400})$/.exec(url);
+  if (!match) return null;
+  try {
+    return { instanceId: match[1]!, model: decodeURIComponent(match[2]!) };
+  } catch {
+    return null;
+  }
 }
 
 export const ROOM_MAX_CHARACTERS = 8000;
@@ -144,13 +170,13 @@ const mentions = (text: string, name: string) => {
 
 /**
  * The bots that a message is for: those it mentions. The owner can also write `@everyone`, and
- * needs no mention for a legacy single webhook. Only the owner can call a direct provider.
+ * needs no mention for a single webhook or agent. Only the owner can call an agent or a provider.
  */
 export function calledBots<
   Bot extends { readonly id: string; readonly name: string; readonly url?: string },
 >(text: string, bots: readonly Bot[], from: string | null): Bot[] {
   const others = bots.filter(
-    ({ id, url }) => id !== from && (from === null || !roomProvider(url ?? "")),
+    ({ id, url = "" }) => id !== from && (from === null || (!roomProvider(url) && !roomAgent(url))),
   );
   const direct = bots.some((bot) => roomProvider(bot.url ?? ""));
   if (from === null && ((others.length === 1 && !direct) || mentions(text, "everyone")))

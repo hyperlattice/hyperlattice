@@ -1,15 +1,16 @@
 //! Runs the server behind the app: it starts agents, keeps their threads and serves the
 //! interface. It only listens on the loopback interface.
 
+use crate::client::{has_ended, reach};
 use crate::log::note;
 use crate::server::{Home, write_private};
+use chrono::{DateTime, Days, Utc};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -18,6 +19,9 @@ use tokio::time::Instant;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// A window whose sign-in ends sooner signs in again when it opens, so that it does not end while
+/// someone works.
+const SIGNED_IN: Days = Days::new(7);
 const PORT: u16 = 47420;
 /// Would tie this server to the T3 Code, or the agent session, that the app was opened from.
 const FOREIGN: &[&str] = &[
@@ -65,6 +69,26 @@ pub(crate) fn folder(home: &Home) -> PathBuf {
     home.data.join("workspace")
 }
 
+/// The IDs of the agents' sessions that the server in this folder runs. Empty if a newer server
+/// keeps them in another way.
+pub(crate) fn sessions(folder: &Path) -> Vec<String> {
+    let read = || {
+        let database = rusqlite::Connection::open_with_flags(
+            folder.join("userdata").join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        database.busy_timeout(Duration::from_millis(200))?;
+        let mut query = database.prepare(
+            "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId')
+             FROM orchestration_v2_projection_provider_threads",
+        )?;
+        let ids = query.query_map([], |row| row.get::<_, Option<String>>(0))?;
+        ids.filter_map(Result::transpose).collect()
+    };
+    let ids: rusqlite::Result<_> = read();
+    ids.unwrap_or_default()
+}
+
 impl Workspace {
     pub fn new(home: &Home) -> Self {
         Self {
@@ -93,7 +117,8 @@ impl Workspace {
             .and_then(|port| port.trim().parse().ok())
             .unwrap_or(PORT);
         // A daemon that crashed leaves its server behind, with everyone's agents.
-        if self.owner().is_some_and(|(_, port)| port == saved) && answers(saved).await {
+        let left = |(process, port)| port == saved && !has_ended(process);
+        if self.owner().is_some_and(left) && answers(saved).await {
             *running = Some(Running {
                 child: None,
                 port: saved,
@@ -107,6 +132,15 @@ impl Workspace {
             .map_err(|error| format!("{}: {error}", self.port.display()))?;
         *running = Some(server);
         Ok(port)
+    }
+
+    /// The interface's address, for a window that is still signed in with one of these cookies.
+    /// To sign in again, the server's own program has to start once more.
+    pub async fn resume(&self, cookies: &str) -> Result<Option<String>, String> {
+        let port = self.port().await?;
+        Ok(knows(port, cookies)
+            .await
+            .then(|| format!("http://127.0.0.1:{port}/")))
     }
 
     /// Starts the server again if it crashed.
@@ -170,7 +204,7 @@ impl Workspace {
                     self.log.display()
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -291,23 +325,42 @@ impl Workspace {
 
 /// Whether the app's server answers on `port`. It refuses requests while it starts.
 pub(crate) async fn answers(port: u16) -> bool {
+    ask(port, "/.well-known/t3/environment", "")
+        .await
+        .is_some_and(|reply| reply.contains("\"environmentId\""))
+}
+
+/// Whether the server knows one of these cookies for a while longer, so that nobody has to sign
+/// in again.
+async fn knows(port: u16, cookies: &str) -> bool {
+    if cookies.is_empty() || cookies.contains(|c: char| c.is_control()) {
+        return false;
+    }
+    let cookies = format!("Cookie: {cookies}\r\n");
+    let Some(reply) = ask(port, "/api/auth/session", &cookies).await else {
+        return false;
+    };
+    let ends = reply
+        .split_once("\"expiresAt\":\"")
+        .and_then(|(_, rest)| rest.split('"').next()?.parse::<DateTime<Utc>>().ok());
+    reply.contains("\"authenticated\":true")
+        && ends.is_some_and(|ends| ends > Utc::now() + SIGNED_IN)
+}
+
+/// Asks a server on this computer for a page. Replies with its headers too.
+async fn ask(port: u16, path: &str, headers: &str) -> Option<String> {
     let ask = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let request = "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let mut stream = reach(([127, 0, 0, 1], port).into()).await?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Connection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         let mut reply = Vec::new();
         stream.take(64 * 1024).read_to_end(&mut reply).await?;
         std::io::Result::Ok(reply)
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, ask).await {
-        Ok(Ok(reply)) => {
-            reply.starts_with(b"HTTP/1.1 200")
-                && reply
-                    .windows(b"\"environmentId\"".len())
-                    .any(|part| part == b"\"environmentId\"")
-        }
-        _ => false,
-    }
+    let reply = tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok()?.ok()?;
+    let reply = String::from_utf8_lossy(&reply).into_owned();
+    reply.starts_with("HTTP/1.1 200").then_some(reply)
 }
 
 /// `wanted`, unless another program has it.
@@ -349,4 +402,69 @@ fn node() -> Result<PathBuf, String> {
 
 fn beside(name: &str) -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn lists_the_sessions_of_its_server() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sessions(dir.path()).is_empty());
+        std::fs::create_dir(dir.path().join("userdata")).unwrap();
+        let database =
+            rusqlite::Connection::open(dir.path().join("userdata/statev2.sqlite")).unwrap();
+        database
+            .execute_batch(
+                r#"CREATE TABLE orchestration_v2_projection_provider_threads (payload_json TEXT);
+                INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('{"nativeThreadRef":{"nativeId":"a"}}'), ('{"nativeThreadRef":null}');"#,
+            )
+            .unwrap();
+        assert_eq!(sessions(dir.path()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn says_at_once_that_nobody_listens() {
+        let port = free(0).unwrap();
+        let start = Instant::now();
+        assert!(!answers(port).await);
+        // Windows itself takes two seconds.
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn asks_the_server_whether_it_knows_a_window() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 1024];
+                let length = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                let known = |cookie| request.contains(&format!("\r\nCookie: s={cookie}\r\n"));
+                let session = |days| {
+                    let ends = Utc::now() + Days::new(days);
+                    let ends = ends.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    format!(r#"{{"authenticated":true,"expiresAt":"{ends}"}}"#)
+                };
+                let state = if known("good") {
+                    session(8)
+                } else if known("ending") {
+                    session(6)
+                } else {
+                    r#"{"authenticated":false}"#.into()
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{state}");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(knows(port, "s=good").await);
+        for cookies in ["", "s=old", "s=ending", "s=good\r\nX: y"] {
+            assert!(!knows(port, cookies).await, "{cookies:?}");
+        }
+    }
 }

@@ -9,7 +9,7 @@ import { readLocalApi } from "../../localApi";
 import { AppIcon } from "./AppIcon";
 import { useAction } from "../links";
 import { menuHandlers, type ShowMenu } from "../people/Tile";
-import { type App, type AppId, appPath, theApp, useApps } from "./apps";
+import { type App, type AppId, type Ask, appPath, theApp, useApps } from "./apps";
 import { RemoveApp } from "./RemoveApp";
 
 const SHOWN = 5;
@@ -29,9 +29,9 @@ export function AppList() {
   const heading = useId();
   if (!apps) return null;
   const { mine } = apps;
-  const go = (id?: AppId) => {
+  const go = (id?: AppId, ask?: Ask) => {
     if (isMobile) setOpenMobile(false);
-    history.push(appPath(id));
+    history.push(appPath(id, ask));
   };
   const leave = (id: AppId) => {
     if (current === id) history.push("/apps");
@@ -43,6 +43,7 @@ export function AppList() {
         ?.contextMenu.show(
           [
             { id: "open", label: open ? "Show" : "Open" },
+            ...(app.starts ? [{ id: "new", label: "New thread" } as const] : []),
             ...(app.window
               ? [{ id: "outside", label: "Move out", disabled: !open } as const]
               : [
@@ -62,6 +63,7 @@ export function AppList() {
         )
         .then((choice) => {
           if (choice === "open") go(app.id);
+          if (choice === "new") go(app.id, { start: "" });
           if (choice === "reload") void run(() => theApp.act(app.id, "reload"));
           if (choice === "outside") {
             leave(app.id);

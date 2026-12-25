@@ -225,6 +225,16 @@ const bot = (id: BotId, name: string, rest: Partial<RoomBot> = {}): RoomBot => (
 });
 const AT = `/messages?room=${ROOM}`;
 
+/** Agents say which models they have once they were asked. */
+const withModels = () =>
+  reset((next) => {
+    const agents = next.providers.get(primary)!.map((agent) => ({
+      ...agent,
+      models: [{ slug: `${agent.instanceId}-large`, name: "Large", isCustom: false }],
+    }));
+    next.providers = new Map([[primary, agents]]) as unknown as typeof next.providers;
+  });
+
 /** A chat with these bots. */
 function chat(...members: RoomBot[]) {
   bots = members;
@@ -242,6 +252,61 @@ beforeEach(async () => {
   changed();
   actions = [];
   window.dispatchEvent(new Event("focus"));
+});
+
+it("makes a chat with the AIs that you are signed in to", async () => {
+  withModels();
+  await using _ = await render(<App />, { router: "/" });
+  await userEvent.click(row("Start a group chat"));
+  await userEvent.fill(field("Name"), "Release");
+  await expect.element(page.getByText("Claude Max")).toBeVisible();
+  // Not Claude Work, where nobody is signed in, nor Cursor, which is off until you turn it on.
+  expect(
+    page
+      .getByRole("checkbox")
+      .elements()
+      .map((box) => document.getElementById(box.getAttribute("aria-labelledby")!)?.textContent),
+  ).toEqual(["Claude", "Codex"]);
+  const claude = page.getByRole("checkbox", { name: "Claude" });
+  (claude.element() as HTMLElement).focus();
+  await userEvent.keyboard(" ");
+  await expect.element(claude).toBeChecked();
+  await expect.element(claude).toHaveFocus();
+  await userEvent.click(page.getByRole("checkbox", { name: "Codex" }));
+  await expect.element(page.getByRole("checkbox", { name: "Codex" })).toBeChecked();
+  // Nothing is left behind if you change your mind now.
+  expect(did("save bot")).toEqual([]);
+  await userEvent.click(button("Create group chat"));
+  await expect.element(page.getByRole("heading", { name: "Release" })).toBeVisible();
+  const saved = did("save bot");
+  expect(saved).toMatchObject([
+    { name: "Claude", url: expect.stringMatching(/^agent:\/\/claudeAgent\/./), key: null },
+    { name: "Codex", url: expect.stringMatching(/^agent:\/\/codex\/./), key: null },
+  ]);
+  expect(did("save room")[0]?.bots).toEqual(saved.map(({ id }) => id));
+});
+
+it("offers your plans first, and API keys second", async () => {
+  withModels();
+  await using _ = await render(<App />, { router: "/" });
+  await userEvent.click(row("Start a group chat"));
+  await userEvent.click(button("Add an AI"));
+  await expect.element(button("Your subscriptions")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(page.getByText(/Runs on Claude Max/)).toBeVisible();
+  expect(page.getByLabelText("API key", { exact: true }).elements()).toHaveLength(0);
+  await userEvent.click(button("Codex"));
+  await expect.element(field("Name")).toHaveValue("Codex");
+
+  await userEvent.click(button("API key"));
+  await userEvent.click(button("Gemini"));
+  await expect.element(field("Name")).toHaveValue("Gemini");
+  await expect.element(button("Add")).toBeDisabled();
+  await userEvent.fill(page.getByLabelText("API key", { exact: true }).last(), "secret");
+  await userEvent.click(button("Add"));
+  await expect.element(page.getByRole("checkbox", { name: "Gemini" })).toBeChecked();
+  expect(did("save bot")).toMatchObject([
+    { name: "Gemini", url: "ai://gemini/gemini-2.5-flash", key: "secret" },
+  ]);
 });
 
 it("makes a chat with a new bot", async () => {

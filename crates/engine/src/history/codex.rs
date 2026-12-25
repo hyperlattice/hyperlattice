@@ -10,14 +10,46 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn files(home: &Path) -> Vec<SessionFile> {
     let mut paths = Vec::new();
-    super::collect_fingerprint_tree(&home.join("sessions"), 0, 4, &mut paths, &|name| {
-        name.starts_with("rollout-") && name.ends_with(".jsonl")
-    });
+    newest_rollouts(&home.join("sessions"), 0, &mut paths);
     // Rollout names include the start time. Only the selected ones need a stat.
     super::keep_recent(&mut paths, |a, b| {
         b.file_name().cmp(&a.file_name()).then_with(|| a.cmp(b))
     });
     super::fingerprint_logs(paths)
+}
+
+/// Rollouts are in folders for their year, month and day. The older folders are not read once
+/// the newer ones hold enough rollouts.
+fn newest_rollouts(dir: &Path, depth: usize, paths: &mut Vec<PathBuf>) {
+    let mut dated = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_dir = entry.file_type().map_or_else(
+            |_| path.is_dir(),
+            |kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()),
+        );
+        if !is_dir {
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                paths.push(path);
+            }
+        } else if depth < 4 {
+            if name.bytes().all(|byte| byte.is_ascii_digit()) {
+                dated.push(path);
+            } else {
+                newest_rollouts(&path, depth + 1, paths);
+            }
+        }
+    }
+    dated.sort_unstable_by(|a, b| b.cmp(a));
+    let undated = paths.len();
+    for folder in dated {
+        if paths.len() - undated >= super::PER_STORE {
+            break;
+        }
+        newest_rollouts(&folder, depth + 1, paths);
+    }
 }
 
 pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
@@ -701,6 +733,33 @@ mod tests {
 
     use super::*;
     use hl_core::AgentEvent;
+
+    #[test]
+    fn the_newest_rollouts_are_found_in_every_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let write = |folder: &str, name: String| {
+            let folder = home.path().join("sessions").join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(name), "").unwrap();
+        };
+        write("2025/12/31", "rollout-2025-12-31.jsonl".into());
+        for i in 0..150 {
+            write("2026/01/02", format!("rollout-2026-01-02-{i:03}.jsonl"));
+            write("2026/02/01", format!("rollout-2026-02-01-{i:03}.jsonl"));
+        }
+        for i in 0..super::super::PER_STORE {
+            write("", format!("rollout-2024-{i:03}.jsonl"));
+        }
+        write("moved", "rollout-2026-03-01.jsonl".into());
+        let names: Vec<_> = files(home.path())
+            .into_iter()
+            .map(|(_, path)| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names.len(), super::super::PER_STORE);
+        assert_eq!(names[0], "rollout-2026-03-01.jsonl");
+        assert_eq!(names[150], "rollout-2026-02-01-000.jsonl");
+        assert_eq!(names[199], "rollout-2026-01-02-101.jsonl");
+    }
     use std::io::Write;
 
     fn value_build(entries: impl IntoIterator<Item = Value>) -> Builder {

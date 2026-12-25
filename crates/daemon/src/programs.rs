@@ -1,5 +1,6 @@
 //! The coding apps with windows of their own: which are on this computer, and which are open.
 
+use reqwest::Url;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -14,6 +15,19 @@ pub struct Program {
     macos: &'static [&'static str],
     /// Commands. Those of command-line agents must not be here.
     linux: &'static [&'static str],
+    /// How it is asked for a new thread. Only ways that its makers document, or have in public
+    /// source code: Cursor's link needs a text to start with, and the others have none.
+    new: Option<New>,
+    /// What comes before the ID of a thread in the link that opens it.
+    threads: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum New {
+    /// A link, and what it calls the folder to work in.
+    Link(&'static str, Option<&'static str>),
+    /// `code chat`.
+    CodeChat,
 }
 
 const fn program(
@@ -30,12 +44,16 @@ const fn program(
         windows,
         macos,
         linux,
+        new: None,
+        threads: None,
     }
 }
 
 pub const PROGRAMS: &[Program] = &[
     Program {
         package: Some(("Claude_pzs8sxrjxfjjc", "Claude", "claude.exe")),
+        // https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link
+        new: Some(New::Link("claude://code/new", Some("folder"))),
         ..program(
             "claude",
             "Claude",
@@ -46,6 +64,9 @@ pub const PROGRAMS: &[Program] = &[
     },
     Program {
         package: Some(("OpenAI.Codex_2p2nqsd0c76g0", "App", "ChatGPT.exe")),
+        // https://learn.chatgpt.com/docs/reference/commands
+        new: Some(New::Link("codex://threads/new", Some("path"))),
+        threads: Some("codex://threads/"),
         ..program("codex", "Codex", &[], &["Codex"], &[])
     },
     program(
@@ -63,14 +84,22 @@ pub const PROGRAMS: &[Program] = &[
         &["Devin", "Windsurf"],
         &["devin-desktop", "windsurf"],
     ),
-    program(
-        "vscode",
-        "VS Code",
-        &["Microsoft VS Code/Code.exe"],
-        &["Visual Studio Code"],
-        &["code"],
-    ),
-    program("zed", "Zed", &["Zed/Zed.exe"], &["Zed"], &["zed"]),
+    Program {
+        // https://code.visualstudio.com/docs/configure/command-line
+        new: Some(New::CodeChat),
+        ..program(
+            "vscode",
+            "VS Code",
+            &["Microsoft VS Code/Code.exe"],
+            &["Visual Studio Code"],
+            &["code"],
+        )
+    },
+    Program {
+        // `open_listener.rs` in its source code.
+        new: Some(New::Link("zed://agent", None)),
+        ..program("zed", "Zed", &["Zed/Zed.exe"], &["Zed"], &["zed"])
+    },
     program(
         "antigravity",
         "Antigravity",
@@ -276,7 +305,7 @@ impl Found {
 
     /// Starts the program, or brings it up if it is open.
     pub fn start(&self) -> Result<(), String> {
-        let mut command = match &self.place {
+        let command = match &self.place {
             // With Explorer's help it does not become a child of this program, whose
             // environment and rights it must not get.
             Place::Package(family, app) => {
@@ -296,6 +325,10 @@ impl Found {
             }
             Place::File(file) => std::process::Command::new(file),
         };
+        self.run(command)
+    }
+
+    fn run(&self, mut command: std::process::Command) -> Result<(), String> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -305,6 +338,106 @@ impl Found {
         std::thread::spawn(move || child.wait());
         Ok(())
     }
+
+    /// VS Code's command-line program. The other one ignores `chat`.
+    fn code(&self) -> Option<PathBuf> {
+        let Place::File(file) = &self.place else {
+            return None;
+        };
+        let program = if cfg!(windows) {
+            file.parent()?.join("bin/code.cmd")
+        } else if cfg!(target_os = "macos") {
+            file.join("Contents/Resources/app/bin/code")
+        } else {
+            file.clone()
+        };
+        program.is_file().then_some(program)
+    }
+
+    /// Whether it can be asked for a new thread.
+    pub fn starts(&self) -> bool {
+        match known(self.id).and_then(|program| program.new) {
+            Some(New::Link(..)) => true,
+            Some(New::CodeChat) => self.code().is_some(),
+            None => false,
+        }
+    }
+
+    /// Asks it for a new thread, in a folder if it can be told one. Starts it if it isn't open.
+    /// Nothing is sent: the user writes the first message there.
+    pub fn new_thread(&self, folder: Option<&str>) -> Result<(), String> {
+        match known(self.id).and_then(|program| program.new) {
+            Some(New::Link(link, parameter)) => {
+                self.follow(&with_folder(link, parameter.zip(folder))?)
+            }
+            Some(New::CodeChat) => {
+                let program = self.code().ok_or("VS Code's `code` command is missing.")?;
+                self.run(code_chat(&program, folder))
+            }
+            None => Err(format!("{} can't be asked for a new thread.", self.name)),
+        }
+    }
+
+    /// Whether it can be asked for one of its threads.
+    pub fn has_threads(&self) -> bool {
+        known(self.id).is_some_and(|program| program.threads.is_some())
+    }
+
+    /// Opens one of its threads, if it has links to them.
+    pub fn open_thread(&self, thread: &str) -> Result<(), String> {
+        let link = known(self.id).and_then(|program| program.threads);
+        self.follow(&link.map_or_else(
+            || Err(format!("{} can't be asked for a thread.", self.name)),
+            |link| thread_link(link, thread),
+        )?)
+    }
+
+    /// Opens a link to it, the way the system does for a click.
+    fn follow(&self, link: &Url) -> Result<(), String> {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("rundll32");
+            command.arg("url.dll,FileProtocolHandler");
+            command
+        } else if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        command.arg(link.as_str());
+        self.run(command)
+    }
+}
+
+/// `code chat` works in the folder that it is started in, unless it is told to reuse a window.
+fn code_chat(program: &Path, folder: Option<&str>) -> std::process::Command {
+    let mut command = hl_engine::process::blocking_command(program);
+    command.arg("chat");
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    } else {
+        command.arg("--reuse-window");
+    }
+    command
+}
+
+fn with_folder(link: &str, folder: Option<(&str, &str)>) -> Result<Url, String> {
+    let mut link = Url::parse(link).map_err(|error| error.to_string())?;
+    if let Some((name, folder)) = folder {
+        link.query_pairs_mut().append_pair(name, folder);
+        // Not every program reads a plus sign as a space.
+        let query = link.query().map(|query| query.replace('+', "%20"));
+        link.set_query(query.as_deref());
+    }
+    Ok(link)
+}
+
+fn thread_link(link: &str, thread: &str) -> Result<Url, String> {
+    // It comes from the interface, and must not lead to another part of the program.
+    let valid = thread.len() > 8 && thread.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    if !valid {
+        return Err("This is not a thread.".into());
+    }
+    Url::parse(&format!("{link}{thread}")).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -322,6 +455,57 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_programs_for_threads_with_their_own_links() {
+        let link = |folder| {
+            with_folder("codex://threads/new", folder)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(link(None), "codex://threads/new");
+        assert_eq!(
+            link(Some(("path", r"C:\My work\a+b&c"))),
+            "codex://threads/new?path=C%3A%5CMy%20work%5Ca%2Bb%26c"
+        );
+        let id = "01a2a673-2697-7000-8000-000000000000";
+        let open = |thread| thread_link("codex://threads/", thread);
+        assert_eq!(open(id).unwrap().as_str(), format!("codex://threads/{id}"));
+        for other in ["", "new?prompt=x", "../settings/x", "deadbeef/..", "abc"] {
+            assert!(open(other).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn asks_vs_code_for_a_thread_in_the_folder() {
+        let ask = |folder| {
+            let command = code_chat(Path::new("code"), folder);
+            let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+            (args, command.get_current_dir().map(Path::to_owned))
+        };
+        assert_eq!(
+            ask(Some("/my work")),
+            (vec!["chat".into()], Some("/my work".into()))
+        );
+        assert_eq!(
+            ask(None),
+            (vec!["chat".into(), "--reuse-window".into()], None)
+        );
+    }
+
+    #[test]
+    fn only_some_programs_can_be_asked() {
+        let starts = |id| Found::fake(id, "/apps/x").starts();
+        assert!(starts("codex") && starts("claude") && starts("zed"));
+        // This one has no `code` command beside it.
+        assert!(!starts("vscode"));
+        assert!(!starts("cursor") && !starts("devin"));
+        let threads = |id| Found::fake(id, "/apps/x").has_threads();
+        assert!(threads("codex") && !threads("claude"));
+        let cursor = Found::fake("cursor", "/apps/x");
+        assert!(cursor.new_thread(None).is_err());
+        assert!(cursor.open_thread("01a2a673-2697").is_err());
+    }
 
     #[cfg(windows)]
     #[test]

@@ -1405,13 +1405,15 @@ fn filter_binary_patch_entries(
     writer: &mut dyn Write,
     binary_sender: &std::sync::mpsc::Sender<Option<BinaryPatchEntry>>,
 ) -> Result<(), String> {
-    let mut input = BufReader::new(input);
+    let mut input = BufReader::with_capacity(COPY_BUFFER_BYTES, input);
+    let mut writer = io::BufWriter::with_capacity(COPY_BUFFER_BYTES, writer);
+    let mut line = Vec::new();
     let mut in_entry = false;
     let mut streaming = false;
     let mut dropping = false;
     let mut entry: Vec<Vec<u8>> = Vec::new();
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let read = input.read_until(b'\n', &mut line).map_err(err)?;
         if read == 0 {
             if in_entry && !streaming && !dropping {
@@ -1431,7 +1433,7 @@ fn filter_binary_patch_entries(
             streaming = false;
             dropping = false;
             entry.clear();
-            entry.push(line);
+            entry.push(std::mem::take(&mut line));
             continue;
         }
         if !in_entry || streaming {
@@ -1447,7 +1449,7 @@ fn filter_binary_patch_entries(
             entry.clear();
             continue;
         }
-        entry.push(line);
+        entry.push(std::mem::take(&mut line));
         if entry.last().is_some_and(|line| line.starts_with(b"@@ ")) {
             for buffered in &entry {
                 writer.write_all(buffered).map_err(err)?;
@@ -1540,11 +1542,6 @@ fn write_binary_archive(
 ) -> Result<(u64, usize), String> {
     let mut file = File::create(output).map_err(err)?;
     file.write_all(BINARY_ARCHIVE_MAGIC).map_err(err)?;
-    let batch_root = root.to_path_buf();
-    let (batch_sender, batch_receiver) = std::sync::mpsc::channel();
-    let batch_preload = std::thread::spawn(move || {
-        let _ = batch_sender.send(CatFileBatch::spawn(&batch_root));
-    });
     let mut bases = None;
     let mut count = 0;
     for entry in entries {
@@ -1569,10 +1566,7 @@ fn write_binary_archive(
         file.write_all(&0u64.to_be_bytes()).map_err(err)?;
         let base = if change.operation == BinaryWriteOperation::ReplaceWithBase {
             if bases.is_none() {
-                let spawned = batch_receiver
-                    .recv()
-                    .map_err(|_| "git cat-file preload worker panicked".to_owned())??;
-                bases = Some(spawned);
+                bases = Some(CatFileBatch::spawn(root)?);
             }
             bases
                 .as_mut()
@@ -1622,9 +1616,6 @@ fn write_binary_archive(
             .seek(SeekFrom::Start(end))
             .map_err(err)?;
     }
-    batch_preload
-        .join()
-        .map_err(|_| "git cat-file preload worker panicked".to_owned())?;
     file.write_all(&[0]).map_err(err)?;
     file.flush().map_err(err)?;
     let len = file.metadata().map_err(err)?.len();

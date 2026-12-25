@@ -383,6 +383,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "features.codex_hooks=false",
           "--config",
           "features.hooks=false",
+          // Read-only still lets it read any file here, and group chats send text from others.
+          ...(operation === "generateTranscriptionPostProcessing"
+            ? ["--config", "features.shell_tool=false"]
+            : []),
           ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
           ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
           "--output-schema",

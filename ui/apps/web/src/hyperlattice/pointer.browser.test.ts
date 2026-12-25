@@ -243,3 +243,29 @@ it("keeps a stationary teammate pointer aligned when the composer grows", async 
   stack.style.height = "80px";
   await checkPosition();
 });
+
+it("does not repeat where it is while nothing changes, and says so again after a leave", async () => {
+  using app = chat();
+  await app.wait();
+  const row = app.scroll.querySelector<HTMLElement>('[data-timeline-row-id="0"]')!;
+  const emit = (type: string) =>
+    row.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, isPrimary: true, clientX: 40, clientY: 25 }),
+    );
+  const moves = () => clicks.filter((msg) => msg.type === "move");
+  const frames = async (count: number) => {
+    for (let n = 0; n < count; n++) {
+      app.scroll.dispatchEvent(new Event("scroll"));
+      await new Promise(requestAnimationFrame);
+    }
+  };
+  emit("pointermove");
+  await vi.waitFor(() => expect(moves()).toHaveLength(1));
+  clicks.length = 0;
+  await frames(10);
+  expect(clicks).toHaveLength(0);
+  column.dispatchEvent(new PointerEvent("pointerleave"));
+  emit("pointermove");
+  await vi.waitFor(() => expect(moves()).toHaveLength(2));
+  expect(moves()).toMatchObject([{ at: null }, { at: { anchor: "row:0" } }]);
+});

@@ -48,10 +48,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Connects to the daemon, and starts it first if it isn't running.
 async fn daemon(paths: &Paths) -> Result<Client, String> {
+    /// At first, several ask for it at once.
+    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Ok(client) = Client::connect(&daemon_cli::home(paths)).await {
+        return Ok(client);
+    }
+    let _one = STARTING.lock().await;
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let arguments = [Path::new(DAEMON_FLAG), &paths.config, &paths.data];
     let (daemon, _) = launch::ensure(&daemon_cli::home(paths), &program, &arguments).await?;
     Ok(daemon)
+}
+
+/// What the interface was signed in with before. A cookie is for a host, whatever the port.
+fn cookies(webview: &Webview) -> String {
+    let host = Url::parse("http://127.0.0.1/").ok();
+    host.and_then(|host| webview.cookies_for_url(host).ok())
+        .unwrap_or_default()
+        .iter()
+        .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Starts what is not running yet, then shows the interface.
@@ -61,11 +78,22 @@ async fn open_workspace(
     paths: State<'_, Paths>,
     opened: State<'_, Opened>,
 ) -> Result<(), String> {
-    let address: Url = daemon(&paths)
+    let known = daemon(&paths)
         .await?
-        .call(Call::OpenWorkspace)
-        .await
-        .map_err(|error| error.to_string())?;
+        .call::<Option<Url>>(Call::ResumeWorkspace {
+            cookies: cookies(&webview),
+        })
+        .await;
+    let address = match known {
+        Ok(Some(address)) => address,
+        // Whatever is wrong, this says it too. A daemon from before an update hangs up on a call
+        // that it doesn't know.
+        _ => self::daemon(&paths)
+            .await?
+            .call(Call::OpenWorkspace)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
     *lock(&opened.interface) = Some(address.clone());
     webview.navigate(address).map_err(|error| error.to_string())
 }
@@ -77,6 +105,7 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         Call::Links
         | Call::Machines
         | Call::Threads
+        | Call::OwnSessions
         | Call::Chat { .. }
         | Call::InviteDevice { .. }
         | Call::WithdrawInvite { .. }
@@ -245,6 +274,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = app.deep_link().register_all() {
                 eprintln!("cannot register hyperlattice:// links: {error}");
             }
+            // Goes on while the window is made, which takes a second too.
+            let early = app.state::<Paths>().inner().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(mut daemon) = daemon(&early).await {
+                    // Replies with the links, and starts the server.
+                    let _ = daemon.call::<Value>(Call::Links).await;
+                }
+            });
             let handle = app.handle().clone();
             for url in app.deep_link().get_current()?.into_iter().flatten() {
                 receive(&handle, url.as_str());

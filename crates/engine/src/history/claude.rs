@@ -7,8 +7,11 @@ use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// More than are kept, because a folder can list an old time for a log that is still open.
+const CANDIDATES: usize = 2 * super::PER_STORE;
+
 pub(super) fn files(home: &Path) -> Vec<SessionFile> {
-    let paths = std::fs::read_dir(home.join("projects"))
+    let mut logs: Vec<_> = std::fs::read_dir(home.join("projects"))
         .into_iter()
         .flatten()
         .flatten()
@@ -18,8 +21,14 @@ pub(super) fn files(home: &Path) -> Vec<SessionFile> {
                 .flatten()
                 .flatten()
         })
-        .map(|entry| entry.path())
-        .filter(|path| {
+        .map(|entry| {
+            // Windows lists the times with the names. Elsewhere each one is a stat.
+            let listed = (cfg!(windows) && entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .then(|| entry.metadata().ok()?.modified().ok())
+                .flatten();
+            (listed, entry.path())
+        })
+        .filter(|(_, path)| {
             path.extension().is_some_and(|ext| ext == "jsonl")
                 && !path
                     .file_name()
@@ -27,7 +36,14 @@ pub(super) fn files(home: &Path) -> Vec<SessionFile> {
                     .is_some_and(|name| name.starts_with("agent-"))
         })
         .collect();
-    super::recently_modified(paths)
+    if cfg!(windows) && logs.len() > CANDIDATES {
+        // A log without a listed time could be the newest one.
+        logs.select_nth_unstable_by_key(CANDIDATES, |(listed, _)| {
+            (listed.is_some(), std::cmp::Reverse(*listed))
+        });
+        logs.truncate(CANDIDATES);
+    }
+    super::recently_modified(logs.into_iter().map(|(_, path)| path).collect())
 }
 
 pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
@@ -733,6 +749,30 @@ impl<'de> Deserialize<'de> for LightRecord {
 mod tests {
     use super::*;
     use hl_core::AgentEvent;
+
+    #[test]
+    fn the_logs_that_changed_last_are_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("projects/code");
+        std::fs::create_dir_all(&project).unwrap();
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100_000);
+        for i in 0..CANDIDATES + 50 {
+            // The names are in another order than the times.
+            let file = std::fs::File::create(project.join(format!("{}.jsonl", i * 7 % 450)));
+            let time = start + std::time::Duration::from_secs(i as u64);
+            file.unwrap().set_modified(time).unwrap();
+        }
+        let kept: Vec<_> = files(home.path())
+            .into_iter()
+            .map(|(_, path)| path.file_stem().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        let expected: Vec<_> = (0..CANDIDATES + 50)
+            .rev()
+            .take(super::super::PER_STORE)
+            .map(|i| (i * 7 % 450).to_string())
+            .collect();
+        assert_eq!(kept, expected);
+    }
 
     #[test]
     fn reads_a_claude_project_session() {

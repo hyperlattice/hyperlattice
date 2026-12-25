@@ -30,13 +30,19 @@ await Promise.all(
     const text = await readFile(join(folder, file), "utf8");
     for (const { 0: name, index } of text.matchAll(LEFT)) {
       const about = text.slice(Math.max(0, index - 40), index + 50).replaceAll("\n", " ");
-      // `Origin.tsx` says what the app is based on.
-      if (KEPT.has(name) || /Based on T3 Code|built on the T3 Code|by T3 Tools, Inc/.test(about)) continue;
+      // `Origin.tsx` says what the app is based on, and `recentThreads.ts` names the other app.
+      if (
+        KEPT.has(name) ||
+        /Based on T3 Code|built on the T3 Code|by T3 Tools, Inc|t3_code:\{name:/.test(about)
+      )
+        continue;
       found.set(`${name}\t${about}`, file);
     }
   }),
 );
 for (const [about, file] of found) console.error(`${file}\t${about}`);
 if (found.size > 0) {
-  throw new Error(`The app still has ${found.size} names of T3 Code. See apps/web/vite/rebrand.ts.`);
+  throw new Error(
+    `The app still has ${found.size} names of T3 Code. See apps/web/vite/rebrand.ts.`,
+  );
 }

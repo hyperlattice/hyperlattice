@@ -1,6 +1,6 @@
 import "./background.css";
 
-import { type Backdrop, createBackdrop } from "./backdrop";
+import type { Backdrop } from "./backdrop";
 import { getOptions, isShown, subscribeOptions } from "./options";
 
 const ATTRIBUTE = "data-hyperlattice-background";
@@ -27,11 +27,30 @@ export function startBackground(): void {
   const root = document.documentElement;
   let layer: HTMLElement | undefined;
   let backdrop: Backdrop | undefined;
+  /** What draws it. Most people have no background, so it is not loaded with the app. */
+  let drawing: typeof import("./backdrop") | undefined;
+  let loading = false;
+  const load = async () => {
+    if (loading) return;
+    loading = true;
+    try {
+      drawing = await import("./backdrop");
+      apply();
+    } catch (problem) {
+      fail(problem);
+    }
+    loading = false;
+  };
   const remove = () => {
     backdrop?.close();
     layer?.remove();
     backdrop = layer = undefined;
     root.removeAttribute(ATTRIBUTE);
+  };
+  const fail = (problem: unknown) => {
+    console.error("The background can't be shown.", problem);
+    remove();
+    setBroken(true);
   };
   const apply = () => {
     try {
@@ -41,12 +60,18 @@ export function startBackground(): void {
         setBroken(false);
         return;
       }
+      if (drawing === undefined) {
+        // Already see-through, or the app would change its look a moment after it opens.
+        root.setAttribute(ATTRIBUTE, options.area);
+        void load();
+        return;
+      }
       if (layer === undefined) {
         layer = document.createElement("div");
         layer.dataset.backdrop = "page";
         layer.ariaHidden = "true";
         document.body.prepend(layer);
-        backdrop = createBackdrop(layer, {
+        backdrop = drawing.createBackdrop(layer, {
           settled: (problem) => {
             if (problem !== null) {
               console.error("The background can't be shown.", problem);
@@ -61,9 +86,7 @@ export function startBackground(): void {
       if (!broken) root.setAttribute(ATTRIBUTE, options.area);
       backdrop?.update(options);
     } catch (problem) {
-      console.error("The background can't be shown.", problem);
-      remove();
-      setBroken(true);
+      fail(problem);
     }
   };
   subscribeOptions(apply);
