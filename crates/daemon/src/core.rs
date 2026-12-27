@@ -210,6 +210,8 @@ impl Core {
     fn serve(&mut self, incoming: &Receiver<Message>) -> Result<(), String> {
         let mut pruned = Instant::now();
         let mut ticked = Instant::now();
+        // Core owns the only writer, so an unchanged count means latest cannot have moved.
+        let mut published_changes = self.store.total_changes();
         loop {
             let mut next = match incoming.recv_timeout(TICK) {
                 Ok(message) => Some(message),
@@ -278,7 +280,11 @@ impl Core {
                     ));
                 }
             }
-            self.publish()?;
+            let changes = self.store.total_changes();
+            if changes != published_changes {
+                self.publish()?;
+                published_changes = changes;
+            }
         }
     }
 
