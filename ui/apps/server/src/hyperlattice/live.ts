@@ -20,7 +20,7 @@ import { SessionStore } from "../auth/SessionStore.ts";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { makeLiveRoom } from "./liveRoom.ts";
-import { audience, familyOf, SHARING } from "./sharing.ts";
+import { familyOf, readAudience, SHARING } from "./sharing.ts";
 import { guestLink, guestName } from "./subjects.ts";
 
 /** Each client drains its own queue. Drop a stalled connection rather than stall the room. */
@@ -80,7 +80,7 @@ export const liveRouteLayer = Layer.unwrap(
             shell === null ? Effect.succeed(null) : familyOf(threads, shell),
           ),
         ),
-      (family) => audience(baseDir, family),
+      () => readAudience(baseDir),
     );
 
     // A thread may move out of a shared project. Invalidate the lookup on a move
