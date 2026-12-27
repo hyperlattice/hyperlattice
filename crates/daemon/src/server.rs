@@ -623,13 +623,10 @@ async fn read<T: Send + 'static>(
 }
 
 pub(crate) fn cursor(store: &Store) -> Result<Cursor, String> {
-    let read = || -> rusqlite::Result<Cursor> {
-        Ok(Cursor {
-            log: store.log_id()?,
-            seq: store.latest()?,
-        })
-    };
-    read().map_err(|error| format!("event log: {error}"))
+    store
+        .cursor()
+        .map(|(log, seq)| Cursor { log, seq })
+        .map_err(|error| format!("event log: {error}"))
 }
 
 fn subscribe(store: &Store, after: Option<Cursor>) -> Result<Subscribed, String> {
