@@ -5,6 +5,13 @@ use std::collections::HashMap;
 
 type Actions = Vec<(LoopId, RequestId, LoopAction)>;
 
+fn observed_loops(d: &Snapshot, me: MachineId) -> impl Iterator<Item = &LoopState> {
+    d.state
+        .loops
+        .values()
+        .filter(move |s| d.joined(s, me) && s.role(me) >= Some(Role::Participant))
+}
+
 pub(super) fn start(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
     tokio::spawn(async move {
@@ -13,7 +20,11 @@ pub(super) fn start(shared: &Arc<Shared>) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let Some(shared) = weak.upgrade() else { return };
-            if shared.settings().paused || shared.loops.get().state.loops.is_empty() {
+            if shared.settings().paused {
+                continue;
+            }
+            if shared.loops.get().state.loops.is_empty() {
+                last = None;
                 continue;
             }
             let seq = *shared.latest.borrow();
@@ -27,6 +38,13 @@ pub(super) fn start(shared: &Arc<Shared>) {
                 }
                 refresh = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
                 last = None;
+            }
+            if observed_loops(&shared.loops.get(), shared.machine)
+                .next()
+                .is_none()
+            {
+                last = None;
+                continue;
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
             if shared.core.send(core::Message::Notes(tx)).is_err() {
@@ -57,15 +75,9 @@ fn collect(
     let now = Utc::now();
     let trees = store.worktrees().map_err(err)?;
     let threads = store.threads().map_err(err)?;
-    let states = {
-        let d = shared.loops.get();
-        d.state
-            .loops
-            .values()
-            .filter(|s| d.joined(s, me) && s.role(me) >= Some(Role::Participant))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
+    let states = observed_loops(&shared.loops.get(), me)
+        .cloned()
+        .collect::<Vec<_>>();
     let mut actions = vec![];
     for s in &states {
         let lid = s.info.id;
