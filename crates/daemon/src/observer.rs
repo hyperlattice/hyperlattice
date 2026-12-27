@@ -106,7 +106,7 @@ impl Observer {
     }
 
     pub fn look(&mut self, scope: &Scope) -> Result<Report, String> {
-        let root = self.root.clone();
+        let root = self.root.as_path();
         let started = Utc::now();
         let mut paths = match scope {
             Scope::Paths(paths) if self.known && paths.len() <= MAX_PATHSPECS => {
@@ -114,59 +114,52 @@ impl Observer {
             }
             _ => None,
         };
-        let mut status = git::status(&root, paths.as_deref())?;
+        let mut status = git::status(root, paths.as_deref())?;
         let moved = status.head != self.tree.head;
         if moved && paths.is_some() {
             // A checkout or commit affects files this scope does not name.
             paths = None;
-            status = git::status(&root, None)?;
+            status = git::status(root, None)?;
         }
 
-        let mut candidates: Vec<String> = status.dirty.iter().cloned().collect();
-        candidates.extend(
-            self.tracked
-                .keys()
-                .filter(|path| !status.dirty.contains(*path))
-                .filter(|path| {
-                    paths.as_ref().is_none_or(|scope| {
-                        scope.iter().any(|parent| {
-                            path.strip_prefix(parent.as_str())
-                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                        })
+        let clean = self.tracked.keys().filter(|path| {
+            !status.dirty.contains(*path)
+                && paths.as_ref().is_none_or(|scope| {
+                    scope.iter().any(|parent| {
+                        path.strip_prefix(parent.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     })
                 })
-                .cloned(),
-        );
-        candidates.retain(|path| !self.deny.denies(path));
-        let mut room = MAX_TRACKED.saturating_sub(self.tracked.len());
-        let before = candidates.len();
-        candidates.retain(|path| {
-            self.tracked.contains_key(path) || {
-                let fits = room > 0;
-                room = room.saturating_sub(1);
-                fits
-            }
         });
-        let skipped = before - candidates.len();
+        let mut room = MAX_TRACKED.saturating_sub(self.tracked.len());
+        let mut skipped = 0;
         // Read before asking Git anything else, so that a quick second write to the same
         // file is less likely to replace the content of the first.
         let mut contents = Vec::new();
-        for path in candidates {
-            let file = root.join(&path);
+        for path in status.dirty.iter().chain(clean) {
+            if self.deny.denies(path) {
+                continue;
+            }
+            let tracked = self.tracked.get(path);
+            if tracked.is_none() {
+                if room == 0 {
+                    skipped += 1;
+                    continue;
+                }
+                room -= 1;
+            }
+            let file = root.join(path);
             let stamp = stamp(&file);
-            let dirty = status.dirty.contains(&path);
+            let dirty = status.dirty.contains(path);
             if paths.is_none()
                 && dirty
                 && stamp.is_some()
-                && self
-                    .tracked
-                    .get(&path)
-                    .is_some_and(|tracked| tracked.stamp == stamp)
+                && tracked.is_some_and(|tracked| tracked.stamp == stamp)
             {
                 continue;
             }
             // Its writer may have locked it. The next event or sweep reads it.
-            let Ok(current) = read(&root, &path) else {
+            let Ok(current) = read(root, path) else {
                 continue;
             };
             let modified = stamp.map(|(modified, _)| DateTime::<Utc>::from(modified));
@@ -174,8 +167,8 @@ impl Observer {
                 // Written since Git called it clean. That write causes another look.
                 continue;
             }
-            let at = self.written_at(&path, &file);
-            contents.push((path, dirty, stamp, current, at));
+            let at = self.written_at(path, &file);
+            contents.push((path.clone(), dirty, stamp, current, at));
         }
 
         let unknown: Vec<String> = contents
@@ -184,36 +177,30 @@ impl Observer {
             .filter(|path| !self.tracked.contains_key(*path))
             .cloned()
             .collect();
-        let at_head = match &status.head {
-            Some(head) if self.known => git::files_at(&root, head, &unknown)?,
+        let mut at_head = match &status.head {
+            Some(head) if self.known => git::files_at(root, head, &unknown)?,
             _ => HashMap::new(),
         };
         // After a soft reset or an amended commit, files differ from the new `HEAD` without
         // having been written.
         let at_old_head = match &self.tree.head {
             Some(head) if moved && self.known => {
-                git::files_at(&root, head, &unknown).unwrap_or_default()
+                git::files_at(root, head, &unknown).unwrap_or_default()
             }
             _ => HashMap::new(),
         };
 
         let mut files = Vec::new();
         for (path, dirty, stamp, current, at) in contents {
-            let tracked = self.tracked.get(&path);
+            let tracked = self.tracked.get_mut(&path);
             let change = match (dirty, tracked) {
                 (true, Some(tracked)) if tracked.content == current => {
-                    self.tracked.insert(
-                        path,
-                        Tracked {
-                            content: current,
-                            stamp,
-                        },
-                    );
+                    tracked.stamp = stamp;
                     continue;
                 }
-                (true, Some(tracked)) => Some(tracked.content.clone()),
+                (true, Some(tracked)) => Some(tracked.content.take()),
                 (true, None) => {
-                    let head = at_head.get(&path).cloned().flatten();
+                    let head = at_head.remove(&path).flatten();
                     if self.known && head == current {
                         // Only its mode or line endings differ.
                         continue;
@@ -225,17 +212,12 @@ impl Observer {
                 }
                 // Committed, reverted, or replaced by a checkout.
                 (false, Some(tracked)) => {
-                    (!moved && tracked.content != current).then(|| tracked.content.clone())
+                    (!moved && tracked.content != current).then(|| tracked.content.take())
                 }
                 (false, None) => continue,
             };
             let change = change.map(|before| {
                 let (kind, body) = compare(before.as_ref(), current.as_ref());
-                let contents = [before.as_ref(), current.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
                 let change = FileChange {
                     worktree: self.tree.id,
                     path: path.clone(),
@@ -245,6 +227,7 @@ impl Observer {
                     after: current.as_ref().map(|content| content.hash.clone()),
                     author: Author::Unknown,
                 };
+                let contents = before.into_iter().chain(current.iter().cloned()).collect();
                 (at, change, contents)
             });
             let (change, contents) = match change {
@@ -417,6 +400,28 @@ mod tests {
         for scope in [paths(&["a.txt"]), Scope::Everything] {
             assert_eq!(changes(&observer.look(&scope).unwrap()), []);
         }
+    }
+
+    #[test]
+    fn explicit_events_reread_files_even_when_the_stamp_matches() {
+        let (_temp, root, mut observer) = observed(&[("a", "base")]);
+        let scope = paths(&["a"]);
+        write(&root, &[("a", "first")]);
+        observer.look(&scope).unwrap();
+        let file = root.join("a");
+        let modified = file.metadata().unwrap().modified().unwrap();
+        write(&root, &[("a", "other")]);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(stamp(&file), observer.tracked["a"].stamp);
+        let report = observer.look(&scope).unwrap();
+        assert_eq!(changes(&report), [("a", ChangeKind::Modified)]);
+        assert_eq!(report.files[0].contents[0].text(), Some("first"));
+        assert_eq!(report.files[0].contents[1].text(), Some("other"));
     }
 
     #[test]

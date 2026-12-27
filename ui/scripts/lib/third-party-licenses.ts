@@ -659,35 +659,45 @@ async function addBundledModulePackages(
   moduleIds: ReadonlyArray<string>,
   bundle: string,
 ): Promise<void> {
-  const scanned = new Set<string>();
-  for (const moduleId of moduleIds) {
+  const roots = new Map<string, ReturnType<typeof findPackageRoot>>();
+  const locate = async (moduleId: string) => {
     const filePath = moduleFilePath(moduleId);
-    if (!filePath) continue;
-    let found: Awaited<ReturnType<typeof findPackageRoot>>;
+    if (!filePath) return null;
     try {
       // Resolve symlinks before grouping: neighbouring links can point into different packages.
       const resolved = await NodeFSP.realpath(filePath);
       const directory = NodePath.dirname(resolved);
-      if (scanned.has(directory)) continue;
-      scanned.add(directory);
-      found = await findPackageRoot(resolved);
+      let root = roots.get(directory);
+      if (!root) {
+        root = findPackageRoot(resolved);
+        roots.set(directory, root);
+      }
+      return await root;
     } catch (error) {
       const code = isRecord(error) && typeof error.code === "string" ? error.code : null;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
       throw error;
     }
-    if (!found || typeof found.packageJson.name !== "string") continue;
-    if (found.packageJson.name.startsWith(FIRST_PARTY_PACKAGE_PREFIX)) continue;
-    const identity = packageIdentity(found.packageJson, found.packageRoot);
-    const existing = collection.byIdentity.get(identity);
-    if (existing) {
-      existing.bundles.add(bundle);
-    } else {
-      collection.byIdentity.set(identity, {
-        bundles: new Set([bundle]),
-        packageJson: found.packageJson,
-        packageRoot: found.packageRoot,
-      });
+  };
+
+  // Bound concurrent filesystem work and keep the original first package for each identity.
+  const batch = 32;
+  for (let offset = 0; offset < moduleIds.length; offset += batch) {
+    const packages = await Promise.all(moduleIds.slice(offset, offset + batch).map(locate));
+    for (const found of packages) {
+      if (!found || typeof found.packageJson.name !== "string") continue;
+      if (found.packageJson.name.startsWith(FIRST_PARTY_PACKAGE_PREFIX)) continue;
+      const identity = packageIdentity(found.packageJson, found.packageRoot);
+      const existing = collection.byIdentity.get(identity);
+      if (existing) {
+        existing.bundles.add(bundle);
+      } else {
+        collection.byIdentity.set(identity, {
+          bundles: new Set([bundle]),
+          packageJson: found.packageJson,
+          packageRoot: found.packageRoot,
+        });
+      }
     }
   }
 }

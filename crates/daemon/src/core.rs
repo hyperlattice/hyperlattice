@@ -31,7 +31,7 @@ const TURN_TIMEOUT: Duration = Duration::minutes(30);
 const SETTLE_WINDOW: Duration = Duration::hours(2);
 /// The interface lists sessions this old, though only those in the watched hours are followed.
 const LISTED: Duration = Duration::days(7);
-/// How many of them are stored in each tick. Every one waits for the disk.
+/// Bound work per tick. The batch shares one commit.
 const LISTED_AT_ONCE: usize = 20;
 const MAX_WORKTREES: usize = 32;
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -322,13 +322,11 @@ impl Core {
 
     /// Threads from before a restart are idle until their log says otherwise.
     fn restore_threads(&mut self) -> Result<(), String> {
-        for mut thread in self.store.threads().map_err(storage)? {
-            if thread.state != ThreadState::Idle {
-                thread.state = ThreadState::Idle;
-                self.store.save_thread(&thread).map_err(storage)?;
-            }
+        let mut active = self.store.active_threads().map_err(storage)?;
+        for thread in &mut active {
+            thread.state = ThreadState::Idle;
         }
-        Ok(())
+        self.store.save_threads(&active).map_err(storage)
     }
 
     /// Stores a few of the sessions that are too old to watch, so that they can be listed.
@@ -336,8 +334,7 @@ impl Core {
         if self.older.is_empty() {
             return Ok(());
         }
-        let stored = self.store.threads().map_err(storage)?;
-        let mut stored: HashMap<_, _> = stored.into_iter().map(|old| (old.id, old)).collect();
+        let mut changes = Vec::new();
         let mut children = None;
         for _ in 0..LISTED_AT_ONCE {
             let Some(found) = self.older.pop() else { break };
@@ -347,7 +344,7 @@ impl Core {
                 continue;
             }
             self.listed.insert(id, found.updated_at);
-            let thread = match stored.remove(&id) {
+            let thread = match self.store.thread(id).map_err(storage)? {
                 Some(old) if old.updated_at >= found.updated_at => continue,
                 Some(old) => Thread {
                     title: found.title,
@@ -356,9 +353,9 @@ impl Core {
                 },
                 None => thread(self.machine, &found, &mut children),
             };
-            self.store.save_thread(&thread).map_err(storage)?;
+            changes.push(thread);
         }
-        Ok(())
+        self.store.save_threads(&changes).map_err(storage)
     }
 
     fn set_blocked(&mut self, blocked: &BTreeSet<SessionId>) -> Result<(), String> {

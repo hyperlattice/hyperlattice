@@ -156,10 +156,13 @@ fn run(
         let scope = batch.into_scope(next_sweep);
         if matches!(scope, Scope::Everything) {
             last_git = Instant::now();
-            next_sweep = last_git + timing.sweep;
         }
         if !look(&scope) {
             return;
+        }
+        // A slow scan should not immediately trigger another idle sweep.
+        if matches!(scope, Scope::Everything) {
+            next_sweep = Instant::now() + timing.sweep;
         }
     }
 }
@@ -198,9 +201,11 @@ impl Batch {
 fn wait_until_free(root: &Path) -> bool {
     let started = Instant::now();
     let mut waited = false;
-    while git::is_busy(root) && started.elapsed() < MAX_BUSY {
+    let mut delay = Duration::from_millis(50);
+    while started.elapsed() < MAX_BUSY && git::is_busy(root) {
         waited = true;
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(delay.min(MAX_BUSY.saturating_sub(started.elapsed())));
+        delay = (delay * 2).min(Duration::from_millis(400));
     }
     waited
 }

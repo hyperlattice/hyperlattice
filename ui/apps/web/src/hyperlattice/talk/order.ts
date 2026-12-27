@@ -1,3 +1,4 @@
+import { sameJson } from "../sameJson";
 import type { Message, MessageId } from "./talks";
 
 /** Someone who writes again soon after gets no new heading. */
@@ -50,10 +51,15 @@ export function keepUnchanged<
   Page extends { readonly messages: readonly { readonly id: string }[]; readonly more: boolean },
 >(before: Page | null, after: Page): Page {
   if (before === null) return after;
-  const known = new Map(before.messages.map((message) => [message.id, message]));
-  const messages = after.messages.map((message) => {
-    const old = known.get(message.id);
-    return old && JSON.stringify(old) === JSON.stringify(message) ? old : message;
+  // Most refreshes keep the same order. Index by ID only when the page shifts.
+  let known: Map<string, Page["messages"][number]> | undefined;
+  const messages = after.messages.map((message, index) => {
+    let old = before.messages[index];
+    if (old?.id !== message.id) {
+      known ??= new Map(before.messages.map((item) => [item.id, item]));
+      old = known.get(message.id);
+    }
+    return old && sameJson(old, message) ? old : message;
   });
   const same =
     before.more === after.more &&

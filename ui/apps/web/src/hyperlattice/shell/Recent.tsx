@@ -29,6 +29,7 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { AppIcon } from "../apps/AppIcon";
+import { sameJson } from "../sameJson";
 import { lastRows, rememberRows } from "./lastRows";
 import { DAYS, type Machine, type Recent as AppRow, recentIn, type Session } from "./recentThreads";
 import { usePoll } from "./usePoll";
@@ -74,7 +75,7 @@ export function useRecent(
       ask<string[]>("own_sessions").catch(() => []),
     ]);
     const rows = recentIn(found, machines, own);
-    if (before && JSON.stringify(before) === JSON.stringify(rows)) return before;
+    if (before && sameJson(before, rows)) return before;
     rememberRows(rows, machines);
     return rows;
   }, 5000);

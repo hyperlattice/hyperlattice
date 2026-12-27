@@ -193,7 +193,13 @@ impl Follower {
             self.position = length;
             return Ok(());
         }
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let new = length - self.position;
+        if new == 0 {
+            return Ok(());
+        }
+        // Most polls find a few records, and a thread can have many subagent logs.
+        let capacity = new.clamp(1024, 64 * 1024) as usize;
+        let mut reader = BufReader::with_capacity(capacity, file);
         reader.seek(SeekFrom::Start(self.position)).map_err(error)?;
         let mut line = Vec::new();
         loop {

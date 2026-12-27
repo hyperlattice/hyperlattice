@@ -17,7 +17,7 @@ use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Child;
 use tokio::task::JoinSet;
@@ -228,10 +228,46 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
              Tailscale address, or ssh://user@{host}"
         ));
     }
+    let first = allowed.first().ok_or("it has no address")?.is_ipv6();
+    let (preferred, fallback): (Vec<_>, Vec<_>) = allowed
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == first);
+    if fallback.is_empty() {
+        return connect_family(preferred).await;
+    }
+    first_route(connect_family(preferred), connect_family(fallback)).await
+}
+
+/// Give the resolver's preferred family a head start. If that route stalls, a
+/// reachable address in the other family need not wait for its full timeout.
+/// Dropping the losing future also stops any pending Tailscale lookup.
+async fn first_route<T>(
+    preferred: impl Future<Output = Result<T, String>>,
+    fallback: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(preferred, fallback);
+    match tokio::time::timeout(Duration::from_millis(250), &mut preferred).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(_)) => return fallback.await,
+        Err(_) => {}
+    }
+    tokio::select! {
+        result = &mut preferred => match result {
+            Ok(stream) => Ok(stream),
+            Err(_) => fallback.await,
+        },
+        result = &mut fallback => match result {
+            Ok(stream) => Ok(stream),
+            Err(_) => preferred.await,
+        }
+    }
+}
+
+async fn connect_family(addresses: Vec<SocketAddr>) -> Result<TcpStream, String> {
     let mut problem = "it has no address".to_owned();
-    for address in allowed {
+    for address in addresses {
         if !on_tailnet(address.ip()).await {
-            problem="Tailscale could not identify this machine. Check that tailscale is on PATH or use SSH".into();
+            problem = "Tailscale could not identify this machine. Check that tailscale is on PATH or use SSH".into();
             continue;
         }
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
@@ -243,10 +279,8 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     Err(problem)
 }
 
-async fn open<S>(stream: S) -> Result<Wire, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+async fn open(stream: TcpStream) -> Result<Wire, String> {
+    let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_REPLY_BYTES))
         .max_frame_size(Some(MAX_REPLY_BYTES));
@@ -309,7 +343,9 @@ async fn tunnel(
                 "ssh: {reason}. Check that `ssh {target}` works without a password"
             ));
         }
-        if let Ok(stream) = TcpStream::connect(local).await {
+        // Windows retries a closed port long after ssh starts listening.
+        // Bound each loopback probe while retaining the tunnel deadline.
+        if let Ok(stream) = crate::client::reach(local).await {
             if let Some(mut errors) = errors {
                 // Otherwise `ssh` stops once the pipe is full.
                 tokio::spawn(async move {
@@ -418,6 +454,21 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, source: IpAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_uses_a_fallback_only_on_failure_or_delay() {
+        let result = first_route(async { Ok(1) }, async { panic!("unnecessary dial") }).await;
+        assert_eq!(result, Ok(1));
+        let result = first_route(async { Err("offline".into()) }, async { Ok(2) }).await;
+        assert_eq!(result, Ok(2));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            first_route(std::future::pending(), async { Ok(3) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(3));
+    }
 
     #[test]
     fn addresses_are_read_and_written() {

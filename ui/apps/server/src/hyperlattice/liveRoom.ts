@@ -48,7 +48,7 @@ function canSee(to: Window, from: Window) {
 
 export function makeLiveRoom(
   lookUp: (thread: ThreadId) => Effect.Effect<Family | null>,
-  audience: (family: Family) => ReadonlySet<string>,
+  readAudience: () => (family: Family) => ReadonlySet<string>,
 ) {
   const listed = (links: ReadonlySet<string>) => JSON.stringify([...links].sort());
   const windows = new Set<Window>();
@@ -82,8 +82,11 @@ export function makeLiveRoom(
   // Never replay a private draft when a thread becomes shared. Affected windows rejoin
   // with a fresh lookup, as they do when the daemon closes links on a permissions change.
   function refreshSharing() {
+    let audience: ReturnType<typeof readAudience> | undefined;
     for (const client of windows) {
-      if (client.family && listed(audience(client.family)) !== client.audience) client.close();
+      if (!client.family) continue;
+      audience ??= readAudience();
+      if (listed(audience(client.family)) !== client.audience) client.close();
     }
   }
 
@@ -170,7 +173,7 @@ export function makeLiveRoom(
         const family = msg.thread ? yield* lookUp(msg.thread) : null;
         client.opening = null;
         if (!windows.has(client)) return;
-        const readers = family ? audience(family) : new Set<string>();
+        const readers = family ? readAudience()(family) : new Set<string>();
         const allowed = family !== null && (client.link === null || readers.has(client.link));
         client.family = allowed ? family : null;
         client.audience = listed(readers);

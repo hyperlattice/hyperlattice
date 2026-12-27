@@ -7,7 +7,7 @@ mod apps;
 #[cfg_attr(not(windows), path = "no_windows.rs")]
 mod windows;
 
-use hl_daemon::client::Client;
+use hl_daemon::client::{Client, Error as ClientError};
 use hl_daemon::launch;
 use hl_daemon::protocol::Call;
 use hyperlattice::daemon_cli;
@@ -36,6 +36,8 @@ const TITLEBAR: &str = concat!(
 
 #[derive(Default)]
 struct Opened {
+    /// Idle authenticated connections for independent, read-only refreshes.
+    readers: Mutex<Vec<Client>>,
     /// The server's own address. No other page may load in the window.
     interface: Mutex<Option<Url>>,
     /// A `hyperlattice://` link that the interface has not picked up yet.
@@ -60,6 +62,39 @@ async fn daemon(paths: &Paths) -> Result<Client, String> {
     Ok(daemon)
 }
 
+impl Opened {
+    /// A refresh may wait for a peer. Never queue another window behind it, and only
+    /// retry reads when a cached connection has gone away (e.g. a daemon restart).
+    async fn read(
+        &self,
+        call: Call,
+        connect: impl Future<Output = Result<Client, String>>,
+    ) -> Result<Value, String> {
+        let idle = lock(&self.readers).pop();
+        if let Some(mut cached) = idle {
+            match cached.call(call.clone()).await {
+                Ok(value) => {
+                    self.recycle(cached);
+                    return Ok(value);
+                }
+                Err(ClientError::Closed) => (),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let mut client = connect.await?;
+        let value = client.call(call).await.map_err(|error| error.to_string())?;
+        self.recycle(client);
+        Ok(value)
+    }
+
+    fn recycle(&self, client: Client) {
+        let mut idle = lock(&self.readers);
+        if idle.len() < 4 {
+            idle.push(client);
+        }
+    }
+}
+
 /// What the interface was signed in with before. A cookie is for a host, whatever the port.
 fn cookies(webview: &Webview) -> String {
     let host = Url::parse("http://127.0.0.1/").ok();
@@ -78,36 +113,52 @@ async fn open_workspace(
     paths: State<'_, Paths>,
     opened: State<'_, Opened>,
 ) -> Result<(), String> {
-    let known = daemon(&paths)
-        .await?
-        .call::<Option<Url>>(Call::ResumeWorkspace {
-            cookies: cookies(&webview),
-        })
-        .await;
+    let mut client = daemon(&paths).await?;
+    let cookies = cookies(&webview);
+    let known = if cookies.is_empty() {
+        None
+    } else {
+        match client
+            .call::<Option<Url>>(Call::ResumeWorkspace { cookies })
+            .await
+        {
+            Ok(url) => url,
+            // A daemon from before an update can hang up on a call it doesn't know.
+            Err(_) => {
+                client = daemon(&paths).await?;
+                None
+            }
+        }
+    };
     let address = match known {
-        Ok(Some(address)) => address,
-        // Whatever is wrong, this says it too. A daemon from before an update hangs up on a call
-        // that it doesn't know.
-        _ => self::daemon(&paths)
-            .await?
+        Some(address) => address,
+        None => client
             .call(Call::OpenWorkspace)
             .await
             .map_err(|error| error.to_string())?,
     };
+    opened.recycle(client);
     *lock(&opened.interface) = Some(address.clone());
     webview.navigate(address).map_err(|error| error.to_string())
 }
 
 /// Passes on what the People section asks for.
 #[tauri::command]
-async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
+async fn links(
+    paths: State<'_, Paths>,
+    opened: State<'_, Opened>,
+    call: Call,
+) -> Result<Value, String> {
     match call {
         Call::Links
         | Call::Machines
         | Call::Threads
         | Call::OwnSessions
         | Call::Chat { .. }
-        | Call::InviteDevice { .. }
+        | Call::Talks { .. }
+        | Call::Talk { .. }
+        | Call::Apps => return opened.read(call, daemon(&paths)).await,
+        Call::InviteDevice { .. }
         | Call::WithdrawInvite { .. }
         | Call::ReadInvite { .. }
         | Call::AcceptInvite { .. }
@@ -118,12 +169,9 @@ async fn links(paths: State<'_, Paths>, call: Call) -> Result<Value, String> {
         | Call::ShareAi { .. }
         | Call::Introduce { .. }
         | Call::Pause { .. }
-        | Call::Talks { .. }
-        | Call::Talk { .. }
         | Call::Tell { .. }
         | Call::Heard { .. }
         | Call::EndTalk { .. }
-        | Call::Apps
         | Call::AddApp { .. }
         | Call::RemoveApp { .. }
         | Call::QuitApp { .. } => {}
@@ -356,4 +404,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_daemon::protocol::{Message, Request};
+    use hl_daemon::wire::Wire;
+
+    #[tokio::test]
+    async fn refreshes_reuse_a_connection_then_recover_after_restart() {
+        let opened = Opened::default();
+        for _ in 0..2 {
+            let (wire, mut peer) = Wire::pair();
+            let serve = tokio::spawn(async move {
+                for expected in 1..=2 {
+                    let text = peer.incoming.recv().await.unwrap();
+                    let request: Request = serde_json::from_str(&text).unwrap();
+                    assert_eq!(request.id, expected);
+                    let reply = Message::Reply {
+                        id: expected,
+                        result: Value::from(expected),
+                    };
+                    peer.outgoing
+                        .send(serde_json::to_string(&reply).unwrap())
+                        .await
+                        .unwrap();
+                }
+            });
+            assert_eq!(
+                opened
+                    .read(Call::Links, async { Ok(Client::over(wire)) })
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                opened
+                    .read(Call::Links, async { panic!("unexpected connection") })
+                    .await
+                    .unwrap(),
+                2
+            );
+            serve.await.unwrap();
+        }
+    }
 }

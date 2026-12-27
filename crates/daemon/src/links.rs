@@ -207,6 +207,7 @@ pub(crate) struct Links {
     paused: AtomicBool,
     endpoint: tokio::sync::Mutex<Option<Endpoint>>,
     connections: Mutex<HashMap<EndpointId, Vec<Connection>>>,
+    greeting: Mutex<HashSet<EndpointId>>,
     /// Links whose local address is being served.
     served: Mutex<HashSet<EndpointId>>,
     talks: talk::Talks,
@@ -398,6 +399,7 @@ impl Links {
             endpoint: tokio::sync::Mutex::default(),
             connections: Mutex::default(),
             served: Mutex::default(),
+            greeting: Mutex::default(),
             talks: talk::Talks::load(home)?,
         };
         // The file may be older than the links, so nobody may come in before it is right.
@@ -499,6 +501,12 @@ impl Links {
         let saved = lock(&self.saved);
         let now = Utc::now();
         !saved.links.is_empty() || saved.invites.iter().any(|invite| invite.expires_at > now)
+    }
+
+    // A dial can outlast several maintenance ticks. Only suppress duplicate
+    // background greetings, never a user's invitation or sign-in attempt.
+    fn begin_greeting(&self, id: EndpointId) -> bool {
+        lock(&self.greeting).insert(id)
     }
 
     fn live(&self, id: EndpointId) -> Option<Connection> {
@@ -653,8 +661,13 @@ pub(crate) fn start(shared: &Arc<Shared>) {
                                 serve(&shared, &link);
                             }
                             if shared.links.live(link.id).is_none() {
-                                let shared = shared.clone();
-                                tokio::spawn(async move { greet(&shared, link.id).await });
+                                if shared.links.begin_greeting(link.id) {
+                                    let shared = shared.clone();
+                                    tokio::spawn(async move {
+                                        greet(&shared, link.id).await;
+                                        lock(&shared.links.greeting).remove(&link.id);
+                                    });
+                                }
                             } else {
                                 let shared = shared.clone();
                                 tokio::spawn(async move { talk::deliver(&shared, link.id).await });
@@ -791,6 +804,9 @@ fn join(
         shared.links.remember(connection);
     }
     retire(shared, before, &link);
+    if link.gets != Access::None {
+        serve(shared, &link);
+    }
     Ok(Answer::Card {
         from: card(shared),
         gives: link.gives,
@@ -811,7 +827,12 @@ fn introduce(saved: &mut Saved, peer: EndpointId, from: Card, gives: Access) -> 
     Some(person)
 }
 
-fn update(shared: &Shared, peer: EndpointId, from: Card, gives: Access) -> Result<Answer, String> {
+fn update(
+    shared: &Arc<Shared>,
+    peer: EndpointId,
+    from: Card,
+    gives: Access,
+) -> Result<Answer, String> {
     let Some(link) = shared.links.link(peer) else {
         return Ok(Answer::Stranger);
     };
@@ -823,6 +844,9 @@ fn update(shared: &Shared, peer: EndpointId, from: Card, gives: Access) -> Resul
         let person = shared
             .links
             .change(|saved| introduce(saved, peer, from, gives))?;
+        if person.is_some() && link.gets == Access::None && gives != Access::None {
+            serve(shared, &link);
+        }
         let before = link.person.id;
         let links = shared.links.links();
         if let Some(person) = person
@@ -942,11 +966,14 @@ async fn greet(shared: &Arc<Shared>, id: EndpointId) {
         gives: link.gives,
     };
     match request(shared, id, &ask).await {
-        Ok(Answer::Card { from, gives }) => {
-            if let Err(error) = update(shared, id, tidy(from), gives) {
-                note(error);
+        Ok(Answer::Card { from, gives }) => match update(shared, id, tidy(from), gives) {
+            Ok(Answer::Card { .. }) => {
+                let shared = shared.clone();
+                tokio::spawn(async move { talk::deliver(&shared, id).await });
             }
-        }
+            Err(error) => note(error),
+            _ => {}
+        },
         // It forgot this device while this one was away.
         Ok(Answer::Stranger) => {
             if let Err(error) = forget(shared, id).await {
@@ -1345,6 +1372,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let links = Links::load(&home(&dir), false).unwrap();
         Device { dir, links }
+    }
+
+    #[test]
+    fn slow_background_greetings_do_not_overlap_or_block_other_devices() {
+        let device = device();
+        let first = device.link(Access::Guest, &[]);
+        let second = device.link(Access::Guest, &[]);
+        assert!(device.links.begin_greeting(first));
+        assert!(!device.links.begin_greeting(first));
+        assert!(device.links.begin_greeting(second));
+        lock(&device.links.greeting).remove(&first);
+        assert!(device.links.begin_greeting(first));
     }
 
     impl Device {

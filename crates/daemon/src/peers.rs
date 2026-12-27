@@ -7,7 +7,7 @@ use crate::route::{self, Address, Listener, Route};
 use crate::server::{Home, Origin, Shared, json, write_private};
 use crate::{hub, loops};
 use chrono::Utc;
-use hl_core::{EventBody, Machine, MachineId, Thread, Worktree};
+use hl_core::{EventBody, LoopOp, Machine, MachineId, Thread, Worktree};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+const RECONCILE: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_secs(30);
 const OFFLINE: &str = "the machine is offline";
 
@@ -384,7 +385,7 @@ pub fn start(shared: &Arc<Shared>) {
             reconcile(&shared);
             tokio::select! {
                 _ = changed.changed() => {}
-                () = sleep(Duration::from_secs(3)) => {}
+                () = sleep(RECONCILE) => {}
             }
         }
     });
@@ -426,6 +427,7 @@ fn reconcile(shared: &Arc<Shared>) {
         requests.insert(id, tx.clone());
         let shared = shared.clone();
         tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
             let connection = async {
                 if let Some(Pairing {
                     address: Some(address),
@@ -472,7 +474,11 @@ fn reconcile(shared: &Arc<Shared>) {
                 }
             };
             tokio::select! { ()=connection=>{}, ()=revoked=>{} }
-            disconnect(&shared, id, &tx);
+            // Retry a lost established route immediately. Short-lived or failed
+            // attempts still wait for reconciliation to avoid a tight retry loop.
+            if disconnect(&shared, id, &tx) && started.elapsed() >= RECONCILE {
+                shared.peers.changed.send_replace(());
+            }
         });
     }
 }
@@ -604,19 +610,43 @@ async fn follow(
     }
 }
 
+// The peer server handles these three reads inline, in wire order. Keep a
+// separate deadline for each reply, including any intervening subscription events.
+async fn snapshot_data(
+    client: &mut Client,
+) -> Result<(Vec<Worktree>, Vec<Thread>, Vec<LoopOp>), ()> {
+    let (trees, threads, ops) = timeout(DEADLINE, async {
+        let trees = client.send(Call::Worktrees).await?;
+        let threads = client.send(Call::Threads).await?;
+        let ops = client.send(Call::LoopOps).await?;
+        Ok::<_, client::Error>((client.reply(trees).await?, threads, ops))
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    let threads = timeout(DEADLINE, client.reply(threads))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let ops = timeout(DEADLINE, client.reply(ops))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    Ok((trees, threads, ops))
+}
+
 async fn snapshot(shared: &Arc<Shared>, id: MachineId, client: &mut Client) -> Result<Cursor, ()> {
     let status: Status = ask(client, Call::Status).await?;
     if status.machine.id != id {
         return Err(());
     }
-    let trees: Vec<Worktree> = ask(client, Call::Worktrees).await?;
-    let threads: Vec<Thread> = ask(client, Call::Threads).await?;
+    let (trees, threads, ops) = snapshot_data(client).await?;
     if trees.iter().any(|t| t.machine != id || t.path.is_some())
         || threads.iter().any(|t| t.machine != id || t.cwd.is_some())
     {
         return Err(());
     }
-    let ops = ask(client, Call::LoopOps).await?;
+
     loops::receive(shared, id, ops).await;
     let mut registry = shared.peers.lock();
     let peer = registry.peers.get_mut(&id).ok_or(())?;
@@ -662,7 +692,7 @@ fn incoming(
     Ok(())
 }
 
-fn disconnect(shared: &Shared, id: MachineId, tx: &mpsc::Sender<Request>) {
+fn disconnect(shared: &Shared, id: MachineId, tx: &mpsc::Sender<Request>) -> bool {
     let mut registry = shared.peers.lock();
     if registry
         .requests
@@ -676,6 +706,59 @@ fn disconnect(shared: &Shared, id: MachineId, tx: &mpsc::Sender<Request>) {
             p.machine.online = false;
             shared.push(Message::Machine(p.machine.clone()));
             let _ = registry.save(&shared.home);
+            return true;
         }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::Wire;
+
+    #[tokio::test]
+    async fn snapshot_sends_all_reads_before_any_reply_and_preserves_events() {
+        let (wire, mut server) = Wire::pair();
+        let mut client = Client::over(wire);
+        let cursor = Cursor {
+            log: "peer".into(),
+            seq: 42,
+        };
+        {
+            let mut data = std::pin::pin!(snapshot_data(&mut client));
+            tokio::select! {
+                biased;
+                _ = &mut data => panic!("snapshot completed without replies"),
+                () = std::future::ready(()) => {}
+            }
+            let mut ids = Vec::new();
+            for expected in [Call::Worktrees, Call::Threads, Call::LoopOps] {
+                let request: crate::protocol::Request =
+                    serde_json::from_str(&server.incoming.try_recv().unwrap()).unwrap();
+                assert_eq!(
+                    std::mem::discriminant(&request.call),
+                    std::mem::discriminant(&expected)
+                );
+                ids.push(request.id);
+            }
+            server
+                .outgoing
+                .try_send(serde_json::to_string(&Message::Reset(cursor.clone())).unwrap())
+                .unwrap();
+            for id in ids {
+                let reply = Message::Reply {
+                    id,
+                    result: serde_json::json!([]),
+                };
+                server
+                    .outgoing
+                    .try_send(serde_json::to_string(&reply).unwrap())
+                    .unwrap();
+            }
+            drop(server.outgoing);
+            data.await.unwrap();
+        }
+        assert!(matches!(client.next().await, Ok(Message::Reset(next)) if next == cursor));
     }
 }

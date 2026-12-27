@@ -4,10 +4,9 @@ use crate::chat::{self, Agent};
 use crate::protocol::{Beginning, Call, Freedom, Message, NewThread, ThreadRequest};
 use crate::server::{Access, Shared, json};
 use crate::{peers, share};
-use hl_core::{MachineId, SessionId, Tool, Worktree};
+use hl_core::{MachineId, SessionId, Tool};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -177,7 +176,12 @@ async fn begin(
         let store = reader.reader()?;
         match from {
             Some(peer) => share::sees(&store, &reader, peer, worktree),
-            None => Ok(folder(&store.worktrees().unwrap_or_default(), worktree).is_some()),
+            None => Ok(store
+                .worktree(worktree)
+                .ok()
+                .flatten()
+                .and_then(|tree| tree.path)
+                .is_some()),
         }
     });
     if !shown.await.unwrap_or(false) {
@@ -241,10 +245,6 @@ async fn begin(
     Ok(state)
 }
 
-fn folder(trees: &[Worktree], id: hl_core::WorktreeId) -> Option<PathBuf> {
-    trees.iter().find(|tree| tree.id == id)?.path.clone()
-}
-
 /// Starts the agent and says so once its thread shows up.
 async fn run(shared: Arc<Shared>, id: String) {
     let result = launch(&shared, &id).await;
@@ -268,9 +268,12 @@ async fn launch(shared: &Arc<Shared>, id: &str) -> Result<SessionId, String> {
     let ThreadRequest { name, thread, .. } = request;
     let reader = shared.clone();
     let cwd = chat::blocking(move || {
-        let trees = reader.reader()?.worktrees();
-        let trees = trees.map_err(|error| format!("event log: {error}"))?;
-        folder(&trees, thread.worktree).ok_or_else(|| "this project's folder is gone".into())
+        reader
+            .reader()?
+            .worktree(thread.worktree)
+            .map_err(|error| format!("event log: {error}"))?
+            .and_then(|tree| tree.path)
+            .ok_or_else(|| "this project's folder is gone".into())
     })
     .await?;
     let text = if from.is_some() {
@@ -316,21 +319,28 @@ async fn launch(shared: &Arc<Shared>, id: &str) -> Result<SessionId, String> {
 
     let found = async {
         let native = (&mut native).await.map_err(|_| String::new())?;
+        let mut latest = shared.latest.clone();
         loop {
+            // Mark before looking so that a commit during the query wakes us too.
+            latest.borrow_and_update();
             let reader = shared.clone();
-            let native = native.clone();
-            let threads = chat::blocking(move || {
-                let threads = reader.reader()?.threads();
-                threads.map_err(|error| format!("event log: {error}"))
-            });
-            if let Some(thread) = threads
-                .await?
-                .into_iter()
-                .find(|thread| thread.native_id == native)
-            {
+            let id = native.clone();
+            let session = chat::blocking(move || {
+                let matches = reader
+                    .reader()?
+                    .thread_candidates(&id)
+                    .map_err(|error| format!("event log: {error}"))?;
+                Ok(matches.into_iter().find(|thread| thread.native_id == id))
+            })
+            .await?;
+            if let Some(thread) = session {
                 return Ok::<_, String>(thread.id);
             }
-            tokio::time::sleep(LOOK_AGAIN).await;
+            // A new session publishes a thread event. Keep the old fallback if a busy
+            // daemon has committed it but has not published the cursor yet.
+            if let Ok(Err(_)) = tokio::time::timeout(LOOK_AGAIN, latest.changed()).await {
+                return Err("the daemon stopped".into());
+            }
         }
     };
     tokio::pin!(found);

@@ -2,6 +2,7 @@ import { ThreadId, type LiveServerMessage } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { makeLiveRoom } from "./liveRoom.ts";
+import type { Family } from "./sharing.ts";
 
 const typing = { type: "typing", typing: { draft: { text: "planning", caret: 8 } } };
 const at = { x: 0.5, y: 0.4, anchor: "composer" };
@@ -10,12 +11,16 @@ const thread = ThreadId.make("chat");
 
 function setup() {
   const shared = new Set<string>([project]);
+  const readAudience = vi.fn(() => {
+    const snapshot = new Set(shared);
+    return ([{ project }]: Family) => new Set(snapshot.has(project) ? ["Sam", "Lee"] : []);
+  });
   const room = makeLiveRoom(
     (id) =>
       Effect.succeed([
         { id, project: id === "private" ? "personal" : project, created: 0, parent: null },
       ]),
-    ([{ project }]) => new Set(shared.has(project) ? ["Sam", "Lee"] : []),
+    readAudience,
   );
   function join(name: string | null, target: string = thread) {
     const messages: LiveServerMessage[] = [];
@@ -32,7 +37,7 @@ function setup() {
     send({ type: "open", thread: target });
     return { messages, send, stop, close: client.close };
   }
-  return { room, shared, join };
+  return { room, shared, join, readAudience };
 }
 
 describe("live room", () => {
@@ -108,6 +113,22 @@ describe("live room", () => {
     viewer.close();
     second.send(typing);
     expect(viewer.messages).toHaveLength(count + 1);
+  });
+
+  it("reads sharing once per active refresh and checks each window independently", () => {
+    const { room, shared, join, readAudience } = setup();
+    room.refreshSharing();
+    expect(readAudience).not.toHaveBeenCalled();
+    const guest = join("Lee");
+    const owner = join(null, "private");
+    readAudience.mockClear();
+    room.refreshSharing();
+    expect(readAudience).toHaveBeenCalledOnce();
+    shared.clear();
+    room.refreshSharing();
+    expect(readAudience).toHaveBeenCalledTimes(2);
+    expect(guest.stop).toHaveBeenCalledOnce();
+    expect(owner.stop).not.toHaveBeenCalled();
   });
 
   it("disconnects on project revocation, thread moves and deletion", () => {

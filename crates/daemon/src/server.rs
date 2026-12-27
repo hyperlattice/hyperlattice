@@ -398,12 +398,10 @@ async fn run_session(mut wire: Wire, shared: Arc<Shared>, origin: Origin) {
 
 /// Answers requests and sends events to someone who proved who they are.
 async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
-    let store = match shared.reader() {
-        Ok(store) => Arc::new(Mutex::new(store)),
-        Err(error) => return note(error),
-    };
+    // Many connections only ask for links, messages or workspace access.
+    let mut store = None;
     let mut latest = shared.latest.clone();
-    let mut pushes = shared.pushes.subscribe();
+    let mut pushes: Option<broadcast::Receiver<Message>> = None;
     let mut subscription: Option<u64> = None;
     let mut heard = tokio::time::Instant::now();
     loop {
@@ -417,18 +415,24 @@ async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
                 let stop = matches!((&call, access), (Call::Stop, Access::Owner));
                 let result = match call {
                     Call::Subscribe { after } => {
-                        read(&store, move |store| subscribe(store, after)).await.map(|subscribed| {
+                        if matches!(access, Access::Owner) && pushes.is_none() {
+                            // Listen before reading the cursor so a simultaneous push is not lost.
+                            pushes = Some(shared.pushes.subscribe());
+                        }
+                        read(&mut store, &shared, move |store| subscribe(store, after)).await.map(|subscribed| {
                             subscription = Some(subscribed.cursor.seq);
                             latest.mark_changed();
                             json(&subscribed)
                         })
                     }
+                    Call::Stop if matches!(access, Access::Owner) => Ok(Value::Null),
+                    Call::Settings if matches!(access, Access::Owner) => Ok(json(&shared.settings())),
                     call if is_quick(&call, access, shared.machine) => {
-                        let shared = shared.clone();
-                        read(&store, move |store| match access {
-                            Access::Owner => answer(store, &shared, call),
+                        let service = shared.clone();
+                        read(&mut store, &shared, move |store| match access {
+                            Access::Owner => answer(store, &service, call),
                             // Git and filesystem diagnostics can contain the local worktree path.
-                            Access::Peer(peer) => share::answer(store, &shared, peer, call)
+                            Access::Peer(peer) => share::answer(store, &service, peer, call)
                                 .map_err(|_| "this information is unavailable".to_owned()),
                         }).await
                     }
@@ -456,7 +460,7 @@ async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
                 }
                 if let Some(seq) = subscription {
                     let filter = shared.clone();
-                    let batch = read(&store, move |store| {
+                    let batch = read(&mut store, &shared, move |store| {
                         let Some((mut messages, seq)) = next_batch(store, seq)? else {
                             return Ok(None);
                         };
@@ -479,7 +483,7 @@ async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
                     }
                 }
             }
-            pushed = pushes.recv() => {
+            pushed = async { pushes.as_mut().unwrap().recv().await }, if pushes.is_some() => {
                 let message = match pushed {
                     Ok(message) => message,
                     // A client this far behind has to reload anyway.
@@ -591,16 +595,27 @@ fn storage(error: rusqlite::Error) -> String {
     format!("event log: {error}")
 }
 
+/// The exchange processes local reads in order. Move its connection to the blocking
+/// worker for the duration of each query, opening it there on first use.
 async fn read<T: Send + 'static>(
-    store: &Arc<Mutex<Store>>,
+    store: &mut Option<Store>,
+    shared: &Arc<Shared>,
     query: impl FnOnce(&Store) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        query(&store.lock().unwrap_or_else(|error| error.into_inner()))
+    let previous = store.take();
+    let shared = shared.clone();
+    let (reader, result) = tokio::task::spawn_blocking(move || {
+        let reader = match previous {
+            Some(reader) => reader,
+            None => shared.reader()?,
+        };
+        let result = query(&reader);
+        Ok::<_, String>((reader, result))
     })
     .await
-    .unwrap_or_else(|error| Err(format!("internal error: {error}")))
+    .map_err(|error| format!("internal error: {error}"))??;
+    *store = Some(reader);
+    result
 }
 
 pub(crate) fn cursor(store: &Store) -> Result<Cursor, String> {
@@ -670,11 +685,8 @@ fn is_quick(call: &Call, access: Access, here: MachineId) -> bool {
             Call::Status
             | Call::Threads
             | Call::Worktrees
-            | Call::Machines
             | Call::SentDigests { .. }
-            | Call::Settings
             | Call::SaveSettings(_)
-            | Call::Stop
             | Call::Hello { .. }
             | Call::Pair { .. }
             | Call::Subscribe { .. },
@@ -705,18 +717,11 @@ fn answer(store: &Store, shared: &Shared, call: Call) -> Result<Value, String> {
             worktrees.extend(peers::worktrees(shared));
             json(&worktrees)
         }
-        Call::Machines => {
-            let mut machines = vec![shared.machine()];
-            machines.extend(peers::machines(shared));
-            json(&machines)
-        }
         Call::Changes(query) => json(&query::changes(store, query)?),
         Call::Diff { worktree, base, .. } => json(&query::diff(store, worktree, base)?),
         Call::File { change, .. } => json(&query::revision(store, change)?),
-        Call::Settings => json(&shared.settings()),
         Call::SentDigests { loop_id } => share::digest_preview(store, shared, loop_id)?,
         Call::SaveSettings(settings) => json(&shared.save_settings(settings)?),
-        Call::Stop => Value::Null,
         _ => return Err("unexpected request".into()),
     })
 }
@@ -749,6 +754,16 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
         | Call::Agent { .. } => loops::answer(shared, call).await,
         Call::Hub | Call::ManageHub { .. } | Call::JoinHub { .. } | Call::LeaveHub => {
             hub::answer(shared, call).await
+        }
+        Call::Machines => {
+            // The first lookup searches for installed programs, but never needs SQLite.
+            let shared = shared.clone();
+            chat::blocking(move || {
+                let mut machines = vec![shared.machine()];
+                machines.extend(peers::machines(&shared));
+                Ok(json(&machines))
+            })
+            .await
         }
         Call::OpenWorkspace => links::open(&shared.workspace).await.map(|url| json(&url)),
         Call::ResumeWorkspace { cookies } => {

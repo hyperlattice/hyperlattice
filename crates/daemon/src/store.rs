@@ -173,6 +173,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS threads (
                  id TEXT PRIMARY KEY, start INTEGER NOT NULL, body TEXT NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS threads_by_native_id
+                 ON threads (json_extract(body, '$.native_id'));
              CREATE TABLE IF NOT EXISTS loop_ops (
                  request TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL
              );
@@ -320,7 +322,6 @@ impl Store {
         thread: &Thread,
         logs: &[(String, u64)],
     ) -> Result<Option<Event>> {
-        let id = thread.id.to_string();
         let start = self.latest()?;
         let transaction = self.connection.transaction()?;
         for (log, position) in logs {
@@ -330,36 +331,25 @@ impl Store {
                 params![log, *position as i64],
             )?;
         }
-        let stored: Option<String> = transaction
-            .query_row("SELECT body FROM threads WHERE id = ?1", [&id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        transaction.execute(
-            "INSERT INTO threads (id, start, body) VALUES (?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-            params![id, start as i64, json(thread)?],
-        )?;
-        // The last-activity time moves with every log line and is not worth an event.
-        let unchanged = stored
-            .and_then(|text| serde_json::from_str::<Thread>(&text).ok())
-            .is_some_and(|stored| {
-                Thread {
-                    updated_at: thread.updated_at,
-                    ..stored
-                } == *thread
-            });
-        let event = if unchanged {
-            None
-        } else {
-            Some(insert(
-                &transaction,
-                thread.updated_at,
-                EventBody::Thread(thread.clone()),
-            )?)
-        };
+        let event = write_thread(&transaction, thread, start)?;
         transaction.commit()?;
         Ok(event)
+    }
+
+    /// Discovery and restart can change many threads at once. Share one durable commit,
+    /// keeping the same event order and starting cursors as individual saves.
+    pub(crate) fn save_threads(&mut self, threads: &[Thread]) -> Result<()> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let mut start = self.latest()?;
+        let transaction = self.connection.transaction()?;
+        for thread in threads {
+            if let Some(event) = write_thread(&transaction, thread, start)? {
+                start = event.seq;
+            }
+        }
+        transaction.commit()
     }
 
     pub fn attribute(&mut self, change: u64, author: Author) -> Result<Event> {
@@ -458,15 +448,25 @@ impl Store {
     }
 
     pub fn thread(&self, id: SessionId) -> Result<Option<Thread>> {
+        read_thread(&self.connection, &id.to_string())
+    }
+
+    /// An agent may identify itself by its provider's session ID or our thread ID.
+    /// The same native ID can appear in more than one account.
+    pub(crate) fn thread_candidates(&self, native: &str) -> Result<Vec<Thread>> {
         self.connection
-            .query_row(
-                "SELECT body FROM threads WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|text| serde_json::from_str(&text).map_err(invalid))
-            .transpose()
+            .prepare_cached(
+                "SELECT body FROM threads
+                 WHERE json_extract(body, '$.native_id') = ?1 OR id = ?1 ORDER BY rowid",
+            )?
+            .query_map([native], |row| {
+                serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(invalid)
+            })?
+            .collect()
+    }
+
+    pub(crate) fn active_threads(&self) -> Result<Vec<Thread>> {
+        self.documents("SELECT body FROM threads WHERE json_extract(body, '$.state') IS NOT 'idle'")
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
@@ -488,8 +488,10 @@ impl Store {
 
     fn documents<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let mut statement = self.connection.prepare_cached(sql)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|text| serde_json::from_str(&text?).map_err(invalid))
+        statement
+            .query_map([], |row| {
+                serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(invalid)
+            })?
             .collect()
     }
 
@@ -727,6 +729,46 @@ fn invalid(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::E
 fn json(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn read_thread(connection: &Connection, id: &str) -> Result<Option<Thread>> {
+    connection
+        .prepare_cached("SELECT body FROM threads WHERE id = ?1")?
+        .query_row([id], |row| {
+            serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(invalid)
+        })
+        .optional()
+}
+
+fn write_thread(
+    transaction: &Transaction<'_>,
+    thread: &Thread,
+    start: u64,
+) -> Result<Option<Event>> {
+    let id = thread.id.to_string();
+    let stored = read_thread(transaction, &id)?;
+    if stored.as_ref() == Some(thread) {
+        return Ok(None);
+    }
+    transaction
+        .prepare_cached(
+            "INSERT INTO threads (id, start, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+        )?
+        .execute(params![id, start as i64, json(thread)?])?;
+    // Activity timestamps move with every log line and do not warrant an event.
+    if stored.is_some_and(|mut old| {
+        old.updated_at = thread.updated_at;
+        old == *thread
+    }) {
+        return Ok(None);
+    }
+    insert(
+        transaction,
+        thread.updated_at,
+        EventBody::Thread(thread.clone()),
+    )
+    .map(Some)
 }
 
 fn insert(transaction: &Transaction<'_>, at: DateTime<Utc>, body: EventBody) -> Result<Event> {
@@ -1106,10 +1148,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_thread_is_logged_only_when_readers_would_see_a_difference() {
-        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
-        let mut thread = Thread {
+    fn example_thread() -> Thread {
+        Thread {
             machine: MachineId::from_u128(1),
             id: SessionId::from_u128(1),
             tool: hl_core::Tool::Codex,
@@ -1121,7 +1161,59 @@ mod tests {
             cwd: Some("/x".into()),
             worktrees: vec![],
             updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_batch_preserves_starting_cursors_and_rolls_back_on_failure() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let first = example_thread();
+        let mut updated = first.clone();
+        updated.updated_at += chrono::Duration::seconds(1);
+        let second = Thread {
+            id: SessionId::from_u128(2),
+            state: hl_core::ThreadState::Blocked,
+            ..first.clone()
         };
+        let batch = [first.clone(), updated.clone(), second.clone()];
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON threads
+             WHEN json_extract(NEW.body, '$.state') = 'blocked'
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+            )
+            .unwrap();
+        assert!(store.save_threads(&batch).is_err());
+        assert_eq!(store.latest().unwrap(), 0);
+        assert!(store.threads().unwrap().is_empty());
+        store
+            .connection
+            .execute_batch("DROP TRIGGER reject_second")
+            .unwrap();
+        store.save_threads(&batch).unwrap();
+        assert_eq!(store.thread_start(first.id).unwrap(), Some(0));
+        assert_eq!(store.thread_start(second.id).unwrap(), Some(1));
+        assert_eq!(store.latest().unwrap(), 2);
+        assert_eq!(
+            store.active_threads().unwrap(),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(
+            store.thread_candidates("n").unwrap(),
+            [updated.clone(), second]
+        );
+        assert_eq!(
+            store.thread_candidates(&first.id.to_string()).unwrap(),
+            [updated]
+        );
+        assert!(store.thread_candidates("absent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_thread_is_logged_only_when_readers_would_see_a_difference() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let mut thread = example_thread();
         assert!(store.save_thread(&thread).unwrap().is_some());
         thread.updated_at += chrono::Duration::seconds(5);
         assert!(store.save_thread(&thread).unwrap().is_none());

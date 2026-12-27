@@ -280,18 +280,82 @@ enum CachedHeader {
     Claude {
         cwd: PathBuf,
         title: Option<String>,
+        #[serde(default)]
+        titles: Option<claude::Titles>,
     },
+}
+
+/// Where a header scan ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeaderEnd {
+    offset: u64,
+    /// Nothing after `offset` can change the header.
+    done: bool,
+}
+
+/// The part of a log that gave a cached header. Session logs only grow, so a log that still
+/// starts with this part needs no second read of it.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct HeaderPrefix {
+    offset: u64,
+    done: bool,
+    head_hash: u64,
+    boundary_hash: u64,
+}
+
+impl HeaderPrefix {
+    fn new(path: &Path, end: HeaderEnd) -> Option<Self> {
+        let (head_hash, boundary_hash) = source_hashes(path, end.offset)?;
+        Some(Self {
+            offset: end.offset,
+            done: end.done,
+            head_hash,
+            boundary_hash,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        source_hashes(path, self.offset) == Some((self.head_hash, self.boundary_hash))
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct CachedHeaderEntry {
     fingerprint: FileFingerprint,
     header: CachedHeader,
+    #[serde(default)]
+    prefix: Option<HeaderPrefix>,
+    /// Whether this scan asked for the log.
+    #[serde(skip)]
+    used: bool,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct HeaderScanCacheFile {
     entries: BTreeMap<String, CachedHeaderEntry>,
+    #[serde(skip)]
+    changed: bool,
+}
+
+impl HeaderScanCacheFile {
+    /// Removes the logs that this scan did not list, oldest first. The listed ones all stay,
+    /// because removing one means reading its header again in the next scan.
+    fn trim(&mut self, limit: usize) {
+        let surplus = self.entries.len().saturating_sub(limit);
+        if surplus == 0 {
+            return;
+        }
+        let mut unused: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.used)
+            .map(|(key, entry)| (entry.fingerprint.modified_key(), key.clone()))
+            .collect();
+        unused.sort_unstable();
+        for (_, key) in unused.into_iter().take(surplus) {
+            self.entries.remove(&key);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -318,12 +382,10 @@ impl HeaderScanCache {
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while file.entries.len() > Self::ENTRY_LIMIT {
-            let Some(oldest) = file.entries.keys().next().cloned() else {
-                break;
-            };
-            file.entries.remove(&oldest);
+        if !file.changed {
+            return;
         }
+        file.trim(Self::ENTRY_LIMIT);
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir) else {
             return;
         };
@@ -337,88 +399,68 @@ impl HeaderScanCache {
         drop(file);
     }
 
-    fn get(&self, key: &str, fingerprint: FileFingerprint) -> Option<CachedHeader> {
-        self.file
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
-            .get(key)
-            .filter(|entry| entry.fingerprint == fingerprint)
-            .map(|entry| entry.header.clone())
-    }
-
-    fn insert(&self, key: String, fingerprint: FileFingerprint, header: CachedHeader) {
-        self.file
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
-            .insert(
-                key,
-                CachedHeaderEntry {
-                    fingerprint,
-                    header,
-                },
-            );
-    }
-
-    pub(crate) fn codex(
-        &self,
+    /// The header of a log. `read` gets the header of the log's unchanged first part and the
+    /// place to go on from, if they are known.
+    fn header(
+        cache: Option<&Self>,
+        key: String,
         path: &Path,
         fingerprint: FileFingerprint,
-    ) -> Option<(String, PathBuf, Option<String>)> {
-        let key = format!("codex-v2:{}", path.display());
-        match self.get(&key, fingerprint) {
-            Some(CachedHeader::Codex { id, cwd, title }) => Some((id, cwd, title)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn insert_codex(
-        &self,
-        path: &Path,
-        fingerprint: FileFingerprint,
-        id: &str,
-        cwd: &Path,
-        title: Option<&str>,
-    ) {
-        self.insert(
-            format!("codex-v2:{}", path.display()),
-            fingerprint,
-            CachedHeader::Codex {
-                id: id.to_owned(),
-                cwd: cwd.to_path_buf(),
-                title: title.map(str::to_owned),
+        read: impl FnOnce(Option<(CachedHeader, u64)>) -> Option<(CachedHeader, Option<HeaderEnd>)>,
+    ) -> Option<CachedHeader> {
+        let Some(cache) = cache else {
+            return read(None).map(|(header, _)| header);
+        };
+        let known = cache.get(&key);
+        let (header, prefix) = match known {
+            Some(entry) if entry.fingerprint == fingerprint => return Some(entry.header),
+            Some(CachedHeaderEntry {
+                fingerprint: before,
+                header,
+                prefix: Some(prefix),
+                ..
+            }) if fingerprint.len > before.len && prefix.matches(path) => {
+                if prefix.done {
+                    (header, Some(prefix))
+                } else {
+                    let (header, end) = read(Some((header, prefix.offset)))?;
+                    (header, end.and_then(|end| HeaderPrefix::new(path, end)))
+                }
+            }
+            _ => {
+                let (header, end) = read(None)?;
+                (header, end.and_then(|end| HeaderPrefix::new(path, end)))
+            }
+        };
+        cache.insert(
+            key,
+            CachedHeaderEntry {
+                fingerprint,
+                header: header.clone(),
+                prefix,
+                used: true,
             },
         );
+        Some(header)
     }
 
-    pub(crate) fn claude(
-        &self,
-        path: &Path,
-        fingerprint: FileFingerprint,
-    ) -> Option<(PathBuf, Option<String>)> {
-        let key = format!("claude:{}", path.display());
-        match self.get(&key, fingerprint) {
-            Some(CachedHeader::Claude { cwd, title }) => Some((cwd, title)),
-            _ => None,
-        }
+    fn get(&self, key: &str) -> Option<CachedHeaderEntry> {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = file.entries.get_mut(key)?;
+        entry.used = true;
+        Some(entry.clone())
     }
 
-    pub(crate) fn insert_claude(
-        &self,
-        path: &Path,
-        fingerprint: FileFingerprint,
-        cwd: &Path,
-        title: Option<&str>,
-    ) {
-        self.insert(
-            format!("claude:{}", path.display()),
-            fingerprint,
-            CachedHeader::Claude {
-                cwd: cwd.to_path_buf(),
-                title: title.map(str::to_owned),
-            },
-        );
+    fn insert(&self, key: String, entry: CachedHeaderEntry) {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        file.entries.insert(key, entry);
+        file.changed = true;
     }
 }
 
@@ -3706,50 +3748,58 @@ fn contains_any_marker(line: &str, markers: &[&str]) -> bool {
     false
 }
 
-fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, file.take(HEADER_BYTES));
+fn scan_header(path: &Path, inspect: impl FnMut(&str) -> bool) -> Option<HeaderEnd> {
+    scan_header_from(path, 0, inspect)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HEADER_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads the header's lines from `start`, which must be the start of a line. Returns nothing if
+/// the last line is not complete yet, because `inspect` then saw a line that can still change.
+fn scan_header_from(
+    path: &Path,
+    start: u64,
+    mut inspect: impl FnMut(&str) -> bool,
+) -> Option<HeaderEnd> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let left = HEADER_BYTES.saturating_sub(start);
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(left));
+    let mut inspect_line = |line: &[u8]| std::str::from_utf8(line).is_ok_and(&mut inspect);
     let mut fragment = Vec::new();
+    let mut offset = start;
     loop {
-        let mut consume = 0;
-        let mut stop = false;
-        let mut end = false;
-        {
-            let buffer = match reader.fill_buf() {
-                Ok(buffer) => buffer,
-                Err(_) => break,
-            };
-            let mut inspect_line = |line: &[u8]| match std::str::from_utf8(line) {
-                Ok(line) => !inspect(line),
-                Err(_) => true,
-            };
-            if buffer.is_empty() {
-                if !fragment.is_empty() {
-                    stop = inspect_line(&fragment);
-                }
-                end = true;
-            } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
-                consume = newline + 1;
-                let chunk = &buffer[..consume];
-                if fragment.is_empty() {
-                    stop = inspect_line(chunk);
-                } else {
-                    append_capped(&mut fragment, chunk);
-                    stop = inspect_line(&fragment);
-                    fragment.clear();
-                }
-            } else {
-                consume = buffer.len();
-                append_capped(&mut fragment, buffer);
+        let buffer = reader.fill_buf().ok()?;
+        if buffer.is_empty() {
+            let complete = fragment.is_empty();
+            if !complete {
+                inspect_line(&fragment);
+            }
+            let done = offset >= HEADER_BYTES;
+            return (done || complete).then_some(HeaderEnd { offset, done });
+        }
+        let newline = memchr::memchr(b'\n', buffer);
+        let consume = newline.map_or(buffer.len(), |newline| newline + 1);
+        let chunk = &buffer[..consume];
+        let mut go_on = true;
+        if newline.is_some() && fragment.is_empty() {
+            go_on = inspect_line(chunk);
+        } else {
+            append_capped(&mut fragment, chunk);
+            if newline.is_some() {
+                go_on = inspect_line(&fragment);
+                fragment.clear();
             }
         }
-        if consume > 0 {
-            reader.consume(consume);
-        }
-        if stop || end {
-            break;
+        reader.consume(consume);
+        offset += consume as u64;
+        #[cfg(test)]
+        HEADER_BYTES_READ.with(|read| read.set(read.get() + consume as u64));
+        if !go_on {
+            return Some(HeaderEnd { offset, done: true });
         }
     }
 }
@@ -4390,6 +4440,174 @@ mod tests {
         let third = scan_cached(&stores, &cache);
         assert_eq!(third[1].title, "New name");
         assert_eq!(third, scan(&stores));
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn header_bytes_read<T>(work: impl FnOnce() -> T) -> (T, u64) {
+        HEADER_BYTES_READ.with(|read| read.set(0));
+        let result = work();
+        (result, HEADER_BYTES_READ.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn a_grown_claude_log_is_read_only_from_where_the_last_scan_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/code");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = project.join("main.jsonl");
+        let stores = Stores {
+            claude: vec![(
+                AccountRef::from_slot(AccountSlot::ClaudeMain),
+                dir.path().to_owned(),
+            )],
+            ..Stores::default()
+        };
+        let cache = dir.path().join("cache");
+        let filler = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            "x".repeat(1000)
+        );
+        let start = format!(
+            "{{\"type\":\"user\",\"cwd\":\"/code\",\"message\":{{\"content\":\"hello\"}}}}\n{}",
+            filler.repeat(500)
+        );
+        std::fs::write(&log, &start).unwrap();
+        let (found, read) = header_bytes_read(|| scan_cached(&stores, &cache));
+        assert_eq!(found[0].title, "hello");
+        assert_eq!(read, start.len() as u64);
+
+        // Each step has the title it leads to. The last one goes back to the generated title.
+        for (line, title) in [
+            (filler.as_str(), "hello"),
+            (
+                "{\"type\":\"ai-title\",\"aiTitle\":\"Made up\"}\n",
+                "Made up",
+            ),
+            (
+                "{\"type\":\"custom-title\",\"customTitle\":\"Chosen\"}\n",
+                "Chosen",
+            ),
+            (
+                "{\"type\":\"custom-title\",\"customTitle\":\"\"}\n",
+                "Made up",
+            ),
+        ] {
+            append(&log, line);
+            let (found, read) = header_bytes_read(|| scan_cached(&stores, &cache));
+            assert_eq!(found[0].title, title);
+            assert_eq!(found, scan(&stores));
+            assert_eq!(read, line.len() as u64);
+        }
+
+        // Past the limit, no line can change the header.
+        append(&log, &filler.repeat(2000));
+        assert_eq!(scan_cached(&stores, &cache), scan(&stores));
+        append(
+            &log,
+            "{\"type\":\"custom-title\",\"customTitle\":\"Too late\"}\n",
+        );
+        let (found, read) = header_bytes_read(|| scan_cached(&stores, &cache));
+        assert_eq!(read, 0);
+        assert_eq!(found, scan(&stores));
+
+        // Another log took its place.
+        let other = start.replace("hello", "other") + &filler.repeat(3000);
+        std::fs::write(&log, other).unwrap();
+        let (found, read) = header_bytes_read(|| scan_cached(&stores, &cache));
+        assert_eq!(found[0].title, "other");
+        assert_eq!(read, HEADER_BYTES);
+    }
+
+    #[test]
+    fn an_incomplete_last_line_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/code");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = project.join("main.jsonl");
+        let stores = Stores {
+            claude: vec![(
+                AccountRef::from_slot(AccountSlot::ClaudeMain),
+                dir.path().to_owned(),
+            )],
+            ..Stores::default()
+        };
+        let cache = dir.path().join("cache");
+        std::fs::write(
+            &log,
+            "{\"type\":\"user\",\"cwd\":\"/code\",\"message\":{\"content\":\"hello\"}}\n{\"type\":\"custom-title\",\"custom",
+        )
+        .unwrap();
+        assert_eq!(scan_cached(&stores, &cache)[0].title, "hello");
+        append(&log, "Title\":\"Renamed\"}");
+        assert_eq!(scan_cached(&stores, &cache)[0].title, "Renamed");
+        // The line was not finished, and what follows makes it invalid.
+        append(&log, "}\n");
+        let found = scan_cached(&stores, &cache);
+        assert_eq!(found[0].title, "hello");
+        assert_eq!(found, scan(&stores));
+    }
+
+    #[test]
+    fn a_grown_codex_log_with_a_complete_header_is_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let log = day.join("rollout-2026-01-01T00-00-00.jsonl");
+        let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s0\",\"cwd\":\"/code\"}}\n";
+        std::fs::write(&log, format!("{meta}{}", codex_turn(0))).unwrap();
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_owned(),
+            )],
+            ..Stores::default()
+        };
+        let cache = dir.path().join("cache");
+        assert_eq!(scan_cached(&stores, &cache)[0].title, "question 0");
+        append(&log, &codex_turn(1));
+        let (found, read) = header_bytes_read(|| scan_cached(&stores, &cache));
+        assert_eq!(read, 0);
+        assert_eq!(found, scan(&stores));
+    }
+
+    #[test]
+    fn a_full_header_cache_keeps_the_listed_logs_and_the_newest_others() {
+        let entry = |modified_secs, used| CachedHeaderEntry {
+            fingerprint: FileFingerprint {
+                len: 1,
+                modified_secs,
+                modified_nanos: 0,
+            },
+            header: CachedHeader::Claude {
+                cwd: "/code".into(),
+                title: None,
+                titles: None,
+            },
+            prefix: None,
+            used,
+        };
+        let mut file = HeaderScanCacheFile::default();
+        // The listed log comes first in the map and is the oldest.
+        for (key, modified, used) in [("a", 1, true), ("b", 3, false), ("c", 2, false)] {
+            file.entries.insert(key.into(), entry(modified, used));
+        }
+        file.trim(2);
+        assert_eq!(file.entries.keys().collect::<Vec<_>>(), ["a", "b"]);
+        file.trim(0);
+        assert_eq!(file.entries.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn header_caches_from_before_prefixes_still_load() {
+        let file: HeaderScanCacheFile = serde_json::from_str(
+            r#"{"entries":{"claude:x":{"fingerprint":{"len":1,"modified_secs":2,"modified_nanos":3},"header":{"kind":"claude","cwd":"/code","title":"t"}}}}"#,
+        )
+        .unwrap();
+        assert!(file.entries["claude:x"].prefix.is_none());
     }
 
     #[test]

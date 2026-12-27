@@ -72,7 +72,6 @@ pub fn answer(
     peer: MachineId,
     call: Call,
 ) -> Result<Value, String> {
-    let sight = Sight::open(store, shared, peer)?;
     let here = |machine: Option<MachineId>| match machine {
         Some(machine) if machine != shared.machine => {
             Err("ask that machine itself; this one only answers for its own files".to_owned())
@@ -88,11 +87,11 @@ pub fn answer(
             built_in_deny: BUILT_IN.iter().map(|&entry| entry.into()).collect(),
             cursor: cursor(store)?,
         }),
-        Call::Threads => json(&sight.threads()),
-        Call::Worktrees => json(&sight.worktrees()),
+        Call::Threads => json(&Sight::open(store, shared, peer)?.threads()),
+        Call::Worktrees => json(&Sight::for_trees(store, shared, peer)?.worktrees()),
         Call::Changes(query) => {
             here(query.machine)?;
-            json(&sight.changes(query)?)
+            json(&Sight::open(store, shared, peer)?.changes(query)?)
         }
         Call::Diff {
             machine,
@@ -100,14 +99,18 @@ pub fn answer(
             base,
         } => {
             here(machine)?;
-            json(&sight.diff(worktree, base)?)
+            json(&Sight::open(store, shared, peer)?.diff(worktree, base)?)
         }
         Call::File { machine, change } => {
             here(machine)?;
-            json(&sight.revision(change)?)
+            json(&Sight::open(store, shared, peer)?.revision(change)?)
         }
         Call::LoopOps => {
             let ops = loops::own_ops(store, shared, peer)?;
+            if ops.is_empty() {
+                return Ok(Value::Array(Vec::new()));
+            }
+            let sight = Sight::open(store, shared, peer)?;
             json(&sight.ops(ops, |op| sends(shared, peer, op))?)
         }
         _ => return Err("only the owner of this machine can do that".into()),
@@ -130,8 +133,12 @@ pub(crate) fn open_chat<'a>(
     if !shared.settings().open_chats.contains(&thread) {
         return Ok(None);
     }
-    let sight = Sight::open(store, shared, peer)?;
-    let trees = sight.threads.get(&thread).map(|t| t.worktrees.clone());
+    let sight = Sight::for_trees(store, shared, peer)?;
+    let trees = store
+        .thread(thread)
+        .map_err(storage)?
+        .and_then(|t| strip_thread(&sight.trees, t))
+        .map(|t| t.worktrees);
     Ok(trees.map(|trees| OpenChat { sight, trees }))
 }
 
@@ -142,7 +149,7 @@ pub(crate) fn sees(
     peer: MachineId,
     worktree: WorktreeId,
 ) -> Result<bool, String> {
-    let sight = Sight::open(store, shared, peer)?;
+    let sight = Sight::for_trees(store, shared, peer)?;
     let tree = sight.trees.get(&worktree);
     Ok(tree.is_some_and(|tree| tree.path.is_some()))
 }
@@ -255,6 +262,20 @@ type Allowed = HashSet<(WorktreeId, String)>;
 
 impl<'a> Sight<'a> {
     fn open(store: &'a Store, shared: &Shared, peer: MachineId) -> Result<Self, String> {
+        let mut sight = Self::for_trees(store, shared, peer)?;
+        if !sight.trees.is_empty() {
+            for thread in store.threads().map_err(storage)? {
+                if let Some(thread) = strip_thread(&sight.trees, thread) {
+                    sight.threads.insert(thread.id, thread);
+                }
+            }
+        }
+        Ok(sight)
+    }
+
+    /// Read current sharing rules for each request. Worktree queries and a single
+    /// open chat do not need to materialize the machine's entire session history.
+    fn for_trees(store: &'a Store, shared: &Shared, peer: MachineId) -> Result<Self, String> {
         Self::new(store, &shared.settings(), |repo| {
             loops::shares_repo(shared, peer, repo)
         })
@@ -266,7 +287,6 @@ impl<'a> Sight<'a> {
         in_loop: impl Fn(RepoId) -> bool,
     ) -> Result<Self, String> {
         let mut trees = HashMap::new();
-        let mut threads = HashMap::new();
         if !settings.paused && !settings.sharing.is_empty() {
             for tree in store.worktrees().map_err(storage)? {
                 let shown = match settings.sharing.get(&tree.id).copied().unwrap_or_default() {
@@ -279,19 +299,12 @@ impl<'a> Sight<'a> {
                 }
             }
         }
-        if !trees.is_empty() {
-            for thread in store.threads().map_err(storage)? {
-                if let Some(thread) = strip_thread(&trees, thread) {
-                    threads.insert(thread.id, thread);
-                }
-            }
-        }
         Ok(Self {
             store,
             paused: settings.paused,
             deny: settings.deny_list()?,
             trees,
-            threads,
+            threads: HashMap::new(),
         })
     }
 

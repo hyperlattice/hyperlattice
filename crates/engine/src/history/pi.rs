@@ -1,5 +1,5 @@
 use super::{
-    Builder, CachedHeader, Found, HeaderScanCache, SessionFile, SessionLogs, Source,
+    Builder, CachedHeader, Found, HeaderEnd, HeaderScanCache, SessionFile, SessionLogs, Source,
     collect_fingerprint_tree, lines, parallel_filter_map, scan_header, title_from,
 };
 use serde_json::Value;
@@ -15,23 +15,14 @@ pub(super) fn files(dir: &Path) -> Vec<SessionFile> {
 pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
     parallel_filter_map(&logs.files, |(stamp, path)| {
         let key = format!("pi:{}", path.display());
-        let (native_id, cwd, title) = match cache.and_then(|cache| cache.get(&key, *stamp)) {
-            Some(CachedHeader::Pi { id, cwd, title }) => (id, cwd, title),
-            _ => {
-                let (id, cwd, title) = header(path)?;
-                if let Some(cache) = cache {
-                    cache.insert(
-                        key,
-                        *stamp,
-                        CachedHeader::Pi {
-                            id: id.clone(),
-                            cwd: cwd.clone(),
-                            title: title.clone(),
-                        },
-                    );
-                }
-                (id, cwd, title)
-            }
+        let header = HeaderScanCache::header(cache, key, path, *stamp, |_| header(path))?;
+        let CachedHeader::Pi {
+            id: native_id,
+            cwd,
+            title,
+        } = header
+        else {
+            return None;
         };
         Some(Found {
             account: logs.account.clone(),
@@ -44,10 +35,10 @@ pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> V
     })
 }
 
-fn header(path: &Path) -> Option<(String, PathBuf, String)> {
+fn header(path: &Path) -> Option<(CachedHeader, Option<HeaderEnd>)> {
     let mut session = None;
     let mut title = None;
-    scan_header(path, |line| {
+    let end = scan_header(path, |line| {
         // A /name command can follow the opening prompt.
         if title.is_some() && !line.contains("\"session_info\"") {
             return true;
@@ -73,7 +64,8 @@ fn header(path: &Path) -> Option<(String, PathBuf, String)> {
         true
     });
     let (id, cwd) = session?;
-    Some((id, cwd, title.unwrap_or_else(|| "Pi session".into())))
+    let title = title.unwrap_or_else(|| "Pi session".into());
+    Some((CachedHeader::Pi { id, cwd, title }, end))
 }
 
 pub(super) fn text(content: &Value) -> String {

@@ -70,10 +70,14 @@ export const familyOf = Effect.fnUntraced(function* (
 export const sees = (shares: Shares, family: Family) =>
   seesThread(shares, family[0], (id) => family.find((thread) => thread.id === id));
 
-/** The guests who see a thread. */
-export const audience = (baseDir: string, family: Family): ReadonlySet<string> =>
-  new Set(
-    Object.entries(sharing(baseDir)).flatMap(([link, shares]) =>
-      sees(shares, family) ? [link] : [],
-    ),
-  );
+/** Take one snapshot for a single synchronous room refresh or thread open. */
+export function readAudience(baseDir: string) {
+  const guests = Object.entries(sharing(baseDir));
+  return (family: Family): ReadonlySet<string> => {
+    const links = new Set<string>();
+    for (const [link, shares] of guests) {
+      if (sees(shares, family)) links.add(link);
+    }
+    return links;
+  };
+}

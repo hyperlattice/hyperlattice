@@ -18,8 +18,11 @@ fn identify(shared: &Shared, caller: &Caller) -> Result<(Worktree, Thread), Stri
         .filter(|t| t.path.as_ref().is_some_and(|root| cwd.starts_with(root)))
         .max_by_key(|t| t.path.as_ref().map(|p| p.components().count()))
         .ok_or("No watched repository here")?;
-    let thread = store
-        .threads()
+    let candidates = match &caller.native_id {
+        Some(id) => store.thread_candidates(id),
+        None => store.threads(),
+    };
+    let thread = candidates
         .map_err(err)?
         .into_iter()
         .filter(|t| {

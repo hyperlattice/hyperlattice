@@ -103,3 +103,24 @@ it("keeps what did not change when a conversation is loaded again", () => {
   expect(keepUnchanged(before, { ...before, more: true }).more).toBe(true);
   expect(keepUnchanged(before, load(message("b", 1, { read: false }))).messages).toHaveLength(1);
 });
+
+it("reuses shifted room messages while updating nested calls", () => {
+  const roomMessage = (id: string, state = "called") => ({
+    id,
+    calls: [{ bot: "helper", state }],
+  });
+  const before = { messages: [roomMessage("a"), roomMessage("b")], more: true };
+  const after = keepUnchanged(before, {
+    messages: [roomMessage("older"), roomMessage("a"), roomMessage("b", "failed")],
+    more: false,
+  });
+  expect(after.messages[1]).toBe(before.messages[0]);
+  expect(after.messages[2]?.calls[0]?.state).toBe("failed");
+  expect(after.more).toBe(false);
+});
+
+it("detects removed and replaced fields even when the message ID stays the same", () => {
+  const before = { messages: [{ id: "a", read: true }], more: false };
+  const after = { messages: [{ id: "a", held: true }], more: false };
+  expect(keepUnchanged<typeof before | typeof after>(before, after)).toEqual(after);
+});

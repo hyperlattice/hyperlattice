@@ -1,6 +1,7 @@
 use super::{
-    Builder, Found, HeaderScanCache, OutputText, SessionFile, SessionLogs, Source, ToolDetail,
-    lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    Builder, CachedHeader, Found, HeaderEnd, HeaderScanCache, OutputText, SessionFile, SessionLogs,
+    Source, ToolDetail, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
+    user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -56,21 +57,16 @@ pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> V
     let names = thread_names(logs.home);
     parallel_filter_map(&logs.files, |(fingerprint, path)| {
         let fingerprint = *fingerprint;
-        let (id, cwd, first) = cache
-            .and_then(|cache| cache.codex(path, fingerprint))
-            .or_else(|| {
-                let parsed = header(path)?;
-                if let Some(cache) = cache {
-                    cache.insert_codex(
-                        path,
-                        fingerprint,
-                        &parsed.0,
-                        &parsed.1,
-                        parsed.2.as_deref(),
-                    );
-                }
-                Some(parsed)
-            })?;
+        let key = format!("codex-v2:{}", path.display());
+        let header = HeaderScanCache::header(cache, key, path, fingerprint, |_| header(path))?;
+        let CachedHeader::Codex {
+            id,
+            cwd,
+            title: first,
+        } = header
+        else {
+            return None;
+        };
         Some(Found {
             account: logs.account.clone(),
             title: names
@@ -124,12 +120,12 @@ fn thread_names(home: &Path) -> HashMap<String, String> {
     names
 }
 
-fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
+fn header(path: &Path) -> Option<(CachedHeader, Option<HeaderEnd>)> {
     let mut id = None;
     let mut cwd = None;
     let mut title = None;
     let mut read = 0;
-    scan_header(path, |line| {
+    let end = scan_header(path, |line| {
         read += 1;
         let relevant = line.contains("\"session_meta\"")
             || (cwd.is_none() && line.contains("\"turn_context\""))
@@ -161,7 +157,8 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
         }
         read < 400 && !(id.is_some() && cwd.is_some() && title.is_some())
     });
-    Some((id?, cwd?, title))
+    let (id, cwd) = (id?, cwd?);
+    Some((CachedHeader::Codex { id, cwd, title }, end))
 }
 
 fn title_from_shell_aware_text(text: &str) -> Option<String> {
