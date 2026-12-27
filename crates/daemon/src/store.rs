@@ -218,6 +218,17 @@ impl Store {
             })
     }
 
+    /// Read the log ID and its last issued sequence in one snapshot, even after pruning.
+    pub(crate) fn cursor(&self) -> Result<(String, u64)> {
+        self.connection
+            .prepare_cached(
+                "SELECT meta.value, CASE WHEN s.name IS NULL THEN 0 ELSE s.seq END
+                 FROM meta LEFT JOIN sqlite_sequence AS s ON s.name = 'events'
+                 WHERE meta.key = 'log'",
+            )?
+            .query_row([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))
+    }
+
     pub fn machine_id(&self) -> Result<MachineId> {
         self.meta("machine")?.parse().map_err(invalid)
     }
@@ -1079,6 +1090,34 @@ mod tests {
         // The log itself is append-only: the first entry still says what was known then.
         assert!(matches!(&store.events_after(0, 1).unwrap()[0].body,
             EventBody::Change(change) if change.author == Author::Unknown));
+    }
+
+    #[test]
+    fn cursor_distinguishes_an_empty_log_from_pruned_or_invalid_state() {
+        let mut store = Store::open(Path::new(":memory:"), 0).unwrap();
+        let log = store.log_id().unwrap();
+        assert_eq!(store.cursor().unwrap(), (log.clone(), 0));
+        let event = store.save_thread(&example_thread()).unwrap().unwrap();
+        assert_eq!(store.cursor().unwrap(), (log.clone(), event.seq));
+        assert_eq!(store.prune().unwrap(), 1);
+        assert_eq!(store.cursor().unwrap(), (log, event.seq));
+
+        store
+            .connection
+            .execute(
+                "UPDATE sqlite_sequence SET seq = NULL WHERE name = 'events'",
+                [],
+            )
+            .unwrap();
+        assert!(store.cursor().is_err());
+        store
+            .connection
+            .execute("DELETE FROM meta WHERE key = 'log'", [])
+            .unwrap();
+        assert!(matches!(
+            store.cursor(),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
     }
 
     #[test]
