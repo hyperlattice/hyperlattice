@@ -354,21 +354,20 @@ impl Store {
 
     pub fn attribute(&mut self, change: u64, author: Author) -> Result<Event> {
         let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "UPDATE events SET author = ?2, thread = ?3 WHERE seq = ?1",
-            params![
-                change as i64,
-                json(&author)?,
-                author.thread().map(|thread| thread.to_string())
-            ],
-        )?;
-        let event = insert(
-            &transaction,
-            Utc::now(),
-            EventBody::Attribution { change, author },
-        )?;
+        let event = write_attribution(&transaction, change, author)?;
         transaction.commit()?;
         Ok(event)
+    }
+
+    pub(crate) fn attribute_batch(
+        &mut self,
+        updates: impl IntoIterator<Item = (u64, Author)>,
+    ) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        for (change, author) in updates {
+            write_attribution(&transaction, change, author)?;
+        }
+        transaction.commit()
     }
 
     /// Logs events that did not come from watching files. An operation whose request was
@@ -771,6 +770,21 @@ fn write_thread(
     .map(Some)
 }
 
+fn write_attribution(transaction: &Transaction<'_>, change: u64, author: Author) -> Result<Event> {
+    transaction
+        .prepare_cached("UPDATE events SET author = ?2, thread = ?3 WHERE seq = ?1")?
+        .execute(params![
+            change as i64,
+            json(&author)?,
+            author.thread().map(|thread| thread.to_string())
+        ])?;
+    insert(
+        transaction,
+        Utc::now(),
+        EventBody::Attribution { change, author },
+    )
+}
+
 fn insert(transaction: &Transaction<'_>, at: DateTime<Utc>, body: EventBody) -> Result<Event> {
     let (kind, change) = match &body {
         EventBody::Thread(_) => ("thread", None),
@@ -1049,6 +1063,30 @@ mod tests {
         };
         assert_eq!(store.observe(TREE, None, &[committed]).unwrap(), []);
         assert!(store.tracked(TREE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_attribution_batch_rolls_back_authors_and_events() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let files = [
+            observed("a", None, Some("1")),
+            observed("b", None, Some("2")),
+        ];
+        store.observe(TREE, None, &files).unwrap();
+        let author = Author::Thread {
+            thread: SessionId::from_u128(9),
+            certainty: Certainty::Certain,
+        };
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER reject_second BEFORE UPDATE ON events
+                 WHEN OLD.seq = 2 BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+            )
+            .unwrap();
+        assert!(store.attribute_batch([(1, author), (2, author)]).is_err());
+        assert_eq!(store.latest().unwrap(), 2);
+        assert_eq!(store.unsettled(DateTime::UNIX_EPOCH).unwrap().len(), 2);
     }
 
     #[test]

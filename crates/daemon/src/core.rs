@@ -820,9 +820,12 @@ impl Core {
 
     /// Looks again at changes without a certain author, now that there is more evidence.
     fn settle(&mut self) -> Result<(), String> {
+        let mut updates = Vec::new();
+        let mut end = self.unsettled.len();
         let mut index = 0;
-        while index < self.unsettled.len() {
-            let change = &self.unsettled[index];
+        let mut source = index;
+        while index < end {
+            let change = &self.unsettled[source];
             let author = match self.watched.get(&change.worktree) {
                 Some(watched) => {
                     self.author(change.worktree, &watched.root, &change.path, change.at)
@@ -830,14 +833,30 @@ impl Core {
                 None => change.author,
             };
             if author.certainty() > change.author.certainty() {
-                self.store.attribute(change.seq, author).map_err(storage)?;
+                updates.push((index, change.seq, author));
                 if settled(&author) {
-                    self.unsettled.swap_remove(index);
+                    // Visit the tail entry swap_remove would put here, but leave
+                    // the queue untouched until the entire batch commits.
+                    end -= 1;
+                    source = end;
                     continue;
                 }
-                self.unsettled[index].author = author;
             }
             index += 1;
+            source = index;
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .attribute_batch(updates.iter().map(|&(_, seq, author)| (seq, author)))
+            .map_err(storage)?;
+        for (index, _, author) in updates {
+            if settled(&author) {
+                self.unsettled.swap_remove(index);
+            } else {
+                self.unsettled[index].author = author;
+            }
         }
         Ok(())
     }
