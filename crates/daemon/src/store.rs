@@ -175,6 +175,9 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS threads_by_native_id
                  ON threads (json_extract(body, '$.native_id'));
+             -- Restart only needs the rowids of non-idle threads.
+             CREATE INDEX IF NOT EXISTS threads_active ON threads ((1))
+                 WHERE json_extract(body, '$.state') IS NOT 'idle';
              CREATE TABLE IF NOT EXISTS loop_ops (
                  request TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL
              );
@@ -466,7 +469,12 @@ impl Store {
     }
 
     pub(crate) fn active_threads(&self) -> Result<Vec<Thread>> {
-        self.documents("SELECT body FROM threads WHERE json_extract(body, '$.state') IS NOT 'idle'")
+        // Restart emits events in rowid order. Unary + keeps SQLite from choosing
+        // a full table scan to satisfy the ordering instead of sorting the matches.
+        self.documents(
+            "SELECT body FROM threads WHERE json_extract(body, '$.state') IS NOT 'idle'
+             ORDER BY +rowid",
+        )
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
@@ -1162,6 +1170,47 @@ mod tests {
             worktrees: vec![],
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn restart_finds_active_threads_in_insertion_order_in_existing_stores() {
+        use hl_core::ThreadState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut store = Store::open(&path, u64::MAX).unwrap();
+        store
+            .connection
+            .execute_batch("DROP INDEX threads_active")
+            .unwrap();
+        let idle = example_thread();
+        let mut working = Thread {
+            id: SessionId::from_u128(3),
+            state: ThreadState::Working,
+            ..idle.clone()
+        };
+        let blocked = Thread {
+            id: SessionId::from_u128(2),
+            state: ThreadState::Blocked,
+            ..idle.clone()
+        };
+        store
+            .save_threads(&[working.clone(), idle, blocked.clone()])
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path, u64::MAX).unwrap();
+        store
+            .connection
+            .pragma_update(None, "reverse_unordered_selects", true)
+            .unwrap();
+        assert_eq!(
+            store.active_threads().unwrap(),
+            [working.clone(), blocked.clone()]
+        );
+        working.state = ThreadState::Idle;
+        store.save_threads(&[working]).unwrap();
+        assert_eq!(store.active_threads().unwrap(), [blocked]);
     }
 
     #[test]
