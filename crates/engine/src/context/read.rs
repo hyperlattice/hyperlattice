@@ -16,6 +16,13 @@ fn sequence_bound(sequence: u64) -> i64 {
     i64::try_from(sequence).unwrap_or(i64::MAX)
 }
 
+fn canonical_prefixes(prefixes: std::collections::BTreeSet<&str>) -> Vec<&str> {
+    let mut canonical: Vec<_> = prefixes.into_iter().collect();
+    // Descendants are contiguous, so only the last retained prefix can cover the next.
+    canonical.dedup_by(|next, prev| next.starts_with(*prev));
+    canonical
+}
+
 // Sorted prefixes with a common ancestor are contiguous. Keeping only the
 // shortest one makes result pages and counts disjoint before reading SQLite.
 fn entry_filters<'a>(
@@ -231,15 +238,7 @@ impl ContextStore {
         if unique.iter().any(|prefix| prefix.is_empty()) {
             return self.entry_summary_page(scope, None, after, limit);
         }
-        let mut canonical = Vec::new();
-        'prefixes: for prefix in unique.iter().copied() {
-            for other in unique.iter().copied() {
-                if other.len() < prefix.len() && prefix.starts_with(other) {
-                    continue 'prefixes;
-                }
-            }
-            canonical.push(prefix);
-        }
+        let canonical = canonical_prefixes(unique);
         if canonical.len() == 1 {
             return self.entry_summary_page(scope, canonical.first().copied(), after, limit);
         }
@@ -289,15 +288,7 @@ impl ContextStore {
         if unique_prefixes.iter().any(|prefix| prefix.is_empty()) {
             return self.entry_page_projection(scope, None, after, limit, columns, row_mapper);
         }
-        let mut canonical = Vec::new();
-        'prefixes: for prefix in unique_prefixes.iter().copied() {
-            for other in unique_prefixes.iter().copied() {
-                if other.len() < prefix.len() && prefix.starts_with(other) {
-                    continue 'prefixes;
-                }
-            }
-            canonical.push(prefix);
-        }
+        let canonical = canonical_prefixes(unique_prefixes);
         let mut selected = Vec::new();
         if !unique_keys.is_empty() {
             let mut exact_statement = self.connection.prepare_cached(&format!(
@@ -442,15 +433,7 @@ impl ContextStore {
             )?;
             return Ok(count as u64);
         }
-        let mut canonical = Vec::new();
-        'prefixes: for prefix in unique_prefixes.iter().copied() {
-            for other in unique_prefixes.iter().copied() {
-                if other.len() < prefix.len() && prefix.starts_with(other) {
-                    continue 'prefixes;
-                }
-            }
-            canonical.push(prefix);
-        }
+        let canonical = canonical_prefixes(unique_prefixes);
         let _snapshot = ConsistentRead::begin(&self.connection)?;
         let mut total = 0_u64;
         let mut exact_statement = self.connection.prepare_cached(
