@@ -1,0 +1,19 @@
+name: Install interface dependencies
+description: Restore the pnpm store and install the locked UI workspace
+runs:
+  using: composite
+  steps:
+    - id: store
+      shell: bash
+      working-directory: ui
+      run: |
+        path=$(npx --yes pnpm@12.26.0 store path)
+        echo "path=$path" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: pnpm-12-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+        restore-keys: pnpm-12-${{ runner.os }}-${{ runner.arch }}-
+    - shell: bash
+      working-directory: ui
+      run: npx --yes pnpm@12.26.0 install --frozen-lockfile --prefer-offline
