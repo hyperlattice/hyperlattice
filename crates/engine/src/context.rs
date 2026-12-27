@@ -1015,6 +1015,34 @@ mod tests {
     }
 
     #[test]
+    fn entry_page_stops_exact_lookups_after_limit_matches_before_merging_prefixes() {
+        let (_dir, mut store) = store();
+        for key in ["a", "b-one", "d", "e", "f"] {
+            store.set_entry(scope(), key, "value", None).unwrap();
+        }
+        let keys = ["f", "a", "e", "c", "d"].map(str::to_owned);
+        let page = store
+            .entry_page_keys_and_prefixes_projection(
+                scope(),
+                EntryPageSelection {
+                    keys: &keys,
+                    prefixes: &["b-".to_owned()],
+                    after: Some("a"),
+                    limit: 2,
+                },
+                "key",
+                |row| {
+                    let key: String = row.get(0)?;
+                    assert_ne!(key, "f", "already found two exact matches");
+                    Ok(key)
+                },
+                String::as_str,
+            )
+            .unwrap();
+        assert_eq!(page, ["b-one", "d"]);
+    }
+
+    #[test]
     fn entry_value_pages_merge_exact_keys_and_prefixes_without_duplicates() {
         let (_dir, mut store) = store();
         for key in ["alpha-one", "alpha-two", "beta", "manual", "manual-extra"] {

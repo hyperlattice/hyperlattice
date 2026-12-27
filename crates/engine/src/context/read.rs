@@ -314,6 +314,9 @@ impl ContextStore {
                     .optional()?
                 {
                     selected.push(entry);
+                    if selected.len() == limit {
+                        break;
+                    }
                 }
             }
         }
