@@ -458,6 +458,16 @@ impl Store {
         read_thread(&self.connection, &id.to_string())
     }
 
+    pub(crate) fn thread_with_start(&self, id: SessionId) -> Result<Option<(Thread, u64)>> {
+        self.connection
+            .prepare_cached("SELECT body, start FROM threads WHERE id = ?1")?
+            .query_row([id.to_string()], |row| {
+                let thread = serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(invalid)?;
+                Ok((thread, row.get::<_, i64>(1)? as u64))
+            })
+            .optional()
+    }
+
     /// An agent may identify itself by its provider's session ID or our thread ID.
     /// The same native ID can appear in more than one account.
     pub(crate) fn thread_candidates(&self, native: &str) -> Result<Vec<Thread>> {

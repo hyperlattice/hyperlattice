@@ -44,9 +44,10 @@ fn select(store: &Store, query: ChangeQuery, only: Option<&[WorktreeId]>) -> Res
         ..Default::default()
     };
     if let Some(id) = query.around {
-        let unknown = "this thread is not known";
-        let thread = store.thread(id).map_err(storage)?.ok_or(unknown)?;
-        let start = store.thread_start(id).map_err(storage)?.ok_or(unknown)?;
+        let (thread, start) = store
+            .thread_with_start(id)
+            .map_err(storage)?
+            .ok_or("this thread is not known")?;
         filter.worktrees = thread.worktrees;
         if let Some(only) = only {
             filter.worktrees.retain(|tree| only.contains(tree));
