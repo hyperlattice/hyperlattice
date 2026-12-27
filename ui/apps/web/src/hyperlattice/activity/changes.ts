@@ -102,7 +102,9 @@ export function makeChangeReader(
           next.set(thread.key, {
             readAt: now,
             stamp,
-            finished,
+            // A shorter union proves checkpoints repeat paths. Checkout changes can disappear.
+            finished:
+              finished && all && all.length < finished.length ? [...new Set(finished)] : finished,
             changes: all && {
               files: all.slice(0, ACTIVITY_MAX_FILES),
               more: Math.max(0, all.length - ACTIVITY_MAX_FILES),
