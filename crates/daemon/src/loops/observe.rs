@@ -269,7 +269,7 @@ fn footprints(
             if old == now.as_ref() || hash.as_ref() != now.as_ref().map(|c| &c.hash) {
                 continue;
             }
-            let labels = query::revision(store, *seq).ok();
+            let labels = std::cell::LazyCell::new(|| query::replay_labels(store, *seq).ok());
             let (_, body) = crate::diff::compare(old, now.as_ref());
             for (&thread, _) in changed.iter().filter(|(_, files)| files.contains(&path)) {
                 let Some(&at) = recent.get(&(thread, path.clone())) else {
@@ -281,13 +281,11 @@ fn footprints(
                         .into_iter()
                         .filter(|run| {
                             run.now.is_empty()
-                                || labels.as_ref().is_none_or(|r| {
+                                || labels.as_ref().is_none_or(|(_, lines)| {
                                     run.now.clone().any(|i| {
-                                        r.lines
+                                        lines
                                             .get(i as usize - 1)
-                                            .copied()
-                                            .flatten()
-                                            .and_then(|index| r.authors.get(index as usize))
+                                            .and_then(Option::as_ref)
                                             .and_then(|a| a.thread())
                                             == Some(thread)
                                     })
