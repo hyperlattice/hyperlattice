@@ -1125,11 +1125,11 @@ where
     R: AsyncRead + Unpin + ?Sized,
 {
     let mut len_buf = [0_u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
+    let received = reader.read(&mut len_buf).await?;
+    if received == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[received..]).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > max_frame {
         return Err(std::io::Error::new(
@@ -1660,6 +1660,16 @@ mod tests {
     fn compressed_event_batches_reject_excessive_frame_counts() {
         let payload = zstd::bulk::compress(&1_025_u32.to_le_bytes(), 1).unwrap();
         assert!(decode_event_batch_zstd(&payload).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_eof_between_frames_is_clean() {
+        let frame = [3, 0, 0, 0, FRAME_OUTPUT, 1, 2];
+        assert!(read_frame(&mut &frame[..0]).await.unwrap().is_none());
+        for end in 1..frame.len() {
+            let error = read_frame(&mut &frame[..end]).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
     }
 
     #[tokio::test]

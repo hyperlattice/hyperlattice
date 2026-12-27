@@ -710,7 +710,7 @@ async fn direct_input_frames_reach_panes() {
     };
     let pane = created.pane_ids[0].clone();
     client
-        .input(&pane, b"echo direct-input-ok\n")
+        .input(&pane, b"echo direct-input-ok\r")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -771,7 +771,7 @@ async fn compressed_input_frames_reach_panes() {
     let pane = created.pane_ids[0].clone();
     let mut input = b"echo compressed-input-ok # ".to_vec();
     input.extend_from_slice(&[b'x'; 128]);
-    input.push(b'\n');
+    input.push(b'\r');
     client
         .input_reliable(&pane, &input, Duration::from_secs(5))
         .await
@@ -887,14 +887,30 @@ async fn binary_capture_transport_preserves_large_compressed_baselines() {
     );
 }
 
-#[tokio::test]
-async fn conditional_session_inspection_skips_unchanged_payloads() {
-    let (_temp, client) = server_client().await;
+// Pane revisions include output bytes. Wait for startup output and then block
+// on input so neither a shell prompt nor a periodic ping can change the revision.
+async fn revision_fixture(client: &MuxClient, label: Option<&str>) -> hl_mux::wire::CreatedSession {
     let mut spawn = shell_spawn();
-    spawn.argv = sleep_argv(30);
+    spawn.argv = if cfg!(windows) {
+        [
+            "cmd.exe",
+            "/d",
+            "/q",
+            "/c",
+            "set",
+            "/p",
+            "mux=revision-ready",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        ["/bin/sh", "-c", "printf revision-ready; read value"]
+            .map(str::to_owned)
+            .to_vec()
+    };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
-            label: Some("conditional-inspection".into()),
+            label: label.map(str::to_owned),
             window_label: None,
             spawn,
         })
@@ -903,6 +919,20 @@ async fn conditional_session_inspection_skips_unchanged_payloads() {
     else {
         panic!("unexpected response");
     };
+    capture_contains(
+        client,
+        created.session_id.as_str(),
+        created.pane_ids[0].as_str(),
+        "revision-ready",
+    )
+    .await;
+    created
+}
+
+#[tokio::test]
+async fn conditional_session_inspection_skips_unchanged_payloads() {
+    let (_temp, client) = server_client().await;
+    let created = revision_fixture(&client, Some("conditional-inspection")).await;
     let session = created.session_id.to_string();
     let pane = created.pane_ids[0].clone();
 
@@ -1179,17 +1209,7 @@ async fn conditional_window_lists_skip_unchanged_payloads() {
 #[tokio::test]
 async fn conditional_pane_lists_skip_unchanged_payloads() {
     let (_temp, client) = server_client().await;
-    let Response::CreatedSession(created) = client
-        .request(Request::NewSession {
-            label: Some("conditional-pane-list".into()),
-            window_label: None,
-            spawn: shell_spawn(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("unexpected response");
-    };
+    let created = revision_fixture(&client, Some("conditional-pane-list")).await;
     let session = created.session_id.to_string();
     let pane = created.pane_ids[0].clone();
 
@@ -2385,17 +2405,7 @@ async fn osc52_copies_into_the_shared_clipboard() {
 #[tokio::test]
 async fn conditional_pane_inspection_skips_unchanged_payloads() {
     let (_temp, client) = server_client().await;
-    let Response::CreatedSession(created) = client
-        .request(Request::NewSession {
-            label: None,
-            window_label: None,
-            spawn: shell_spawn(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("unexpected response")
-    };
+    let created = revision_fixture(&client, None).await;
     let pane = created.pane_ids[0].to_string();
     let session = created.session_id.to_string();
     let Response::PaneInspection(first) = client
@@ -2756,7 +2766,7 @@ async fn sessions_restore_layout_and_commands_after_server_restart() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo restored-command-alive\n",
+                b"echo restored-command-alive\r",
             ),
         })
         .await
@@ -3018,7 +3028,7 @@ async fn capture_honors_window_targets() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"echo first-window-marker\n",
+                b"echo first-window-marker\r",
             ),
         })
         .await
@@ -4532,7 +4542,7 @@ async fn keep_open_pane_exit_does_not_finish_window_wait() {
             session: Some(session.clone()),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                b"exit 7\n",
+                b"exit 7\r",
             ),
         })
         .await
@@ -5270,7 +5280,7 @@ async fn pane_idle_events_resume_after_output_quiets() {
         }
     }
 
-    client.input(&pane, b"echo idle-reset\n").await.unwrap();
+    client.input(&pane, b"echo idle-reset\r").await.unwrap();
     let restarted = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -5418,7 +5428,7 @@ async fn compressed_attach_snapshots_decode() {
     let pane = created.pane_ids[0].clone();
     tokio::time::sleep(Duration::from_millis(150)).await;
     client
-        .input(&pane, b"echo compressed-snapshot-ok\n")
+        .input(&pane, b"echo compressed-snapshot-ok\r")
         .await
         .unwrap();
     let mut snapshots = client.snapshots();
@@ -5489,7 +5499,7 @@ async fn delta_attach_snapshots_track_new_output() {
         .unwrap();
     let pane = created.pane_ids[0].clone();
     client
-        .input(&pane, b"echo delta-snapshot-ok\n")
+        .input(&pane, b"echo delta-snapshot-ok\r")
         .await
         .unwrap();
 
@@ -5603,7 +5613,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     };
 
     client
-        .input(&pane, b"echo conditional-first\n")
+        .input(&pane, b"echo conditional-first\r")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -5679,7 +5689,7 @@ async fn conditional_capture_returns_empty_payload_until_revision_changes() {
     assert!(!focus_changed.unchanged);
 
     client
-        .input(&pane, b"echo conditional-second\n")
+        .input(&pane, b"echo conditional-second\r")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -6771,7 +6781,7 @@ async fn stream_pane_resynchronizes_existing_output_then_streams_live_bytes() {
     );
 
     client
-        .input(&pane, b"echo live-stream-output\n")
+        .input(&pane, b"echo live-stream-output\r")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

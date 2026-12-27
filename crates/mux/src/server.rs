@@ -1728,22 +1728,17 @@ impl StreamJournalChunk {
         }
     }
 
-    fn compressed_or_raw(bytes: Bytes) -> Self {
-        if bytes.len() >= 2048 {
-            let compressed =
-                with_compressed_zstd_block(&bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
-                    (compressed.len() * 4 < bytes.len() * 3)
-                        .then(|| Bytes::copy_from_slice(compressed))
-                })
-                .flatten();
-            if let Some(compressed) = compressed {
-                return Self::Compressed {
-                    bytes: compressed,
-                    len: bytes.len(),
-                };
-            }
+    fn compressed(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 2048 {
+            return None;
         }
-        Self::Raw(bytes)
+        with_compressed_zstd_block(bytes, OUTPUT_ZSTD_COMPRESSION_LEVEL, |compressed| {
+            (compressed.len() * 4 < bytes.len() * 3).then(|| Self::Compressed {
+                bytes: Bytes::copy_from_slice(compressed),
+                len: bytes.len(),
+            })
+        })
+        .flatten()
     }
 
     fn bytes_after(&self, skip: usize) -> Option<Bytes> {
@@ -1774,9 +1769,10 @@ impl StreamJournal {
 
     fn flush_tail(&mut self) {
         if !self.tail.is_empty() {
-            self.chunks.push_back(StreamJournalChunk::compressed_or_raw(
-                self.tail.split().freeze(),
-            ));
+            let chunk = StreamJournalChunk::compressed(&self.tail)
+                .unwrap_or_else(|| StreamJournalChunk::Raw(self.tail.split().freeze()));
+            self.tail.clear();
+            self.chunks.push_back(chunk);
         }
     }
 
@@ -1804,9 +1800,9 @@ impl StreamJournal {
             }
         } else {
             self.flush_tail();
-            self.chunks.push_back(StreamJournalChunk::compressed_or_raw(
-                Bytes::copy_from_slice(bytes),
-            ));
+            let chunk = StreamJournalChunk::compressed(bytes)
+                .unwrap_or_else(|| StreamJournalChunk::Raw(Bytes::copy_from_slice(bytes)));
+            self.chunks.push_back(chunk);
         }
         self.len += len;
         if self.len <= STREAM_JOURNAL_BYTES {
@@ -11104,6 +11100,19 @@ mod tests {
         journal.push(9, b"ghij");
         let parts = journal.parts_after(4);
         assert_eq!(parts.concat(), b"bcdefghij");
+    }
+
+    #[test]
+    fn compressed_stream_tails_reuse_storage_without_overwriting_history() {
+        let mut journal = StreamJournal::default();
+        journal.enable(0);
+        for offset in (0..4096).step_by(512) {
+            journal.push(offset, &[b'a'; 512]);
+        }
+        assert!(journal.tail.is_empty());
+        assert!(journal.tail.capacity() >= 4096);
+        journal.push(4096, b"next");
+        assert_eq!(journal.parts_after(4092).concat(), b"aaaanext");
     }
 
     #[test]
