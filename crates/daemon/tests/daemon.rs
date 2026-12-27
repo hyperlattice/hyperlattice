@@ -303,7 +303,7 @@ async fn certain_when(
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_agents_in_two_folders_are_followed_and_told_apart() {
     let lab = Lab::new();
     let (left, right) = (lab.repo("left"), lab.repo("right"));
@@ -357,7 +357,7 @@ async fn two_agents_in_two_folders_are_followed_and_told_apart() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn threads_of_the_last_days_are_listed_but_not_watched() {
     let lab = Lab::new();
     let repo = lab.repo("repo");
@@ -394,7 +394,7 @@ async fn threads_of_the_last_days_are_listed_but_not_watched() {
     lab.stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_sharing_a_worktree_are_told_apart_and_a_person_is_not_blamed_on_them() {
     let lab = Lab::new();
     let repo = lab.repo("shared");
@@ -455,7 +455,7 @@ async fn agents_sharing_a_worktree_are_told_apart_and_a_person_is_not_blamed_on_
     lab.stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_loses_and_repeats_nothing() {
     let lab = Lab::new();
     let repo = lab.repo("repo");
@@ -527,7 +527,7 @@ async fn a_restart_loses_and_repeats_nothing() {
     lab.stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diffs_and_line_authors_come_from_the_recorded_history() {
     let lab = Lab::new();
     let repo = lab.repo("repo");
@@ -593,7 +593,7 @@ async fn diffs_and_line_authors_come_from_the_recorded_history() {
     lab.stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pausing_and_the_deny_list_take_effect_at_once() {
     let lab = Lab::new();
     let repo = lab.repo("repo");
@@ -624,6 +624,7 @@ async fn pausing_and_the_deny_list_take_effect_at_once() {
     certain_changes(&mut client, 1).await;
     agent.edit("src/a.txt", "while paused\n").await;
 
+    let _: Subscribed = client.call(Call::Subscribe { after: None }).await.unwrap();
     settings.paused = false;
     client
         .call::<()>(Call::SaveSettings(settings))
@@ -631,8 +632,13 @@ async fn pausing_and_the_deny_list_take_effect_at_once() {
         .unwrap();
     let status: Status = client.call(Call::Status).await.unwrap();
     assert!(!status.paused);
-    // Wait for the fresh look before editing again.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The watcher publishes its baseline in the same transaction as the worktree
+    // event. A fixed delay can race Git on a loaded runner.
+    tokio::time::timeout(PATIENCE, async {
+        while !matches!(next_event(&mut client).await.body, EventBody::Worktree(_)) {}
+    })
+    .await
+    .expect("the watcher did not resume");
     agent.edit("src/b.txt", "2\n").await;
     agent.edit("src/a.txt", "2\n").await;
     let changes = certain_changes(&mut client, 2).await;
@@ -648,7 +654,7 @@ async fn pausing_and_the_deny_list_take_effect_at_once() {
     lab.stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_one_daemon_runs_and_only_its_user_can_connect() {
     let lab = Lab::new();
     assert!(matches!(

@@ -3,8 +3,9 @@
 use crate::diff::{Content, Data, MAX_TEXT_BYTES};
 use hl_core::{Opaque, Repo, RepoId};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
-use std::io::{Read as _, Write as _};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -67,6 +68,7 @@ pub fn status(root: &Path, paths: Option<&[String]>) -> Result<Status, String> {
         "status",
         "--porcelain=v2",
         "--branch",
+        "--no-ahead-behind",
         "-z",
         "--untracked-files=all",
         "--no-renames",
@@ -122,54 +124,75 @@ pub fn files_at(
     if asked.is_empty() {
         return Ok(files);
     }
-    let specs = asked
-        .iter()
-        .map(|path| format!("{revision}:{path}\n"))
-        .collect::<String>();
-    let listing = cat_file(root, "--batch-check", specs)?;
-    let mut wanted = Vec::new();
-    for (path, line) in asked.iter().zip(String::from_utf8_lossy(&listing).lines()) {
-        let mut fields = line.rsplitn(3, ' ');
-        let (Some(size), Some("blob"), Some(oid)) = (
-            fields.next().and_then(|size| size.parse::<usize>().ok()),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        if size > MAX_TEXT_BYTES {
-            files.insert(
-                (*path).clone(),
-                Some(Content {
-                    hash: format!("git:{oid}"),
-                    data: Data::Opaque(Opaque::TooLarge),
-                }),
-            );
-        } else {
-            wanted.push(((*path).clone(), oid.to_owned(), size));
-        }
+    let mut specs = String::new();
+    for path in &asked {
+        let _ = writeln!(specs, "{revision}:{path}");
     }
+    // Fetch and normalize each distinct blob once, sharing its text across paths.
+    let mut wanted = BTreeMap::<String, (usize, Vec<&String>)>::new();
+    cat_file(root, "--batch-check", specs, |out| {
+        let mut line = Vec::new();
+        for path in asked {
+            line.clear();
+            if out.read_until(b'\n', &mut line)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let line = String::from_utf8_lossy(&line);
+            let mut fields = line.trim_end().rsplitn(3, ' ');
+            let (Some(size), Some("blob"), Some(oid)) = (
+                fields.next().and_then(|size| size.parse::<usize>().ok()),
+                fields.next(),
+                fields.next(),
+            ) else {
+                continue;
+            };
+            if size > MAX_TEXT_BYTES {
+                files.insert(
+                    path.clone(),
+                    Some(Content {
+                        hash: format!("git:{oid}"),
+                        data: Data::Opaque(Opaque::TooLarge),
+                    }),
+                );
+            } else {
+                wanted
+                    .entry(oid.to_owned())
+                    .or_insert_with(|| (size, Vec::new()))
+                    .1
+                    .push(path);
+            }
+        }
+        Ok(())
+    })?;
     if wanted.is_empty() {
         return Ok(files);
     }
-    let specs = wanted
-        .iter()
-        .map(|(_, oid, _)| format!("{oid}\n"))
-        .collect::<String>();
-    let contents = cat_file(root, "--batch", specs)?;
-    let mut rest = contents.as_slice();
-    for (path, _, size) in wanted {
-        let start = rest
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .ok_or("git cat-file stopped early")?
-            + 1;
-        let content = rest
-            .get(start..start + size)
-            .ok_or("git cat-file stopped early")?;
-        files.insert(path, Some(Content::new(content)));
-        rest = rest.get(start + size + 1..).unwrap_or_default();
+    let mut specs = String::new();
+    for oid in wanted.keys() {
+        let _ = writeln!(specs, "{oid}");
     }
+    // Keep only one raw blob alongside the normalized contents.
+    cat_file(root, "--batch", specs, |out| {
+        let mut bytes = Vec::new();
+        let mut header = String::new();
+        for (oid, (size, paths)) in wanted {
+            header.clear();
+            out.read_line(&mut header)?;
+            if header != format!("{oid} blob {size}\n") {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            bytes.resize(size + 1, 0);
+            out.read_exact(&mut bytes)?;
+            if bytes[size] != b'\n' {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let content = Content::new(&bytes[..size]);
+            for path in paths {
+                *files.get_mut(path).unwrap() = Some(content.clone());
+            }
+        }
+        Ok(())
+    })?;
     Ok(files)
 }
 
@@ -180,14 +203,25 @@ pub fn ignored<'a>(root: &Path, paths: &BTreeSet<&'a str>) -> BTreeSet<&'a str> 
         return BTreeSet::new();
     }
     let asked: Vec<&'a str> = paths.iter().copied().collect();
-    match check_ignore(root, &asked) {
-        Ok(ignored) => ignored,
-        // One path inside a submodule fails the whole question.
-        Err(_) if asked.len() > 1 => asked
-            .into_iter()
-            .filter(|path| check_ignore(root, &[path]).map_or(true, |found| !found.is_empty()))
-            .collect(),
-        Err(_) => paths.clone(),
+    let mut ignored = BTreeSet::new();
+    collect_ignored(&asked, &mut ignored, &|batch| check_ignore(root, batch));
+    ignored
+}
+
+// A path inside a submodule fails the entire batch. Split only failing batches.
+fn collect_ignored<'a>(
+    paths: &[&'a str],
+    ignored: &mut BTreeSet<&'a str>,
+    check: &impl Fn(&[&'a str]) -> Result<BTreeSet<&'a str>, String>,
+) {
+    match check(paths) {
+        Ok(found) => ignored.extend(found),
+        Err(_) if paths.len() > 1 => {
+            let (left, right) = paths.split_at(paths.len() / 2);
+            collect_ignored(left, ignored, check);
+            collect_ignored(right, ignored, check);
+        }
+        Err(_) => ignored.extend(paths.iter().copied()),
     }
 }
 
@@ -195,7 +229,12 @@ fn check_ignore<'a>(root: &Path, paths: &[&'a str]) -> Result<BTreeSet<&'a str>,
     let error = |error: std::io::Error| format!("git check-ignore: {error}");
     // `./` keeps a name that starts with `:` from being read as a pattern. This command does
     // not accept literal pathspecs.
-    let input: String = paths.iter().map(|path| format!("./{path}\0")).collect();
+    let mut input = String::new();
+    for path in paths {
+        input.push_str("./");
+        input.push_str(path);
+        input.push('\0');
+    }
     let mut child = git(root)
         .args(["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"])
         .stdin(Stdio::piped())
@@ -206,20 +245,32 @@ fn check_ignore<'a>(root: &Path, paths: &[&'a str]) -> Result<BTreeSet<&'a str>,
     let mut stdin = child.stdin.take().ok_or("git check-ignore has no input")?;
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output().map_err(error)?;
-    let _ = writer.join();
+    writer
+        .join()
+        .map_err(|_| "git check-ignore writer failed")?
+        .map_err(error)?;
     // 1 means that nothing is ignored.
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!("git check-ignore: {}", output.status));
     }
-    let listed: BTreeSet<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    let listed: BTreeSet<&[u8]> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|path| path.strip_prefix(b"./"))
+        .collect();
     Ok(paths
         .iter()
         .copied()
-        .filter(|path| listed.contains(format!("./{path}").as_bytes()))
+        .filter(|path| listed.contains(path.as_bytes()))
         .collect())
 }
 
-fn cat_file(root: &Path, mode: &str, input: String) -> Result<Vec<u8>, String> {
+fn cat_file(
+    root: &Path,
+    mode: &str,
+    input: String,
+    read: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> std::io::Result<()>,
+) -> Result<(), String> {
     let error = |error: std::io::Error| format!("git cat-file: {error}");
     let mut child = git(root)
         .args(["cat-file", mode])
@@ -231,17 +282,15 @@ fn cat_file(root: &Path, mode: &str, input: String) -> Result<Vec<u8>, String> {
     let mut stdin = child.stdin.take().ok_or("git cat-file has no input")?;
     // Git answers while it reads, so both pipes have to move at once.
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let mut out = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or("git cat-file has no output")?
-        .read_to_end(&mut out)
-        .map_err(error)?;
-    let _ = writer.join();
+    let stdout = child.stdout.take().ok_or("git cat-file has no output")?;
+    let result = read(&mut BufReader::new(stdout));
     let status = child.wait().map_err(error)?;
+    writer
+        .join()
+        .map_err(|_| "git cat-file writer failed")?
+        .map_err(error)?;
     if status.success() {
-        Ok(out)
+        result.map_err(error)
     } else {
         Err(format!("git cat-file: {status}"))
     }
@@ -453,6 +502,35 @@ mod tests {
         let expected = ["a b.log", "out/x", ":a.log"].into();
         assert_eq!(ignored(&root, &all), expected);
         assert_eq!(ignored(&root, &["src/a"].into()), [].into());
+    }
+
+    #[test]
+    fn only_failed_ignore_batches_are_split() {
+        let calls = std::cell::Cell::new(0);
+        let mut ignored = BTreeSet::new();
+        let paths = ["a", "bad", "c", "d", "e", "f", "g", "ignored"];
+        collect_ignored(&paths, &mut ignored, &|batch| {
+            calls.set(calls.get() + 1);
+            if batch.contains(&"bad") {
+                return Err("submodule".into());
+            }
+            Ok(batch.iter().copied().filter(|p| *p == "ignored").collect())
+        });
+        assert_eq!(ignored, ["bad", "ignored"].into());
+        assert_eq!(calls.get(), 7);
+    }
+
+    #[test]
+    fn repeated_blobs_share_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = repository(
+            temp.path(),
+            &[("a", "one\n"), ("b", "two\n"), ("c", "one\n")],
+        );
+        let files = files_at(&root, "HEAD", &["a", "b", "c"].map(str::to_owned)).unwrap();
+        let text = |path: &str| files[path].as_ref().unwrap().text().unwrap();
+        assert_eq!(text("b"), "two\n");
+        assert!(std::ptr::eq(text("a"), text("c")));
     }
 
     #[test]
