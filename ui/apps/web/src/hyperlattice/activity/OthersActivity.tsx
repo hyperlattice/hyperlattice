@@ -1,5 +1,10 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { type EnvironmentId, type ProjectId, sameFiles, type ThreadId } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  filesInCommonWith,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { TriangleAlertIcon } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -41,11 +46,12 @@ export function OthersActivity({ environment, thread, project: projectId, lane }
   const folder = workspace?.worktreePath ?? project?.workspaceRoot ?? null;
   const here = useChangedHere(environment, thread, folder, active.length > 0);
   if (lane === null || active.length === 0) return null;
+  const sameFiles = filesInCommonWith(here);
   return createPortal(
     <OthersList
       rows={active.map((other) => ({
         ...other,
-        same: sameFiles(others.changes.get(other.key)?.files ?? [], here),
+        same: sameFiles(others.changes.get(other.key)?.files ?? []),
       }))}
     />,
     lane,
