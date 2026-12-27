@@ -225,6 +225,10 @@ impl Store {
         self.meta("machine")?.parse().map_err(invalid)
     }
 
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.connection.total_changes()
+    }
+
     /// Changes when the log is deleted, so a reader knows its sequence number means nothing.
     pub fn log_id(&self) -> Result<String> {
         self.meta("log")
