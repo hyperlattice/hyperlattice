@@ -24,6 +24,7 @@ import {
   defaultInstanceIdForDriver,
   EnvironmentId,
   ModelSelection,
+  type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
@@ -4958,6 +4959,11 @@ export function subscribeComposerDraftModelReconciliation(input: {
   const matchesAtom = Atom.make((get) => {
     const state = get(draftsAtom);
     const threadKeys = get(threadKeysAtom);
+    // Count rows scanned per snapshot so a few drafts or early hits stay cheap.
+    const lookups = new Map<
+      ReadonlyArray<OrchestrationV2ThreadShell>,
+      number | Map<ThreadId, OrchestrationV2ThreadShell>
+    >();
     const matches: Array<readonly [string, ComposerThreadDraftState]> = [];
     for (const [key, draft] of Object.entries(state.draftsByThreadKey)) {
       // Local drafts can materialize a shell before their first turn is submitted.
@@ -4972,9 +4978,25 @@ export function subscribeComposerDraftModelReconciliation(input: {
       // Status and selection must come from the same emission; derived atoms can update apart.
       const shell = AsyncResult.getOrElse(get(input.shellStateAtom(ref.environmentId)), () => null);
       if (shell?.status !== "live") continue;
-      const authoritativeThread = Option.getOrNull(shell.snapshot)?.threads.find(
-        (candidate) => candidate.id === ref.threadId,
-      );
+      const threads = Option.getOrNull(shell.snapshot)?.threads;
+      if (!threads?.length) continue;
+      let lookup = lookups.get(threads) ?? 0;
+      let authoritativeThread: OrchestrationV2ThreadShell | undefined;
+      if (typeof lookup === "number" && lookup < 16 * threads.length) {
+        const index = threads.findIndex((candidate) => candidate.id === ref.threadId);
+        lookups.set(threads, lookup + (index < 0 ? threads.length : index + 1));
+        authoritativeThread = threads[index];
+      } else {
+        if (typeof lookup === "number") {
+          lookup = new Map();
+          for (const candidate of threads) {
+            // Preserve find's first match for duplicate IDs.
+            if (!lookup.has(candidate.id)) lookup.set(candidate.id, candidate);
+          }
+          lookups.set(threads, lookup);
+        }
+        authoritativeThread = lookup.get(ref.threadId);
+      }
       if (
         authoritativeThread &&
         draftModelPickMatchesThread(pick, authoritativeThread.modelSelection)
