@@ -464,17 +464,21 @@ async fn exchange(mut wire: Wire, shared: Arc<Shared>, access: Access) {
                         let Some((mut messages, seq)) = next_batch(store, seq)? else {
                             return Ok(None);
                         };
+                        // A peer may see none of the events on a full page.
+                        let full = messages.len() == EVENT_BATCH;
                         if let Access::Peer(peer) = access {
                             messages = share::outgoing(store, &filter, peer, messages)?;
                         }
-                        Ok(Some((messages, seq)))
+                        Ok(Some((messages, seq, full)))
                     })
                     .await;
                     let Ok(batch) = batch else { return };
-                    let Some((messages, seq)) = batch else { continue };
+                    let Some((messages, seq, full)) = batch else { continue };
                     // Give requests a turn between catch-up pages. Otherwise a large log
                     // can block the peer's heartbeat until the connection times out.
-                    latest.mark_changed();
+                    if full {
+                        latest.mark_changed();
+                    }
                     subscription = Some(seq);
                     for message in messages {
                         if wire.outgoing.send(text_of(&message)).await.is_err() {
