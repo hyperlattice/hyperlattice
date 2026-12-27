@@ -8,6 +8,7 @@ import {
   ACTIVITY_MAX_THREADS,
   ActivityReport,
   type EnvironmentId,
+  filesInCommonWith,
   sameFiles,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -233,5 +234,17 @@ describe("changed files", () => {
     expect(sameFiles(["Auth/Session.rs", "b.ts"], ["auth\\session.rs"])).toEqual([
       "Auth/Session.rs",
     ]);
+  });
+
+  it("keeps each thread's file order, spelling and duplicates across repeated matches", () => {
+    const match = filesInCommonWith(["./auth\\session.rs/", "b.ts", "B.ts"]);
+    expect(match([])).toEqual([]);
+    expect(match(["B.ts", "other", "Auth/Session.rs", "B.ts"])).toEqual([
+      "B.ts",
+      "Auth/Session.rs",
+      "B.ts",
+    ]);
+    expect(match(["other", "././AUTH\\session.rs"])).toEqual(["././AUTH\\session.rs"]);
+    expect(filesInCommonWith([])(["b.ts"])).toEqual([]);
   });
 });
