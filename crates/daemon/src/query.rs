@@ -3,7 +3,7 @@
 use crate::diff::{Content, carry_labels, compare};
 use crate::git;
 use crate::protocol::{Base, ChangeQuery, Diff, FileDiff, Revision};
-use crate::store::{ChangeFilter, Store};
+use crate::store::{ChangeFilter, ChangeInfo, Store};
 use hl_core::{Author, Body, Event, EventBody, Hunk, Opaque, WorktreeId};
 use std::collections::{BTreeMap, HashMap};
 
@@ -233,16 +233,17 @@ fn apply_hunks<T: Copy>(labels: &[T], hunks: &[Hunk], label: T) -> Option<Vec<T>
     Some(next)
 }
 
-pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
+fn revision_text(store: &Store, hash: &Option<String>) -> rusqlite::Result<Option<String>> {
+    let Some(hash) = hash else { return Ok(None) };
+    let content = store.content(hash)?;
+    Ok(content.and_then(|content| content.text().map(str::to_owned)))
+}
+
+pub(crate) fn replay_labels(store: &Store, seq: u64) -> Result<(ChangeInfo, Vec<Option<Author>>)> {
     let target = store
         .change_at(seq)
         .map_err(storage)?
         .ok_or("this change is not in the log")?;
-    let text = |hash: &Option<String>| -> rusqlite::Result<Option<String>> {
-        let Some(hash) = hash else { return Ok(None) };
-        let content = store.content(hash)?;
-        Ok(content.and_then(|content| content.text().map(str::to_owned)))
-    };
 
     let mut hash = None;
     let mut labels: Vec<Option<Author>> = Vec::new();
@@ -250,8 +251,8 @@ pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
         .replay(&target, MAX_REPLAY, |change| {
             if change.before != hash {
                 // Something that was not recorded as an edit, such as a checkout, came between.
-                let current = text(&hash)?.unwrap_or_default();
-                let before = text(&change.before)?.unwrap_or_default();
+                let current = revision_text(store, &hash)?.unwrap_or_default();
+                let before = revision_text(store, &change.before)?.unwrap_or_default();
                 labels = carry_labels(&current, &before, &labels, None);
             }
             let label = Some(change.author);
@@ -260,8 +261,8 @@ pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
             {
                 next
             } else {
-                let before = text(&change.before)?.unwrap_or_default();
-                let after = text(&change.after)?.unwrap_or_default();
+                let before = revision_text(store, &change.before)?.unwrap_or_default();
+                let after = revision_text(store, &change.after)?.unwrap_or_default();
                 carry_labels(&before, &after, &labels, label)
             };
             hash = change.after;
@@ -269,6 +270,11 @@ pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
         })
         .map_err(storage)?;
 
+    Ok((target, labels))
+}
+
+pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
+    let (target, labels) = replay_labels(store, seq)?;
     let mut authors = Vec::new();
     let lines = labels
         .into_iter()
@@ -285,8 +291,8 @@ pub fn revision(store: &Store, seq: u64) -> Result<Revision> {
         })
         .collect();
     Ok(Revision {
-        before: text(&target.before).map_err(storage)?,
-        after: text(&target.after).map_err(storage)?,
+        before: revision_text(store, &target.before).map_err(storage)?,
+        after: revision_text(store, &target.after).map_err(storage)?,
         authors,
         lines,
     })
