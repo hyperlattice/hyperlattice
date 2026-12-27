@@ -133,6 +133,12 @@ impl Client {
 
     /// Sends one request and waits for its reply. `Call` documents each reply's type.
     pub async fn call<T: DeserializeOwned>(&mut self, call: Call) -> Result<T, Error> {
+        let id = self.send(call).await?;
+        self.reply(id).await
+    }
+
+    /// Only pipeline calls that the peer server answers in request order.
+    pub(crate) async fn send(&mut self, call: Call) -> Result<u64, Error> {
         let id = self.next;
         self.next += 1;
         let text = serde_json::to_string(&Request { id, call })
@@ -142,6 +148,10 @@ impl Client {
             .send(text)
             .await
             .map_err(|_| Error::Closed)?;
+        Ok(id)
+    }
+
+    pub(crate) async fn reply<T: DeserializeOwned>(&mut self, id: u64) -> Result<T, Error> {
         loop {
             match self.receive().await? {
                 Message::Reply { id: reply, result } if reply == id => {
