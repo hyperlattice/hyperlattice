@@ -171,6 +171,12 @@ export function ArchivedThreadsPanel() {
     );
 
     const archivedProjects = Array.from(projectsByEnvironmentAndId.values());
+    const threadsByProject = new Map<(typeof archivedProjects)[number], typeof threads>();
+    for (const thread of threads) {
+      const bucket = threadsByProject.get(thread.project);
+      if (bucket) bucket.push(thread);
+      else threadsByProject.set(thread.project, [thread]);
+    }
     const groups = new Map<
       string,
       {
@@ -180,8 +186,8 @@ export function ArchivedThreadsPanel() {
       }
     >();
     for (const project of archivedProjects) {
-      const projectThreads = threads.filter((thread) => thread.project === project);
-      if (projectThreads.length > 0) {
+      const projectThreads = threadsByProject.get(project);
+      if (projectThreads) {
         const physicalProjectKey = `${project.environmentId}:${project.id}` as const;
         const logicalGroup = hasMultipleEnvironments
           ? logicalGroupsByProjectKey.get(physicalProjectKey)

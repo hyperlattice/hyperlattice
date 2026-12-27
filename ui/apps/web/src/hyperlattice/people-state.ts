@@ -214,20 +214,32 @@ export function useSignIns(): void {
 
   const sync = useEffectEvent(() => {
     if (!links || !isReady) return;
+    // Keep the first match on each side, including offline and revoked devices.
+    const byOrigin = new Map<string, EnvironmentPresentation>();
+    const linked: { environmentId: EnvironmentId; origin: string }[] = [];
+    for (const environment of environments) {
+      const url = originOf(environment);
+      if (!url) continue;
+      const origin = url.origin;
+      if (!byOrigin.has(origin)) byOrigin.set(origin, environment);
+      if (linkedOrigin(url)) linked.push({ environmentId: environment.environmentId, origin });
+    }
+    const devices = new Map<string, LinkedDevice>();
     for (const link of links.devices) {
+      if (!devices.has(link.origin)) devices.set(link.origin, link);
       if (link.gets === "none" || !link.online) continue;
-      const phase = environments.find(servedBy(link))?.connection.phase;
+      const phase = byOrigin.get(link.origin)?.connection.phase;
       // "error" means that the device refused this one, for example after its rights changed.
       if (phase !== undefined && phase !== "error") continue;
       if (Date.now() - (attempts.current.get(link.id) ?? 0) < RETRY) continue;
       attempts.current.set(link.id, Date.now());
       void signIn(link);
     }
-    for (const environment of environments) {
-      const link = links.devices.find((entry) => servedBy(entry)(environment));
-      if (isLinked(environment) && (!link || link.gets === "none")) {
-        bringDraftsHome(environment.environmentId);
-        void remove(environment.environmentId);
+    for (const { environmentId, origin } of linked) {
+      const link = devices.get(origin);
+      if (!link || link.gets === "none") {
+        bringDraftsHome(environmentId);
+        void remove(environmentId);
       }
     }
   });

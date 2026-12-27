@@ -8,6 +8,7 @@ import {
   ACTIVITY_MAX_THREADS,
   ActivityReport,
   type EnvironmentId,
+  filesInCommonWith,
   sameFiles,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -174,6 +175,33 @@ describe("changed files", () => {
     expect(read.uncommitted).toHaveBeenCalledTimes(2);
   });
 
+  it("keep checkpoint order and counts when overlapping checkout changes disappear", async () => {
+    const { read, refresh } = reader();
+    const paths = Array.from({ length: ACTIVITY_MAX_FILES + 2 }, (_, i) => `${i}.ts`);
+    const finished = [...paths, ...paths.toReversed()];
+    Object.freeze(finished);
+    read.finished.mockResolvedValue(finished);
+    read.uncommitted.mockResolvedValueOnce(["temp.ts", "2.ts"]).mockResolvedValue([]);
+    expect((await refresh(working, NOW)).get(key)).toEqual({
+      files: ["temp.ts", "2.ts", "0.ts", "1.ts", ...paths.slice(3, ACTIVITY_MAX_FILES - 1)],
+      more: 3,
+    });
+    expect((await refresh(working, NOW + 30_000)).get(key)).toEqual({
+      files: paths.slice(0, ACTIVITY_MAX_FILES),
+      more: 2,
+    });
+    expect(read.finished).toHaveBeenCalledTimes(1);
+  });
+
+  it("retry failed checkpoints even when checkout changes were available", async () => {
+    const { read, refresh } = reader();
+    read.finished.mockResolvedValueOnce(null);
+    read.uncommitted.mockResolvedValueOnce(["temp.ts"]).mockResolvedValue(null);
+    expect((await refresh(working, NOW)).get(key)?.files).toEqual(["temp.ts"]);
+    expect((await refresh(working, NOW + 30_000)).get(key)?.files).toEqual(["b.ts", "a.ts"]);
+    expect(read.finished).toHaveBeenCalledTimes(2);
+  });
+
   it("are read once more after a turn, and then left alone", async () => {
     const { read, refresh } = reader();
     await refresh(done(10_000), NOW);
@@ -206,5 +234,17 @@ describe("changed files", () => {
     expect(sameFiles(["Auth/Session.rs", "b.ts"], ["auth\\session.rs"])).toEqual([
       "Auth/Session.rs",
     ]);
+  });
+
+  it("keeps each thread's file order, spelling and duplicates across repeated matches", () => {
+    const match = filesInCommonWith(["./auth\\session.rs/", "b.ts", "B.ts"]);
+    expect(match([])).toEqual([]);
+    expect(match(["B.ts", "other", "Auth/Session.rs", "B.ts"])).toEqual([
+      "B.ts",
+      "Auth/Session.rs",
+      "B.ts",
+    ]);
+    expect(match(["other", "././AUTH\\session.rs"])).toEqual(["././AUTH\\session.rs"]);
+    expect(filesInCommonWith([])(["b.ts"])).toEqual([]);
   });
 });

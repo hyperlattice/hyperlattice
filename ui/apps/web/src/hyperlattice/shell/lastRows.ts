@@ -22,11 +22,14 @@ const row = v.object({
 /** Keeps the rows for the next start. Not those of other people: they only share while they work. */
 export function rememberRows(rows: readonly Recent[], machines: readonly Machine[]) {
   const yours = machines.filter(({ owner }) => owner === null).map(({ id }) => id);
-  const kept = rows
-    .filter(({ path }) => yours.includes(new URLSearchParams(path.split("?")[1]).get("machine")!))
-    .slice(0, KEPT)
+  const kept: Recent[] = [];
+  for (const entry of rows) {
+    const machine = new URLSearchParams(entry.path.split("?")[1]).get("machine");
+    if (machine === null || !yours.includes(machine)) continue;
     // Nobody knows whether they still work by then.
-    .map((entry) => ({ ...entry, busy: false, needs: null }));
+    kept.push({ ...entry, busy: false, needs: null });
+    if (kept.length === KEPT) break;
+  }
   try {
     localStorage.setItem(KEY, JSON.stringify(kept));
   } catch {

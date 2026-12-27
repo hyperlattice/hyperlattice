@@ -521,22 +521,29 @@ function incrementalSnapshotHistory(
   if (afterSequence === session.eventSequence) {
     return "";
   }
-  let pendingAtBoundary = session.outputDeltaBasePending;
-  let pendingAtTail = pendingAtBoundary;
+  // Only the evicted prefix has holes. Non-output events can leave gaps in sequence numbers.
+  const { outputDeltas, outputDeltaHead } = session;
+  let start = outputDeltaHead;
+  let end = outputDeltas.length;
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2);
+    if (outputDeltas[mid]!.sequence <= afterSequence) {
+      start = mid + 1;
+    } else {
+      end = mid;
+    }
+  }
+  const pendingAtBoundary =
+    start === outputDeltaHead ? session.outputDeltaBasePending : outputDeltas[start - 1]!.pendingAfter;
+  if (pendingAtBoundary) {
+    return null;
+  }
+  let pendingAtTail = false;
   let totalBytes = 0;
   const maxBytes = maxHistoryBytes ?? Infinity;
   const chunks: string[] = [];
-  for (let index = session.outputDeltaHead; index < session.outputDeltas.length; index += 1) {
-    const entry = session.outputDeltas[index];
-    if (!entry) continue;
-    if (entry.sequence <= afterSequence) {
-      pendingAtBoundary = entry.pendingAfter;
-      pendingAtTail = entry.pendingAfter;
-      continue;
-    }
-    if (pendingAtBoundary) {
-      return null;
-    }
+  for (let index = start; index < outputDeltas.length; index += 1) {
+    const entry = outputDeltas[index]!;
     totalBytes += entry.byteLength;
     if (totalBytes > maxBytes) {
       return null;

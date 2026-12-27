@@ -84,8 +84,13 @@ export function isUnder(file: string, path: string) {
   return at === "" || at === "." || key === at || key.startsWith(at + "/");
 }
 
-export function sameFiles(theirs: ReadonlyArray<string>, yours: ReadonlyArray<string>) {
-  if (yours.length === 0) return [];
+/** Match several threads against one snapshot of local changes. */
+export function filesInCommonWith(yours: ReadonlyArray<string>) {
+  if (yours.length === 0) return () => [];
   const known = new Set(yours.map(fileKey));
-  return theirs.filter((file) => known.has(fileKey(file)));
+  return (theirs: ReadonlyArray<string>) => theirs.filter((file) => known.has(fileKey(file)));
+}
+
+export function sameFiles(theirs: ReadonlyArray<string>, yours: ReadonlyArray<string>) {
+  return filesInCommonWith(yours)(theirs);
 }
