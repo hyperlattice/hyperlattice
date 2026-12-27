@@ -16,7 +16,14 @@ fn open(db: &Path) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_secs(2))?;
+    #[cfg(test)]
+    OPENED.with(|opened| opened.set(opened.get() + 1));
     Ok(connection)
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(serde::Deserialize)]
@@ -89,6 +96,10 @@ fn read_store_meta(connection: &Connection) -> Option<Value> {
     }
 }
 
+fn store_meta(db: &Path) -> Option<Value> {
+    read_store_meta(&open(db).ok()?)
+}
+
 fn timestamp_from_meta(meta: &Value) -> Option<DateTime<Utc>> {
     let raw = meta.get("createdAt")?.as_i64()?;
     if raw <= 0 {
@@ -136,27 +147,19 @@ pub(super) fn scan(account: &AccountRef, root: &Path, limit: usize) -> Vec<Found
         else {
             continue;
         };
-        let store_meta = open(&db).ok().and_then(|conn| read_store_meta(&conn));
-        let title = sidecar
-            .title
-            .as_deref()
-            .and_then(title_from)
-            .or_else(|| {
-                store_meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("name").and_then(Value::as_str))
-                    .and_then(title_from)
-            })
-            .unwrap_or_else(|| "Cursor session".into());
         let updated_at = FileFingerprint::at(&db)
             .or_else(|| FileFingerprint::at(&meta_path))
             .map(FileFingerprint::time)
-            .or_else(|| store_meta.as_ref().and_then(timestamp_from_meta))
+            .or_else(|| timestamp_from_meta(&store_meta(&db)?))
             .unwrap_or_else(|| DateTime::<Utc>::from(std::time::UNIX_EPOCH));
         found.push(Found {
             account: account.clone(),
             native_id: id.clone(),
-            title,
+            title: sidecar
+                .title
+                .as_deref()
+                .and_then(title_from)
+                .unwrap_or_default(),
             cwd: PathBuf::from(cwd),
             updated_at,
             source: Source::Cursor { db, id },
@@ -164,6 +167,16 @@ pub(super) fn scan(account: &AccountRef, root: &Path, limit: usize) -> Vec<Found
     }
     found.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
     found.truncate(limit);
+    // Opening a database costs more than all the rest, so only sessions that need a title do it.
+    for item in &mut found {
+        if item.title.is_empty()
+            && let Source::Cursor { db, .. } = &item.source
+        {
+            item.title = store_meta(db)
+                .and_then(|meta| title_from(meta.get("name")?.as_str()?))
+                .unwrap_or_else(|| "Cursor session".into());
+        }
+    }
     found
 }
 
@@ -352,11 +365,12 @@ fn walk_blob(
     if depth > MAX_DEPTH || visited.len() >= MAX_BLOBS || !visited.insert(blob_id.to_owned()) {
         return;
     }
-    let Ok(data) = connection.query_row(
-        "SELECT data FROM blobs WHERE id = ?1",
-        params![blob_id],
-        |row| row.get::<_, Vec<u8>>(0),
-    ) else {
+    let Ok(data) = connection
+        .prepare_cached("SELECT data FROM blobs WHERE id = ?1")
+        .and_then(|mut statement| {
+            statement.query_row(params![blob_id], |row| row.get::<_, Vec<u8>>(0))
+        })
+    else {
         return;
     };
     let trimmed = data
@@ -433,6 +447,41 @@ mod tests {
         )
         .unwrap();
         digest
+    }
+
+    #[test]
+    fn a_scan_opens_only_the_databases_of_listed_sessions_without_a_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::SystemTime::now() - Duration::from_secs(1000);
+        // The oldest one has no title either, but it is not listed.
+        for (index, title) in ["", "Second", "", "Fourth"].iter().enumerate() {
+            let session = dir.path().join(format!("s{index}"));
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::write(
+                session.join("meta.json"),
+                format!(r#"{{"schemaVersion":1,"cwd":"/code","title":"{title}"}}"#),
+            )
+            .unwrap();
+            let db = session.join("store.db");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('0', ?1)",
+                params![format!(r#"{{"name":"Stored {index}"}}"#)],
+            )
+            .unwrap();
+            drop(conn);
+            let file = std::fs::File::options().write(true).open(&db).unwrap();
+            file.set_modified(start + Duration::from_secs(index as u64))
+                .unwrap();
+        }
+        OPENED.with(|opened| opened.set(0));
+        let account = AccountRef::from_slot(hl_core::AccountSlot::CursorMain);
+        let found = scan(&account, dir.path(), 3);
+        let titles: Vec<_> = found.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, ["Fourth", "Stored 2", "Second"]);
+        assert_eq!(OPENED.with(std::cell::Cell::get), 1);
     }
 
     #[test]

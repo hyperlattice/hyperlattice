@@ -1,6 +1,7 @@
 use super::{
-    Builder, Found, HeaderScanCache, OutputText, SessionFile, SessionLogs, Source, ToolDetail,
-    contains_any_marker, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
+    Builder, CachedHeader, Found, HeaderEnd, HeaderScanCache, OutputText, SessionFile, SessionLogs,
+    Source, ToolDetail, contains_any_marker, lines, parallel_filter_map, scan_header_from,
+    tail_values, text_of, title_from,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -48,15 +49,12 @@ pub(super) fn files(home: &Path) -> Vec<SessionFile> {
 
 pub(super) fn scan(logs: &SessionLogs<'_>, cache: Option<&HeaderScanCache>) -> Vec<Found> {
     parallel_filter_map(&logs.files, |(fingerprint, path)| {
-        let (cwd, title) = cache
-            .and_then(|cache| cache.claude(path, *fingerprint))
-            .or_else(|| {
-                let parsed = header(path)?;
-                if let Some(cache) = cache {
-                    cache.insert_claude(path, *fingerprint, &parsed.0, parsed.1.as_deref());
-                }
-                Some(parsed)
-            })?;
+        let key = format!("claude:{}", path.display());
+        let header =
+            HeaderScanCache::header(cache, key, path, *fingerprint, |known| header(path, known))?;
+        let CachedHeader::Claude { cwd, title, .. } = header else {
+            return None;
+        };
         Some(Found {
             account: logs.account.clone(),
             native_id: path.file_stem()?.to_string_lossy().into_owned(),
@@ -89,12 +87,35 @@ struct HeaderMessage {
     content: Option<Value>,
 }
 
-fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
-    let mut cwd = None;
-    let mut custom = None;
-    let mut generated = None;
-    let mut first = None;
-    scan_header(path, |line| {
+/// The titles a log has had so far. Each one falls back to the next.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Titles {
+    custom: Option<String>,
+    generated: Option<String>,
+    first: Option<String>,
+}
+
+fn header(
+    path: &Path,
+    known: Option<(CachedHeader, u64)>,
+) -> Option<(CachedHeader, Option<HeaderEnd>)> {
+    let (mut cwd, titles, start) = match known {
+        Some((
+            CachedHeader::Claude {
+                cwd,
+                titles: Some(titles),
+                ..
+            },
+            start,
+        )) => (Some(cwd), titles, start),
+        _ => (None, Titles::default(), 0),
+    };
+    let Titles {
+        mut custom,
+        mut generated,
+        mut first,
+    } = titles;
+    let end = scan_header_from(path, start, |line| {
         let wanted = (cwd.is_none() && line.contains("\"cwd\""))
             || contains_any_marker(line, &["\"custom-title\"", "\"ai-title\""])
             || (first.is_none() && line.contains("\"user\""));
@@ -123,7 +144,20 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         }
         true
     });
-    Some((cwd?, custom.or(generated).or(first)))
+    let header = CachedHeader::Claude {
+        cwd: cwd?,
+        title: custom
+            .as_ref()
+            .or(generated.as_ref())
+            .or(first.as_ref())
+            .cloned(),
+        titles: Some(Titles {
+            custom,
+            generated,
+            first,
+        }),
+    };
+    Some((header, end))
 }
 
 fn user_blocks(content: &Value) -> String {
