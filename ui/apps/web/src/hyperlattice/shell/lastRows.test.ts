@@ -42,6 +42,19 @@ it("remembers your rows, not those of others, nor that they work", () => {
   expect(lastRows()).toMatchObject([{ title: "On here", at, busy: false, needs: null }]);
 });
 
+it("keeps the first 30 of your rows in order even with peers interleaved", () => {
+  const [here, peer] = rowsAt(new Date().toISOString());
+  const yours = Array.from({ length: 31 }, (_, i) => ({
+    ...here!,
+    key: String(i),
+    needs: "you",
+  }));
+  rememberRows(yours.flatMap((entry) => [peer!, entry]), machines);
+  expect(lastRows()).toEqual(
+    yours.slice(0, 30).map((entry) => ({ ...entry, busy: false, needs: null })),
+  );
+});
+
 it("drops rows that are too old by now", () => {
   rememberRows(rowsAt(new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString()), machines);
   expect(kept.has(KEY)).toBe(true);
