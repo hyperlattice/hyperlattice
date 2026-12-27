@@ -117,10 +117,17 @@ impl Snapshot {
 fn post_key(s: &LoopState, p: &hl_core::Post) -> String {
     format!("{}:{}:{}", s.info.id, p.machine, p.id)
 }
+fn committed_requests(me: MachineId, ops: Vec<LoopOp>) -> BTreeSet<(MachineId, RequestId)> {
+    // Local retries cover every action. Peers' slots are keyed separately in the store.
+    ops.into_iter()
+        .filter(|o| o.machine == me || hl_loop::slot(o).is_none())
+        .map(|o| (o.machine, o.request))
+        .collect()
+}
 fn reload(shared: &Shared) -> Result<(), String> {
     let ops = read_ops(&shared.reader()?)?;
     let state = State::fold(&ops, Utc::now());
-    let requests = ops.into_iter().map(|o| (o.machine, o.request)).collect();
+    let requests = committed_requests(shared.machine, ops);
     let mut data = shared.loops.get();
     data.state = state;
     data.requests = requests;
@@ -161,7 +168,12 @@ pub async fn receive(shared: &Arc<Shared>, from: MachineId, ops: Vec<LoopOp>) {
             if cap.is_some_and(|r| r < hl_loop::needs(&o.action)) {
                 return false;
             }
-            !matches!(o.action, LoopAction::Create { .. }) || known.insert(o.loop_id)
+            if matches!(o.action, LoopAction::Create { .. }) && !known.insert(o.loop_id) {
+                return false;
+            }
+            let key = (from, o.request.clone());
+            let committed = shared.loops.get().requests.contains(&key);
+            !committed || hl_loop::slot(o).is_some()
         })
         .collect::<Vec<_>>();
     if ops.is_empty() {
@@ -387,4 +399,39 @@ pub async fn answer(shared: &Arc<Shared>, call: Call) -> Result<Value, String> {
         _ => return Err("Unknown loop request".into()),
     }
     Ok(Value::Null)
+}
+
+#[test]
+fn peer_slots_do_not_reserve_ordinary_request_ids() {
+    let me = MachineId::from_u128(1);
+    let peer = MachineId::from_u128(2);
+    let at = Utc::now();
+    let slot = LoopOp {
+        machine: peer,
+        loop_id: LoopId::from_u128(3),
+        request: request(),
+        at,
+        action: LoopAction::Presence(hl_core::Presence {
+            thread: SessionId::from_u128(4),
+            path: "src/lib.rs".into(),
+            kind: hl_core::ActivityKind::Reading,
+            at,
+        }),
+    };
+    let local = LoopOp {
+        machine: me,
+        ..slot.clone()
+    };
+    let requests = committed_requests(me, vec![local, slot.clone()]);
+    assert_eq!(requests, BTreeSet::from([(me, slot.request.clone())]));
+
+    let key = (peer, slot.request.clone());
+    let ordinary = LoopOp {
+        action: LoopAction::Edit {
+            name: Some("Renamed".into()),
+            brief: None,
+        },
+        ..slot
+    };
+    assert!(committed_requests(me, vec![ordinary]).contains(&key));
 }
