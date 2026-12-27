@@ -656,19 +656,39 @@ impl Store {
         rows.collect()
     }
 
+    // SQLite takes before from the row with the minimum seq for each path.
+    const FIRST_CHANGES: &str = "SELECT path, before, MIN(seq) FROM events
+        WHERE type = 'change' AND worktree = ?1 AND seq > ?2 GROUP BY path";
+
     /// For each file changed after `seq`, the hash of its content before the first change.
     pub fn first_changes(
         &self,
         worktree: WorktreeId,
         seq: u64,
     ) -> Result<HashMap<String, Option<String>>> {
-        // SQLite takes the other columns from the row that has the minimum.
-        let mut statement = self.connection.prepare_cached(
-            "SELECT path, before, MIN(seq) FROM events
-             WHERE type = 'change' AND worktree = ?1 AND seq > ?2 GROUP BY path",
-        )?;
+        let mut statement = self.connection.prepare_cached(Self::FIRST_CHANGES)?;
         let rows = statement.query_map(params![worktree.to_string(), seq as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
+    }
+
+    pub(crate) fn first_change_contents(
+        &self,
+        worktree: WorktreeId,
+        seq: u64,
+    ) -> Result<HashMap<String, Option<Content>>> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT b.opaque, b.data, f.path, b.hash FROM ({}) AS f
+             LEFT JOIN blobs AS b ON b.hash = f.before",
+            Self::FIRST_CHANGES
+        ))?;
+        let rows = statement.query_map(params![worktree.to_string(), seq as i64], |row| {
+            let content = row
+                .get::<_, Option<String>>(3)?
+                .map(|hash| read_content(row, hash))
+                .transpose()?;
+            Ok((row.get(2)?, content))
         })?;
         rows.collect()
     }
@@ -916,6 +936,33 @@ mod tests {
             )),
             contents: before.into_iter().chain(after).collect(),
         }
+    }
+
+    #[test]
+    fn first_change_contents_match_hash_lookups_after_cutoff() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let files = [
+            observed("edited", None, Some("base")),
+            observed("edited", Some("base"), Some("middle")),
+            observed("edited", Some("middle"), Some("end")),
+            observed("new", None, Some("created")),
+            observed("binary", Some("binary\0"), None),
+            observed("missing", Some("lost"), None),
+        ];
+        store.observe(TREE, None, &files).unwrap();
+        let lost = Content::new(b"lost").hash;
+        store
+            .connection
+            .execute("DELETE FROM blobs WHERE hash = ?1", [&lost])
+            .unwrap();
+
+        let hashes = store.first_changes(TREE, 1).unwrap();
+        assert_eq!(hashes["missing"], Some(lost));
+        let contents = store.first_change_contents(TREE, 1).unwrap();
+        assert_eq!(contents["edited"], Some(Content::new(b"base")));
+        assert_eq!(contents["new"], None);
+        assert_eq!(contents["binary"], Some(Content::new(b"binary\0")));
+        assert_eq!(contents["missing"], None);
     }
 
     #[test]
