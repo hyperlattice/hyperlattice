@@ -125,7 +125,9 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
                 .thread_start(thread)
                 .map_err(storage)?
                 .ok_or("this thread is not known")?;
-            let first = store.first_changes(worktree, start).map_err(storage)?;
+            let first = store
+                .first_change_contents(worktree, start)
+                .map_err(storage)?;
             let tracked = store
                 .tracked_where(worktree, |path| first.contains_key(path))
                 .map_err(storage)?;
@@ -136,10 +138,6 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
                 .collect();
             let mut head = at_head(&clean)?;
             for (path, before) in first {
-                let before = match before {
-                    Some(hash) => store.content(&hash).map_err(storage)?,
-                    None => None,
-                };
                 let now = match tracked.get(&path) {
                     Some(now) => now.clone(),
                     None => head.remove(&path).flatten(),
