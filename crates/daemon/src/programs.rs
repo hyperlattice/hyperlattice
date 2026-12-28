@@ -1,4 +1,4 @@
-//! The coding apps with windows of their own: which are on this computer, and which are open.
+//! The coding apps with windows of their own or a terminal: which are on this computer, and which are open.
 
 use reqwest::Url;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ pub struct Program {
     macos: &'static [&'static str],
     /// Commands. Those of command-line agents must not be here.
     linux: &'static [&'static str],
+    /// A command-line program gets its own terminal instead of a docked window.
+    command: Option<&'static str>,
     /// How it is asked for a new thread. Only ways that its makers document, or have in public
     /// source code: Cursor's link needs a text to start with, and the others have none.
     new: Option<New>,
@@ -44,72 +46,15 @@ const fn program(
         windows,
         macos,
         linux,
+        command: None,
         new: None,
         threads: None,
     }
 }
 
-pub const PROGRAMS: &[Program] = &[
-    Program {
-        package: Some(("Claude_pzs8sxrjxfjjc", "Claude", "claude.exe")),
-        // https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link
-        new: Some(New::Link("claude://code/new", Some("folder"))),
-        ..program(
-            "claude",
-            "Claude",
-            &["AnthropicClaude/claude.exe"],
-            &["Claude"],
-            &[],
-        )
-    },
-    Program {
-        package: Some(("OpenAI.Codex_2p2nqsd0c76g0", "App", "ChatGPT.exe")),
-        // https://learn.chatgpt.com/docs/reference/commands
-        new: Some(New::Link("codex://threads/new", Some("path"))),
-        threads: Some("codex://threads/"),
-        ..program("codex", "Codex", &[], &["Codex"], &[])
-    },
-    program(
-        "cursor",
-        "Cursor",
-        &["cursor/Cursor.exe"],
-        &["Cursor"],
-        &["cursor"],
-    ),
-    // It was called Windsurf.
-    program(
-        "devin",
-        "Devin",
-        &["Devin/Devin.exe", "Windsurf/Windsurf.exe"],
-        &["Devin", "Windsurf"],
-        &["devin-desktop", "windsurf"],
-    ),
-    Program {
-        // https://code.visualstudio.com/docs/configure/command-line
-        new: Some(New::CodeChat),
-        ..program(
-            "vscode",
-            "VS Code",
-            &["Microsoft VS Code/Code.exe"],
-            &["Visual Studio Code"],
-            &["code"],
-        )
-    },
-    Program {
-        // `open_listener.rs` in its source code.
-        new: Some(New::Link("zed://agent", None)),
-        ..program("zed", "Zed", &["Zed/Zed.exe"], &["Zed"], &["zed"])
-    },
-    program(
-        "antigravity",
-        "Antigravity",
-        &["Antigravity/Antigravity.exe"],
-        &["Antigravity"],
-        &["antigravity"],
-    ),
-    program("kiro", "Kiro", &["Kiro/Kiro.exe"], &["Kiro"], &["kiro"]),
-    program("trae", "Trae", &["Trae/Trae.exe"], &["Trae"], &["trae"]),
-];
+mod catalog;
+
+pub use catalog::PROGRAMS;
 
 /// Where a program is on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,12 +76,20 @@ pub struct Found {
 /// to see where they are would take many times longer.
 #[cfg(windows)]
 fn matters(name: &str) -> bool {
-    let name = name.to_lowercase();
-    let file = |path: &str| path.rsplit('/').next().unwrap_or(path).to_lowercase() == name;
+    let name = name.to_ascii_lowercase();
+    let file = |path: &str| {
+        path.rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .eq_ignore_ascii_case(&name)
+    };
     name == "orca.exe"
         || name.starts_with("t3 code")
         || PROGRAMS.iter().any(|program| {
             program.windows.iter().any(|path| file(path))
+                || program
+                    .command
+                    .is_some_and(|command| name.strip_suffix(".exe") == Some(command))
                 || program.package.is_some_and(|(.., main)| file(main))
         })
 }
@@ -194,12 +147,7 @@ pub fn find(id: &str) -> Option<Found> {
         .package
         .filter(|(family, ..)| has_package(family))
         .map(|(family, app, _)| Place::Package(family, app))
-        .or_else(|| {
-            candidates(program)
-                .into_iter()
-                .find(|file| file.exists())
-                .map(Place::File)
-        })?;
+        .or_else(|| installed(program).map(Place::File))?;
     Some(Found {
         id: program.id,
         name: program.name,
@@ -207,36 +155,125 @@ pub fn find(id: &str) -> Option<Found> {
     })
 }
 
-fn candidates(program: &Program) -> Vec<PathBuf> {
-    let (folders, names): (Vec<PathBuf>, Vec<String>) = if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let folders = local
-            .iter()
-            .flat_map(|local| [local.join("Programs"), local.clone()])
-            .chain(std::env::var_os("ProgramFiles").map(PathBuf::from));
-        (folders.collect(), owned(program.windows))
-    } else if cfg!(target_os = "macos") {
-        let own = hl_engine::home_dir().map(|home| home.join("Applications"));
-        let bundles = program.macos.iter().map(|name| format!("{name}.app"));
-        (
-            [PathBuf::from("/Applications")]
-                .into_iter()
-                .chain(own)
-                .collect(),
-            bundles.collect(),
-        )
-    } else {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        (std::env::split_paths(&path).collect(), owned(program.linux))
+/// Resolve only the version and edition directories named by the catalog.
+fn windows_file(root: &Path, pattern: &str) -> Option<PathBuf> {
+    let Some((before, after)) = pattern.split_once("*/") else {
+        let file = root.join(pattern);
+        return file.is_file().then_some(file);
     };
-    names
+    let (parent, prefix) = before.rsplit_once('/').unwrap_or(("", before));
+    let prefix = prefix.to_ascii_lowercase();
+    let mut folders = std::fs::read_dir(root.join(parent))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    folders.sort_unstable();
+    folders
         .iter()
-        .flat_map(|name| folders.iter().map(move |folder| folder.join(name)))
-        .collect()
+        .rev()
+        .find_map(|folder| windows_file(folder, after))
 }
 
-fn owned(names: &[&str]) -> Vec<String> {
-    names.iter().map(|name| (*name).to_owned()).collect()
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+fn on_path(names: &[&str]) -> Option<PathBuf> {
+    let path = hl_engine::process::path_with_user_bins().or_else(|| std::env::var_os("PATH"))?;
+    let mut folders = std::env::split_paths(&path).collect::<Vec<_>>();
+    if cfg!(windows)
+        && let Some(roaming) = std::env::var_os("APPDATA")
+    {
+        folders.push(PathBuf::from(roaming).join("npm"));
+    }
+    if let Some(home) = hl_engine::home_dir() {
+        folders.push(home.join(".opencode/bin"));
+        folders.push(home.join(".bun/bin"));
+        folders.push(home.join(".cargo/bin"));
+    }
+    search(&folders, names)
+}
+
+fn search(folders: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    folders
+        .iter()
+        .filter(|folder| folder.is_absolute())
+        .find_map(|folder| {
+            names.iter().find_map(|name| {
+                let file = folder.join(name);
+                if cfg!(windows) {
+                    // WindowsApps also contains desktop execution aliases.
+                    if folder.ends_with("Microsoft/WindowsApps") {
+                        return None;
+                    }
+                    ["exe", "cmd"]
+                        .iter()
+                        .map(|ext| file.with_extension(ext))
+                        .find(|path| {
+                            if !path.is_file() {
+                                return false;
+                            }
+                            // A desktop installation folder can also be on PATH.
+                            let path = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+                            !PROGRAMS
+                                .iter()
+                                .flat_map(|program| program.windows)
+                                .any(|pattern| path.ends_with(pattern.to_ascii_lowercase()))
+                        })
+                } else {
+                    executable_file(&file).then_some(file)
+                }
+            })
+        })
+}
+
+fn installed(program: &Program) -> Option<PathBuf> {
+    if let Some(command) = program.command {
+        return on_path(&[command]);
+    }
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let mut folders = local
+            .iter()
+            .flat_map(|local| [local.join("Programs"), local.clone()])
+            .chain(std::env::var_os("ProgramFiles").map(PathBuf::from))
+            .chain(std::env::var_os("ProgramFiles(x86)").map(PathBuf::from));
+        return folders.find_map(|folder| {
+            program
+                .windows
+                .iter()
+                .find_map(|pattern| windows_file(&folder, pattern))
+        });
+    }
+    if cfg!(target_os = "macos") {
+        let own = hl_engine::home_dir().map(|home| home.join("Applications"));
+        return [PathBuf::from("/Applications")]
+            .into_iter()
+            .chain(own)
+            .find_map(|folder| {
+                program
+                    .macos
+                    .iter()
+                    .map(|name| folder.join(format!("{name}.app")))
+                    .find(|bundle| bundle.is_dir())
+            });
+    }
+    on_path(program.linux)
 }
 
 /// Whether a folder's name is that of a package, such as `Claude_1.2.0.0_x64__pzs8sxrjxfjjc`.
@@ -279,6 +316,11 @@ fn inside(file: &Path, folder: &Path) -> bool {
 }
 
 impl Found {
+    /// A terminal belongs to its host, so never try to dock it as the agent's own window.
+    pub fn terminal(&self) -> bool {
+        known(self.id).is_some_and(|program| program.command.is_some())
+    }
+
     /// Whether a process with this executable is the program itself, not one of its helpers.
     pub fn owns(&self, executable: &Path) -> bool {
         let name = |path: Option<&Path>| {
@@ -289,7 +331,21 @@ impl Found {
         let folder = executable.parent();
         match &self.place {
             Place::Package(family, _) => {
-                name(folder) == "app" && is_package(&name(folder.and_then(Path::parent)), family)
+                name(folder) == "app"
+                    && is_package(&name(folder.and_then(Path::parent)), family)
+                    && known(self.id)
+                        .and_then(|program| program.package)
+                        .is_some_and(|(.., main)| name(Some(executable)).eq_ignore_ascii_case(main))
+            }
+            Place::File(file) if self.terminal() => {
+                // A desktop app may share its filename with a CLI (notably claude.exe).
+                if cfg!(windows) {
+                    executable
+                        .as_os_str()
+                        .eq_ignore_ascii_case(file.as_os_str())
+                } else {
+                    executable == file
+                }
             }
             Place::File(bundle) if cfg!(target_os = "macos") => {
                 inside(executable, &bundle.join("Contents/MacOS"))
@@ -320,7 +376,29 @@ impl Found {
             }
             Place::File(bundle) if cfg!(target_os = "macos") => {
                 let mut command = std::process::Command::new("open");
+                if self.terminal() {
+                    command.args(["-a", "Terminal"]);
+                }
                 command.arg(bundle);
+                command
+            }
+            Place::File(file) if self.terminal() => {
+                let terminal = on_path(&[
+                    "x-terminal-emulator",
+                    "gnome-terminal",
+                    "konsole",
+                    "kitty",
+                    "alacritty",
+                    "xterm",
+                ])
+                .ok_or("No supported terminal emulator was found.")?;
+                let mut command = std::process::Command::new(&terminal);
+                if terminal.ends_with("gnome-terminal") {
+                    command.arg("--");
+                } else if !terminal.ends_with("kitty") {
+                    command.arg("-e");
+                }
+                command.arg(file);
                 command
             }
             Place::File(file) => std::process::Command::new(file),
@@ -455,6 +533,85 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_ids_are_unique_and_safe_for_window_labels() {
+        let mut ids = std::collections::HashSet::from(["orca", "t3code"]);
+        for program in PROGRAMS {
+            assert!(ids.insert(program.id), "{}", program.id);
+            assert!(
+                program
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            );
+            if program.command.is_some() {
+                assert!(
+                    program.windows.is_empty()
+                        && program.macos.is_empty()
+                        && program.linux.is_empty()
+                );
+                assert!(program.new.is_none() && program.threads.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn finds_windows_programs_without_confusing_versions_or_editions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let add = |relative: &str| {
+            let file = root.join(relative);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            file
+        };
+        let find = |id| {
+            known(id)
+                .unwrap()
+                .windows
+                .iter()
+                .find_map(|pattern| windows_file(root, pattern))
+        };
+        let capy = add("Capy/Capy.exe");
+        assert_eq!(find("capy"), Some(capy));
+        add("JetBrains/IntelliJ IDEA 2024.3/bin/idea64.exe");
+        let idea = add("JetBrains/IntelliJ IDEA 2026.1/bin/idea64.exe");
+        add("JetBrains/PyCharm 2026.1/bin/idea64.exe");
+        assert_eq!(find("idea"), Some(idea));
+        assert_eq!(find("pycharm"), None);
+        let studio = add("Microsoft Visual Studio/2022/Community/Common7/IDE/devenv.exe");
+        add("Microsoft Visual Studio/18/BuildTools/Common7/IDE/helper.exe");
+        assert_eq!(find("visual-studio"), Some(studio));
+    }
+
+    #[test]
+    fn claude_code_and_desktop_are_distinct() {
+        let code = Found::fake("claude-code", "/bin/claude.exe");
+        assert!(code.terminal() && !code.starts());
+        assert!(code.owns(Path::new("/bin/claude.exe")));
+        assert!(!code.owns(Path::new("/apps/AnthropicClaude/claude.exe")));
+        let desktop = Found::fake("claude", "/apps/AnthropicClaude/claude.exe");
+        assert!(!desktop.terminal() && desktop.starts());
+        assert_eq!(desktop.name, "Claude Desktop");
+        assert_eq!(code.name, "Claude Code");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_commands_without_picking_up_desktop_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("AnthropicClaude");
+        std::fs::create_dir(&desktop).unwrap();
+        std::fs::write(desktop.join("claude.exe"), "").unwrap();
+        let folders = [desktop, dir.path().to_owned()];
+        assert_eq!(search(&folders, &["claude"]), None);
+        for name in ["claude.cmd", "claude.exe"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "").unwrap();
+            assert_eq!(search(&folders, &["claude"]), Some(file));
+        }
+    }
 
     #[test]
     fn asks_programs_for_threads_with_their_own_links() {

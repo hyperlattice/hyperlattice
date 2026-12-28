@@ -163,7 +163,7 @@ export function personMenu(
   if (person.you) {
     return [
       ...use,
-      { label: "Edit your name…", apart: true, choice: open({ kind: "name" }) },
+      { label: "Edit your profile…", apart: true, choice: open({ kind: "name" }) },
       { label: "Add a device…", choice: open({ kind: "add", gives: "owner" }) },
       { ...sharing(paused), apart: true },
     ];

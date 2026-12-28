@@ -90,7 +90,7 @@ describe("sources for a new thread", () => {
     expect(labels(yours)).toEqual(["Your usage", "Sam's usage"]);
     expect(yours?.lender).toBeNull();
     const theirs = see({ current: sams.environment });
-    expect(theirs?.lender).toEqual({ name: "Sam", guest: true });
+    expect(theirs?.lender).toEqual({ id: "sam", name: "Sam", guest: true });
     expect(theirs?.choices.map(({ selected }) => selected)).toEqual([false, true]);
   });
   it("offers one choice per person, on a device that is online", () => {

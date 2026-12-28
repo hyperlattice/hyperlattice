@@ -23,6 +23,7 @@ const app = v.object({
   running: v.optional(v.boolean(), false),
   /** It is its own desktop window, which is laid into this one. It isn't a page. */
   window: v.optional(v.boolean(), false),
+  terminal: v.optional(v.boolean()),
   /** It can be asked for a new thread, and not only be opened. */
   starts: v.optional(v.boolean(), false),
   /** It can be asked for one of its threads. */

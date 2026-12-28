@@ -74,6 +74,7 @@ const link = (
   }) as Links["devices"][number];
 
 const everyone = () => ({
+  pictures: new Map<string, string>(),
   links: {
     person: { id: "person-you", name: "Roy" },
     name: "Studio PC",
@@ -282,6 +283,13 @@ const answers: Record<string, (params: never) => unknown> = {
     return null;
   },
   links: () => world.links,
+  picture: ({ hash }: { hash: string }) => world.pictures.get(hash) ?? null,
+  set_picture: ({ picture }: { picture: string | null }) => {
+    const hash = picture === null ? null : `local-${world.pictures.size}`;
+    if (hash) world.pictures.set(hash, `data:image/webp;base64,${picture}`);
+    world.links = { ...world.links, picture: hash };
+    return null;
+  },
   invite_device: ({ access }: { access: string }) => ({
     id: "invite",
     access,

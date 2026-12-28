@@ -68,7 +68,7 @@ export type Missing = {
 
 export type Sources = {
   /** Whose usage the current choice draws on, if not yours. `null` name: not known. */
-  lender: { name: string | null; guest: boolean } | null;
+  lender: { id?: string; name: string | null; guest: boolean } | null;
   /** The owner of this device chose no agent that you may run. */
   watching: boolean;
   /** Empty if there is nothing to choose, such as in a thread that has started. */
@@ -125,7 +125,7 @@ export function sourcesFor(input: {
       ? null
       : owner.kind === "unknown"
         ? { name: null, guest: true }
-        : { name: owner.name, guest: owner.guest };
+        : { id: owner.id, name: owner.name, guest: owner.guest };
   const watching = onlyWatches(here);
 
   const others = new Map<string, { name: string; copies: Copy[] }>();

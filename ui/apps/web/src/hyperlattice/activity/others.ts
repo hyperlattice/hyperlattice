@@ -31,6 +31,7 @@ export type OthersThread = {
   thread: ThreadId;
   repository: string;
   person: string;
+  personKey?: string;
   device: string;
   title: string;
   agent: string;
@@ -85,12 +86,12 @@ export function othersThreads(world: {
       folder: project.workspaceRoot,
     });
   }
-  const owners = new Map<EnvironmentId, { person: string; device: string }>();
+  const owners = new Map<EnvironmentId, { person: string; personKey: string; device: string }>();
   for (const person of world.people) {
     if (person.you) continue;
     for (const { online, environment, name } of person.devices) {
       if (online && environment !== null)
-        owners.set(environment, { person: person.name, device: name });
+        owners.set(environment, { person: person.name, personKey: person.key, device: name });
     }
   }
   const found = world.threads.flatMap((thread): OthersThread[] => {

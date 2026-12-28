@@ -172,6 +172,12 @@
     "introduce": {
      "name": "String"
     },
+    "set_picture": {
+     "picture?": "Option<String>"
+    },
+    "picture": {
+     "hash": "String"
+    },
     "pause": {
      "paused": "bool"
     },
@@ -228,6 +234,8 @@
     "person": "Person",
     "name": "String",
     "paused": "bool",
+    "picture?": "Option<String>",
+    "pictures?": "BTreeMap<Uuid,String>",
     "devices": "Vec<LinkedDevice>",
     "invites": "Vec<DeviceInvite>"
    }
@@ -291,6 +299,7 @@
     "serves": "bool",
     "running": "bool",
     "window": "bool",
+    "terminal?": "bool",
     "starts?": "bool",
     "threads?": "bool"
    }

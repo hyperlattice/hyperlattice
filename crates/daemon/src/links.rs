@@ -31,6 +31,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+pub(crate) mod pictures;
 pub(crate) mod talk;
 
 const PROTOCOL: &[u8] = b"hyperlattice/link/1";
@@ -143,6 +144,9 @@ fn own_id(device: EndpointId) -> Uuid {
 struct Card {
     person: Person,
     name: String,
+    /// Which picture they have. Missing if they never chose one, or their version knows of none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<pictures::Mark>,
 }
 
 /// The content of an invitation link.
@@ -179,6 +183,10 @@ enum Ask {
     Unlink,
     /// A message for the person here, or a copy for their other device.
     Tell(talk::Letter),
+    /// Wants the picture that a card told of.
+    Picture {
+        hash: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,6 +198,10 @@ enum Answer {
     },
     Code {
         code: String,
+    },
+    /// In Base64.
+    Picture {
+        picture: String,
     },
     Done,
     /// The devices aren't linked, or not any more.
@@ -211,6 +223,7 @@ pub(crate) struct Links {
     /// Links whose local address is being served.
     served: Mutex<HashSet<EndpointId>>,
     talks: talk::Talks,
+    pictures: pictures::Pictures,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -231,6 +244,7 @@ fn short(name: &str) -> String {
 fn tidy(mut card: Card) -> Card {
     card.name = short(&card.name);
     card.person.name = short(&card.person.name);
+    card.picture = card.picture.filter(pictures::Mark::is_valid);
     card
 }
 
@@ -401,7 +415,9 @@ impl Links {
             served: Mutex::default(),
             greeting: Mutex::default(),
             talks: talk::Talks::load(home)?,
+            pictures: pictures::Pictures::load(home),
         };
+        links.drop_pictures();
         // The file may be older than the links, so nobody may come in before it is right.
         if old.exists() {
             links.change(|_| ())?;
@@ -639,12 +655,15 @@ impl Links {
 
 fn card(shared: &Shared) -> Card {
     let machine = shared.machine();
+    // Release the saved-links lock before reading pictures. Incoming pictures lock in reverse.
+    let id = lock(&shared.links.saved).person;
     Card {
         person: Person {
-            id: lock(&shared.links.saved).person,
+            id,
             name: machine.owner.unwrap_or_else(|| machine.name.clone()),
         },
         name: machine.name,
+        picture: shared.links.pictures.yours(),
     }
 }
 
@@ -669,6 +688,7 @@ pub(crate) fn start(shared: &Arc<Shared>) {
                                     });
                                 }
                             } else {
+                                pictures::fetch(&shared, link.id);
                                 let shared = shared.clone();
                                 tokio::spawn(async move { talk::deliver(&shared, link.id).await });
                             }
@@ -774,6 +794,7 @@ async fn answer_stream(
         Ask::Greet { from, gives } => update(&shared, peer, tidy(from), gives),
         Ask::SignIn => sign_in_here(&shared, peer).await,
         Ask::Tell(letter) => talk::receive(&shared, peer, &letter),
+        Ask::Picture { hash } => Ok(shared.links.lend_picture(peer, &hash)),
         Ask::Unlink => forget(&shared, peer).await.map(|()| Answer::Done),
     };
     let answer = answer.unwrap_or_else(|reason| Answer::Refused { reason });
@@ -794,12 +815,21 @@ fn join(
     let secret = digest(secret);
     let before = shared.links.link(peer);
     let port = port_for(shared, before.as_ref())?;
+    let picture = from.picture.clone();
     let link = shared
         .links
         .change(|saved| redeem(saved, &secret, peer, from, gives, port))?;
     let link = link.ok_or("This invitation was used or has expired. Ask for a new one.")?;
     note(format!("linked with {} ({peer})", link.name));
     copy_talks(shared, before.as_ref(), &link);
+    shared.links.drop_pictures();
+    let later = shared.clone();
+    let person = link.person.id;
+    tokio::spawn(async move {
+        // It must know of the link before it is asked for anything.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        pictures::hear(&later, peer, person, picture);
+    });
     if before.is_none() {
         shared.links.remember(connection);
     }
@@ -836,26 +866,31 @@ fn update(
     let Some(link) = shared.links.link(peer) else {
         return Ok(Answer::Stranger);
     };
+    let picture = from.picture.clone();
+    let mut owner = link.person.id;
     if link.name != from.name
         || link.gets != gives
         || link.person.id != from.person.id
         || link.person.name != from.person.name
     {
-        let person = shared
+        let Some(person) = shared
             .links
-            .change(|saved| introduce(saved, peer, from, gives))?;
-        if person.is_some() && link.gets == Access::None && gives != Access::None {
+            .change(|saved| introduce(saved, peer, from, gives))?
+        else {
+            return Ok(Answer::Stranger);
+        };
+        owner = person.id;
+        if link.gets == Access::None && gives != Access::None {
             serve(shared, &link);
         }
         let before = link.person.id;
         let links = shared.links.links();
-        if let Some(person) = person
-            && before != person.id
-            && !links.iter().any(|link| link.person.id == before)
-        {
+        if before != person.id && !links.iter().any(|link| link.person.id == before) {
             shared.links.talks.rename(before, &person)?;
+            shared.links.drop_pictures();
         }
     }
+    pictures::hear(shared, peer, owner, picture);
     Ok(Answer::Card {
         from: card(shared),
         gives: link.gives,
@@ -958,8 +993,26 @@ async fn borrow(shared: &Arc<Shared>, id: EndpointId, mut stream: TcpStream) -> 
 }
 
 async fn greet(shared: &Arc<Shared>, id: EndpointId) {
+    loop {
+        let picture = shared.links.pictures.yours();
+        if greet_again(shared, id).await {
+            // It forgot this device while this one was away.
+            if let Err(error) = forget(shared, id).await {
+                note(error);
+            }
+            return;
+        }
+        // A picture chosen while this waited for the device was not in the card.
+        if shared.links.pictures.yours() == picture {
+            return;
+        }
+    }
+}
+
+/// Replies with whether it doesn't know this device. Right after an invitation it may not yet.
+async fn greet_again(shared: &Arc<Shared>, id: EndpointId) -> bool {
     let Some(link) = shared.links.link(id) else {
-        return;
+        return false;
     };
     let ask = Ask::Greet {
         from: card(shared),
@@ -974,14 +1027,10 @@ async fn greet(shared: &Arc<Shared>, id: EndpointId) {
             Err(error) => note(error),
             _ => {}
         },
-        // It forgot this device while this one was away.
-        Ok(Answer::Stranger) => {
-            if let Err(error) = forget(shared, id).await {
-                note(error);
-            }
-        }
+        Ok(Answer::Stranger) => return true,
         Ok(_) | Err(_) => {}
     }
+    false
 }
 
 /// A device that has just become this person's gets their messages, and a friend's gets those that
@@ -1093,6 +1142,7 @@ async fn forget(shared: &Arc<Shared>, id: EndpointId) -> Result<(), String> {
     shared
         .links
         .change(|saved| saved.links.retain(|link| link.id != id))?;
+    shared.links.drop_pictures();
     shared.links.talks.drop_device(id)?;
     let (shared, name) = (shared.clone(), link.name.clone());
     tokio::spawn(async move {
@@ -1138,7 +1188,8 @@ fn find(shared: &Shared, device: &str) -> Result<Link, String> {
 }
 
 pub(crate) fn view(shared: &Shared) -> View {
-    let Card { person, name } = card(shared);
+    let Card { person, name, .. } = card(shared);
+    let (picture, pictures) = shared.links.pictures.view();
     let now = Utc::now();
     let (links, invites) = {
         let saved = lock(&shared.links.saved);
@@ -1148,6 +1199,8 @@ pub(crate) fn view(shared: &Shared) -> View {
         person,
         name,
         paused: shared.settings().paused,
+        picture,
+        pictures,
         devices: links
             .into_iter()
             .map(|link| LinkedDevice {
@@ -1206,7 +1259,10 @@ pub(crate) async fn invite(
         to: endpoint.id(),
         via: endpoint.addr().relay_urls().next().cloned(),
         secret,
-        from: card(shared),
+        from: Card {
+            picture: None,
+            ..card(shared)
+        },
         access,
     };
     let code = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ticket).unwrap_or_default());
@@ -1267,7 +1323,7 @@ pub(crate) async fn accept(
     let (from, gets) = match answer {
         Answer::Card { from, gives } => (tidy(from), gives),
         Answer::Refused { reason } => return Err(reason),
-        Answer::Code { .. } | Answer::Done | Answer::Stranger => {
+        Answer::Code { .. } | Answer::Picture { .. } | Answer::Done | Answer::Stranger => {
             return Err("That device gave no answer.".into());
         }
     };
@@ -1312,6 +1368,8 @@ pub(crate) async fn accept(
     if before.is_none() {
         shared.links.remember(&connection);
     }
+    shared.links.drop_pictures();
+    pictures::hear(shared, id, link.person.id, from.picture);
     retire(shared, before, &link);
     serve(shared, &link);
     Ok(json(&view(shared)))
@@ -1323,7 +1381,7 @@ pub(crate) async fn sign_in(shared: &Arc<Shared>, device: &str) -> Result<String
     match request(shared, link.id, &Ask::SignIn).await? {
         Answer::Code { code } => Ok(format!("{}/pair#token={code}", origin(link.port))),
         Answer::Refused { reason } => Err(reason),
-        Answer::Card { .. } | Answer::Done | Answer::Stranger => {
+        Answer::Card { .. } | Answer::Picture { .. } | Answer::Done | Answer::Stranger => {
             Err("That device gave no answer.".into())
         }
     }
@@ -1356,19 +1414,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct Device {
-        dir: tempfile::TempDir,
-        links: Links,
+    pub(super) struct Device {
+        pub dir: tempfile::TempDir,
+        pub links: Links,
     }
 
-    fn home(dir: &tempfile::TempDir) -> Home {
+    pub(super) fn home(dir: &tempfile::TempDir) -> Home {
         Home {
             config: dir.path().join("config"),
             data: dir.path().join("data"),
         }
     }
 
-    fn device() -> Device {
+    pub(super) fn device() -> Device {
         let dir = tempfile::tempdir().unwrap();
         let links = Links::load(&home(&dir), false).unwrap();
         Device { dir, links }
@@ -1387,7 +1445,7 @@ mod tests {
     }
 
     impl Device {
-        fn link(&self, gives: Access, ai: &[&str]) -> EndpointId {
+        pub fn link(&self, gives: Access, ai: &[&str]) -> EndpointId {
             let id = SecretKey::generate().public();
             let link = Link {
                 id,
@@ -1426,6 +1484,7 @@ mod tests {
             let card = Card {
                 person,
                 name: "Laptop".into(),
+                picture: None,
             };
             let secret = digest("secret");
             self.links
@@ -1445,7 +1504,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
         }
 
-        fn restart(self) -> Self {
+        pub fn restart(self) -> Self {
             let links = Links::load(&home(&self.dir), false).unwrap();
             Self {
                 dir: self.dir,
@@ -1702,6 +1761,7 @@ mod tests {
             let from = Card {
                 person: person.clone(),
                 name: "Laptop".into(),
+                picture: None,
             };
             let gives = Access::Guest;
             device
