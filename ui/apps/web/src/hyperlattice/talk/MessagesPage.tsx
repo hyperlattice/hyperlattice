@@ -117,7 +117,7 @@ export function MessagesPage({ search }: { search: MessagesSearch }) {
       key={search.with}
       id={search.with}
       person={person}
-      names={{ you: links.person.name, them: name }}
+      names={{ you: links.person.name, them: name, id: search.with }}
       paused={links.paused}
       disabled={connected ? null : `You are not connected with ${name} any more`}
       thread={(search.thread as MessageId | undefined) ?? null}

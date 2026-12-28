@@ -99,12 +99,30 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - uses: ./.github/actions/install-ui
+      - name: Build the web client and stage the desktop runtime
+        shell: bash
+        run: |
+          (cd ui && npx --yes pnpm@12.26.0 run build)
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o node-license.txt
+          node scripts/stage-desktop.mjs node-license.txt
       # The installers are not signed yet, so Windows and macOS warn before opening them.
       - name: Build the installer
         shell: bash
         working-directory: apps/desktop
         run: |
-          npm ci && npm run tauri build
+          npm ci && npm run tauri build -- --config src-tauri/installer.json
+      - name: Verify the installed Windows runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $folder = Join-Path $env:RUNNER_TEMP "Hyperlattice Test"
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$folder" -Wait -PassThru -WindowStyle Hidden
+          if ($process.ExitCode) { throw "Installer failed with exit code $($process.ExitCode)" }
+          node scripts/test-desktop-runtime.mjs "$folder/server"
+      - name: Verify the packaged macOS runtime
+        if: runner.os == 'macOS'
+        run: node scripts/test-desktop-runtime.mjs target/release/bundle/macos/Hyperlattice.app/Contents/Resources/server
       - name: Collect the installer
         shell: bash
         run: |

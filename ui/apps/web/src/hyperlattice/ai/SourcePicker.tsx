@@ -1,3 +1,4 @@
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { FolderDownIcon, LoaderCircleIcon } from "lucide-react";
 import { type ReactNode, use } from "react";
 
@@ -9,6 +10,7 @@ import {
 import { Button } from "../../components/ui/button";
 import { Toggle, ToggleGroup } from "../../components/ui/toggle-group";
 import { cn } from "../../lib/utils";
+import { Suggest } from "../handoff/Suggest";
 import { hueOf, Initial } from "../Initial";
 import { noneShared, usageOf } from "./sources";
 import { type AiSources, AiSourcesContext } from "./useAiSources";
@@ -152,22 +154,32 @@ export function SourceModels({
 }
 
 /** Stands where the composer would, in a thread whose owner lets you run nothing. */
-export function WatchingBar({ sources }: { sources: AiSources }) {
+export function WatchingBar({
+  sources,
+  thread = null,
+}: {
+  sources: AiSources;
+  /** Not for a draft: its owner has no such thread. */
+  thread?: ScopedThreadRef | null;
+}) {
   const { lender, missing, clone, startOwn } = sources;
   const name = lender?.name ?? "Someone";
   return (
     <ReadOnlyComposerBar
       actions={
-        startOwn ? (
-          <Button size="sm" variant="outline" onClick={startOwn}>
-            Start your own thread
-          </Button>
-        ) : clone ? (
-          <Button size="sm" variant="outline" onClick={clone}>
-            <FolderDownIcon />
-            Add project to this device
-          </Button>
-        ) : null
+        <div className="flex shrink-0 gap-1.5 @max-[560px]/composer-surface:flex-col">
+          {thread ? <Suggest key={thread.threadId} thread={thread} /> : null}
+          {startOwn ? (
+            <Button size="sm" variant="outline" onClick={startOwn}>
+              Start your own thread
+            </Button>
+          ) : clone ? (
+            <Button size="sm" variant="outline" onClick={clone}>
+              <FolderDownIcon />
+              Add project to this device
+            </Button>
+          ) : null}
+        </div>
       }
     >
       <ReadOnlyComposerLead>

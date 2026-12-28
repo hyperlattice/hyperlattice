@@ -10,8 +10,33 @@ import * as Schema from "effect/Schema";
 
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(LiveServerMessage));
 type Listener = (message: LiveServerMessage) => void;
-type Snapshot = { connected: boolean; peers: readonly LivePeer[] };
+/** Whom you follow. `here` is false while they, or you, are reconnecting. */
+type Leader = { peer: LivePeer; here: boolean };
+/** Why following ended by itself: they stayed away, or their name no longer tells who they are. */
+type Lost = { name: string; why: "left" | "ambiguous" };
+type Snapshot = {
+  connected: boolean;
+  /** Not connected now, but it was before. */
+  reconnecting: boolean;
+  peers: readonly LivePeer[];
+  /** They left a moment ago and may be back at once. Only for their faces. */
+  leaving: readonly LivePeer[];
+  leader: Leader | null;
+  lost: Lost | null;
+};
 type Send = (message: LiveClientMessage) => void;
+
+/** Long enough to reconnect, short enough that nobody who left seems to be here. */
+const LEAVING_MS = 5000;
+/** How long to wait for someone you follow, counted while you are connected yourself. */
+const RETURN_MS = 60_000;
+const FIRST_DELAY = 600;
+const MAX_DELAY = 30_000;
+/** A server that is there answers much sooner. */
+const ANSWER_MS = 5000;
+
+/** A connection has a new peer ID, so this is all that a peer who returns has in common. */
+const looksLike = (a: LivePeer, b: LivePeer) => a.name === b.name && a.owner === b.owner;
 
 export type DraftChange = (text: string, caret: number, edited: boolean) => void;
 
@@ -50,11 +75,28 @@ export function typingSession(send: Send, shareText: boolean) {
 
 /** A single open thread. High-frequency updates bypass React, including the chat itself. */
 export class LiveSession {
-  private snapshot: Snapshot = { connected: false, peers: [] };
+  private snapshot: Snapshot = {
+    connected: false,
+    reconnecting: false,
+    peers: [],
+    leaving: [],
+    leader: null,
+    lost: null,
+  };
   private readonly changes = new Set<() => void>();
   private readonly events = new Set<Listener>();
   private readonly peers = new Map<LivePeerId, LivePeer>();
+  private readonly leaving = new Map<
+    LivePeerId,
+    { peer: LivePeer; timer: ReturnType<typeof setTimeout> }
+  >();
   private socket: WebSocket | null = null;
+  private wasConnected = false;
+  private leader: LivePeer | null = null;
+  /** Everyone who looked like the leader when they were last here, themselves included. */
+  private alike = new Set<LivePeerId>();
+  private giveUp: ReturnType<typeof setTimeout> | undefined;
+  private lost: Lost | null = null;
 
   constructor(private readonly thread: ThreadId) {}
 
@@ -73,24 +115,111 @@ export class LiveSession {
   };
 
   private refresh(connected: boolean) {
-    this.snapshot = { connected, peers: [...this.peers.values()] };
+    this.wasConnected ||= connected;
+    this.findLeader(connected);
+    const { leader } = this;
+    this.snapshot = {
+      connected,
+      reconnecting: !connected && this.wasConnected,
+      peers: [...this.peers.values()],
+      leaving: [...this.leaving.values()].map(({ peer }) => peer),
+      leader: leader && { peer: leader, here: this.peers.has(leader.id) },
+      lost: this.lost,
+    };
     for (const listener of this.changes) listener();
   }
 
+  private remove(id: LivePeerId) {
+    const peer = this.peers.get(id);
+    if (!peer) return false;
+    this.peers.delete(id);
+    const timer = setTimeout(() => {
+      this.leaving.delete(id);
+      this.refresh(this.snapshot.connected);
+    }, LEAVING_MS);
+    this.leaving.set(id, { peer: { ...peer, at: null, typing: null }, timer });
+    return true;
+  }
+
+  private add(peer: LivePeer) {
+    if (!this.peers.has(peer.id)) {
+      const back = this.leaving.has(peer.id)
+        ? peer.id
+        : [...this.leaving].find(([, left]) => looksLike(left.peer, peer))?.[0];
+      if (back) {
+        clearTimeout(this.leaving.get(back)?.timer);
+        this.leaving.delete(back);
+      }
+    }
+    this.peers.set(peer.id, peer);
+  }
+
+  /** Follows the same person in their new connection, but never a guess. */
+  private findLeader(connected: boolean) {
+    const { leader } = this;
+    if (!leader) return;
+    const now = this.peers.get(leader.id);
+    if (now) {
+      this.leader = now;
+      this.alike = new Set(
+        [...this.peers.values()].filter((peer) => looksLike(peer, now)).map(({ id }) => id),
+      );
+      return this.stopWaiting();
+    }
+    if (!connected) return this.stopWaiting();
+    const others = [...this.peers.values()].filter((peer) => looksLike(peer, leader));
+    const [back] = others.filter(({ id }) => !this.alike.has(id));
+    if (back) {
+      if (others.length > 1 || this.alike.size > 1 || this.sharesName(leader.name)) {
+        return this.lose("ambiguous");
+      }
+      this.leader = back;
+      this.alike = new Set([back.id]);
+      return this.stopWaiting();
+    }
+    this.giveUp ??= setTimeout(() => {
+      this.lose(others.length ? "ambiguous" : "left");
+      this.refresh(this.snapshot.connected);
+    }, RETURN_MS);
+  }
+
+  private stopWaiting() {
+    clearTimeout(this.giveUp);
+    this.giveUp = undefined;
+  }
+
+  private lose(why: Lost["why"]) {
+    if (this.leader) this.lost = { name: this.leader.name, why };
+    this.leader = null;
+    this.stopWaiting();
+  }
+
+  /** Whether you know several people with this name. Set by the owner of the session. */
+  sharesName: (name: string) => boolean = () => false;
+
+  follow = (id: LivePeerId | null) => {
+    this.leader = (id && this.peers.get(id)) || null;
+    this.lost = null;
+    this.stopWaiting();
+    this.refresh(this.snapshot.connected);
+  };
+
   private receive(message: LiveServerMessage) {
     switch (message.type) {
-      case "here":
-        this.peers.clear();
-        for (const peer of message.peers) {
-          if (peer.thread === this.thread) this.peers.set(peer.id, peer);
+      case "here": {
+        const here = message.peers.filter((peer) => peer.thread === this.thread);
+        for (const id of this.peers.keys()) {
+          if (!here.some((peer) => peer.id === id)) this.remove(id);
         }
+        for (const peer of here) this.add(peer);
         break;
+      }
       case "peer":
-        if (message.peer.thread === this.thread) this.peers.set(message.peer.id, message.peer);
-        else if (!this.peers.delete(message.peer.id)) return;
+        if (message.peer.thread === this.thread) this.add(message.peer);
+        else if (!this.remove(message.peer.id)) return;
         break;
       case "left":
-        if (!this.peers.delete(message.id)) return;
+        if (!this.remove(message.id)) return;
         break;
       case "point":
         if (message.thread !== this.thread) return;
@@ -139,27 +268,40 @@ export class LiveSession {
     this.send(this.presence);
   }
 
+  /**
+   * The computer is online again, so do not sit out a long wait. A socket can also outlive the
+   * network under it without a word, so an open one must answer: every `open` gets a `here`.
+   */
+  wake = () => this.hurry();
+  private hurry = () => {};
+
   connect(getUrl: (signal: AbortSignal) => Promise<string>) {
     const abort = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
-    let delay = 600;
+    let delay = FIRST_DELAY;
     const reset = () => {
       clearTimeout(retry);
+      retry = undefined;
       clearTimeout(timeout);
       clearInterval(heartbeat);
       const socket = this.socket;
       this.socket = null;
       socket?.close();
-      this.peers.clear();
+      for (const id of this.peers.keys()) this.remove(id);
       this.refresh(false);
     };
     const reconnect = () => {
       reset();
       if (abort.signal.aborted) return;
-      retry = setTimeout(start, delay);
-      delay = Math.min(delay * 2, 30_000);
+      // Everyone in a thread loses its server at once. They should not all return at once.
+      const wait = delay * (0.5 + Math.random() / 2);
+      retry = setTimeout(() => {
+        retry = undefined;
+        void start();
+      }, wait);
+      delay = Math.min(delay * 2, MAX_DELAY);
     };
     const start = async () => {
       try {
@@ -180,7 +322,7 @@ export class LiveSession {
           const result = decode(data);
           if (result._tag === "None") return;
           clearTimeout(timeout);
-          delay = 600;
+          delay = FIRST_DELAY;
           this.receive(result.value);
         };
         socket.onclose = () => {
@@ -190,8 +332,21 @@ export class LiveSession {
         if (!abort.signal.aborted) reconnect();
       }
     };
+    this.hurry = () => {
+      if (retry !== undefined) {
+        clearTimeout(retry);
+        retry = undefined;
+        delay = FIRST_DELAY;
+        void start();
+      } else if (this.snapshot.connected) {
+        clearTimeout(timeout);
+        timeout = setTimeout(reconnect, ANSWER_MS);
+        this.send({ type: "open", thread: this.thread });
+      }
+    };
     void start();
     return () => {
+      this.hurry = () => {};
       abort.abort();
       reset();
     };

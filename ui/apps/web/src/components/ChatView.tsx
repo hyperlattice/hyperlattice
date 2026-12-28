@@ -4553,7 +4553,10 @@ export default function ChatView(props: ChatViewProps) {
                               />
                             ) : null}
                             {showWatchingBar && aiSources ? (
-                              <WatchingBar sources={aiSources} />
+                              <WatchingBar
+                                sources={aiSources}
+                                thread={isServerThread ? activeThreadRef : null}
+                              />
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
