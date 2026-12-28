@@ -128,6 +128,9 @@ pub fn diff(store: &Store, worktree: WorktreeId, base: Base) -> Result<Diff> {
             let first = store
                 .first_change_contents(worktree, start)
                 .map_err(storage)?;
+            if first.is_empty() {
+                return Ok(Diff { files: Vec::new() });
+            }
             let tracked = store
                 .tracked_where(worktree, |path| first.contains_key(path))
                 .map_err(storage)?;
