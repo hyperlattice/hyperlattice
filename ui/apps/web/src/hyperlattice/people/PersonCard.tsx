@@ -1,7 +1,7 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
 import { Button } from "../../components/ui/button";
-import { Initial } from "../Initial";
+import { Avatar } from "./Avatar";
 import type { Person } from "../people-state";
 import { useOwnAgents } from "./parts";
 import { guestLinks, sayReach, theyCanUse, youCanUse } from "./sharing";
@@ -37,7 +37,12 @@ export function PersonCard({
   return (
     <div className="w-72 text-sm">
       <div className="flex items-center gap-2.5 p-3">
-        <Initial name={person.name} asleep={!online} className="size-9 shrink-0 rounded-[28%]" />
+        <Avatar
+          person={person.key}
+          name={person.name}
+          asleep={!online}
+          className="size-9 shrink-0 rounded-[28%]"
+        />
         <div className="min-w-0 flex-1">
           <p className="wrap-break-word font-medium leading-snug">
             {person.name}

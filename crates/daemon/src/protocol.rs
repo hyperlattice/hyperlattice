@@ -277,6 +277,16 @@ pub enum Call {
     Introduce {
         name: String,
     },
+    /// Chooses the picture that others see of this user, or removes it.
+    SetPicture {
+        /// A small PNG, JPEG or WebP file in Base64.
+        picture: Option<String>,
+    },
+    /// Someone's picture, by a hash from `Links`. Replies with a `data:` address, or `None` if it
+    /// isn't here any more.
+    Picture {
+        hash: String,
+    },
     /// Shuts other people out for now. The user's own devices stay connected.
     Pause {
         paused: bool,
@@ -353,6 +363,12 @@ pub struct Links {
     pub person: Person,
     pub name: String,
     pub paused: bool,
+    /// The hash of this user's picture. `Picture` replies with the picture itself.
+    #[serde(default)]
+    pub picture: Option<String>,
+    /// The same for everyone linked who has one, by their ID.
+    #[serde(default)]
+    pub pictures: BTreeMap<Uuid, String>,
     pub devices: Vec<LinkedDevice>,
     pub invites: Vec<DeviceInvite>,
 }
@@ -440,6 +456,9 @@ pub struct App {
     pub running: bool,
     /// It shows its own window, not a web page.
     pub window: bool,
+    /// Opens in a separate terminal that stays under the user's control.
+    #[serde(default)]
+    pub terminal: bool,
     /// It can be asked for a new thread, and not only be opened.
     #[serde(default)]
     pub starts: bool,

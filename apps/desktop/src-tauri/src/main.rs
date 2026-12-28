@@ -157,6 +157,7 @@ async fn links(
         | Call::Chat { .. }
         | Call::Talks { .. }
         | Call::Talk { .. }
+        | Call::Picture { .. }
         | Call::Apps => return opened.read(call, daemon(&paths)).await,
         Call::InviteDevice { .. }
         | Call::WithdrawInvite { .. }
@@ -168,6 +169,7 @@ async fn links(
         | Call::ShareThread { .. }
         | Call::ShareAi { .. }
         | Call::Introduce { .. }
+        | Call::SetPicture { .. }
         | Call::Pause { .. }
         | Call::Tell { .. }
         | Call::Heard { .. }

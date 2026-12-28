@@ -9,7 +9,8 @@ import {
 import { Button } from "../../components/ui/button";
 import { Toggle, ToggleGroup } from "../../components/ui/toggle-group";
 import { cn } from "../../lib/utils";
-import { hueOf, Initial } from "../Initial";
+import { hueOf } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { noneShared, usageOf } from "./sources";
 import { type AiSources, AiSourcesContext } from "./useAiSources";
 
@@ -17,12 +18,13 @@ import { type AiSources, AiSourcesContext } from "./useAiSources";
 export const lenderLabel = (sources: AiSources | null) =>
   sources?.lender ? usageOf(sources.lender.name ?? "Someone else") : null;
 
-/** The person's letter on a closed model picker. Its label says the same in words. */
+/** The person's face on a closed model picker. Its label says the same in words. */
 export function LenderTile() {
   const lender = use(AiSourcesContext)?.lender;
   if (!lender) return null;
   return (
-    <Initial
+    <Avatar
+      person={lender.id}
       name={lender.name ?? "?"}
       className="mx-0! size-4.5! shrink-0 rounded-[5px] ring-1 ring-foreground/10"
     />
@@ -66,7 +68,8 @@ export function SourceTabs({ onLeave }: { onLeave: () => void }) {
                 className="h-auto min-w-36 flex-1 basis-0 justify-start gap-2 px-2 py-1.5 text-start sm:h-auto"
                 style={choice.key === "you" ? undefined : tint(choice.name, choice.selected)}
               >
-                <Initial
+                <Avatar
+                  person={choice.key}
                   name={choice.name}
                   className="mx-0! size-6! shrink-0 rounded-md opacity-100!"
                   asleep={disabled}
@@ -83,7 +86,7 @@ export function SourceTabs({ onLeave }: { onLeave: () => void }) {
         </ToggleGroup>
       ) : lender ? (
         <div className="flex items-center gap-2 px-3 py-2" style={tint(lender.name ?? "?", true)}>
-          <Initial name={lender.name ?? "?"} className="size-6 shrink-0 rounded-md" />
+          <Avatar person={lender.id} name={lender.name ?? "?"} className="size-6 shrink-0 rounded-md" />
           <span className="min-w-0 truncate text-sm font-medium">{lenderLabel(sources)}</span>
         </div>
       ) : null}
@@ -171,7 +174,7 @@ export function WatchingBar({ sources }: { sources: AiSources }) {
       }
     >
       <ReadOnlyComposerLead>
-        <Initial name={name} className="size-5 shrink-0 rounded-[5px]" />
+        <Avatar person={lender?.id} name={name} className="size-5 shrink-0 rounded-[5px]" />
         <span className="shrink-0 font-medium text-foreground">You're watching</span>
       </ReadOnlyComposerLead>
       <ReadOnlyComposerStatus>

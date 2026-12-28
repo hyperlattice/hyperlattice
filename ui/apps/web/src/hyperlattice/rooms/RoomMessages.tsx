@@ -13,7 +13,7 @@ import { Button } from "../../components/ui/button";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { cn } from "../../lib/utils";
 import { formatShortTimestamp } from "../../timestampFormat";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { useAction } from "../links";
 import { TextButton } from "../people/parts";
 import { sayList } from "../people/sharing";
@@ -109,7 +109,11 @@ function Bubble({
     >
       <div className="w-9 shrink-0">
         {headed ? (
-          <Initial name={name} className="mt-0.5 size-9 rounded-[28%]" />
+          <Avatar
+            person={message.from === null ? "you" : undefined}
+            name={name}
+            className="mt-0.5 size-9 rounded-[28%]"
+          />
         ) : (
           <time
             dateTime={at}

@@ -14,7 +14,7 @@ import { Button } from "../../components/ui/button";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { useProject, useThreadWorkspace } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { whileShown } from "../whileShown";
 import { REFRESH_MS, useOthers } from "./ActivityRelay";
 import { finishedFiles, uncommittedFiles } from "./changes";
@@ -122,7 +122,7 @@ function OthersList({ rows }: { rows: readonly Row[] }) {
               }
               className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-start leading-5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             >
-              <Initial name={row.person} className="size-5 shrink-0 rounded-md" />
+              <Avatar person={row.personKey} name={row.person} className="size-5 shrink-0 rounded-md" />
               <span className="min-w-0 flex-1 truncate">
                 <bdi className="font-medium">{row.person}</bdi>
                 <span className="text-muted-foreground"> · {row.agent} · </span>

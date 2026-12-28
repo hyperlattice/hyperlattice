@@ -100,7 +100,7 @@ it("offers only what works for a person", () => {
   expect(labels(menuOf(find("Roy")))).toEqual([
     "New thread in",
     "Show only your threads",
-    "Edit your name…",
+    "Edit your profile…",
     "Add a device…",
     "Pause sharing",
   ]);

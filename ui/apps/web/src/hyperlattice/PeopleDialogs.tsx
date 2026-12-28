@@ -76,8 +76,8 @@ function Name({ close }: { close: () => void }) {
   return (
     <DialogPopup className="max-w-md">
       <DialogHeader>
-        <DialogTitle>Edit your name</DialogTitle>
-        <DialogDescription>Everyone you are connected with sees it.</DialogDescription>
+        <DialogTitle>Edit your profile</DialogTitle>
+        <DialogDescription>Everyone you connect with sees your name and picture.</DialogDescription>
       </DialogHeader>
       <DialogPanel>
         <YourName />

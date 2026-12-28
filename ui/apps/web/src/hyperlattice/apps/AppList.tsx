@@ -44,7 +44,7 @@ export function AppList() {
           [
             { id: "open", label: open ? "Show" : "Open" },
             ...(app.starts ? [{ id: "new", label: "New thread" } as const] : []),
-            ...(app.window
+            ...(app.terminal ? [] : app.window
               ? [{ id: "outside", label: "Move out", disabled: !open } as const]
               : [
                   { id: "reload", label: "Reload", disabled: !open } as const,
