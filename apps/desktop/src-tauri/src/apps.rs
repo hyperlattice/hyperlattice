@@ -58,6 +58,7 @@ pub enum Action {
     Back,
     Forward,
     Reload,
+    Zoom(f64),
     /// Opens the page in the default browser too. A window goes back to where it was.
     Outside,
     /// Ends the page. The app itself keeps its threads, and a program stays open.
@@ -343,7 +344,7 @@ pub fn app_action(
     let released = match action {
         Action::Outside => windows::release(&id, Release::Front),
         Action::Close => windows::release(&id, Release::Behind),
-        Action::Back | Action::Forward | Action::Reload => false,
+        Action::Back | Action::Forward | Action::Reload | Action::Zoom(_) => false,
     };
     if released {
         return Ok(());
@@ -355,6 +356,8 @@ pub fn app_action(
         Action::Back => webview.eval("history.back()"),
         Action::Forward => webview.eval("history.forward()"),
         Action::Reload => webview.reload(),
+        Action::Zoom(scale) if (0.5..=2.0).contains(&scale) => webview.set_zoom(scale),
+        Action::Zoom(_) => return Err("Choose a zoom between 50% and 200%.".into()),
         Action::Outside => {
             let url = webview.url().map_err(|error| error.to_string())?;
             return open_outside(&url);

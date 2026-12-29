@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cover, createShapes, parseArt, pictureToCells } from "./ascii";
+import { pictureRect, createShapes, parseArt, pictureToCells } from "./ascii";
 import { createGrid, levelOf } from "./grid";
 
 // Empty, full, left half, top half: how much of each quarter they fill.
@@ -64,10 +64,14 @@ describe("pictureToCells", () => {
   });
 });
 
-describe("cover", () => {
+describe("pictureRect", () => {
+  it("centers the entire image with equal margins", () => {
+    expect(pictureRect(200, 100, 50, 50, "contain")).toEqual({ x: 0, y: -50, width: 200, height: 200 });
+    expect(pictureRect(100, 200, 50, 50, "contain")).toEqual({ x: -50, y: 0, width: 200, height: 200 });
+  });
   it("cuts both sides evenly", () => {
-    expect(cover(200, 100, 50, 50)).toEqual({ x: 50, y: 0, width: 100, height: 100 });
-    expect(cover(100, 200, 50, 50)).toEqual({ x: 0, y: 50, width: 100, height: 100 });
+    expect(pictureRect(200, 100, 50, 50, "cover")).toEqual({ x: 50, y: 0, width: 100, height: 100 });
+    expect(pictureRect(100, 200, 50, 50, "cover")).toEqual({ x: 0, y: 50, width: 100, height: 100 });
   });
 });
 

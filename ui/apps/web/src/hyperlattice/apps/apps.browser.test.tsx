@@ -23,6 +23,7 @@ vi.mock("../../state/entities", async (original) => ({
 install();
 const { People } = await import("../People");
 const { AppsPage } = await import("./AppsPage");
+const { defaultDestination, useDefaultAde } = await import("./apps");
 const { SidebarProvider } = await import("../../components/ui/sidebar");
 
 function App(): ReactNode {
@@ -59,6 +60,49 @@ beforeEach(async () => {
   await page.viewport(1280, 800);
   reset();
   resetApps();
+  useDefaultAde.setState({ id: null });
+});
+
+it("only opens matching native sessions in the chosen ADE and keeps a route back", async () => {
+  resetApps((next) => {
+    next.apps.mine[2]!.threads = true;
+  });
+  await using screen = await render(<App />, { router: "/apps?app=cursor" });
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  expect(defaultDestination()).toBeNull();
+  await userEvent.click(item("Set as default ADE"));
+  const nativeId = "12345678-abcd";
+  expect(defaultDestination({ appId: null, nativeId })).toBe("/apps?app=cursor");
+  const appId = useDefaultAde.getState().id;
+  expect(defaultDestination({ appId, nativeId: "../wrong" })).toBe("/apps?app=cursor");
+  const path = defaultDestination({ appId, nativeId });
+  expect(path).toBe("/apps?app=cursor&thread=12345678-abcd");
+  screen.router!.history.push(path!, { adeThread: { path: "/elsewhere", title: "Selected" } });
+  await vi.waitFor(() =>
+    expect(asked("open_app").at(-1)?.ask).toEqual({ thread: { id: nativeId } }),
+  );
+  await userEvent.click(page.getByRole("button", { name: "View thread" }));
+  await expect.element(page.getByText("Elsewhere")).toBeVisible();
+});
+
+it("fits a portrait app, expands it and zooms its webview", async () => {
+  await using _ = await render(<App />, { router: "/apps?app=claude" });
+  const size = page.getByRole("button", { name: "App size" });
+  await userEvent.click(size);
+  await userEvent.click(item("9:16"));
+  await vi.waitFor(() => {
+    const area = placed("claude")!;
+    expect(area.width / area.height).toBeCloseTo(9 / 16, 3);
+  });
+  await userEvent.click(page.getByRole("button", { name: "Expand app" }));
+  await userEvent.click(size);
+  await userEvent.click(item("Fit available space"));
+  await vi.waitFor(() => expect(placed("claude")?.x).toBe(0));
+  await userEvent.click(size);
+  await userEvent.click(item("Zoom 80%"));
+  await vi.waitFor(() => expect(asked("app_action").at(-1)?.action).toEqual({ zoom: 0.8 }));
+  await userEvent.click(page.getByRole("button", { name: "Restore app" }));
+  await vi.waitFor(() => expect(placed("claude")?.x).toBeGreaterThan(0));
 });
 
 it("opens an app beside the sidebar, once, and says whose page it is", async () => {
@@ -229,11 +273,14 @@ it("removes an app after asking, and leaves its page", async () => {
 it("offers to start a terminal again without offering to dock it", async () => {
   resetApps((next) => {
     next.inside = false;
-    Object.assign(next.apps.mine.find((app) => app.id === "cursor")!, {
-      id: "claude-code",
-      name: "Claude Code",
-      terminal: true,
-    });
+    Object.assign(
+      next.apps.mine.find((app) => app.id === "cursor")!,
+      {
+        id: "claude-code",
+        name: "Claude Code",
+        terminal: true,
+      },
+    );
   });
   await using _ = await render(<App />, { router: "/apps?app=claude-code" });
   await expect.element(page.getByText("Started Claude Code in a terminal.")).toBeVisible();

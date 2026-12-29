@@ -49,9 +49,12 @@ it("keeps the first 30 of your rows in order even with peers interleaved", () =>
     key: String(i),
     needs: "you",
   }));
-  rememberRows(yours.flatMap((entry) => [peer!, entry]), machines);
+  rememberRows(
+    yours.flatMap((entry) => [peer!, entry]),
+    machines,
+  );
   expect(lastRows()).toEqual(
-    yours.slice(0, 30).map((entry) => ({ ...entry, busy: false, needs: null })),
+    yours.slice(0, 30).map(({ nativeId: _, ...entry }) => ({ ...entry, busy: false, needs: null })),
   );
 });
 

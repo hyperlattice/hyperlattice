@@ -1,0 +1,17 @@
+{
+  "source": "417ffcc2e1f5d670f8f54911b30a1b2bcc5534db",
+  "task": "Repair ui/apps/web/src/hyperlattice/whileShown.ts. Background tabs must do no polling. On return refresh immediately, coalescing visibility changes during an in-flight read into one trailing refresh if visible. Poll again after the configured delay from settlement, never overlap reads, recover after a rejected read without an unhandled rejection, and stop permanently on cleanup. Preserve the public API.",
+  "conditions": {
+    "A": "All tracked text from source",
+    "B": "Minimal root plus copied-UI domain guidance, project README and docs/",
+    "C": "Minimal root only"
+  },
+  "commonRoot": "Before committing run `node scripts/validate.mjs`, adding `--ui` for UI changes.\nDisk is limited. Make no other builds. Skip and report locked binaries without changing `CARGO_TARGET_DIR`.\nKeep copied UI edits small for upstream merges. Never direct users to upstream services.\n",
+  "replicates": 3,
+  "method": "Use separate fresh sessions with immutable Git commits as input. Restrict reads to git show of the assigned commit and writes to a single anonymous candidate. Each account runs each condition once. Audit the tool calls. Exclude and replace any cross-condition read.",
+  "score": {
+    "automated": ["hidden at mount", "visible at mount", "delay from settlement", "cancel timer on hide", "coalesce in-flight returns", "no trailing work when hidden", "rejection recovery", "cleanup during read and pending timer"],
+    "judge": ["clear state transitions", "maintainable minimal diff"]
+  },
+  "decision": "One point per check. Starting at C, keep a larger set only if its median exceeds the current winner by at least two points. Scope the inference to this task. Do not remove product, attribution or operator documentation based on an unrelated polling task."
+}

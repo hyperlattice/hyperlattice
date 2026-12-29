@@ -55,6 +55,7 @@ import {
 } from "./ThemePreviewCircles";
 import { ThemeWireframe } from "./ThemeWireframe";
 import { BackgroundLink } from "../../hyperlattice/background/BackgroundSettings";
+import { ImageTheme } from "../../hyperlattice/background/ImageTheme";
 import { T, useGT, plural, part } from "gt-react";
 
 const MAINTAINER_THEMES: ReadonlyArray<ThemeDefinition> = [
@@ -907,6 +908,7 @@ export function ThemeLibrary({
           </Button>
         </div>
       </div>
+      <ImageTheme theme={theme} halves={themeHalves} select={setTheme} setHalf={setThemeHalf} />
       <BackgroundLink />
       {renderPairGrid()}
       <ThemeImportDialog

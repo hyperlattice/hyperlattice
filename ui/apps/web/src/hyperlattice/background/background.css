@@ -46,6 +46,13 @@
   filter: blur(var(--backdrop-blur, 0px));
 }
 
+[data-backdrop-fit="contain"] [data-backdrop-picture="plain"] {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 :root[data-hyperlattice-background] {
   --backdrop-veil: color-mix(in srgb, var(--background) 76%, transparent);
   --backdrop-side: 82%;

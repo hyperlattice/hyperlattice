@@ -103,9 +103,11 @@ export function pictureToCells(
   return range;
 }
 
-/** The part of a picture that fills a box with the given width and height, cut evenly. */
-export function cover(width: number, height: number, boxWidth: number, boxHeight: number) {
-  const scale = Math.max(boxWidth / width, boxHeight / height);
+/** Canvas clips an oversized source rectangle proportionally, leaving transparent margins. */
+export function pictureRect(
+  width: number, height: number, boxWidth: number, boxHeight: number, fit: "cover" | "contain",
+) {
+  const scale = (fit === "contain" ? Math.min : Math.max)(boxWidth / width, boxHeight / height);
   const w = boxWidth / scale;
   const h = boxHeight / scale;
   return { x: (width - w) / 2, y: (height - h) / 2, width: w, height: h };

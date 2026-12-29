@@ -16,6 +16,7 @@ type Leader = { peer: LivePeer; here: boolean };
 export type Lost = { name: string; why: "left" | "ambiguous" };
 type Snapshot = {
   connected: boolean;
+  boardReady: boolean;
   /** Not connected now, but it was before. */
   reconnecting: boolean;
   /**
@@ -83,6 +84,7 @@ export function typingSession(send: Send, shareText: boolean) {
 export class LiveSession {
   private snapshot: Snapshot = {
     connected: false,
+    boardReady: false,
     reconnecting: false,
     peers: [],
     leaving: [],
@@ -127,12 +129,13 @@ export class LiveSession {
     };
   };
 
-  private refresh(connected: boolean) {
+  private refresh(connected: boolean, boardReady = this.snapshot.boardReady) {
     this.wasConnected ||= connected;
     this.findLeader(connected);
     const { leader } = this;
     this.snapshot = {
       connected,
+      boardReady: connected && boardReady,
       reconnecting: !connected && this.wasConnected,
       peers: [...this.peers.values()].sort(byName),
       leaving: [...this.leaving.values()].map(({ peer }) => peer),
@@ -237,6 +240,8 @@ export class LiveSession {
       case "left":
         if (!this.remove(message.id)) return;
         break;
+      case "boardSync":
+      case "board":
       case "point":
         if (message.thread !== this.thread) return;
         break;
@@ -253,7 +258,7 @@ export class LiveSession {
     }
     if (message.type === "typing") this.refreshWriters();
     else if (message.type === "here" || message.type === "peer" || message.type === "left") {
-      this.refresh(true);
+      this.refresh(true, message.type === "here" ? message.boardThread === this.thread : undefined);
     }
     for (const listener of this.events) listener(message);
   }
@@ -261,7 +266,12 @@ export class LiveSession {
   send: Send = (message) => {
     const ws = this.socket;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    if (ws.bufferedAmount > 8192 && (message.type === "move" || message.type === "scroll")) return;
+    if (
+      ws.bufferedAmount > 8192 &&
+      (message.type === "move" ||
+        message.type === "scroll" ||
+        (message.type === "board" && message.edit.tool === "pointer"))
+    ) return;
     if (ws.bufferedAmount > 64 * 1024) {
       ws.close();
       return;

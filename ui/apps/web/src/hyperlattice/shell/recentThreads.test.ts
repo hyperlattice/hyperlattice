@@ -46,6 +46,8 @@ it("says which app and folder a thread is in", () => {
     NOW,
   );
   expect(here).toMatchObject({ app: "Claude", appId: "claude", place: "garden", busy: false });
+  expect(here?.nativeId).toBe("n-a");
+  expect(there?.nativeId).toBeUndefined();
   // It can't be opened in the app here, and nobody knows whether it still works.
   expect(there).toMatchObject({
     title: "Untitled thread",

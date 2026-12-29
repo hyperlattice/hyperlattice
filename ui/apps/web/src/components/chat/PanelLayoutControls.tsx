@@ -1,5 +1,5 @@
 import {
-  PanelBottomIcon,
+  SquareTerminalIcon,
   PanelRightIcon,
   SquareMenuIcon,
   Maximize2Icon,
@@ -123,7 +123,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
             size="sm"
             disabled={!terminalAvailable}
           >
-            <PanelBottomIcon className="size-4" />
+            <SquareTerminalIcon className="size-4" />
           </Toggle>
         </SharedTooltipTrigger>
       ) : null}

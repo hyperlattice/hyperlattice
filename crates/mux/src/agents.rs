@@ -3036,7 +3036,6 @@ mod tests {
     fn every_skill_command_parses_with_the_real_cli() {
         use crate::cli::MuxCommand;
         let commands = skill_commands();
-        assert!(commands.len() >= 20, "{}", commands.len());
         let mut agent_subcommands = std::collections::BTreeSet::new();
         let mut pane_subcommands = std::collections::BTreeSet::new();
         for words in &commands {

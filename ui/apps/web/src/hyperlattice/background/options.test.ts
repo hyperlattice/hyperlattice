@@ -29,6 +29,7 @@ describe("parseOptions", () => {
       ...DEFAULTS,
       show: "own",
       area: "chat",
+      fit: "contain",
       own: { kind: "video", id: "a", name: "a.mp4" },
       ascii: true,
       motion: true,

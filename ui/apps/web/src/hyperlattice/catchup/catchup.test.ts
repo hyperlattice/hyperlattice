@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { filesSince, stateNow, summarize } from "./summary";
+import { sharedText, threadDigest, threadFile } from "./shared";
 import { readVisit, saveVisit } from "./visits";
 
 const at = (epochMilliseconds: number) => ({ epochMilliseconds });
@@ -22,6 +23,36 @@ const run = (status: string, completed: number | null, ordinal = 5) => ({
 const thread = (messages: object[], runs: object[] = [], runtimeRequests: object[] = []) =>
   ({ messages, runs, runtimeRequests }) as unknown as Parameters<typeof summarize>[0];
 const away = { after: 100, until: 200 };
+
+it("exports only attributed chat text in order and keeps full text out of short summaries", () => {
+  const { entries, streaming } = sharedText(
+    thread([
+      message("latest", 50, by("Sam")),
+      message("secret system", 12, { role: "system" }),
+      message("secret automation", 13, { scheduledTaskId: "task" }),
+      message("secret workflow", 14, { workflowScript: true }),
+      message("secret agent", 15, { createdBy: "agent" }),
+      message("secret draft", 51, { role: "assistant", streaming: true }),
+      message("secret wrapper", 20, {
+        context: { guest: { name: "Pat", text: "Hello" }, records: [{ text: "secret" }] },
+      }),
+      message("opening", 10, { attachments: [{ name: "secret" }] }),
+      message("reply", 30, { role: "assistant", text: "a".repeat(400) + "tail" }),
+    ]).messages,
+    "Ana",
+  );
+  expect(streaming).toBe(true);
+  expect(entries.map((entry) => entry.author)).toEqual(["Ana", "Pat", "Assistant", "Sam"]);
+  const digest = threadDigest(entries);
+  expect(digest).toContain("Latest request — Sam: latest");
+  expect(digest).toContain("No finished reply");
+  expect(digest).toContain("…");
+  expect(threadFile(digest, [], new Date(100))).not.toContain("tail");
+  const file = threadFile(digest, entries, new Date(100));
+  expect(file).toContain("tail");
+  expect(file).toContain("[1970-01-01T00:00:00.020Z] Pat\nHello");
+  expect(file).not.toContain("secret");
+});
 
 beforeEach(() => {
   const stored = new Map<string, string>();

@@ -99,6 +99,7 @@ import {
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
+  AuthTerminalReadScope,
   missingWorkspacePath,
   sideChatContextThreadId,
   WORKSPACE_MISSING_ERROR_CODE,
@@ -645,6 +646,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
+  const canReadTerminal = useEnvironmentScope(environmentId, AuthTerminalReadScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
   const handleNewThread = useNewThreadHandler();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
@@ -1446,6 +1448,8 @@ export default function ChatView(props: ChatViewProps) {
   // An embedded side chat has no panel; a stale maximized flag would hide its own column.
   const rightPanelMaximized =
     !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
+  const coveringPanel =
+    rightPanelOpen && prefersPlanSidebarSheet ? "sheet" : rightPanelMaximized ? "maximized" : null;
   const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
   const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
   const [chatCanvasStore] = useState(createChatCanvasStore);
@@ -2434,6 +2438,7 @@ export default function ChatView(props: ChatViewProps) {
     shortcuts: terminalShortcuts,
   } = useChatTerminalActions({
     environmentId,
+    coveringPanel,
     composerRef,
     terminalUiState,
     activeThread,
@@ -4148,8 +4153,8 @@ export default function ChatView(props: ChatViewProps) {
     />
   ) : null;
   const panelToggleControlProps = {
-    terminalAvailable: activeProject !== null,
-    terminalOpen: terminalUiState.terminalOpen,
+    terminalAvailable: activeProject !== null && (canReadTerminal || canOperateTerminal),
+    terminalOpen: terminalUiState.terminalOpen && coveringPanel === null,
     terminalShortcutLabel: shortcutLabelForCommand(keybindings, "terminal.toggle"),
     threadPanelOpen,
     threadPanelPresentation,

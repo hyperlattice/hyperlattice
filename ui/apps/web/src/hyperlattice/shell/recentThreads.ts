@@ -24,6 +24,8 @@ export type Recent = {
   /** The app that it is in. */
   app: string;
   appId: AppId | null;
+  /** Present only on fresh, local rows. Cached and linked sessions open the transcript. */
+  nativeId?: string;
   /** Its folder, and whose computer it is on if that isn't this one. */
   place: string;
   at: string;
@@ -93,6 +95,9 @@ export function recentIn(
           app: app.name,
           // The app is on that computer, not on this one.
           appId: machine.id === here ? (app.app as AppId | null) : null,
+          ...(machine.id === here && machine.owner === null && machine.online && native_id
+            ? { nativeId: native_id }
+            : {}),
           place: [folderOf(cwd), where].filter(Boolean).join(" · "),
           at: updated_at,
           busy: state === "working" && machine.online,

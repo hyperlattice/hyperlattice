@@ -164,6 +164,9 @@ function checkMirror({ types }) {
     if (!/\.tsx?$/.test(file) || file.includes(".test.")) continue;
     const code = read(`${OURS}/${file}`).replace(/\/\*[^]*?\*\/|\/\/ .*$/gm, "");
     const say = (text) => problems.push(`${OURS}/${file}: ${text}`);
+    if (/(?:https?:)?\/\/(?:[\w-]+\.)*t3\.(?:codes|tools)\b|com\.t3tools\.t3code\b|apps\.apple\.com\/[^"'\s]*t3-code|\bT3 Connect\b/i.test(code)) {
+      say("remove the upstream service link or sign-in prompt");
+    }
     const declared = /^type Call =([^]*?);\n\n/m.exec(code)?.[1] ?? "";
     for (const [, method, params] of declared.matchAll(/method: "(\w+)"(?:;\s*params: \{([^]*?)\};?\s*\})?/g)) {
       if (!(method in calls)) {

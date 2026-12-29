@@ -119,8 +119,8 @@ import {
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../appearanceFonts";
 import { isPressMove } from "~/lib/pressPointer";
+import { compactTerminal, MIN_DRAWER_HEIGHT, terminalResizeKey } from "../hyperlattice/drawerLayout";
 
-const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT_RATIO = 0.75;
 
 interface DrawerLayout {
@@ -1799,6 +1799,7 @@ export default function ThreadTerminalDrawer({
     Schema.Boolean,
   );
   const drawerRef = useRef<HTMLElement | null>(null);
+  const [compact, setCompact] = useState(false);
   const [drawerLayout, setDrawerLayout] = useState(() => readDrawerLayout(null));
   const maxDrawerHeight = resolveTerminalDrawerMaxHeight({ ...drawerLayout, composerHeight });
   const drawerHeight = clampDrawerHeight(height, maxDrawerHeight);
@@ -1935,7 +1936,7 @@ export default function ThreadTerminalDrawer({
     (normalizedTerminalIds.length > 0 ? [resolvedActiveTerminalId] : []);
   const splitDirection =
     resolvedTerminalGroups[resolvedActiveGroupIndex]?.splitDirection ?? "horizontal";
-  const hasTerminalSidebar = normalizedTerminalIds.length > 1;
+  const hasTerminalSidebar = !compact && normalizedTerminalIds.length > 1;
   const showGroupHeaders =
     resolvedTerminalGroups.length > 1 ||
     resolvedTerminalGroups.some((terminalGroup) => terminalGroup.terminalIds.length > 1);
@@ -1976,7 +1977,7 @@ export default function ThreadTerminalDrawer({
           : gt`Hide Terminal`
       }
     >
-      <X className="size-3.25" />
+      <X className={compact ? "mx-auto size-4" : "size-3.25"} />
     </TerminalActionButton>
   );
   const onSplitTerminalAction = () => {
@@ -2079,6 +2080,12 @@ export default function ThreadTerminalDrawer({
     // The column and window may have resized while the drawer was hidden and
     // not listening, so measure before the first visible paint.
     const column = isPanel ? null : chatColumnOf(drawerRef.current);
+    const drawer = drawerRef.current;
+    const measureWidth = () => {
+      if (drawer?.clientWidth) setCompact(compactTerminal(drawer.clientWidth));
+    };
+    measureWidth();
+    const stopWidth = drawer ? observeResize(drawer, measureWidth) : undefined;
     const onWindowResize = () => updateDrawerLayout(column, "window");
     onWindowResize();
     const header = column?.querySelector<HTMLElement>("[data-chat-header]");
@@ -2089,6 +2096,7 @@ export default function ThreadTerminalDrawer({
       : undefined;
     view.addEventListener("resize", onWindowResize);
     return () => {
+      stopWidth?.();
       stopObserving?.();
       view.removeEventListener("resize", onWindowResize);
     };
@@ -2096,7 +2104,22 @@ export default function ThreadTerminalDrawer({
 
   const resizeHandle = isPanel ? null : (
     <div
-      className="absolute inset-x-0 top-0 z-20 h-1.5 cursor-row-resize touch-none any-pointer-coarse:h-4"
+      role="separator"
+      tabIndex={0}
+      aria-label={gt`Resize terminal`}
+      aria-orientation="horizontal"
+      aria-valuemin={Math.min(MIN_DRAWER_HEIGHT, maxDrawerHeight)}
+      aria-valuemax={maxDrawerHeight}
+      aria-valuenow={drawerHeight}
+      aria-valuetext={gt`${{ height: drawerHeight }} pixels`}
+      className="absolute inset-x-0 top-0 z-20 h-1.5 cursor-row-resize touch-none hover:bg-primary/20 focus-visible:bg-primary/40 any-pointer-coarse:h-4"
+      onKeyDown={(event) => {
+        const next = terminalResizeKey(event.key, drawerHeight, maxDrawerHeight);
+        if (next === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (next !== drawerHeight) onHeightChange(next);
+      }}
       onPointerDown={handleResizePointerDown}
       onPointerMove={handleResizePointerMove}
       onPointerUp={handleResizePointerEnd}
@@ -2152,7 +2175,46 @@ export default function ThreadTerminalDrawer({
     >
       {resizeHandle}
 
-      {!hasTerminalSidebar && (
+      {compact ? (
+        <div
+          className={cn(
+            "flex shrink-0 items-center gap-1 border-b px-1 pb-1 [&_button]:size-8",
+            isPanel ? "pt-1" : "pt-2 any-pointer-coarse:pt-4",
+          )}
+        >
+          <select
+            aria-label={gt`Active terminal`}
+            className="h-8 min-w-0 flex-1 truncate bg-background px-1 text-xs"
+            value={resolvedActiveTerminalId}
+            onChange={(event) => onActiveTerminalChange(event.currentTarget.value)}
+          >
+            {normalizedTerminalIds.map((id) => (
+              <option key={id} value={id}>
+                {terminalLabelById.get(id)}
+              </option>
+            ))}
+          </select>
+          {canOperateTerminal && (
+            <>
+              <TerminalActionButton
+                className="rounded hover:bg-accent"
+                onClick={onNewTerminalAction}
+                label={newTerminalActionLabel}
+              >
+                <Plus className="mx-auto size-4" />
+              </TerminalActionButton>
+              <TerminalActionButton
+                className="rounded hover:bg-accent"
+                onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
+                label={closeTerminalActionLabel}
+              >
+                <Trash2 className="mx-auto size-4" />
+              </TerminalActionButton>
+            </>
+          )}
+          {hideTerminalButton}
+        </div>
+      ) : !hasTerminalSidebar && (
         <FloatingTerminalToolbar>
           <TerminalActionButton
             disabled={!canOperateTerminal}
@@ -2211,7 +2273,7 @@ export default function ThreadTerminalDrawer({
         >
           <div className="min-w-0 flex-1">
             <TerminalSplitPanes
-              terminalIds={visibleTerminalIds}
+              terminalIds={compact ? [resolvedActiveTerminalId] : visibleTerminalIds}
               splitDirection={splitDirection}
               activeTerminalId={resolvedActiveTerminalId}
               terminalLabelById={terminalLabelById}

@@ -21,7 +21,6 @@ hashbrown.workspace = true
 lz4_flex.workspace = true
 parking_lot = "0.13"
 portable-pty.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec = "1"
@@ -34,6 +33,7 @@ vt100.workspace = true
 [target.'cfg(unix)'.dependencies]
 filedescriptor = "0.8"
 nix = { version = "0.32", default-features = false, features = ["process"] }
+rustix.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

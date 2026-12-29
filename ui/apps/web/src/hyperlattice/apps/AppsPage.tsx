@@ -1,10 +1,13 @@
-import { useRouter } from "@tanstack/react-router";
+import { useLocation, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
   EllipsisIcon,
   GlobeIcon,
   LockIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  RatioIcon,
   RotateCwIcon,
   SquarePenIcon,
 } from "lucide-react";
@@ -29,11 +32,13 @@ import {
   type Apps,
   type Ask,
   appPath,
+  canDefault,
   type Page,
   place,
   shelves,
   theApp,
   useApps,
+  useDefaultAde,
 } from "./apps";
 import { keepPlaced } from "./place";
 import { RemoveApp } from "./RemoveApp";
@@ -47,6 +52,14 @@ export type AppsSearch = {
 
 export function AppsPage({ search }: { search: AppsSearch }) {
   const { apps, pages, problem } = useApps();
+  const source = useLocation({ select: (location) => location.state.adeThread });
+  const { history } = useRouter();
+  const app = apps?.mine.find(({ id }) => id === search.app);
+  const fallback = source && (problem || (apps && (!app || !canDefault(app))));
+  useEffect(() => {
+    if (source && fallback) history.replace(source.path);
+  }, [source, fallback, history]);
+  if (fallback) return null;
   if (search.session && search.machine)
     return (
       <SessionView
@@ -55,7 +68,6 @@ export function AppsPage({ search }: { search: AppsSearch }) {
         machine={search.machine}
       />
     );
-  const app = apps?.mine.find(({ id }) => id === search.app);
   if (app) {
     const page = pages.find(({ id }) => id === app.id);
     return app.installed ? (
@@ -78,9 +90,10 @@ export function AppsPage({ search }: { search: AppsSearch }) {
   );
 }
 
-const Shell = ({ children }: { children: ReactNode }) => (
+const Shell = ({ children, expanded }: { children: ReactNode; expanded?: boolean }) => (
   <SidebarInset
     {...workspaceAreaProps("apps", 1)}
+    style={expanded ? { position: "fixed", inset: 0, zIndex: 30, margin: 0 } : undefined}
     className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
   >
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">{children}</div>
@@ -88,7 +101,7 @@ const Shell = ({ children }: { children: ReactNode }) => (
 );
 
 const Header = ({ children }: { children: ReactNode }) => (
-  <WorkspacePageHeader electron={ownsTitleBar} className="border-b">
+  <WorkspacePageHeader electron={ownsTitleBar} className="gap-1 border-b sm:gap-2">
     {children}
   </WorkspacePageHeader>
 );
@@ -145,6 +158,7 @@ export function Choose({ apps, start }: { apps: Apps; start?: string }) {
           ? "Choose an app to open it and keep it in the sidebar."
           : "None of the apps that work here is installed on this computer."}
       </Hint>
+      {start === undefined ? <DefaultAde apps={apps} /> : null}
       <Rows title="On this computer">{programs.map(row)}</Rows>
       <Rows title="Web addresses">{sites.map(row)}</Rows>
       <AddAddress busy={busy} add={add} />
@@ -152,6 +166,48 @@ export function Choose({ apps, start }: { apps: Apps; start?: string }) {
         <Problem>{problem}</Problem>
       </div>
     </>
+  );
+}
+
+function DefaultAde({ apps }: { apps: Apps }) {
+  const id = useDefaultAde((state) => state.id);
+  const choices = [...apps.mine, ...apps.more].filter(canDefault);
+  const { busy, problem, run } = useAction();
+  if (!choices.length && !id) return null;
+  return (
+    <div className="mt-4 space-y-1.5 rounded-lg border p-3">
+      <label className="flex items-center justify-between gap-2 text-sm font-medium">
+        Default ADE
+        <select
+          className="max-w-[60%] rounded-md border bg-background px-2 py-1 text-sm"
+          disabled={busy}
+          value={id ?? ""}
+          onChange={(event) => {
+            const choice = choices.find((app) => app.id === event.currentTarget.value);
+            void run(async () => {
+              useDefaultAde.setState({ id: choice ? await theApp.keep(choice) : null });
+            });
+          }}
+        >
+          <option value="">Hyperlattice</option>
+          {id && !choices.some((app) => app.id === id) ? (
+            <option value={id} disabled>
+              Unavailable
+            </option>
+          ) : null}
+          {choices.map((app) => (
+            <option key={app.id} value={app.id}>
+              {app.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <Hint>
+        Click a local thread to open your preferred agent development environment. Compatible
+        sessions open directly. Otherwise use View thread to read it here.
+      </Hint>
+      <Problem>{problem}</Problem>
+    </div>
   );
 }
 
@@ -269,8 +325,28 @@ function Missing({ app }: { app: App }) {
 
 type Opening = { at: "opening" | "inside" | "outside" } | { at: "failed"; why: string };
 
+const RATIOS = [
+  ["Fit available space", 0],
+  ["16:9", 16 / 9],
+  ["4:3", 4 / 3],
+  ["1:1", 1],
+  ["9:16", 9 / 16],
+] as const;
+
 function Open({ app, page, start, thread }: { app: App; page: Page | undefined } & Ask) {
   const { history } = useRouter();
+  const source = useLocation({ select: (location) => location.state.adeThread });
+  const [expanded, setExpanded] = useState(false);
+  const [ratio, setRatio] = useState(0);
+  const preferred = useDefaultAde((state) => state.id === app.id);
+  useEffect(() => {
+    if (!expanded) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setExpanded(false);
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [expanded]);
   const [state, setState] = useState<Opening>({ at: "opening" });
   const [attempt, setAttempt] = useState(0);
   const [asked, setAsked] = useState(false);
@@ -302,15 +378,24 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
     if (!asks) return;
     // It can take long to open. Leaving and coming back must not ask for one more.
     cleared.current = true;
-    history.replace(appPath(id));
-  }, [id, attempt, start, thread, history]);
+    history.replace(appPath(id), source ? { adeThread: source } : {});
+  }, [id, attempt, start, thread, history, source]);
   const again = () => setAttempt((before) => before + 1);
   const act = (action: Action) => void run(() => theApp.act(id, action));
   const isOpen = page !== undefined;
   return (
-    <Shell>
+    <Shell expanded={expanded && state.at === "inside"}>
       <Header>
-        {isWindow ? (
+        {source ? (
+          <Button
+            size="sm"
+            variant="outline"
+            title={source.title}
+            onClick={() => history.push(source.path)}
+          >
+            <ArrowLeftIcon /> View thread
+          </Button>
+        ) : isWindow ? (
           <AppIcon app={app} className="size-6 shrink-0 rounded-[28%]" />
         ) : (
           <div className="flex shrink-0 items-center">
@@ -326,9 +411,50 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
           </div>
         )}
         <h1 className="truncate font-semibold text-sm">{name}</h1>
+        {source ? (
+          <span className="truncate text-xs text-muted-foreground">{source.title}</span>
+        ) : null}
         {site !== null && page?.site ? <Whose page={page} /> : null}
         {page?.loading ? <Spinner size="sm" tone="muted" className="shrink-0" /> : null}
         <span className="flex-1" />
+        {!app.terminal && state.at === "inside" ? (
+          <>
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button size="icon-sm" variant="ghost" aria-label="App size" title="App size" />
+                }
+              >
+                <RatioIcon />
+              </MenuTrigger>
+              <MenuPopup align="end">
+                {RATIOS.map(([label, value]) => (
+                  <MenuItem key={label} onClick={() => setRatio(value)}>
+                    {label}
+                    {ratio === value ? " ✓" : ""}
+                  </MenuItem>
+                ))}
+                {isWindow ? null : (
+                  <>
+                    <MenuSeparator />
+                    {[0.67, 0.8, 1, 1.25].map((zoom) => (
+                      <MenuItem key={zoom} onClick={() => act({ zoom })}>
+                        Zoom {Math.round(zoom * 100)}%
+                      </MenuItem>
+                    ))}
+                  </>
+                )}
+              </MenuPopup>
+            </Menu>
+            <Tool
+              label={expanded ? "Restore app" : "Expand app"}
+              disabled={false}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? <Minimize2Icon /> : <Maximize2Icon />}
+            </Tool>
+          </>
+        ) : null}
         {app.starts ? (
           <Tool
             label={`New thread in ${name}`}
@@ -343,6 +469,11 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
             <EllipsisIcon />
           </MenuTrigger>
           <MenuPopup align="end">
+            {canDefault(app) ? (
+              <MenuItem onClick={() => useDefaultAde.setState({ id: preferred ? null : id })}>
+                {preferred ? "Use Hyperlattice for threads" : "Set as default ADE"}
+              </MenuItem>
+            ) : null}
             {app.terminal ? null : isWindow ? (
               <MenuItem
                 disabled={!isOpen}
@@ -384,7 +515,7 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
           <Problem>{problem}</Problem>
         </div>
       ) : null}
-      <Slot id={id}>
+      <Slot id={id} ratio={state.at === "inside" ? ratio : 0} hidden={state.at === "failed"}>
         <Notice app={app}>
           {state.at === "failed" ? (
             <>
@@ -473,15 +604,42 @@ const Tool = ({
 );
 
 /** The room for an app's page. The window lays the page over it. */
-function Slot({ id, children }: { id: AppId; children: ReactNode }) {
+function Slot({
+  id,
+  ratio,
+  hidden,
+  children,
+}: {
+  id: AppId;
+  ratio: number;
+  hidden: boolean;
+  children: ReactNode;
+}) {
   const slot = useRef<HTMLDivElement>(null);
   useEffect(
-    () => (slot.current ? keepPlaced(slot.current, (area) => void place(id, area)) : undefined),
-    [id],
+    () =>
+      slot.current && !hidden
+        ? keepPlaced(slot.current, (area) => void place(id, area))
+        : undefined,
+    [id, hidden],
   );
   return (
-    <div ref={slot} data-app-slot={id} className="min-h-0 flex-1">
-      {children}
+    <div className="flex min-h-0 flex-1 items-center justify-center bg-muted/40 [container-type:size]">
+      <div
+        ref={slot}
+        data-app-slot={id}
+        className="size-full min-h-0 min-w-0 overflow-hidden bg-background"
+        style={
+          ratio
+            ? {
+                width: `min(100cqw, ${100 * ratio}cqh)`,
+                height: `min(100cqh, ${100 / ratio}cqw)`,
+              }
+            : undefined
+        }
+      >
+        {children}
+      </div>
     </div>
   );
 }

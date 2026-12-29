@@ -75,6 +75,8 @@ const message = (id: string, minutes: number, name: string | null, rest: object 
 });
 const says = (text: string) =>
   expect.poll(() => document.querySelector("[data-testid=lane]")?.textContent).toContain(text);
+const summarySays = (text: string) =>
+  expect.poll(() => document.querySelector<HTMLElement>('[role="dialog"]')?.innerText).toContain(text);
 const left = (minutes: number) =>
   saveVisit("here:t", Date.now() - minutes * MINUTE, Date.now() - minutes * MINUTE);
 
@@ -222,7 +224,27 @@ it("introduces someone else's thread the first time only", async () => {
   }
   await using _ = await render(<Chat />);
   await expect.element(page.getByText("message 0")).toBeInTheDocument();
-  await expect.element(page.getByTestId("lane")).toBeEmptyDOMElement();
+  await expect
+    .element(page.getByRole("region", { name: "New to this thread" }))
+    .not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("button", { name: "Summary & save" }));
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await summarySays("Latest request — Sam: Text of m25");
+});
+
+it("explains missing history and disables empty downloads", async () => {
+  mocks.host = "Ana";
+  mocks.hasMoreHistory = true;
+  mocks.messages = [];
+  await using _ = await render(<Chat />);
+  await userEvent.click(page.getByRole("button", { name: "Summary & save" }));
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await summarySays("Partial history");
+  await summarySays("No finished conversation text");
+  await expect.element(page.getByRole("button", { name: "Save summary" })).toBeDisabled();
+  await expect
+    .element(page.getByRole("button", { name: "Save loaded conversation" }))
+    .toBeDisabled();
 });
 
 it("goes away when you send something", async () => {

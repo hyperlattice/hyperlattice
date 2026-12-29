@@ -1,5 +1,5 @@
 import {
-  cover,
+  pictureRect,
   createShapes,
   parseArt,
   pictureToCells,
@@ -258,7 +258,9 @@ export function createBackdrop(
           shapes = createShapes(shown.glyphs!.coverage(count));
           range = undefined;
         }
-        const part = cover(media.width, media.height, grid.cols, grid.rows * grid.aspect);
+        const part = pictureRect(
+          media.width, media.height, grid.cols, grid.rows * grid.aspect, options!.fit,
+        );
         context.clearRect(0, 0, sample.width, sample.height);
         context.drawImage(
           media.element,
@@ -308,6 +310,7 @@ export function createBackdrop(
     const before = options;
     options = next;
     host.style.setProperty("--backdrop-strength", `${next.strength}%`);
+    host.dataset.backdropFit = next.fit;
     host.style.setProperty("--backdrop-blur", `${next.blur}px`);
     host.toggleAttribute(
       "data-backdrop-own",
@@ -338,7 +341,7 @@ export function createBackdrop(
         );
         return;
       }
-      if (before?.size !== next.size) resize();
+      if (before?.size !== next.size || before.fit !== next.fit) resize();
       if (before?.speed !== next.speed || before.motion !== next.motion) settle();
     });
   }
