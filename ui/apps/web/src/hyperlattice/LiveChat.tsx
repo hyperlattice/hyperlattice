@@ -105,6 +105,7 @@ function Presence({ environment, thread, root, lane, draft }: Placed) {
       lane={lane}
       draft={draft}
       name={links.person.name}
+      local={local}
       ownOnly={local && !welcome.some(({ gives }) => gives === "guest")}
       alone={local && !welcome.some((device) => device.online)}
       online={online}
@@ -128,12 +129,14 @@ function Room({
   lane,
   draft,
   name,
+  local,
   ownOnly,
   alone,
   online,
   hidden,
 }: Placed & {
   name: string;
+  local: boolean;
   ownOnly: boolean;
   /** Whether nobody can join now. Then there is no connection, and nothing to send or measure. */
   alone: boolean;
@@ -204,6 +207,7 @@ function Room({
     setShareText(false);
     localStorage.setItem(HIDE, next ? "0" : "1");
   };
+  const writers = peers.filter((peer) => peer.typing !== null);
   const faces = [...peers, ...leaving].sort(byName);
   const others = faces.length;
   const label = slow ?? (!visible ? "Hidden" : shareText ? "Sharing draft" : "Live");
