@@ -19,7 +19,7 @@ export function whileShown(run: () => Promise<void>, delay: number, doc = docume
     clearTimeout(timer);
     if (!doc.hidden && !busy) void again();
   };
-  void again();
+  if (!doc.hidden) void again();
   doc.addEventListener("visibilitychange", changed);
   return () => {
     stopped = true;

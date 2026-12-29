@@ -210,6 +210,7 @@ it("resizes a profile picture, shows it on your tile and restores your initial o
   expect(calls.filter(({ method }) => method === "picture")).toHaveLength(1);
   await userEvent.click(page.getByRole("button", { name: "Remove picture" }));
   await vi.waitFor(() => expect(tile.querySelector("img")).toBeNull());
+  await expect.element(page.getByRole("button", { name: "Add picture" })).toHaveFocus();
   expect(tile.querySelector("text")?.textContent).toBe("R");
   expect(calls.at(-1)).toEqual({ method: "set_picture", params: { picture: null } });
 });

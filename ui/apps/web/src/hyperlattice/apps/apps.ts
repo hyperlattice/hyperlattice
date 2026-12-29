@@ -74,27 +74,59 @@ const listeners = new Set<() => void>();
 const opening = new Map<AppId, { asked: string; done: Promise<boolean> }>();
 
 function publish(next: Partial<Snapshot>) {
-  const merged = { ...snapshot, ...next };
-  if (JSON.stringify(merged) === JSON.stringify(snapshot)) return;
-  snapshot = merged;
+  snapshot = { ...snapshot, ...next };
   for (const listener of listeners) listener();
 }
 
-async function load() {
-  try {
-    publish({ apps: v.parse(apps, await ask({ method: "apps" })), problem: null });
-  } catch (error) {
-    publish({ problem: describe(error) });
-  }
+// Focus and mounting can coincide. Share their scan, but always read after a mutation.
+let scanning: Promise<void> | undefined;
+function load(fresh = false): Promise<void> {
+  if (!fresh && scanning) return scanning;
+  const scan: Promise<void> = ask({ method: "apps" })
+    .then((reply) => {
+      if (scan !== scanning) return;
+      const next = v.parse(apps, reply);
+      if (snapshot.problem === null && JSON.stringify(next) === JSON.stringify(snapshot.apps)) {
+        return;
+      }
+      publish({ apps: next, problem: null });
+    })
+    .catch((error) => {
+      if (scan !== scanning) return;
+      const problem = describe(error);
+      if (snapshot.problem !== problem) publish({ problem });
+    })
+    .finally(() => {
+      if (scan === scanning) scanning = undefined;
+    });
+  scanning = scan;
+  return scan;
 }
 
-const loadPages = async () => publish({ pages: v.parse(pages, await invoke("app_pages")) });
+// The one-second poll needs only the open pages, never a serialized copy of the catalog.
+let latestPages = 0;
+async function loadPages() {
+  const request = ++latestPages;
+  const reply = await invoke("app_pages");
+  if (request !== latestPages) return;
+  const next = v.parse(pages, reply);
+  if (
+    next.length === snapshot.pages.length &&
+    next.every(({ id, site, secure, loading }, index) => {
+      const old = snapshot.pages[index];
+      return old?.id === id && old.site === site && old.secure === secure && old.loading === loading;
+    })
+  ) {
+    return;
+  }
+  publish({ pages: next });
+}
 
 /** Only asks again while there is something to follow. */
-async function follow(again = false) {
+async function follow(catalog: "initial" | "changed" | "poll" = "poll") {
   clearTimeout(timer);
   await Promise.all([
-    again || snapshot.apps === null ? load() : undefined,
+    catalog !== "poll" || snapshot.apps === null ? load(catalog === "changed") : undefined,
     loadPages().catch(() => undefined),
   ]);
   clearTimeout(timer);
@@ -108,7 +140,8 @@ async function follow(again = false) {
 const refresh = () => void load();
 /** Nobody sees the pages change while the window is hidden. */
 const shown = () => {
-  if (!document.hidden) void follow();
+  if (document.hidden) clearTimeout(timer);
+  else void follow();
 };
 
 function subscribe(listener: () => void) {
@@ -118,7 +151,7 @@ function subscribe(listener: () => void) {
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", shown);
     // What is known may be from long ago.
-    void follow(true);
+    void follow("initial");
   }
   return () => {
     listeners.delete(listener);
@@ -145,7 +178,7 @@ export const useApps = () => useSyncExternalStore(subscribe, () => snapshot);
 
 async function change(call: Call) {
   const reply = await ask(call);
-  await load();
+  await load(true);
   return reply;
 }
 
@@ -195,7 +228,7 @@ export const theApp = {
       .then((inside) => v.parse(v.boolean(), inside))
       .finally(() => {
         opening.delete(id);
-        void follow(true);
+        void follow("changed");
       });
     opening.set(id, { asked, done: opened });
     void follow();
@@ -205,7 +238,7 @@ export const theApp = {
   act: async (id: AppId, action: Action) => {
     await invoke("app_action", { id, action });
     await loadPages();
-    if (action === "outside" || action === "close") await load();
+    if (action === "outside" || action === "close") await load(true);
   },
   /** Closes its page, and ends what was started for it. */
   quit: async (id: AppId) => {
@@ -221,16 +254,17 @@ export const theApp = {
 };
 
 /** Where each page should be, and whether the window is being told. */
-const places = new Map<AppId, { wanted: Area | null; busy: boolean }>();
+const places = new Map<AppId, { wanted: Area | null }>();
 
 /** Moves or hides a page. The window hears the latest place last, whatever order calls arrive in. */
 export async function place(id: AppId, area: Area | null) {
   const known = places.get(id);
-  if (known) known.wanted = area;
-  const entry = known ?? { wanted: area, busy: false };
+  if (known) {
+    known.wanted = area;
+    return;
+  }
+  const entry = { wanted: area };
   places.set(id, entry);
-  if (entry.busy) return;
-  entry.busy = true;
   try {
     for (let told: Area | null | undefined; told !== entry.wanted;) {
       told = entry.wanted;
@@ -239,6 +273,6 @@ export async function place(id: AppId, area: Area | null) {
   } catch (error) {
     console.error("An app's page did not move.", error);
   } finally {
-    entry.busy = false;
+    places.delete(id);
   }
 }

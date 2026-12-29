@@ -76,22 +76,27 @@ pub struct Found {
 /// to see where they are would take many times longer.
 #[cfg(windows)]
 fn matters(name: &str) -> bool {
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+
+    // Match each process once, without walking the catalog for every process on the system.
+    static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let mut names = HashSet::from([String::from("orca.exe")]);
+        for program in PROGRAMS {
+            for path in program.windows {
+                names.insert(path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase());
+            }
+            if let Some(command) = program.command {
+                names.insert(format!("{command}.exe"));
+            }
+            if let Some((.., main)) = program.package {
+                names.insert(main.to_ascii_lowercase());
+            }
+        }
+        names
+    });
     let name = name.to_ascii_lowercase();
-    let file = |path: &str| {
-        path.rsplit('/')
-            .next()
-            .unwrap_or(path)
-            .eq_ignore_ascii_case(&name)
-    };
-    name == "orca.exe"
-        || name.starts_with("t3 code")
-        || PROGRAMS.iter().any(|program| {
-            program.windows.iter().any(|path| file(path))
-                || program
-                    .command
-                    .is_some_and(|command| name.strip_suffix(".exe") == Some(command))
-                || program.package.is_some_and(|(.., main)| file(main))
-        })
+    name.starts_with("t3 code") || NAMES.contains(&name)
 }
 
 /// What the programs that are open were started from. May list others too.
@@ -142,17 +147,37 @@ pub fn known(id: &str) -> Option<&'static Program> {
 
 /// Finds a program on this computer, given its ID.
 pub fn find(id: &str) -> Option<Found> {
-    let program = known(id)?;
-    let place = program
-        .package
-        .filter(|(family, ..)| has_package(family))
-        .map(|(family, app, _)| Place::Package(family, app))
-        .or_else(|| installed(program).map(Place::File))?;
-    Some(Found {
-        id: program.id,
-        name: program.name,
-        place,
-    })
+    Search::default().find(id)
+}
+
+/// Share the PATH and user-directory checks across a single catalog scan. The next scan
+/// must see newly installed programs, even in directories that didn't exist before.
+#[derive(Default)]
+pub(crate) struct Search {
+    folders: std::cell::OnceCell<Vec<PathBuf>>,
+}
+
+impl Search {
+    pub(crate) fn find(&self, id: &str) -> Option<Found> {
+        let program = known(id)?;
+        let place = program
+            .package
+            .filter(|(family, ..)| has_package(family))
+            .map(|(family, app, _)| Place::Package(family, app))
+            .or_else(|| installed(program, self).map(Place::File))?;
+        Some(Found {
+            id: program.id,
+            name: program.name,
+            place,
+        })
+    }
+
+    fn on_path(&self, names: &[&str]) -> Option<PathBuf> {
+        if names.is_empty() {
+            return None;
+        }
+        search(self.folders.get_or_init(command_folders), names)
+    }
 }
 
 /// Resolve only the version and edition directories named by the catalog.
@@ -193,8 +218,11 @@ fn executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-fn on_path(names: &[&str]) -> Option<PathBuf> {
-    let path = hl_engine::process::path_with_user_bins().or_else(|| std::env::var_os("PATH"))?;
+fn command_folders() -> Vec<PathBuf> {
+    let Some(path) = hl_engine::process::path_with_user_bins().or_else(|| std::env::var_os("PATH"))
+    else {
+        return Vec::new();
+    };
     let mut folders = std::env::split_paths(&path).collect::<Vec<_>>();
     if cfg!(windows)
         && let Some(roaming) = std::env::var_os("APPDATA")
@@ -206,7 +234,7 @@ fn on_path(names: &[&str]) -> Option<PathBuf> {
         folders.push(home.join(".bun/bin"));
         folders.push(home.join(".cargo/bin"));
     }
-    search(&folders, names)
+    folders
 }
 
 fn search(folders: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
@@ -242,9 +270,9 @@ fn search(folders: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
         })
 }
 
-fn installed(program: &Program) -> Option<PathBuf> {
+fn installed(program: &Program, scan: &Search) -> Option<PathBuf> {
     if let Some(command) = program.command {
-        return on_path(&[command]);
+        return scan.on_path(&[command]);
     }
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -273,7 +301,7 @@ fn installed(program: &Program) -> Option<PathBuf> {
                     .find(|bundle| bundle.is_dir())
             });
     }
-    on_path(program.linux)
+    scan.on_path(program.linux)
 }
 
 /// Whether a folder's name is that of a package, such as `Claude_1.2.0.0_x64__pzs8sxrjxfjjc`.
@@ -383,15 +411,16 @@ impl Found {
                 command
             }
             Place::File(file) if self.terminal() => {
-                let terminal = on_path(&[
-                    "x-terminal-emulator",
-                    "gnome-terminal",
-                    "konsole",
-                    "kitty",
-                    "alacritty",
-                    "xterm",
-                ])
-                .ok_or("No supported terminal emulator was found.")?;
+                let terminal = Search::default()
+                    .on_path(&[
+                        "x-terminal-emulator",
+                        "gnome-terminal",
+                        "konsole",
+                        "kitty",
+                        "alacritty",
+                        "xterm",
+                    ])
+                    .ok_or("No supported terminal emulator was found.")?;
                 let mut command = std::process::Command::new(&terminal);
                 if terminal.ends_with("gnome-terminal") {
                     command.arg("--");
@@ -710,7 +739,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn looks_only_at_processes_that_matter() {
-        for name in ["ChatGPT.exe", "Code.exe", "Orca.exe", "T3 Code (Beta).exe"] {
+        for name in [
+            "ChatGPT.exe",
+            "Code.exe",
+            "Orca.exe",
+            "T3 Code (Beta).exe",
+            "CURSOR-AGENT.EXE",
+            "rustrover64.exe",
+        ] {
             assert!(matters(name), "{name}");
         }
         assert!(!matters("svchost.exe"));

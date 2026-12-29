@@ -14,7 +14,8 @@ const message = (id: string, time: number, rest: object = {}) => ({
   ...rest,
 });
 const by = (name: string) => ({ context: { version: 1, records: [], sender: { name } } });
-const run = (status: string, completed: number | null) => ({
+const run = (status: string, completed: number | null, ordinal = 5) => ({
+  ordinal,
   status,
   completedAt: completed === null ? null : at(completed),
 });
@@ -52,10 +53,43 @@ it("names only others, and counts only what happened while you were away", () =>
     writers: ["Ana"],
     finished: 1,
     failed: 1,
+    counted: true,
+    ended: true,
     news: true,
-    lastOwn: "mine",
+    lastOwn: 110,
+    newest: 250,
   });
   expect(summary.places).toEqual([["mine"], ["anas"], ["wake"], ["reply", "turn-fold:r"]]);
+});
+
+it("orders the news by time, however the thread lists it", () => {
+  const messages = [message("two", 120, by("Sam")), message("one", 110, by("Ana"))];
+  expect(summarize(thread(messages), away, "Roy", null)).toMatchObject({
+    writers: ["Ana", "Sam"],
+    places: [["one"], ["two"]],
+    asked: "one",
+    yours: false,
+    lastOwn: -Infinity,
+    newest: 120,
+  });
+});
+
+it("knows if turns may be missing from the count, and if one ended that it does not count", () => {
+  const all = { after: -Infinity, until: 200 };
+  const later = run("completed", 150, 7);
+  expect(summarize(thread([], [later]), away, "Roy", null).counted).toBe(false);
+  expect(summarize(thread([], [run("completed", 90, 6), later]), away, "Roy", null).counted).toBe(
+    true,
+  );
+  expect(summarize(thread([], [later]), all, "Roy", "Ana").counted).toBe(false);
+  expect(summarize(thread([], [run("completed", 90, 1), later]), all, "Roy", "Ana").counted).toBe(
+    true,
+  );
+  expect(summarize(thread([], [run("interrupted", 150)]), away, "Roy", null)).toMatchObject({
+    ended: true,
+    news: false,
+  });
+  expect(summarize(thread([], [run("running", null)]), away, "Roy", null).ended).toBe(false);
 });
 
 it("has no news if only you wrote, and some if the agent has a question", () => {
@@ -81,17 +115,20 @@ it("knows in someone else's thread that unsigned messages are theirs and yours a
   });
 });
 
-it("lists each file once, from turns after your visit, newest first", () => {
+it("lists each file once, from turns after your visit that still count, newest first", () => {
   const checkpoint = (time: number, ...paths: string[]) => ({
     capturedAt: at(time),
     files: paths.map((path) => ({ path })),
+    status: "ready",
   });
   const checkpoints = [
     checkpoint(90, "before.ts"),
     checkpoint(110, "a.ts", "b.ts"),
+    { ...checkpoint(115, "undone.ts"), status: "stale" },
     checkpoint(120, "c.ts", "a.ts"),
   ] as unknown as Parameters<typeof filesSince>[0];
-  expect(filesSince(checkpoints, 100)).toEqual(["c.ts", "a.ts", "b.ts"]);
+  expect(filesSince(checkpoints, 100, 30)).toEqual({ paths: ["c.ts", "a.ts", "b.ts"], count: 3 });
+  expect(filesSince(checkpoints, 100, 2)).toEqual({ paths: ["c.ts", "a.ts"], count: 3 });
 });
 
 it("says what a thread waits for", () => {

@@ -18,7 +18,7 @@ import { Avatar } from "../people/Avatar";
 import { whileShown } from "../whileShown";
 import { REFRESH_MS, useOthers } from "./ActivityRelay";
 import { finishedFiles, uncommittedFiles } from "./changes";
-import { type OthersThread, repositoryOf } from "./others";
+import { type Changes, type OthersThread, repositoryOf } from "./others";
 
 const SHOWN = 2;
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -43,49 +43,60 @@ export function OthersActivity({ environment, thread, project: projectId, lane }
       other.state !== "done" &&
       !(other.environment === environment && other.thread === thread),
   );
-  const folder = workspace?.worktreePath ?? project?.workspaceRoot ?? null;
-  const here = useChangedHere(environment, thread, folder, active.length > 0);
   if (lane === null || active.length === 0) return null;
-  const sameFiles = filesInCommonWith(here);
+  const folder = workspace?.worktreePath ?? project?.workspaceRoot ?? null;
   return createPortal(
-    <OthersList
-      rows={active.map((other) => ({
-        ...other,
-        same: sameFiles(others.changes.get(other.key)?.files ?? []),
-      }))}
+    <Comparisons
+      key={JSON.stringify([environment, thread, folder])}
+      environment={environment}
+      thread={thread}
+      folder={folder}
+      active={active}
+      changes={others.changes}
     />,
     lane,
   );
 }
 
-const NONE: readonly string[] = [];
-
-/** The files that this thread changed, read only while someone else is at work. */
-function useChangedHere(
-  environment: EnvironmentId,
-  thread: ThreadId,
-  folder: string | null,
-  enabled: boolean,
-) {
-  const [files, setFiles] = useState(NONE);
+/** Drop the lookup when the lane closes or the checkout changes. */
+function Comparisons({
+  environment,
+  thread,
+  folder,
+  active,
+  changes,
+}: Pick<Props, "environment" | "thread"> & {
+  folder: string | null;
+  active: readonly OthersThread[];
+  changes: ReadonlyMap<string, Changes>;
+}) {
+  const [sameFiles, setSameFiles] = useState(() => filesInCommonWith([]));
   const doc = useOwnerWindow().document;
   useEffect(() => {
-    if (!enabled) return;
     let stopped = false;
     const read = async () => {
       const found = await Promise.all([
         finishedFiles(environment, thread),
         folder === null ? null : uncommittedFiles(environment, folder),
       ]);
-      if (!stopped) setFiles(found.flatMap((list) => list ?? []));
+      if (stopped) return;
+      const lookup = filesInCommonWith(found.flatMap((list) => list ?? []));
+      setSameFiles(() => lookup);
     };
     const stop = whileShown(read, REFRESH_MS, doc);
     return () => {
       stopped = true;
       stop();
     };
-  }, [environment, thread, folder, enabled, doc]);
-  return enabled ? files : NONE;
+  }, [environment, thread, folder, doc]);
+  return (
+    <OthersList
+      rows={active.map((other) => ({
+        ...other,
+        same: sameFiles(changes.get(other.key)?.files ?? []),
+      }))}
+    />
+  );
 }
 
 type Row = OthersThread & { same: readonly string[] };

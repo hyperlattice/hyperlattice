@@ -25,6 +25,9 @@ interface Props {
   visible: boolean;
 }
 
+/** How often to say where you are while nobody else is here to see it. */
+const UNSEEN_MS = 500;
+
 function pulse(layer: HTMLElement, position: Position, color: string, point: boolean) {
   const view = layer.ownerDocument.defaultView;
   const bounds = layer.getBoundingClientRect();
@@ -64,6 +67,7 @@ function install(
   let moved = false;
   let active = false;
   let scrolled = true;
+  let later: number | undefined;
   const sent = { move: { text: "", at: 0 }, scroll: { text: "", at: 0 } };
   let following: LivePeerId | null = null;
   let target: LivePoint | null = null;
@@ -79,6 +83,15 @@ function install(
   const schedule = () => {
     dirty = true;
     requestFrame();
+  };
+  // Finding out what is under the pointer is work for the browser. With nobody here, do it only now
+  // and then: someone hidden may still watch, and there is no way to know.
+  const requestReport = () => {
+    if (positions.size) return requestFrame();
+    later ??= view.setTimeout(() => {
+      later = undefined;
+      requestFrame();
+    }, UNSEEN_MS);
   };
   const composer = () => column.querySelector<HTMLElement>(COMPOSER);
   const locatePoint = (at: LivePoint) => {
@@ -122,6 +135,16 @@ function install(
     // Local motion alone does not change any remote pointer's position.
     if (!dirty) return publish(now);
     dirty = false;
+    const { peers } = latest();
+    const nodeOf = (i: number) => layer.children.item(i + 1) as HTMLElement | null;
+    // Nobody points at anything, so there is nothing to measure while a chat grows.
+    if (!target && !highlight && !peers.some(({ id }) => positions.get(id))) {
+      for (const i of peers.keys()) {
+        const node = nodeOf(i);
+        if (node && !node.hidden) node.hidden = true;
+      }
+      return publish(now);
+    }
     const bounds = layer.getBoundingClientRect();
     const top = scroll?.getBoundingClientRect().top ?? bounds.top;
     const bottom = composer()?.getBoundingClientRect().top ?? bounds.bottom;
@@ -155,13 +178,13 @@ function install(
     let above = 0;
     let below = 0;
     // Measure everyone before anyone moves, or each of them makes the browser lay out again.
-    const points = latest().peers.map(({ id }) => {
+    const points = peers.map(({ id }) => {
       const at = positions.get(id);
       const point = at && locatePoint(at);
       return point && { ...point, anchor: at.anchor };
     });
     for (const [i, point] of points.entries()) {
-      const node = layer.children.item(i + 1) as HTMLElement | null;
+      const node = nodeOf(i);
       if (!node) continue;
       node.hidden = !point;
       if (!point) continue;
@@ -175,7 +198,7 @@ function install(
         y = bottom - bounds.top - 26 - below++ * 22;
         edge = "down";
       }
-      node.dataset.edge = edge;
+      if (node.dataset.edge !== edge) node.dataset.edge = edge;
       node.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       const label = node.lastElementChild as HTMLElement;
       label.style.transform = `translate(${x + 146 > bounds.width ? "-100%" : "0"}, ${edge ? 0 : y + 40 > bounds.height ? -24 : 15}px)`;
@@ -199,14 +222,13 @@ function install(
     schedule();
   });
   const onMove = (event: PointerEvent) => {
-    if (!event.isPrimary || !visible || (mouse?.x === event.clientX && mouse.y === event.clientY))
-      return;
+    if (!event.isPrimary || (mouse?.x === event.clientX && mouse.y === event.clientY)) return;
     mouse = { x: event.clientX, y: event.clientY };
     moved = true;
-    requestFrame();
+    requestReport();
   };
   const onPress = (event: PointerEvent) => {
-    if (!event.isPrimary || event.button !== 0 || !visible) return;
+    if (!event.isPrimary || event.button !== 0) return;
     const at = pointerAt(column, scroll, event.clientX, event.clientY);
     if (at) {
       mouse = { x: event.clientX, y: event.clientY };
@@ -216,14 +238,7 @@ function install(
     }
   };
   const onClick = (event: MouseEvent) => {
-    if (
-      !visible ||
-      event.button !== 0 ||
-      !event.altKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey
-    )
+    if (event.button !== 0 || !event.altKey || event.metaKey || event.ctrlKey || event.shiftKey)
       return;
     const target = event.target;
     if (
@@ -253,7 +268,7 @@ function install(
     scrolled = true;
     // Alone, there is no pointer to put back in its place.
     if (positions.size) schedule();
-    else requestFrame();
+    else if (visible) requestReport();
   };
   const stopNavigation = timeline?.viewport.subscribe((event) => {
     if (navigating || (event.source === "pointer" && !event.onScrollbar)) return;
@@ -263,13 +278,15 @@ function install(
   });
   const events = new view.AbortController();
   const capture = { capture: true, signal: events.signal };
-  column.addEventListener("pointermove", onMove, capture);
-  column.addEventListener("pointerdown", onPress, capture);
-  column.addEventListener("pointerup", onUp, capture);
-  column.addEventListener("pointercancel", leave, capture);
-  column.addEventListener("pointerleave", leave, { signal: events.signal });
-  column.addEventListener("click", onClick, capture);
-  view.addEventListener("blur", leave, { signal: events.signal });
+  if (visible) {
+    column.addEventListener("pointermove", onMove, capture);
+    column.addEventListener("pointerdown", onPress, capture);
+    column.addEventListener("pointerup", onUp, capture);
+    column.addEventListener("pointercancel", leave, capture);
+    column.addEventListener("pointerleave", leave, { signal: events.signal });
+    column.addEventListener("click", onClick, capture);
+    view.addEventListener("blur", leave, { signal: events.signal });
+  }
   column.addEventListener("scroll", onScroll, capture);
   const resize = new view.ResizeObserver(onScroll);
   resize.observe(column);
@@ -283,10 +300,9 @@ function install(
       const props = latest();
       const peers = props.peers;
       if (peers !== roster) {
-        if (peers.some((peer) => !positions.has(peer.id))) {
-          scrolled = true;
-          sent.scroll.text = "";
-        }
+        // Someone new, or a server that was asked who is here, knows nothing of where you are.
+        scrolled = true;
+        sent.scroll.text = sent.move.text = "";
         mutations.disconnect();
         if (scroll && peers.length)
           mutations.observe(scroll, { childList: true, subtree: true, characterData: true });
@@ -319,6 +335,7 @@ function install(
       resize.disconnect();
       mutations.disconnect();
       view.cancelAnimationFrame(frame);
+      view.clearTimeout(later);
       pending = null;
       leave();
     },
@@ -349,8 +366,12 @@ export function LivePointers(props: Props) {
     };
   }, [column, timeline, visible, subscribe, latest]);
   useLayoutEffect(() => pointers.current?.update(), [peers, following]);
+  // Once for each jump, not again when the chat gets a new list.
+  const jumped = useRef<LivePoint | null>(null);
   useLayoutEffect(() => {
-    if (jump && timeline) pointers.current?.jump(jump);
+    if (!jump || !timeline || jumped.current === jump) return;
+    jumped.current = jump;
+    pointers.current?.jump(jump);
   }, [jump, timeline]);
 
   if (!column) return null;

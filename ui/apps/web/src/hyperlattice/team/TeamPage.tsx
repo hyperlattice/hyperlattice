@@ -1,6 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { PauseIcon, UserPlusIcon } from "lucide-react";
-import { type ReactNode, useId, useMemo, useState } from "react";
+import { type ReactNode, useId, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
@@ -10,10 +11,14 @@ import { ownsTitleBar } from "../../env";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
-import { useProjects, useQuietThreadShells } from "../../state/entities";
+import {
+  useAllEnvironmentShellsBootstrapped,
+  useProjects,
+  useQuietThreadShells,
+} from "../../state/entities";
 import { useEnvironmentProvidersIgnoringCheckedAt } from "../../state/environments";
 import { useOthers } from "../activity/ActivityRelay";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { device, useAction, useLinks } from "../links";
 import { type Person, usePeople } from "../people-state";
 import { Hint, Problem, TextButton } from "../people/parts";
@@ -32,6 +37,9 @@ import { useOwnChanges } from "./useOwnChanges";
 
 const SHOWN = 8;
 const MORE = 20;
+
+const count = ({ needs, working, finished }: Groups) =>
+  needs.length + working.length + finished.length;
 
 /** Everyone's agents at once: what waits for you, who works on what, and who gets in whose way. */
 export function TeamPage() {
@@ -106,6 +114,10 @@ function Threads({
   const [picked, setPicked] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [limits, setLimits] = useState({ needs: SHOWN, working: SHOWN, finished: SHOWN });
+  // It turns false again each time a device that is off is tried, so the first time counts.
+  const loaded = useAllEnvironmentShellsBootstrapped();
+  const [looked, setLooked] = useState(loaded);
+  if (loaded && !looked) setLooked(true);
 
   const all = useMemo(() => {
     const visible = paused ? people.filter(({ you }) => you) : people;
@@ -123,14 +135,20 @@ function Threads({
       ? []
       : others.threads.flatMap(({ state, repository }) => (state === "done" ? [] : [repository])),
   );
-  const own = useOwnChanges(found.working.slice(0, limits.working), all.working, repositories);
+  // What only the filter hides counts as shown, so that typing there reads no files again.
+  const shown = new Set(
+    [found.working, all.working].flatMap((rows) => rows.slice(0, limits.working)),
+  );
+  const own = useOwnChanges(shown, all.working, repositories);
+  // Files are not read for threads that need you, so only those at work can overlap.
   const overlaps = useMemo(
-    () => overlapsIn([...all.needs, ...all.working], new Map([...own, ...others.changes])),
-    [all, own, others.changes],
+    () => overlapsIn(all.working, new Map([...own, ...others.changes])),
+    [all.working, own, others.changes],
   );
 
   const alone = people.every(({ you }) => you);
-  const none = (groups: Groups) => Object.values(groups).every((rows) => rows.length === 0);
+  const matches = count(found);
+  if (!looked && count(all) === 0) return <Hint>Looking for threads…</Hint>;
   const invite = (
     <div className="space-y-3 rounded-lg border border-border/65 border-dashed p-4">
       <Hint>
@@ -143,7 +161,7 @@ function Threads({
       </Button>
     </div>
   );
-  if (alone && none(all)) {
+  if (alone && count(all) === 0) {
     return (
       <>
         <Hint>
@@ -168,6 +186,9 @@ function Threads({
     <>
       <div className="space-y-2">
         {alone || paused ? null : <Chips people={people} picked={person} onPick={setPicked} />}
+        <p role="status" className="sr-only">
+          {filtered ? `${matches} ${matches === 1 ? "thread" : "threads"} found` : ""}
+        </p>
         <Input
           type="search"
           aria-label="Filter threads"
@@ -176,10 +197,14 @@ function Threads({
           onChange={(event) => setQuery(event.target.value)}
         />
       </div>
-      {group("needs", "Needs you", filtered ? undefined : "Nothing needs you.")}
+      {group(
+        "needs",
+        "Needs you",
+        filtered ? undefined : looked ? "Nothing needs you." : "Looking for threads…",
+      )}
       {group("working", "Working")}
       {group("finished", "Finished lately")}
-      {none(found) ? <Nothing person={person} query={query.trim()} /> : null}
+      {matches === 0 ? <Nothing person={person} query={query.trim()} /> : null}
       {alone ? invite : null}
     </>
   );
@@ -223,8 +248,16 @@ function Group({
   onMore: () => void;
 }) {
   const id = useId();
+  const list = useRef<HTMLUListElement>(null);
   if (rows.length === 0 && empty === undefined) return null;
   const hidden = rows.length - limit;
+  const shown = rows.slice(0, limit);
+  const showMore = () => {
+    if (hidden > MORE) return onMore();
+    // The button goes away. Whoever uses the keyboard goes on at the first thread it showed.
+    flushSync(onMore);
+    list.current?.children[limit]?.querySelector("button")?.focus();
+  };
   return (
     <section aria-labelledby={id}>
       <h2 id={id} className="px-2 pb-1 font-medium text-sm">
@@ -240,16 +273,25 @@ function Group({
           <Hint>{empty}</Hint>
         </div>
       ) : (
-        <ul>
-          {rows.slice(0, limit).map((row) => (
+        <ul ref={list}>
+          {shown.map((row) => (
             <TeamRow key={row.key} row={row} overlap={overlaps.get(row.key)} />
           ))}
         </ul>
       )}
       {hidden > 0 ? (
-        <Button size="sm" variant="ghost" onClick={onMore}>
+        <Button size="sm" variant="ghost" onClick={showMore}>
           Show {Math.min(hidden, MORE)} more<span className="sr-only"> in {heading}</span>
         </Button>
+      ) : null}
+      {/* Below the list, so that no row moves when it comes. */}
+      {shown.some(({ key }) => overlaps.has(key)) ? (
+        <div className="px-2 pt-1">
+          <Hint>
+            A warning means that threads of different people change the same files. Agree on who goes
+            first, or the changes may conflict.
+          </Hint>
+        </div>
       ) : null}
     </section>
   );
@@ -293,7 +335,8 @@ function Chips({
         return chip(
           person.key,
           <>
-            <Initial
+            <Avatar
+              person={person.key}
               name={person.name}
               asleep={!online}
               className="size-4 shrink-0 rounded-[28%]"

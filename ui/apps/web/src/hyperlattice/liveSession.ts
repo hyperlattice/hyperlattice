@@ -13,11 +13,15 @@ type Listener = (message: LiveServerMessage) => void;
 /** Whom you follow. `here` is false while they, or you, are reconnecting. */
 type Leader = { peer: LivePeer; here: boolean };
 /** Why following ended by itself: they stayed away, or their name no longer tells who they are. */
-type Lost = { name: string; why: "left" | "ambiguous" };
+export type Lost = { name: string; why: "left" | "ambiguous" };
 type Snapshot = {
   connected: boolean;
   /** Not connected now, but it was before. */
   reconnecting: boolean;
+  /**
+   * Everyone else here, by name, so that nobody changes places when they reconnect. What they do
+   * after that comes as events, and what they type in `readWriters`.
+   */
   peers: readonly LivePeer[];
   /** They left a moment ago and may be back at once. Only for their faces. */
   leaving: readonly LivePeer[];
@@ -34,9 +38,11 @@ const FIRST_DELAY = 600;
 const MAX_DELAY = 30_000;
 /** A server that is there answers much sooner. */
 const ANSWER_MS = 5000;
+const HEARTBEAT_MS = 20_000;
 
 /** A connection has a new peer ID, so this is all that a peer who returns has in common. */
 const looksLike = (a: LivePeer, b: LivePeer) => a.name === b.name && a.owner === b.owner;
+export const byName = (a: LivePeer, b: LivePeer) => a.name.localeCompare(b.name);
 
 export type DraftChange = (text: string, caret: number, edited: boolean) => void;
 
@@ -97,10 +103,17 @@ export class LiveSession {
   private alike = new Set<LivePeerId>();
   private giveUp: ReturnType<typeof setTimeout> | undefined;
   private lost: Lost | null = null;
+  private writers: readonly LivePeer[] = [];
 
-  constructor(private readonly thread: ThreadId) {}
+  constructor(
+    private readonly thread: ThreadId,
+    /** Whether you know several people with this name. */
+    public sharesName: (name: string) => boolean = () => false,
+  ) {}
 
   read = () => this.snapshot;
+  /** Who types now. Apart from the rest, or each letter of a shared draft would renew all of it. */
+  readWriters = () => this.writers;
   watch = (listener: () => void) => {
     this.changes.add(listener);
     return () => {
@@ -121,11 +134,17 @@ export class LiveSession {
     this.snapshot = {
       connected,
       reconnecting: !connected && this.wasConnected,
-      peers: [...this.peers.values()],
+      peers: [...this.peers.values()].sort(byName),
       leaving: [...this.leaving.values()].map(({ peer }) => peer),
       leader: leader && { peer: leader, here: this.peers.has(leader.id) },
       lost: this.lost,
     };
+    this.refreshWriters();
+  }
+
+  private refreshWriters() {
+    const writers = [...this.peers.values()].filter((peer) => peer.typing !== null).sort(byName);
+    if (writers.length > 0 || this.writers.length > 0) this.writers = writers;
     for (const listener of this.changes) listener();
   }
 
@@ -194,9 +213,6 @@ export class LiveSession {
     this.stopWaiting();
   }
 
-  /** Whether you know several people with this name. Set by the owner of the session. */
-  sharesName: (name: string) => boolean = () => false;
-
   follow = (id: LivePeerId | null) => {
     this.leader = (id && this.peers.get(id)) || null;
     this.lost = null;
@@ -235,12 +251,8 @@ export class LiveSession {
         else this.peers.set(peer.id, { ...peer, at: message.at });
       }
     }
-    if (
-      message.type === "here" ||
-      message.type === "peer" ||
-      message.type === "left" ||
-      message.type === "typing"
-    ) {
+    if (message.type === "typing") this.refreshWriters();
+    else if (message.type === "here" || message.type === "peer" || message.type === "left") {
       this.refresh(true);
     }
     for (const listener of this.events) listener(message);
@@ -312,17 +324,19 @@ export class LiveSession {
         timeout = setTimeout(reconnect, 12_000);
         socket.onopen = () => {
           if (this.socket !== socket) return;
-          const hello = () => this.send(this.presence);
-          hello();
+          this.send(this.presence);
           this.send({ type: "open", thread: this.thread });
-          heartbeat = setInterval(hello, 20_000);
+          heartbeat = setInterval(() => {
+            // Only now is all well. A server can also answer and hang up at once, again and again.
+            delay = FIRST_DELAY;
+            this.send(this.presence);
+          }, HEARTBEAT_MS);
         };
         socket.onmessage = ({ data }) => {
           if (this.socket !== socket || typeof data !== "string") return;
           const result = decode(data);
           if (result._tag === "None") return;
           clearTimeout(timeout);
-          delay = FIRST_DELAY;
           this.receive(result.value);
         };
         socket.onclose = () => {

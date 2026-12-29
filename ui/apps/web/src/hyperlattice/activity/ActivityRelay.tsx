@@ -1,14 +1,17 @@
-import { ACTIVITY_REPEAT_MS, type ActivityReport } from "@t3tools/contracts";
+import { type EnvironmentThreadShell, threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
+import { ACTIVITY_REPEAT_MS, type ActivityReport, type EnvironmentId } from "@t3tools/contracts";
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 
-import { useProjects, useQuietThreadShells } from "../../state/entities";
+import { readThreadShells, useProjects, useQuietThreadShells } from "../../state/entities";
 import {
   useEnvironmentProvidersIgnoringCheckedAt,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { useThreadPopoutStore } from "../../threadPopoutStore";
 import { activityRequest } from "../access";
 import { useLinks } from "../links";
 import { usePeople } from "../people-state";
+import { sameJson } from "../sameJson";
 import { makeChangeReader } from "./changes";
 import { type Changes, type OthersThread, othersThreads, reportOf } from "./others";
 
@@ -20,7 +23,12 @@ const NOBODY: Others = { threads: [], changes: new Map() };
 let others = NOBODY;
 const listeners = new Set<() => void>();
 
+export const sameChanges = (a: Others["changes"], b: Others["changes"]) =>
+  a.size === b.size && [...b].every(([key, changes]) => sameJson(changes, a.get(key)));
+
 export function publishOthers(next: Others) {
+  // Most reads find nothing new. Then the chats and the Team page have nothing to draw.
+  if (sameJson(others.threads, next.threads) && sameChanges(others.changes, next.changes)) return;
   others = next;
   for (const listener of listeners) listener();
 }
@@ -32,6 +40,15 @@ export const useOthers = () =>
     },
     () => others,
   );
+
+const worksOn = (server: EnvironmentId | null) => (thread: EnvironmentThreadShell) =>
+  thread.environmentId === server && threadRuntimeIsActive(thread.runtime);
+
+/** Whether anyone can ask which files changed: you at a window, or an agent at work here. */
+const isAsked = (server: EnvironmentId | null) =>
+  !document.hidden ||
+  useThreadPopoutStore.getState().popouts.length > 0 ||
+  readThreadShells().some(worksOn(server));
 
 /**
  * Tells your own server what linked people are doing, so that your agents can ask. Mount it once
@@ -60,8 +77,9 @@ function Relay() {
   }));
   const seen = othersThreads({ people, projects, threads, providers, primary, now: Date.now() });
   const signature = JSON.stringify(
-    seen.map(({ key, title, state, run, branch }) => [key, title, state, run, branch]),
+    seen.map(({ key, title, state, run, branch, folder }) => [key, title, state, run, branch, folder]),
   );
+  const working = threads.some(worksOn(primary));
 
   const send = useEffectEvent(async (report: ActivityReport) => {
     const text = JSON.stringify(report);
@@ -82,7 +100,9 @@ function Relay() {
     try {
       const now = Date.now();
       const current = othersThreads({ people, projects, threads, providers, primary, now });
-      const changes = await relay.refresh(current, now);
+      // Reports go on while nobody asks, because the server drops old ones. The files can wait:
+      // each read is work for the device of someone else.
+      const changes = await relay.refresh(current, now, isAsked(primary));
       if (relay.stopped) return;
       publishOthers(current.length === 0 ? NOBODY : { threads: current, changes });
       await send(reportOf(current, changes));
@@ -103,13 +123,18 @@ function Relay() {
 
   useEffect(() => {
     void update();
-  }, [signature, primary]);
+  }, [signature, primary, working]);
   useEffect(() => {
     relay.stopped = false;
     const timer = setInterval(() => void update(), REFRESH_MS);
+    const shown = () => {
+      if (!document.hidden) void update();
+    };
+    document.addEventListener("visibilitychange", shown);
     return () => {
       relay.stopped = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", shown);
       stop();
     };
   }, [relay]);

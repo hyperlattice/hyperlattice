@@ -3,7 +3,7 @@ import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
 
 import type { EnvironmentPresentation } from "../../state/environments";
 import type { App, Apps, Page } from "../apps/apps";
-import type { Links } from "../links";
+import type { Invite, Links } from "../links";
 import type { Message } from "../talk/talks";
 
 /** Stands in for the daemon and the connected environments in browser tests. */
@@ -290,12 +290,16 @@ const answers: Record<string, (params: never) => unknown> = {
     world.links = { ...world.links, picture: hash };
     return null;
   },
-  invite_device: ({ access }: { access: string }) => ({
-    id: "invite",
-    access,
-    expires_at: "2026-12-23T10:00:00Z",
-    link: "hyperlattice://join/kq8w2nq0v7z1c5m4x9b3h6t8y2r7p5d1",
-  }),
+  invite_device: ({ access }: Pick<Invite, "access">) => {
+    const invite = { id: "invite", access, expires_at: ago(-24 * 60), link: null } as Invite;
+    world.links = { ...world.links, invites: [...world.links.invites, invite] };
+    return { ...invite, link: "hyperlattice://join/kq8w2nq0v7z1c5m4x9b3h6t8y2r7p5d1" };
+  },
+  withdraw_invite: ({ id }: Pick<Invite, "id">) => {
+    const invites = world.links.invites.filter((open) => open.id !== id);
+    world.links = { ...world.links, invites };
+    return null;
+  },
   read_invite: ({ link: given }: { link: string }) => {
     if (!given.startsWith("hyperlattice://join/")) throw new Error("unreadable");
     return {

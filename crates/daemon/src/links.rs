@@ -525,6 +525,17 @@ impl Links {
         lock(&self.greeting).insert(id)
     }
 
+    /// Ends a greeting, unless this user's picture is another one than it told of.
+    fn end_greeting(&self, id: EndpointId, told: Option<&pictures::Mark>) -> bool {
+        // Whoever changes it after this finds the greeting gone, and starts another.
+        let mut greeting = lock(&self.greeting);
+        let done = self.pictures.yours().as_ref() == told;
+        if done {
+            greeting.remove(&id);
+        }
+        done
+    }
+
     fn live(&self, id: EndpointId) -> Option<Connection> {
         let mut connections = lock(&self.connections);
         let list = connections.get_mut(&id)?;
@@ -680,13 +691,7 @@ pub(crate) fn start(shared: &Arc<Shared>) {
                                 serve(&shared, &link);
                             }
                             if shared.links.live(link.id).is_none() {
-                                if shared.links.begin_greeting(link.id) {
-                                    let shared = shared.clone();
-                                    tokio::spawn(async move {
-                                        greet(&shared, link.id).await;
-                                        lock(&shared.links.greeting).remove(&link.id);
-                                    });
-                                }
+                                greet(&shared, link.id, true);
                             } else {
                                 pictures::fetch(&shared, link.id);
                                 let shared = shared.clone();
@@ -992,25 +997,34 @@ async fn borrow(shared: &Arc<Shared>, id: EndpointId, mut stream: TcpStream) -> 
     Ok(())
 }
 
-async fn greet(shared: &Arc<Shared>, id: EndpointId) {
-    loop {
-        let picture = shared.links.pictures.yours();
-        if greet_again(shared, id).await {
-            // It forgot this device while this one was away.
-            if let Err(error) = forget(shared, id).await {
-                note(error);
-            }
-            return;
-        }
-        // A picture chosen while this waited for the device was not in the card.
-        if shared.links.pictures.yours() == picture {
-            return;
-        }
+/// Tells a device who this is now. One greeting at a time is enough: it goes on for as long as this
+/// user's picture changes meanwhile.
+fn greet(shared: &Arc<Shared>, id: EndpointId, was_away: bool) {
+    if !shared.links.begin_greeting(id) {
+        return;
     }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            let told = shared.links.pictures.yours();
+            if greet_once(&shared, id).await {
+                // It forgot this device while they were apart. One that was here all along may
+                // only not know of a new link yet.
+                if was_away && let Err(error) = forget(&shared, id).await {
+                    note(error);
+                }
+                lock(&shared.links.greeting).remove(&id);
+                return;
+            }
+            if shared.links.end_greeting(id, told.as_ref()) {
+                return;
+            }
+        }
+    });
 }
 
-/// Replies with whether it doesn't know this device. Right after an invitation it may not yet.
-async fn greet_again(shared: &Arc<Shared>, id: EndpointId) -> bool {
+/// Replies with whether it doesn't know this device.
+async fn greet_once(shared: &Arc<Shared>, id: EndpointId) -> bool {
     let Some(link) = shared.links.link(id) else {
         return false;
     };

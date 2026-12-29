@@ -84,7 +84,7 @@ function activityOf(thread: EnvironmentThreadShell, owner: Person, now: number) 
     if (owner.you) {
       return asksYou(thread, now) ? { state: "waiting" as const, status: ASKS[request], at } : null;
     }
-    return now - at < WAITING_MS ? { state: "waiting" as const, status: "waiting for", at } : null;
+    return now - at < WAITING_MS ? { state: "waiting" as const, status: "Waiting for", at } : null;
   }
   const run = thread.latestRun;
   if (isThreadWorking(thread)) {
@@ -178,31 +178,52 @@ export function matching(
   });
 }
 
+/** `people` are the others, with "You" first. */
 export type Overlap = { files: readonly string[]; people: readonly string[] };
+
+/** What one person changed in a repository, by thread. */
+type Side = { owner: Person; rows: { key: string; files: readonly string[] }[] };
 
 /** Unfinished threads of different people that changed the same files of a repository. */
 export function overlapsIn(
   threads: readonly TeamThread[],
   changes: ReadonlyMap<string, Changes>,
 ): ReadonlyMap<string, Overlap> {
-  const known = threads.flatMap((thread) => {
-    const files = changes.get(thread.key)?.files ?? [];
-    if (thread.state === "done" || thread.repository === null || files.length === 0) return [];
-    return [{ thread, files, shared: filesInCommonWith(files) }];
-  });
+  const repositories = new Map<string, Map<string, Side>>();
+  for (const { key, owner, repository, state } of threads) {
+    const files = changes.get(key)?.files ?? [];
+    if (state === "done" || repository === null || files.length === 0) continue;
+    const sides = repositories.get(repository) ?? new Map<string, Side>();
+    repositories.set(repository, sides);
+    const side: Side = sides.get(owner.key) ?? { owner, rows: [] };
+    sides.set(owner.key, side);
+    side.rows.push({ key, files });
+  }
   const found = new Map<string, Overlap>();
-  for (const { thread, files } of known) {
-    const same = new Set<string>();
-    const people = new Map<string, string>();
-    for (const other of known) {
-      const { owner, repository } = other.thread;
-      if (repository !== thread.repository || owner.key === thread.owner.key) continue;
-      const common = other.shared(files);
-      if (common.length === 0) continue;
-      for (const file of common) same.add(file);
-      people.set(owner.key, owner.you ? "You" : owner.name);
+  for (const sides of repositories.values()) {
+    if (sides.size < 2) continue;
+    // Someone's threads count as one here, so that many of them are not compared one by one.
+    const all = [...sides.values()].map((side) => ({
+      ...side,
+      shared: filesInCommonWith(side.rows.flatMap(({ files }) => files)),
+    }));
+    for (const { owner, rows } of all) {
+      for (const { key, files } of rows) {
+        const same = new Set<string>();
+        const people: string[] = [];
+        for (const other of all) {
+          if (other.owner.key === owner.key) continue;
+          const common = other.shared(files);
+          if (common.length === 0) continue;
+          for (const file of common) same.add(file);
+          if (other.owner.you) people.unshift("You");
+          else people.push(other.owner.name);
+        }
+        if (people.length === 0) continue;
+        // The newest change stays first, whoever else made it.
+        found.set(key, { files: files.filter((file) => same.has(file)), people });
+      }
     }
-    if (same.size > 0) found.set(thread.key, { files: [...same], people: [...people.values()] });
   }
   return found;
 }

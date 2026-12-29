@@ -89,6 +89,27 @@ const LIST = new Intl.ListFormat("en", { type: "unit" });
 const SENTENCE = new Intl.ListFormat("en", { type: "conjunction" });
 export const sayList = (names: readonly string[]) => SENTENCE.format(names);
 
+/** What a link lets someone see and use, by the names of the projects and agents. */
+export function sayInvite(
+  projects: readonly string[],
+  past: boolean,
+  agents: readonly string[],
+): string[] {
+  const alone = projects.length === 0;
+  if (alone && agents.length === 0) {
+    return ["They can message you. They see none of your threads and can't use your AI."];
+  }
+  return [
+    alone
+      ? "They see none of your threads yet."
+      : `They see ${past ? "all" : "new"} threads in ${sayList(projects)}.`,
+    agents.length === 0
+      ? "They can use nothing, they only watch."
+      : // Agents run for others only inside a shared project.
+        `They can use ${sayList(agents)} on your account${alone ? ", once you share a project" : ""}.`,
+  ];
+}
+
 /** Names are what people call themselves, so two may claim the same one. */
 export const sharesName = (person: Person, people: readonly Person[]) =>
   people.some(

@@ -1,7 +1,9 @@
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useState, useSyncExternalStore } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import * as v from "valibot";
+
+import { sameJson } from "./sameJson";
 
 const access = v.picklist(["none", "guest", "owner"]);
 /** What a linked device may do on another one: nothing, use its shared projects, or everything. */
@@ -109,11 +111,17 @@ let snapshot: Snapshot = { links: null, problem: null, invitation: null, destina
 let timer: ReturnType<typeof setTimeout> | undefined;
 const listeners = new Set<() => void>();
 
+const notify = () => {
+  for (const listener of listeners) listener();
+};
+
 function publish(next: Partial<Snapshot>) {
   const merged = { ...snapshot, ...next };
-  if (JSON.stringify(merged) === JSON.stringify(snapshot)) return;
+  // Most polls bring the same links again. Whatever is made from them can then stay as it is.
+  if (sameJson(merged.links, snapshot.links)) merged.links = snapshot.links;
+  if (sameJson(merged, snapshot)) return;
   snapshot = merged;
-  for (const listener of listeners) listener();
+  notify();
 }
 
 /** The desktop side gives each link once, so it is kept even if the daemon does not answer. */
@@ -131,9 +139,8 @@ async function load() {
   try {
     const [known] = await Promise.all([ask({ method: "links" }), takeLink()]);
     const next = v.parse(links, known);
-    const current = new Set([next.picture, ...Object.values(next.pictures ?? {})]);
-    for (const hash of pictures.keys()) if (!current.has(hash)) pictures.delete(hash);
     publish({ links: next, problem: null });
+    updatePictures(next);
   } catch (error) {
     publish({ problem: describe(error) });
   }
@@ -163,33 +170,104 @@ function subscribe(listener: () => void) {
     if (listeners.size > 0) return;
     document.removeEventListener("visibilitychange", shown);
     clearTimeout(timer);
+    timer = undefined;
+    queueMicrotask(() => {
+      if (!listeners.size) pictures.clear();
+    });
   };
 }
 
 export const readLinks = () => snapshot.links;
 export const useLinks = () => useSyncExternalStore(subscribe, () => snapshot);
 
-/** The local key is "you". A guest who claims your ID must never get your picture. */
-export const usePictureHash = (key: string | undefined) =>
-  useSyncExternalStore(subscribe, () =>
-    key === "you" ? snapshot.links?.picture : key && snapshot.links?.pictures?.[key],
-  );
+/**
+ * The address of each picture that someone has now, by its hash. All tiles, messages and menus
+ * share it. `undefined` while it is read, `null` if it can't be shown.
+ */
+const pictures = new Map<string, string | null | undefined>();
 
-/** Tiles, messages and menus share a single read until the picture changes. */
-const pictures = new Map<string, Promise<string | null>>();
-export function readPicture(hash: string) {
-  const known = pictures.get(hash);
-  if (known) return known;
-  const pending = ask({ method: "picture", params: { hash } })
-    .then((url) =>
-      typeof url === "string" && /^data:image\/(?:png|jpeg|webp);base64,/.test(url) ? url : null,
-    )
-    .catch(() => {
-      pictures.delete(hash);
-      return null;
-    });
-  pictures.set(hash, pending);
-  return pending;
+const viewers = new Map<string, Set<() => void>>();
+
+/** The local key is "you". A guest who claims your ID must never get your picture. */
+function pictureHash(key: string, links = snapshot.links) {
+  return key === "you" ? links?.picture : links?.pictures?.[key];
+}
+
+/** Only fetch pictures for people on screen. Keep them across quick menu and route changes. */
+function updatePictures(links: Links) {
+  if (!viewers.size && !pictures.size) return;
+  const current = new Set<string>();
+  for (const key of viewers.keys()) {
+    const hash = pictureHash(key, links);
+    if (!hash) continue;
+    current.add(hash);
+    if (!pictures.has(hash)) void readPicture(hash);
+  }
+  // Broken pictures keep just a marker so scrolling back doesn't try to decode them again.
+  let advertised: Set<string> | undefined;
+  for (const [hash, url] of pictures) {
+    if (current.has(hash)) continue;
+    if (url === null) {
+      advertised ??= new Set(Object.values(links.pictures ?? {}));
+      if (links.picture === hash || advertised.has(hash)) continue;
+    }
+    pictures.delete(hash);
+  }
+}
+
+function notifyPicture(hash: string) {
+  for (const [key, watching] of viewers) {
+    if (pictureHash(key) !== hash) continue;
+    for (const listener of watching) listener();
+  }
+}
+
+async function readPicture(hash: string) {
+  pictures.set(hash, undefined);
+  const url = await ask({ method: "picture", params: { hash } }).catch(() => null);
+  if (!pictures.has(hash) || pictures.get(hash) !== undefined) return;
+  if (url === null) {
+    // It changed just now, or the daemon hung up. The next poll asks again if it is still there.
+    pictures.delete(hash);
+    return;
+  }
+  const usable =
+    typeof url === "string" && /^data:image\/(?:png|jpeg|webp);base64,/.test(url) ? url : null;
+  pictures.set(hash, usable);
+  notifyPicture(hash);
+}
+
+function watchPicture(key: string | undefined, listener: () => void) {
+  if (!key) return () => {};
+  const watching = viewers.get(key) ?? new Set<() => void>();
+  viewers.set(key, watching);
+  watching.add(listener);
+  const unsubscribe = subscribe(listener);
+  // On first subscription wait for the poll, since the last snapshot may be stale.
+  const hash = pictureHash(key);
+  if (timer !== undefined && hash && !pictures.has(hash)) void readPicture(hash);
+  return () => {
+    unsubscribe();
+    watching.delete(listener);
+    if (!watching.size) viewers.delete(key);
+  };
+}
+
+export function usePicture(key: string | undefined) {
+  const watch = useCallback((listener: () => void) => watchPicture(key, listener), [key]);
+  return useSyncExternalStore(watch, () => {
+    const hash = key && pictureHash(key);
+    return (hash && pictures.get(hash)) || null;
+  });
+}
+
+/** For a picture that turned out to be broken: it stays so until they choose another one. */
+export function dropPicture(url: string) {
+  for (const [hash, known] of pictures) {
+    if (known !== url) continue;
+    pictures.set(hash, null);
+    notifyPicture(hash);
+  }
 }
 
 const change = async (call: Call) => {

@@ -3,7 +3,15 @@ import { expect, it } from "vite-plus/test";
 import type { DeviceId } from "../links";
 import { type Person, peopleIn } from "../people-state";
 import { blocked, deviceMenu, type Entry, personMenu, toChoice, toItems } from "./menus";
-import { onlyShown, othersThan, ownAgents, sayReach, theyCanUse, youCanUse } from "./sharing";
+import {
+  onlyShown,
+  othersThan,
+  ownAgents,
+  sayInvite,
+  sayReach,
+  theyCanUse,
+  youCanUse,
+} from "./sharing";
 import { primary, provider, reset, world } from "./testWorld";
 
 const everyone = () => peopleIn({ ...world, primary, problems: new Map<DeviceId, string>() });
@@ -65,6 +73,20 @@ it("does not call an agent usable once it can't run here", () => {
     next.links.devices[1]!.ai = [];
   });
   expect(say(find("Sam"))[1]).toBe("nothing, they only watch");
+});
+
+it("says what a link gives, also when an agent has no project to run in", () => {
+  expect(sayInvite(["notes", "app"], true, ["Codex"])).toEqual([
+    "They see all threads in notes and app.",
+    "They can use Codex on your account.",
+  ]);
+  expect(sayInvite([], false, ["Codex"])).toEqual([
+    "They see none of your threads yet.",
+    "They can use Codex on your account, once you share a project.",
+  ]);
+  expect(sayInvite([], false, [])).toEqual([
+    "They can message you. They see none of your threads and can't use your AI.",
+  ]);
 });
 
 it("offers others only Claude and Codex, and says why not the rest", () => {

@@ -15,14 +15,20 @@ export type Summary = {
   writers: string[];
   finished: number;
   failed: number;
+  /** Whether those are all of them. A long thread opens with only its last turns. */
+  counted: boolean;
+  /** Whether any turn ended, even if someone stopped it. Only then can files have changed. */
+  ended: boolean;
   /** Whether something happened that you did not do yourself. */
   news: boolean;
-  /** Who wrote the first message. `null` if an agent did. */
+  /** Who wrote the first message that is loaded. `null` if an agent did. */
   starter: string | null;
   asked: string | null;
   /** Whether you ever wrote here. */
   yours: boolean;
-  lastOwn: string | null;
+  /** When you last wrote, and when anyone or an agent did. `-Infinity` if never. */
+  lastOwn: number;
+  newest: number;
   /** Rows of the timeline where the news starts, best first. Each message may be in either row. */
   places: string[][];
 };
@@ -45,52 +51,80 @@ export function summarize(
 ): Summary {
   const isNew = (time: { epochMilliseconds: number } | null) =>
     time !== null && time.epochMilliseconds > after && time.epochMilliseconds <= until;
-  const sorted = messages.toSorted(
-    (a, b) => a.createdAt.epochMilliseconds - b.createdAt.epochMilliseconds,
-  );
+  // This runs again with each message of an agent at work, so only the news is copied and sorted.
+  const missed: Message[] = [];
+  let first: Message | null = null;
+  let lastOwn = -Infinity;
+  let newest = -Infinity;
+  for (const message of messages) {
+    const time = message.createdAt.epochMilliseconds;
+    newest = Math.max(newest, time);
+    if (writerOf(message, me, host)?.you) lastOwn = Math.max(lastOwn, time);
+    if (message.role === "user" && (!first || time < first.createdAt.epochMilliseconds)) {
+      first = message;
+    }
+    if (isNew(message.createdAt)) missed.push(message);
+  }
+  missed.sort((a, b) => a.createdAt.epochMilliseconds - b.createdAt.epochMilliseconds);
   const writers = new Set<string>();
   const places: string[][] = [];
-  let lastOwn: string | null = null;
-  for (const message of sorted) {
+  for (const message of missed) {
     const writer = writerOf(message, me, host);
-    if (writer?.you) lastOwn = message.id;
-    if (!isNew(message.createdAt)) continue;
     if (writer && !writer.you) writers.add(writer.name);
     if (message.role !== "system" && places.length < MAX_PLACES) {
       // The steps of a finished turn are folded into one row.
       places.push([message.id, ...(message.runId ? [`turn-fold:${message.runId}`] : [])]);
     }
   }
-  const ended = runs.filter((run) => isNew(run.completedAt));
-  const finished = ended.filter(({ status }) => status === "completed").length;
-  const failed = ended.filter(({ status }) => status === "failed").length;
+  let ended = false;
+  let finished = 0;
+  let failed = 0;
+  let counted = false;
+  for (const { ordinal, completedAt, status } of runs) {
+    // Turns load newest first. A turn from before the visit proves we have all the news.
+    if (ordinal === 1 || (completedAt && completedAt.epochMilliseconds <= after)) counted = true;
+    if (!isNew(completedAt)) continue;
+    ended = true;
+    if (status === "completed") finished++;
+    if (status === "failed") failed++;
+  }
   const asks = runtimeRequests.some(
     ({ status, createdAt }) => status === "pending" && isNew(createdAt),
   );
-  const first = sorted.find(({ role }) => role === "user");
   return {
     writers: [...writers],
     finished,
     failed,
+    counted,
+    ended,
     news: writers.size > 0 || finished > 0 || failed > 0 || asks,
     starter: (first && writerOf(first, me, host)?.name) ?? null,
     asked: first?.text.trim().slice(0, MAX_ASKED) || null,
-    yours: lastOwn !== null,
+    yours: lastOwn > -Infinity,
     lastOwn,
+    newest,
     places,
   };
 }
 
-/** The files of the turns that ended after `after`, newest first. */
+/** The files of the turns that ended after `after`, newest first. An undone turn has none. */
 export function filesSince(
-  checkpoints: readonly Pick<OrchestrationV2Checkpoint, "capturedAt" | "files">[],
+  checkpoints: readonly Pick<OrchestrationV2Checkpoint, "capturedAt" | "files" | "status">[],
   after: number,
-): string[] {
-  const paths = checkpoints
-    .filter(({ capturedAt }) => capturedAt.epochMilliseconds > after)
-    .toSorted((a, b) => b.capturedAt.epochMilliseconds - a.capturedAt.epochMilliseconds)
-    .flatMap(({ files }) => files.map(({ path }) => path));
-  return [...new Set(paths)];
+  limit: number,
+) {
+  const recent = checkpoints
+    .filter(({ capturedAt, status }) => status !== "stale" && capturedAt.epochMilliseconds > after)
+    .sort((a, b) => b.capturedAt.epochMilliseconds - a.capturedAt.epochMilliseconds);
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const { files } of recent) {
+    for (const { path } of files) {
+      if (paths.length < limit && !seen.has(path)) paths.push(path);
+      seen.add(path);
+    }
+  }
+  return { paths, count: seen.size };
 }
 
 /** What the thread does now, or whom it waits for. */
