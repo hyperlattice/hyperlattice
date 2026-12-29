@@ -401,7 +401,13 @@ fn node() -> Result<PathBuf, String> {
 }
 
 fn beside(name: &str) -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(name))
+    let executable = std::env::current_exe().ok()?;
+    let folder = executable.parent()?;
+    #[cfg(target_os = "macos")]
+    if folder.ends_with("Contents/MacOS") {
+        return Some(folder.parent()?.join("Resources").join(name));
+    }
+    Some(folder.join(name))
 }
 
 #[cfg(test)]

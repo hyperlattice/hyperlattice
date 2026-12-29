@@ -32,6 +32,9 @@ export function watchLiveTimeline(
   };
 }
 
+/** The timeline that a chat shows now. */
+export const timelineIn = (column: Element) => mounted.get(column);
+
 export function inTimeline({ viewport, list }: LiveTimeline, at: LivePoint): Position | null {
   const scroll = viewport.scrollNode;
   if (at.anchor === "timeline") return locate(scroll, at);

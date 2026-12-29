@@ -4,7 +4,15 @@ Hyperlattice is an experimental desktop app for working with coding agents acros
 
 ## Get started
 
-There is no installer yet, so you build the app yourself. You need Git, Rust, Node.js 24.10 or newer, [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://github.com/openai/codex) installed and signed in, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. From the repository root, run each command in order. The first build downloads a lot and can take well over half an hour.
+For a desktop release, choose the Windows setup executable or the macOS disk image for your processor. These installers include Node.js and the built interface. They are unsigned, so your operating system may warn before opening them. Install and sign in to your coding agent separately.
+
+### Build from source
+
+Build the desktop app from source. You need Git, Rust 1.95 or newer, Node.js 24.10 or newer with npm, [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://github.com/openai/codex) installed and signed in, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+
+Run `node scripts/doctor.mjs` from the repository root before the first build or after moving a checkout. It checks the build tools and looks for UI packages linked to another checkout. It makes no changes. Check your platform prerequisites and agent sign-in separately.
+
+Once the checks pass, run each command in order. The first build downloads a lot and can take well over half an hour.
 
 ```sh
 cd ui
@@ -27,6 +35,9 @@ To bring in a teammate, both of you need the app running:
 
 - **People** links your computers or invites a teammate. To share just one thread in a browser, choose **Share with guest** from the thread menu.
 - **Profile pictures** appear beside your name on linked computers. Right-click your own entry in **People**, choose **Edit your profile**, then add, change or remove your picture. Hyperlattice shares a small square thumbnail and keeps the original file on your computer.
+- **Team** shows which agents need attention and where teammates may be editing the same files. Filter by person, project, branch, title or agent. Overlap warnings cover a limited set of recent threads, so check with your teammate before editing.
+- **Hand off to…** in a thread's menu prepares an editable brief. Remove anything private before sending it. The recipient can choose **Continue in my project** to prepare a draft. Sharing a brief alone does not grant access to the thread.
+- **Suggest a message** lets a teammate who can only watch send the owner a proposed prompt. The owner reviews it before sending it to an agent.
 - **Messages** lets you chat with the people you link, with threads and links to your agents' threads. Messages wait until the other person is online.
 - **Live** shows cursors, clicks, and typing on linked desktops. Follow a teammate or Alt-click a message to point it out. Drafts stay private unless you enable sharing for that thread.
 - **AI sharing** is chosen per person. The model picker shows whose usage each choice draws on. Without one, someone only watches the threads you share: they can't start, change or stop anything. Agents can look up what the others are changing.

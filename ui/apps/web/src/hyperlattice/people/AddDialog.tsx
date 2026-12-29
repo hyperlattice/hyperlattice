@@ -135,34 +135,37 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
   const [ai, setAi] = useState<string[]>([]);
   const [projects, setProjects] = useState<string[]>([]);
   const [past, setPast] = useState(false);
-  const [invite, setInvite] = useState<Invite | null>(null);
+  const [created, setCreated] = useState<{ invite: Invite; summary: string[] } | null>(null);
   const { busy, problem, run } = useAction();
   const seen = useOwnProjects().filter(({ id }) => projects.includes(id));
-  const lent = (useOwnAgents() ?? []).filter(({ id }) => ai.includes(id));
+  const lent = (useOwnAgents() ?? []).filter(({ id, refusal }) => !refusal && ai.includes(id));
+  const summary = [
+    seen.length === 0
+      ? "They see none of your threads yet."
+      : `They see ${past ? "all" : "new"} threads in ${sayList(seen.map(({ title }) => title))}.`,
+    lent.length === 0
+      ? "They can use nothing, they only watch."
+      : `They can use ${sayList(lent.map(({ name }) => name))} on your account.`,
+  ];
 
-  if (invite?.link) {
+  if (created?.invite.link) {
+    const { invite } = created;
     return (
       <DialogPanel>
         {top}
         <Hint>
           {invite.access === "owner"
             ? "Open it on your other device. It gives full control, so send it to nobody."
-            : "Send it to them. They need Hyperlattice."}
+            : "Send this link privately. In Hyperlattice they can open Add people, choose “I have a link” and paste it."}
         </Hint>
-        <CopyLink link={invite.link} />
+        <CopyLink link={created.invite.link} />
         {invite.access === "guest" ? (
           <ul className="space-y-1 rounded-lg border border-border/65 p-3 text-sm">
-            <li>
-              {seen.length === 0
-                ? "They see none of your threads yet."
-                : `They see ${past ? "all" : "new"} threads in ${sayList(seen.map(({ title }) => title))}.`}
-            </li>
-            <li>
-              They can use{" "}
-              {lent.length === 0
-                ? "nothing, they only watch."
-                : `${sayList(lent.map(({ name }) => name))} on your account.`}
-            </li>
+            {created.summary.map((line) => (
+              <li key={line} className="wrap-anywhere">
+                {line}
+              </li>
+            ))}
             <li className="text-muted-foreground text-xs">
               You can change this any time: click their name under People.
             </li>
@@ -177,6 +180,19 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
           })}
           . Keep this computer on.
         </Hint>
+        <Problem>{problem}</Problem>
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              await device.withdraw(invite.id);
+              setCreated(null);
+            })
+          }
+        >
+          Withdraw link
+        </Button>
       </DialogPanel>
     );
   }
@@ -186,6 +202,7 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
         {top}
         <RadioGroup
           aria-label="Who is the link for?"
+          disabled={busy}
           value={gives}
           onValueChange={(next) => (next === "guest" || next === "owner") && setGives(next)}
           className="gap-2"
@@ -211,7 +228,14 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
           <>
             <section className="space-y-2" aria-label="Projects they see">
               <h3 className="font-medium text-sm">Projects they see</h3>
-              <ProjectChoices value={projects} onChange={setProjects} disabled={busy} />
+              <ProjectChoices
+                value={projects}
+                onChange={(next) => {
+                  setProjects(next);
+                  if (next.length === 0) setPast(false);
+                }}
+                disabled={busy}
+              />
               {projects.length > 0 ? (
                 <>
                   <label className="flex cursor-pointer items-center gap-2 text-sm">
@@ -251,18 +275,33 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
       </DialogPanel>
       <DialogFooter>
         <div className="w-full space-y-2">
+          <p
+            role="status"
+            className="max-h-20 overflow-y-auto wrap-anywhere text-muted-foreground text-xs"
+          >
+            {gives === "owner"
+              ? "Both devices will have full control of each other."
+              : seen.length === 0 && lent.length === 0
+                ? "Connect for messages only. Pick a project above to share new threads."
+                : summary.join(" ")}
+          </p>
           <Problem>{problem}</Problem>
           <Button
             className="w-full"
             disabled={busy}
             onClick={() =>
-              void run(async () =>
-                setInvite(
-                  await (gives === "guest"
-                    ? device.invite(gives, ai, projects, past)
-                    : device.invite(gives)),
-                ),
-              )
+              void run(async () => {
+                const invite =
+                  gives === "guest"
+                    ? await device.invite(
+                        gives,
+                        lent.map(({ id }) => id),
+                        seen.map(({ id }) => id),
+                        seen.length > 0 && past,
+                      )
+                    : await device.invite(gives);
+                setCreated({ invite, summary });
+              })
             }
           >
             {busy ? "Creating…" : "Create link"}
@@ -348,6 +387,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
       className="contents"
       onSubmit={(event) => {
         event.preventDefault();
+        if (!offer || busy) return;
         const guest = mutual && offer?.access === "guest";
         void run(() => device.accept(link.trim(), guest ? "guest" : "none", guest ? ai : [])).then(
           (done) => done && setJoined(offer),
@@ -361,7 +401,13 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
           placeholder="hyperlattice://join/…"
           autoComplete="off"
           value={link}
-          onChange={(event) => setLink(event.currentTarget.value)}
+          disabled={busy}
+          onChange={(event) => {
+            setLink(event.currentTarget.value);
+            setOffer(null);
+            setMutual(false);
+            setAi([]);
+          }}
         />
         {unreadable ? <Problem>This is not an invitation link.</Problem> : null}
         {offer ? (
@@ -389,7 +435,12 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
                   </p>
                 ) : null}
                 <label className="flex cursor-pointer items-start gap-2 text-sm">
-                  <Checkbox className="mt-0.5" checked={mutual} onCheckedChange={setMutual} />
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={mutual}
+                    disabled={busy}
+                    onCheckedChange={setMutual}
+                  />
                   <span>
                     Also let them use this device
                     <span className="block text-muted-foreground text-xs">

@@ -151,7 +151,7 @@ function OthersList({ rows }: { rows: readonly Row[] }) {
   );
 }
 
-function SameFiles({ files }: { files: readonly string[] }) {
+export function SameFiles({ files }: { files: readonly string[] }) {
   const [first = ""] = files;
   const more = files.length - 1;
   return (

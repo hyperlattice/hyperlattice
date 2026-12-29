@@ -1,7 +1,6 @@
 import type {
   EnvironmentId,
   LivePeer,
-  LivePeerId,
   LivePoint,
   LiveServerMessage,
   ProjectId,
@@ -31,6 +30,7 @@ import {
 } from "../state/environments";
 import { liveSocketUrl } from "./access";
 import { OthersActivity } from "./activity/OthersActivity";
+import { CatchUp } from "./catchup/CatchUp";
 import { Initial } from "./Initial";
 import { useLinks } from "./links";
 import { viewersOf } from "./people/seen";
@@ -56,6 +56,7 @@ export function LiveChat(props: Props) {
   }, [status]);
   return (
     <>
+      <CatchUp environment={environment} thread={thread} root={props.root} lane={lane} />
       <OthersActivity environment={environment} thread={thread} project={project} lane={lane} />
       <Presence {...props} lane={lane} />
     </>
@@ -80,11 +81,23 @@ function Presence({ status: _status, ...props }: Props & { lane: HTMLElement | n
     local ? { environmentId: props.environment, threadId: props.thread } : null,
   );
   const watched = shell !== null && viewersOf(links, shell).length > 0;
-  if (!links || links.paused || !online || !url || hidden) return null;
-  const origin = new URL(url).origin;
-  const link = links.devices.find((item) => item.origin === origin && item.gets !== "none");
+  // A device that is offline has no address, and the room must outlive a short break.
+  const [origin, setOrigin] = useState<string | null>(null);
+  const current = url && online ? new URL(url).origin : origin;
+  if (current !== origin) setOrigin(current);
+  if (!links || links.paused || !current) return null;
+  const link = links.devices.find((item) => item.origin === current && item.gets !== "none");
   if (!local && !link) return null;
-  return <Room {...props} name={links.person.name} ownOnly={local && !watched} />;
+  const people = new Map(links.devices.map(({ person }) => [person.id, person.name]));
+  return (
+    <Room
+      {...props}
+      name={links.person.name}
+      names={[...people.values()]}
+      ownOnly={local && !watched}
+      active={online && !hidden}
+    />
+  );
 }
 
 type Point = Extract<LiveServerMessage, { type: "point" }>;
@@ -96,28 +109,46 @@ function Room({
   lane,
   draft,
   name,
+  names,
   ownOnly,
+  active,
 }: Placed & {
   name: string;
+  /** What everyone you know is called. */
+  names: readonly string[];
   ownOnly: boolean;
+  /** Whether to be connected. Whom you follow and who was here stay known without it. */
+  active: boolean;
 }) {
   const [session] = useState(() => new LiveSession(thread));
-  const { connected, peers } = useSyncExternalStore(session.watch, session.read);
+  const { connected, reconnecting, peers, leaving, leader, lost } = useSyncExternalStore(
+    session.watch,
+    session.read,
+  );
   const [visible, setVisible] = useState(() => localStorage.getItem(HIDE) !== "1");
   // Deliberately forget this when leaving the thread, even if the composer saves its draft.
   const [shareText, setShareText] = useState(false);
-  const [following, setFollowing] = useState<LivePeerId | null>(null);
   const [point, setPoint] = useState<Point | null>(null);
   const [jump, setJump] = useState<LivePoint | null>(null);
   const [open, setOpen] = useState(false);
-  const leader = peers.find((peer) => peer.id === following);
-  const stopFollowing = useCallback(() => setFollowing(null), []);
+  const stopFollowing = useCallback(() => session.follow(null), [session]);
   const view = useOwnerWindow();
   useLayoutEffect(() => session.setPresence(name, visible), [session, name, visible]);
-  useLayoutEffect(
-    () => session.connect((signal) => liveSocketUrl(environment, signal)),
-    [session, environment],
-  );
+  useLayoutEffect(() => {
+    session.sharesName = (peer) => names.filter((known) => known === peer).length > 1;
+  }, [session, names]);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const stop = session.connect((signal) => liveSocketUrl(environment, signal));
+    return () => {
+      stop();
+      setShareText(false);
+    };
+  }, [session, environment, active]);
+  useEffect(() => {
+    view.addEventListener("online", session.wake);
+    return () => view.removeEventListener("online", session.wake);
+  }, [session, view]);
   useLayoutEffect(() => {
     if (!connected || !visible) return;
     const typing = typingSession(session.send, shareText);
@@ -148,8 +179,12 @@ function Room({
     localStorage.setItem(HIDE, next ? "0" : "1");
   };
   const writers = peers.filter((peer) => peer.typing !== null);
+  // By name, so that nobody changes places when they reconnect.
+  const faces = [...peers, ...leaving].sort((a, b) => a.name.localeCompare(b.name));
   const label = !connected
-    ? "Connecting…"
+    ? reconnecting
+      ? "Reconnecting…"
+      : "Connecting…"
     : !visible
       ? "Hidden"
       : shareText
@@ -160,23 +195,23 @@ function Room({
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger
-          aria-label={`Live collaboration, ${label}, ${peers.length} others here`}
+          aria-label={`Live collaboration, ${label}, ${faces.length} others here`}
           title="Live collaboration"
           className={cn(
             "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring [-webkit-app-region:no-drag]",
             shareText && "bg-warning-surface text-warning-foreground",
           )}
         >
-          {peers.length ? (
+          {faces.length ? (
             <span className="flex -space-x-1.5">
-              {peers.slice(0, 3).map((peer) => (
+              {faces.slice(0, 3).map((peer) => (
                 <Initial
                   key={peer.id}
                   name={peer.name}
                   className="size-5 rounded-full bg-background ring-1 ring-background"
                 />
               ))}
-              {peers.length > 3 && <span className="ps-2.5">+{peers.length - 3}</span>}
+              {faces.length > 3 && <span className="ps-2.5">+{faces.length - 3}</span>}
             </span>
           ) : !visible ? (
             <EyeOffIcon className="size-3.5" />
@@ -195,7 +230,9 @@ function Room({
           <div className="my-3 space-y-1 border-y py-2">
             {peers.length === 0 && (
               <p className="py-1 text-sm text-muted-foreground">
-                {connected ? "No one else here yet" : "Connecting to this device…"}
+                {connected
+                  ? "No one else here yet"
+                  : `${reconnecting ? "Reconnecting" : "Connecting"} to this device…`}
               </p>
             )}
             {peers.map((peer) => (
@@ -206,11 +243,11 @@ function Room({
                   size="compact"
                   variant="secondary"
                   onClick={() => {
-                    setFollowing(leader === peer ? null : peer.id);
+                    session.follow(leader?.peer.id === peer.id ? null : peer.id);
                     setOpen(false);
                   }}
                 >
-                  {leader === peer ? "Stop following" : "Follow"}
+                  {leader?.peer.id === peer.id ? "Stop following" : "Follow"}
                 </Button>
               </div>
             ))}
@@ -237,21 +274,19 @@ function Room({
           </p>
         </PopoverPopup>
       </Popover>
-      {connected && (
-        <LivePointers
-          root={root}
-          peers={peers}
-          send={session.send}
-          subscribe={session.subscribe}
-          following={leader?.id ?? null}
-          stopFollowing={stopFollowing}
-          jump={jump}
-          visible={visible}
-        />
-      )}
-      {connected &&
-        lane &&
-        (leader || point || writers.length > 0 || shareText) &&
+      <LivePointers
+        root={root}
+        peers={peers}
+        send={session.send}
+        subscribe={session.subscribe}
+        following={leader?.here ? leader.peer.id : null}
+        waiting={leader?.here === false}
+        stopFollowing={stopFollowing}
+        jump={jump}
+        visible={visible && connected}
+      />
+      {lane &&
+        (leader || lost || point || writers.length > 0 || shareText) &&
         createPortal(
           <div className="mx-1 mb-1.5 max-h-[24vh] space-y-1.5 overflow-y-auto rounded-xl border border-border/70 bg-popover px-3 py-2 text-xs text-popover-foreground shadow-sm">
             {shareText && (
@@ -267,10 +302,46 @@ function Room({
             {leader && (
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate">
-                  Following <bdi>{leader.name}</bdi>
+                  {leader.here ? (
+                    <>
+                      Following <bdi>{leader.peer.name}</bdi>
+                    </>
+                  ) : connected ? (
+                    <>
+                      Waiting for <bdi>{leader.peer.name}</bdi> to come back
+                    </>
+                  ) : (
+                    <>
+                      Reconnecting to follow <bdi>{leader.peer.name}</bdi>
+                    </>
+                  )}
                 </span>
                 <Button size="micro" variant="secondary" onClick={stopFollowing}>
                   Stop following
+                </Button>
+              </div>
+            )}
+            {lost && (
+              <div role="status" className="flex items-center justify-between gap-2">
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {lost.why === "left" ? (
+                    <>
+                      <bdi>{lost.name}</bdi> left, so you stopped following.
+                    </>
+                  ) : (
+                    <>
+                      You stopped following: more than one person may be called{" "}
+                      <bdi>{lost.name}</bdi>.
+                    </>
+                  )}
+                </span>
+                <Button
+                  size="icon-micro"
+                  variant="ghost"
+                  aria-label="Dismiss"
+                  onClick={stopFollowing}
+                >
+                  <XIcon />
                 </Button>
               </div>
             )}

@@ -63,6 +63,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import { chooseHandOff, handOffMenu } from "../hyperlattice/handoff/menu";
 import { chooseSeenBy, seenByMenu } from "../hyperlattice/people/seen";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
@@ -183,6 +184,7 @@ export function useThreadActionMenu(input: {
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();
       if (!api) return;
+      if (chooseHandOff(action, threadRef)) return;
       const seen = chooseSeenBy(action);
       if (seen) return void (await settlePromise(() => seen));
       if (
@@ -442,7 +444,8 @@ export function useThreadActionMenu(input: {
           return;
       }
     };
-    return { items: [...items, ...seenByMenu<ThreadActionMenuId>(threadRef)], run };
+    const handOff = handOffMenu<ThreadActionMenuId>(threadRef);
+    return { items: [...items, ...handOff, ...seenByMenu<ThreadActionMenuId>(threadRef)], run };
   };
 
   const openMenu = (position: { x: number; y: number }, source?: ContextMenuSource) => {

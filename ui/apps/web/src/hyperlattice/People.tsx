@@ -35,6 +35,7 @@ import { RoomList } from "./rooms/RoomList";
 import { talkPath } from "./talk/order";
 import { TalkList } from "./talk/TalkList";
 import { newMessageId, say, toPersonId, useTalks } from "./talk/talks";
+import { TeamLink } from "./team/TeamLink";
 
 const PoolDialog = lazy(async () => ({ default: (await import("./PoolDialog")).PoolDialog }));
 
@@ -267,6 +268,7 @@ export function People({
           </p>
         ) : null}
       </section>
+      <TeamLink people={people} />
       <TalkList people={people} />
       <RoomList />
       <AppList />

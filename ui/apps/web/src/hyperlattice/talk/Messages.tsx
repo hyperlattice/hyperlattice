@@ -7,6 +7,7 @@ import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { cn } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
 import { formatShortTimestamp } from "../../timestampFormat";
+import { ReceivedText } from "../handoff/ReceivedText";
 import { Avatar } from "../people/Avatar";
 import { menuHandlers } from "../people/Tile";
 import { dayOf, type Entry } from "./order";
@@ -178,13 +179,19 @@ function Bubble({
             </time>
           </p>
         ) : null}
-        <ChatMarkdown
-          text={message.text}
-          cwd={undefined}
-          environmentId={display.environment}
-          lineBreaks
-          parseRawHtml={false}
-          className="text-sm"
+        <ReceivedText
+          message={message}
+          from={{ id: names.id, name: names.them }}
+          markdown={(text) => (
+            <ChatMarkdown
+              text={text}
+              cwd={undefined}
+              environmentId={display.environment}
+              lineBreaks
+              parseRawHtml={false}
+              className="text-sm"
+            />
+          )}
         />
         {message.mine && !message.delivered ? (
           <p className="text-muted-foreground text-xs">Waiting for {names.them} to come online</p>

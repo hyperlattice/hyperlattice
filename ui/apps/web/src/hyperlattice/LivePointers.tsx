@@ -18,6 +18,8 @@ interface Props {
   send: (message: LiveClientMessage) => void;
   subscribe: (listener: (message: LiveServerMessage) => void) => () => void;
   following: LivePeerId | null;
+  /** Whether someone you follow is expected back. Then scrolling away stops that too. */
+  waiting?: boolean;
   stopFollowing: () => void;
   jump: LivePoint | null;
   visible: boolean;
@@ -256,7 +258,7 @@ function install(
   const stopNavigation = timeline?.viewport.subscribe((event) => {
     if (navigating || (event.source === "pointer" && !event.onScrollbar)) return;
     target = pending = null;
-    if (following) latest().stopFollowing();
+    if (following || latest().waiting) latest().stopFollowing();
     following = null;
   });
   const events = new view.AbortController();

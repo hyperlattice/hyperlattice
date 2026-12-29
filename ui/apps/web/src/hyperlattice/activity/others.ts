@@ -22,7 +22,7 @@ import {
 import type { Person } from "../people-state";
 
 /** A question that nobody answered for a day says little about what happens now. */
-const WAITING_MS = 24 * 60 * 60_000;
+export const WAITING_MS = 24 * 60 * 60_000;
 
 /** Work of someone else, in a repository that this computer also has. */
 export type OthersThread = {
@@ -52,6 +52,35 @@ const ORDER: Record<ActivityState, number> = { working: 0, waiting: 1, done: 2 }
 export const repositoryOf = (project: Pick<EnvironmentProject, "repositoryIdentity"> | null) =>
   project?.repositoryIdentity ? repositoryGroupingKeyOf(project.repositoryIdentity) : null;
 
+/** Whether lists of threads show it: subagents and what was put away are left out. */
+export const isListed = (thread: EnvironmentThreadShell) =>
+  thread.archivedAt === null && thread.deletedAt === null && isListedThreadLineage(thread.lineage);
+
+export const endedAt = (thread: EnvironmentThreadShell) =>
+  Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+
+/** Their device lists only the agents that it lends you, which may not include this one. */
+export function agentOf(
+  { environmentId, modelSelection: { instanceId } }: EnvironmentThreadShell,
+  providers: ReadonlyMap<EnvironmentId, readonly ServerProvider[]>,
+): string {
+  const provider = providers.get(environmentId)?.find((entry) => entry.instanceId === instanceId);
+  return resolveProviderInstanceDisplayName(
+    // An agent's ID is its driver's name, unless its owner added a second one.
+    provider ?? { instanceId, driver: ProviderDriverKind.make(instanceId) },
+  );
+}
+
+/** Who has each device that is on. */
+export const ownersOf = (people: readonly Person[]) =>
+  new Map(
+    people.flatMap((person) =>
+      person.devices.flatMap(({ online, environment, name }) =>
+        online && environment !== null ? [[environment, { person, device: name }] as const] : [],
+      ),
+    ),
+  );
+
 function stateOf(thread: EnvironmentThreadShell, now: number) {
   const updated = Date.parse(thread.updatedAt);
   if (
@@ -63,7 +92,7 @@ function stateOf(thread: EnvironmentThreadShell, now: number) {
   }
   if (isThreadWorking(thread)) return { state: "working" as const, at: updated };
   if (thread.latestRun === null) return null;
-  const at = Date.parse(thread.latestRun.completedAt ?? thread.updatedAt);
+  const at = endedAt(thread);
   return now - at < ACTIVITY_DONE_MS ? { state: "done" as const, at } : null;
 }
 
@@ -86,40 +115,26 @@ export function othersThreads(world: {
       folder: project.workspaceRoot,
     });
   }
-  const owners = new Map<EnvironmentId, { person: string; personKey: string; device: string }>();
-  for (const person of world.people) {
-    if (person.you) continue;
-    for (const { online, environment, name } of person.devices) {
-      if (online && environment !== null)
-        owners.set(environment, { person: person.name, personKey: person.key, device: name });
-    }
-  }
+  const owners = ownersOf(world.people.filter(({ you }) => !you));
   const found = world.threads.flatMap((thread): OthersThread[] => {
     const owner = owners.get(thread.environmentId);
     const project = shared.get(`${thread.environmentId}/${thread.projectId}`);
     if (!owner || !project || !here.has(project.repository)) return [];
-    if (thread.archivedAt !== null || thread.deletedAt !== null) return [];
-    if (!isListedThreadLineage(thread.lineage)) return [];
+    if (!isListed(thread)) return [];
     const activity = stateOf(thread, world.now);
     if (activity === null) return [];
-    const { instanceId, model } = thread.modelSelection;
-    // Their device lists only the agents that it lends you, which may not include this one.
-    const provider = world.providers
-      .get(thread.environmentId)
-      ?.find((entry) => entry.instanceId === instanceId);
     return [
       {
         key: `${thread.environmentId}/${thread.id}`,
         environment: thread.environmentId,
         thread: thread.id,
         ...project,
-        ...owner,
+        person: owner.person.name,
+        personKey: owner.person.key,
+        device: owner.device,
         title: thread.title,
-        agent: resolveProviderInstanceDisplayName(
-          // An agent's ID is its driver's name, unless its owner added a second one.
-          provider ?? { instanceId, driver: ProviderDriverKind.make(instanceId) },
-        ),
-        model,
+        agent: agentOf(thread, world.providers),
+        model: thread.modelSelection.model,
         state: activity.state,
         branch: thread.branch,
         run: thread.latestRun?.runId ?? null,

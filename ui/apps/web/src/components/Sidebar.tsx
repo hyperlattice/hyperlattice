@@ -283,6 +283,7 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { chooseAgent } from "../hyperlattice/shell/newThread";
 import { People } from "../hyperlattice/People";
+import { chooseHandOff, handOffMenu } from "../hyperlattice/handoff/menu";
 import { chooseSeenBy, seenByMenu } from "../hyperlattice/people/seen";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
@@ -3471,6 +3472,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 },
                 messages,
               ),
+              ...handOffMenu<ThreadActionMenuId>(threadRef),
               ...seenByMenu<ThreadActionMenuId>(threadRef),
             ],
             position,
@@ -3479,6 +3481,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        if (chooseHandOff(clicked.value, threadRef)) return;
         const seen = chooseSeenBy(clicked.value);
         if (seen) return void (await settlePromise(() => seen));
         if (
